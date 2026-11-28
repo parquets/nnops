@@ -294,6 +294,29 @@ NNOPS_TEST(cuda_conv3d_tiles)
     run_case(p, "cuda_conv3d_padded_out");
 }
 
+NNOPS_TEST(cuda_conv3d_tap_table)
+{
+    // The tap list is longer than the shared table holds (27), so the fill takes
+    // the fallback that computes each tap from its index — 5x5x5 is 125 taps.
+    C3Case c;
+    c.id = c.ih = c.iw = 6;
+    c.ic = 4;
+    c.oc = 8;
+    c.kd = c.kh = c.kw = 5;
+    c.pd = c.ph = c.pw = 2;
+    run_case(c, "cuda_conv3d_tap_table");
+
+    // Channel counts that do not divide a stage: the walk crosses a tap
+    // boundary between stages, and again twice in one stage.
+    for (int64_t ic : {12, 40}) {
+        C3Case w;
+        w.ic = ic;
+        w.oc = 8;
+        w.dtype = DataType::f16;
+        run_case(w, "cuda_conv3d_walk_carry");
+    }
+}
+
 NNOPS_TEST(cuda_conv3d_batched)
 {
     C3Case c;

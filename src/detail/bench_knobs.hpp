@@ -89,6 +89,11 @@ inline std::atomic<int> cuda_conv_pw_pose{-1};
 /// fragment costs.
 inline std::atomic<int> cuda_conv_tile{0};
 
+/// CUDA Conv3D/TransposeConv3D 16-bit width: -1 automatic (the 128-channel tile
+/// when the group covers it), 0 the 64-channel tile, 1 the wide one. The A
+/// gather is paid once per n block, so the width is what it trades.
+inline std::atomic<int> cuda_c3_wide{-1};
+
 /// CPU int8: 1 hides NEON i8mm (SMMLA) so the SDOT route is taken. The feature
 /// scan runs once, so set this before the first CpuFeatures::get().
 inline std::atomic<int> disable_i8mm{0};

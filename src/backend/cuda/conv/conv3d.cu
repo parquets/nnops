@@ -23,9 +23,9 @@ namespace {
 using namespace conv3d;
 
 template <class Elem>
-Status conv3d_impl(const C3Params& p, dim3 grid, cudaStream_t stream)
+Status conv3d_impl(const C3Params& p, dim3 grid, int tile, cudaStream_t stream)
 {
-    return c3_launch<Elem, false>(p, grid, stream);
+    return c3_launch<Elem, false>(p, grid, tile, stream);
 }
 
 } // anonymous namespace
@@ -140,21 +140,26 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
         return Status::unsupported;
     }
 
+    if (!c3_rows_fit<false>(p)) {
+        return Status::unsupported;
+    }
+
     const bool fp32 = dt == DataType::f32;
-    const int64_t bm = fp32 ? int64_t(c3_bm<float, false>()) : int64_t(c3_bm<__half, false>());
-    const int64_t bn = fp32 ? int64_t(c3_bn<float, false>()) : int64_t(c3_bn<__half, false>());
+    const int tile = fp32 ? 0 : c3_pick_tile16(p.ocg);
+    const int64_t bm = fp32 ? int64_t(c3_bm<float, false>()) : int64_t(c3_bm16(tile));
+    const int64_t bn = fp32 ? int64_t(c3_bn<float, false>()) : int64_t(c3_bn16(tile));
     const dim3 grid(static_cast<unsigned>(ceil_div(p.m, bm)),
                     static_cast<unsigned>(ceil_div(int64_t(p.ocg), bn)),
                     static_cast<unsigned>(int64_t(act.shape(0)) * p.groups));
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 
     if (dt == DataType::f32) {
-        return conv3d_impl<float>(p, grid, stream);
+        return conv3d_impl<float>(p, grid, tile, stream);
     }
     if (dt == DataType::f16) {
-        return conv3d_impl<__half>(p, grid, stream);
+        return conv3d_impl<__half>(p, grid, tile, stream);
     }
-    return conv3d_impl<__nv_bfloat16>(p, grid, stream);
+    return conv3d_impl<__nv_bfloat16>(p, grid, tile, stream);
 }
 
 } // namespace nnops::backend::cuda

@@ -275,6 +275,130 @@ NNOPS_TEST(cuda_transpose_conv3d_tiles)
     run_case(p, "cuda_tconv3d_padded_out");
 }
 
+NNOPS_TEST(cuda_transpose_conv3d_depthwise_route)
+{
+    // One channel a group on both sides is its own kernel: the channel in a 16 B
+    // lane and the tap list split by stride class. The cases below pin what that
+    // route has to get right and what it declines.
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        T3Case c;
+        c.ic = c.oc = 32;
+        c.groups = 32;
+        c.id = c.ih = c.iw = 4;
+        c.dtype = dt;
+        run_case(c, "cuda_tconv3d_dw");
+    }
+
+    // A stride larger than one: the residue tables carry the whole tap search,
+    // and only one tap in eight contributes.
+    T3Case s;
+    s.ic = s.oc = 32;
+    s.groups = 32;
+    s.id = s.ih = s.iw = 4;
+    s.sd = s.sh = s.sw = 2;
+    s.dtype = DataType::f16;
+    run_case(s, "cuda_tconv3d_dw_stride");
+
+    // Per-axis kernel, per-axis dilation, padding wider than the tap list.
+    T3Case d;
+    d.ic = d.oc = 24;
+    d.groups = 24;
+    d.id = d.ih = d.iw = 3;
+    d.kd = 2;
+    d.kh = 3;
+    d.kw = 2;
+    d.dd = 2;
+    d.dh = 1;
+    d.dw = 3;
+    d.pd = d.ph = d.pw = 2;
+    run_case(d, "cuda_tconv3d_dw_dilated");
+
+    // A channel count the 16 B lane cannot take (6 is not a multiple of 8 on
+    // f16), so the scalar fallback runs.
+    T3Case n;
+    n.ic = n.oc = 6;
+    n.groups = 6;
+    n.id = n.ih = n.iw = 3;
+    n.dtype = DataType::f16;
+    run_case(n, "cuda_tconv3d_dw_tail");
+
+    // The residual in both orders, with bias and an activation beside it.
+    for (bool pre : {false, true}) {
+        T3Case r;
+        r.ic = r.oc = 32;
+        r.groups = 32;
+        r.id = r.ih = r.iw = 3;
+        r.dtype = DataType::f16;
+        r.use_bias = true;
+        r.add_to = true;
+        r.pre_act = pre;
+        r.epilogue.type = EpilogueActivateType::Relu;
+        run_case(r, "cuda_tconv3d_dw_residual");
+    }
+
+    // The clip beside a non-foldable activation, which the kernel applies after
+    // the clamp rather than folding the two.
+    T3Case k;
+    k.ic = k.oc = 16;
+    k.groups = 16;
+    k.id = k.ih = k.iw = 3;
+    k.epilogue.type = EpilogueActivateType::LeakyRelu;
+    k.epilogue.alpha = 0.1f;
+    k.epilogue.min_clip = -0.1f;
+    k.epilogue.max_clip = 0.2f;
+    run_case(k, "cuda_tconv3d_dw_clip");
+
+    // output_padding: the last plane of the output holds taps that do not all
+    // land on a voxel.
+    T3Case op;
+    op.ic = op.oc = 16;
+    op.groups = 16;
+    op.id = op.ih = op.iw = 3;
+    op.sd = op.sh = op.sw = 2;
+    op.opd = op.oph = op.opw = 1;
+    run_case(op, "cuda_tconv3d_dw_outpad");
+
+    // A pitched output takes the scalar path (the lane needs a contiguous
+    // channel run to write 16 B through).
+    T3Case pt;
+    pt.ic = pt.oc = 16;
+    pt.groups = 16;
+    pt.id = pt.ih = pt.iw = 3;
+    pt.padded = true;
+    run_case(pt, "cuda_tconv3d_dw_pitched_out");
+}
+
+NNOPS_TEST(cuda_transpose_conv3d_tap_table)
+{
+    // A tap list past the shared table's 27 entries, and channel counts that do
+    // not divide a stage — the walk's carry and the per-index fallback.
+    T3Case k;
+    k.id = k.ih = k.iw = 4;
+    k.ic = 4;
+    k.oc = 8;
+    k.kd = k.kh = k.kw = 5;
+    k.pd = k.ph = k.pw = 2;
+    run_case(k, "cuda_tconv3d_tap_table");
+
+    for (int64_t ic : {12, 40}) {
+        T3Case w;
+        w.ic = ic;
+        w.oc = 8;
+        w.sd = w.sh = w.sw = 2;
+        w.dtype = DataType::f16;
+        run_case(w, "cuda_tconv3d_walk_carry");
+    }
+
+    // The packed filter's row is padded to a vector, so an output channel count
+    // that is not one still fills through it.
+    T3Case n;
+    n.ic = 6;
+    n.oc = 10;
+    n.sd = n.sh = n.sw = 2;
+    n.dtype = DataType::f16;
+    run_case(n, "cuda_tconv3d_packed_tail");
+}
+
 NNOPS_TEST(cuda_transpose_conv3d_batched)
 {
     T3Case c;

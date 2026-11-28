@@ -230,6 +230,9 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/conv/conv1d.cu
         backend/cuda/conv/conv3d.cu
         backend/cuda/conv/transpose_conv3d.cu
+        # The transposed pose's depthwise geometry is its own kernel: one channel
+        # a group leaves the GEMM one live column.
+        backend/cuda/conv/depthwise_transpose_conv3d.cu
         backend/cuda/conv/depthwise_transpose_conv.cu
         backend/cuda/conv/depthwise_conv.cu
         backend/cuda/conv/pooling.cu
