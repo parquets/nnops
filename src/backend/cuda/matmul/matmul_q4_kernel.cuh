@@ -16,29 +16,23 @@
 /// row's blocks are at the same k index — the block fetch is a plain strided
 /// walk, no comparison against the block grid per k step.
 ///
-/// Both B poses decode one block per thread per vector: the eight values a
-/// thread writes are always inside one block, because a block covers 32 k and a
-/// vector is eight — eight consecutive k of one row for the k-major pose
-/// (`[N, K]`, Linear's weight and MatMul's transposed B), eight consecutive n of
-/// one row for the n-major one (`[K, N]`). So a thread reads one header and
-/// eight nibble bytes per eight outputs in either pose; only which coordinate
-/// picks the block changes.
+/// The k-major pose (`[N, K]`, Linear's weight and MatMul's transposed B) has
+/// four lanes sharing one block: the eight values a thread writes are inside
+/// one 32-value block, and so are the three neighbouring lanes' vectors, so the
+/// four split its payload between them — two words a lane, the header by one
+/// shuffle — instead of each reading all of it. Read per vector, a block cost
+/// nine scattered loads a vector, thirty-six a block, and the fill was the whole
+/// distance to a dense f16 weight (1.21 ms against 0.69 at 512x4096x4096). The
+/// shared read measures 1.24-1.47x on the prefill shapes and puts the route at
+/// 0.76 against that 0.69 at 512, 0.23 against 0.22 at 128. The n-major pose
+/// (`[K, N]`) still decodes a block a vector.
 ///
-/// Only the automatic tile is instantiated: one row of the menu is enough for
-/// a decode-bound kernel, and the two element types share every instruction but
-/// the narrowing.
-///
-/// Measured on this card (RTX 3060 Ti, f16 activation, `[N, K]` weight): the
-/// decode is issue work — about four ALU instructions a value, 2048 values a
-/// stage — and the tile is shared-memory-bound, so the route is *slower* than
-/// the same product with a dense f16 weight: 512x4096x4096 runs 1.21 ms against
-/// 0.69, and 1x32000x4096 1.46 against 0.84. What it buys is the resident
-/// footprint — 20 bytes per 32 weights against 64 — and the smaller stream;
-/// turning that into time needs a decode the ALU can issue in one or two
-/// instructions a value, and a narrow-m route where every weight value feeds
-/// more than one MAC. The tile stays because it is the general route (batch,
-/// both B poses, the whole epilogue) and because a cheaper decode drops in
-/// here.
+/// What is left is the decode itself — four ALU instructions a value, which the
+/// tensor cores never see because the operands are 16-bit — and the m blocks
+/// that repeat it. Turning that into time beyond a dense 16-bit weight needs the
+/// int8 MMA the decode is built for (sm_86 measures 126 TOPS against f16's 30
+/// with a per-block dequant, i.e. a ceiling twice the dense tile's), and that is
+/// a different engine, not a cheaper fill.
 
 #pragma once
 
@@ -103,6 +97,36 @@ __device__ __forceinline__ uint4 q4_decode8(const uint8_t* blk, int j0, int n, D
 {
     float v[8];
     q4_decode8_f(blk, j0, n, fmt, v);
+    return make_uint4(gemm_pack2<Elem>(v[0], v[1]), gemm_pack2<Elem>(v[2], v[3]),
+                      gemm_pack2<Elem>(v[4], v[5]), gemm_pack2<Elem>(v[6], v[7]));
+}
+
+/// The same eight values from a block's words already in registers: `hdr` is
+/// the header (d, with q4_1's m in the high half), `a`/`b` the payload pair the
+/// vector reads, `shift` the nibble half. This is what lets four lanes of one
+/// block read it between them instead of each reading all of it.
+template <class Elem>
+__device__ __forceinline__ uint4 q4_words8(uint32_t hdr, uint32_t a, uint32_t b, int shift,
+                                           int n, DataType fmt)
+{
+    const float d = __half2float(__ushort_as_half(uint16_t(hdr)));
+    float v[8];
+    if (fmt == DataType::q8_0) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            v[t] = t < n ? d * static_cast<float>(int8_t(a >> (8 * t))) : 0.0f;
+            v[t + 4] = t < n ? d * static_cast<float>(int8_t(b >> (8 * t))) : 0.0f;
+        }
+    } else {
+        const float m = fmt == DataType::q4_1 ?
+                            __half2float(__ushort_as_half(uint16_t(hdr >> 16))) :
+                            -8.0f * d;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            v[t] = t < n ? d * static_cast<float>((a >> (8 * t + shift)) & 0x0F) + m : 0.0f;
+            v[t + 4] = t < n ? d * static_cast<float>((b >> (8 * t + shift)) & 0x0F) + m : 0.0f;
+        }
+    }
     return make_uint4(gemm_pack2<Elem>(v[0], v[1]), gemm_pack2<Elem>(v[2], v[3]),
                       gemm_pack2<Elem>(v[4], v[5]), gemm_pack2<Elem>(v[6], v[7]));
 }
@@ -195,7 +219,7 @@ __device__ __forceinline__ float q4_decode1(const uint8_t* blk, int j, DataType 
 /// The w4a16 tile kernel: the 16-bit tile with the B panel decoded from blocks.
 template <class S, class Elem, bool TransA, bool TransB>
 __global__ __launch_bounds__(S::threads, S::MinBlocks)
-void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i)
+void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
 {
     constexpr int BM = S::BM, BN = S::BN, BK = S::BK, ST = S::stages;
     constexpr int MA = S::MA, NA = S::NA;
@@ -322,22 +346,68 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i)
         }
 
         if constexpr (TransB) {
-            // `[n][k]`: one thread owns eight consecutive k of one row, and
-            // with a 32-deep k tile those eight are always inside one block.
+            if (fill_arm == 1) {
 #pragma unroll
-            for (int r = 0; r < BN / kRowsPerPass; ++r) {
-                const int row = vrow + r * kRowsPerPass;
-                const int an = n_tile + row;
-                const int kk = k0 + vcol;
-                uint4 raw = make_uint4(0, 0, 0, 0);
-                if (an < N && kk < K) {
-                    const int rem = K - kk;
-                    raw = q4_decode8<Elem>(
-                        Bb + (int64_t(an) * b_row_blocks + (kk >> 5)) * block_bytes, vcol,
-                        rem < 8 ? rem : 8, fmt);
+                for (int r = 0; r < BN / kRowsPerPass; ++r) {
+                    const int row = vrow + r * kRowsPerPass;
+                    const int an = n_tile + row;
+                    const int kk = k0 + vcol;
+                    uint4 raw = make_uint4(0, 0, 0, 0);
+                    if (an < N && kk < K) {
+                        const int rem = K - kk;
+                        raw = q4_decode8<Elem>(
+                            Bb + (int64_t(an) * b_row_blocks + (kk >> 5)) * block_bytes, vcol,
+                            rem < 8 ? rem : 8, fmt);
+                    }
+                    *reinterpret_cast<uint4*>(&sB[f16_swz<S>(row, vcol)]) = raw;
                 }
-                *reinterpret_cast<uint4*>(&sB[f16_swz<S>(row, vcol)]) = raw;
-            }
+            } else {
+                // `[n][k]`: one thread owns eight consecutive k of one row, and
+                // with a 32-deep k tile those eight are always inside one block --
+                // the same block as the three neighbouring lanes' vectors. So the
+                // four lanes of a block split its payload between them (two words
+                // a lane, and for q8_0 that is exactly its own pair) and the header
+                // arrives in one shuffle. Decoded per lane instead, a block cost
+                // nine scattered loads a vector, thirty-six a block.
+                static_assert(BK == 32 && kVecPerRow == 4, "the four-lane block group");
+                const int sub = lane & 3;                 ///< the lane's vector in the block
+                const bool q8 = fmt == DataType::q8_0;
+                const int payload = block_bytes - (q8 ? 32 : 16);
+                const int wpair = q8 ? sub : (sub & 1);
+                const int shift = q8 ? 0 : ((sub >> 1) * 4);
+                const int ksrc = lane & ~3;
+    #pragma unroll
+                for (int r = 0; r < BN / kRowsPerPass; ++r) {
+                    const int row = vrow + r * kRowsPerPass;
+                    const int an = n_tile + row;
+                    const int kk = k0 + vcol;
+                    uint32_t a = 0, b = 0, hdr = 0;
+                    if (an < N && kk < K) {
+                        const uint8_t* blk =
+                            Bb + (int64_t(an) * b_row_blocks + (kk >> 5)) * block_bytes;
+                        const uint8_t* wp = blk + payload + 8 * wpair;
+                        if (fmt == DataType::q4_1) {
+                            a = *reinterpret_cast<const uint32_t*>(wp);
+                            b = *reinterpret_cast<const uint32_t*>(wp + 4);
+                        } else { // the payload starts two bytes into a q4_0/q8_0 block
+                            a = uint32_t(*reinterpret_cast<const uint16_t*>(wp)) |
+                                (uint32_t(*reinterpret_cast<const uint16_t*>(wp + 2)) << 16);
+                            b = uint32_t(*reinterpret_cast<const uint16_t*>(wp + 4)) |
+                                (uint32_t(*reinterpret_cast<const uint16_t*>(wp + 6)) << 16);
+                        }
+                        if (sub == 0) {
+                            hdr = fmt == DataType::q4_1 ?
+                                      *reinterpret_cast<const uint32_t*>(blk) :
+                                      uint32_t(*reinterpret_cast<const uint16_t*>(blk));
+                        }
+                    }
+                    hdr = __shfl_sync(0xffffffffu, hdr, ksrc);
+                    const int rem = K - kk;
+                    const int n = rem <= 0 ? 0 : (rem < 8 ? rem : 8);
+                    *reinterpret_cast<uint4*>(&sB[f16_swz<S>(row, vcol)]) =
+                        q4_words8<Elem>(hdr, a, b, shift, n, fmt);
+                }
+                }
         } else {
             // `[k][n]`: a vector is eight consecutive n of one k row, so its
             // eight values are eight consecutive quants of the block that row
@@ -401,17 +471,34 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i)
 }
 
 /// The narrow-m GEMV for a block weight: at most sixteen rows, one thread per
-/// column, and the weight decoded straight out of its blocks into registers.
+/// column, the weight staged through shared memory as a block stream.
 ///
 /// The tile above computes a 64-row mma for a product that has one to sixteen
 /// rows, and at these shapes the dense engine leaves the tile entirely — its
-/// `small_nt` loop is the one to beat. That loop stages B through shared memory
-/// because a row-major f16 weight read along k by each lane is a 16-byte
-/// segment per lane; a Q4 row read along k is 20 bytes for thirty-two values,
-/// and the decode that produces them costs about what the staging did, so the
-/// block is decoded in place and never enters shared memory. A stays k-major in
-/// shared memory, as it does there: every thread reads the same `float4`s, so
-/// the reads broadcast.
+/// `small_nt` loop is the one to beat. That loop stages B through shared memory,
+/// and so does this one, for the same reason: a thread that reads its own
+/// column's blocks reads four bytes at a stride of the whole row from its warp's
+/// other lanes, so a warp's load is thirty-two requests of a thirty-second of a
+/// line. Read that way the route measured 94 GB/s — the whole M=1 row on a
+/// 32000-column weight was that read — against 560 GB/s when the lanes of a warp
+/// cover one column's run instead. So the block stream is copied in coalesced
+/// and decoded from shared memory.
+///
+/// A chunk is four llama.cpp blocks (128 k) of a column, held as raw bytes — 18,
+/// 20 or 34 a block — not as decoded values: the 16-bit panel the dense loop
+/// stages would be 64 bytes a block. Four blocks of an even byte count start on
+/// a four-byte boundary, which is what lets the copy run as words; a partial
+/// chunk (the k tail) keeps its two-byte remainder.
+///
+/// The decode then reads the header and payload of its own column's blocks from
+/// shared memory, one live block at a time. The earlier version of this kernel
+/// read them from global memory into a `Q4Block` array indexed by the chunk's
+/// block count, which is a runtime index — the compiler put every block in
+/// local memory, a store and a load through L1 per block.
+///
+/// A stays k-major in shared memory and broadcasts, as it does in the dense
+/// loop: every thread reads the same `float4`s, and `m` innermost makes the
+/// stage's stores land on consecutive banks.
 ///
 /// Against the dense route this wins to four rows and loses from eight (see
 /// `q4_narrow_applies`): one weighted value costs four instructions to decode
@@ -419,10 +506,153 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i)
 /// is used a few times. Against the tile it wins to sixteen, which is why the
 /// loop runs that far.
 template <class Elem, int BM>
-__global__ __launch_bounds__(detail::kSmallNTCols) void q4_small_nt_kernel(GemmParams p,
-                                                                          int64_t b_row_blocks,
-                                                                          int fmt_i,
-                                                                          int block_bytes)
+__global__ __launch_bounds__(detail::kSmallNTCols)
+void q4_small_nt_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block_bytes)
+{
+    constexpr int THREADS = detail::kSmallNTCols;
+    constexpr int COLS = THREADS;
+    constexpr int WARPS = THREADS / 32;
+    constexpr int BLK = 2;          ///< llama.cpp blocks in a chunk
+    constexpr int KC = 32 * BLK;    ///< k in a chunk
+    constexpr int CBMAX = BLK * 34; ///< the widest format's chunk
+    constexpr int BW = CBMAX + 4;   ///< a column's bytes, padded to a bank cycle
+    constexpr int APAD = (BM + 3) & ~3;
+    static_assert((BM & (BM - 1)) == 0, "the A stage splits k by a power of two");
+
+    const DataType fmt = static_cast<DataType>(fmt_i);
+
+    const Elem* __restrict__ A = static_cast<const Elem*>(p.a);
+    const uint8_t* B = static_cast<const uint8_t*>(p.b);
+    const int M = int(p.m);
+    const int N = int(p.n);
+    const int K = int(p.k);
+    const int lda = int(p.lda);
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int c0 = int(blockIdx.x) * COLS;
+    const int batch = detail::gemm_block_batch(p);
+    const int split = detail::gemm_block_split(p);
+    int kt_begin = 0;
+    int kt_count = 0;
+    detail::gemm_split_range(p, KC, split, kt_begin, kt_count);
+    if (kt_count <= 0) {
+        return;
+    }
+    const int k_begin = kt_begin * KC;
+    const int k_end = min(K, (kt_begin + kt_count) * KC);
+
+    A += detail::gemm_batch_offset(p, p.a_batch, batch);
+    // The weight's batch stride counts blocks, so the slice is scaled to bytes
+    // before it is an address.
+    B += detail::gemm_batch_offset(p, p.b_batch, batch) * block_bytes;
+
+    __shared__ __align__(16) uint8_t sB[COLS][BW];
+    __shared__ __align__(16) float sAt[KC][APAD];
+
+    float acc[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    const auto rank1 = [&](int kk, float b) {
+        float av[APAD];
+#pragma unroll
+        for (int m = 0; m < BM; m += 4) {
+            const float4 v = *reinterpret_cast<const float4*>(&sAt[kk][m]);
+            av[m] = v.x;
+            av[m + 1] = v.y;
+            av[m + 2] = v.z;
+            av[m + 3] = v.w;
+        }
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            acc[m] = fmaf(av[m], b, acc[m]);
+        }
+    };
+
+    for (int k0 = k_begin; k0 < k_end; k0 += KC) {
+        const int kc = min(KC, k_end - k0);
+        const int nblk = (kc + 31) >> 5;
+        const int bytes = nblk * block_bytes;
+        const int words = bytes >> 2;
+        const int tail = bytes & 3;
+
+        __syncthreads();
+        // One column's run a warp: the lanes cover its bytes in order, so the
+        // read is the stream itself rather than thirty-two columns' headers.
+        for (int c = warp; c < COLS; c += WARPS) {
+            const bool live = c0 + c < N;
+            const uint8_t* src = B + (int64_t(c0 + c) * b_row_blocks + (k0 >> 5)) * block_bytes;
+            uint8_t* dst = sB[c];
+            for (int w = lane; w < words; w += 32) {
+                *reinterpret_cast<uint32_t*>(dst + 4 * w) =
+                    live ? *reinterpret_cast<const uint32_t*>(src + 4 * w) : 0u;
+            }
+            if (tail != 0 && lane == 0) {
+                *reinterpret_cast<uint16_t*>(dst + 4 * words) =
+                    live ? *reinterpret_cast<const uint16_t*>(src + 4 * words) : uint16_t(0);
+            }
+        }
+        // A, m innermost: the stage's stores are consecutive elements of a row,
+        // and the global read is sectors the cache already holds for the other
+        // column blocks of this n tile.
+        for (int i = tid; i < BM * KC; i += THREADS) {
+            const int m = i & (BM - 1);
+            const int kk = i / BM;
+            sAt[kk][m] = (m < M && kk < kc) ? float(A[int64_t(m) * lda + k0 + kk]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (c0 + tid >= N) {
+            continue;
+        }
+        const uint8_t* sb = sB[tid];
+#pragma unroll
+        for (int b = 0; b < BLK; ++b) {
+            if (b >= nblk) {
+                break;
+            }
+            const uint8_t* blk = sb + b * block_bytes;
+            Q4Block q;
+            q4_load_block(blk, fmt, q);
+            const int lim = min(32, kc - b * 32);
+            int kk = 0;
+            for (; kk + 8 <= lim; kk += 8) {
+                float v[8];
+                q4_block8(q, kk, fmt, v);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    rank1(b * 32 + kk + t, v[t]);
+                }
+            }
+            for (; kk < lim; ++kk) {
+                rank1(b * 32 + kk, q4_decode1(blk, kk, fmt));
+            }
+        }
+    }
+
+    if (c0 + tid >= N) {
+        return;
+    }
+    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * int64_t(M) * N;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            part[int64_t(m) * N + c0 + tid] = acc[m];
+        }
+    }
+}
+
+/// The route this file shipped first, kept as the bench's arm: each thread
+/// decodes its own column's blocks straight out of global memory. It is what the
+/// comment above measures against — 94 GB/s on the read, and the block array in
+/// local memory. `detail::cuda_q4_narrow` selects it for an A/B in one process.
+template <class Elem, int BM>
+__global__ __launch_bounds__(detail::kSmallNTCols)
+void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block_bytes)
 {
     constexpr int THREADS = detail::kSmallNTCols;
     constexpr int blocks_per_chunk = 4;
@@ -451,8 +681,6 @@ __global__ __launch_bounds__(detail::kSmallNTCols) void q4_small_nt_kernel(GemmP
     const int k_end = min(K, (kt_begin + kt_count) * KC);
 
     A += detail::gemm_batch_offset(p, p.a_batch, batch);
-    // The weight's batch stride counts blocks, so the slice is scaled to bytes
-    // before it is an address.
     B += detail::gemm_batch_offset(p, p.b_batch, batch) * block_bytes;
 
     __shared__ __align__(16) float sAt[KC][APAD];
@@ -492,14 +720,7 @@ __global__ __launch_bounds__(detail::kSmallNTCols) void q4_small_nt_kernel(GemmP
         if (col >= N) {
             continue;
         }
-        // One chunk is four blocks, so a thread has four independent block
-        // loads to overlap with the arithmetic and the block's decode is paid
-        // once for thirty-two values.
-        const uint8_t* const bbase =
-            B + (int64_t(col) * b_row_blocks + (k0 >> 5)) * block_bytes;
-        // Every block of the chunk is read before any of it is decoded: a lane's
-        // block is one sector of its own row, so these are scattered requests,
-        // and what carries them is having all of them outstanding at once.
+        const uint8_t* const bbase = B + (int64_t(col) * b_row_blocks + (k0 >> 5)) * block_bytes;
         Q4Block qb[blocks_per_chunk];
         int nblk = 0;
         for (int b = 0; b < blocks_per_chunk && b * 32 < kc; ++b) {
@@ -601,6 +822,9 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
     const dim3 grid(unsigned((call.gemm.m + S::BM - 1) / S::BM),
                     unsigned((call.gemm.n + S::BN - 1) / S::BN), 1);
     constexpr int kLaunchSmem = S::kSmemBytes;
+    // The fill's arm, read here: a std::atomic is host-side, so the device sees
+    // the choice as a kernel argument.
+    const int arm = ::nnops::detail::cuda_q4_fill.load(std::memory_order_relaxed);
     const TileDesc tile{S::BM, S::BN, S::BK, S::threads, S::kSmemBytes, S::MinBlocks};
     int splits = f16_splits(call.gemm, tile);
     float* partial = nullptr;
@@ -616,16 +840,16 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
     const auto launch = [&](const dim3& g) {
         if (call.gemm.trans_a && call.gemm.trans_b) {
             q4_gemm_kernel<S, Elem, true, true>
-                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt);
+                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt, arm);
         } else if (call.gemm.trans_a) {
             q4_gemm_kernel<S, Elem, true, false>
-                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt);
+                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt, arm);
         } else if (call.gemm.trans_b) {
             q4_gemm_kernel<S, Elem, false, true>
-                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt);
+                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt, arm);
         } else {
             q4_gemm_kernel<S, Elem, false, false>
-                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt);
+                <<<g, S::threads, kLaunchSmem, stream>>>(q, call.b_row_blocks, call.fmt, arm);
         }
     };
     if (splits > 1) {

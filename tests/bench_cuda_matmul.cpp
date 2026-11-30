@@ -43,6 +43,7 @@
 #include "backend/cuda/matmul/matmul_f32_host.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -144,6 +145,67 @@ double run_q4(int64_t m, int64_t n, int64_t k, DataType fmt, bool tb, const char
     const double flops = 2.0 * double(m) * double(n) * double(k);
     print_cuda_row(tag, matmul_geometry(m, n, k, false, tb), ms, cuda_gflops(ms, flops));
     return cuda_gflops(ms, flops);
+}
+
+/// The narrow-m route's two reads of one block stream, alternated inside a
+/// single process: this host's clock drifts between processes, so the ratio is
+/// the deliverable and `detail::cuda_q4_narrow` is what holds both kernels in
+/// one binary. Arm 0 stages the stream through shared memory with the lanes of a
+/// warp covering one column's run; arm 1 is the per-column global read the route
+/// shipped with.
+void run_q4_ab(int64_t m, int64_t n, int64_t k, DataType fmt, int rounds,
+               std::atomic<int>* knob, const char* arm_tag, const char* ref_tag)
+{
+    MatMulAttributes attrs;
+    attrs.transpose_b = true;
+
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f,
+                                     0.5f);
+    HostTensor hb = make_host_q4(std::vector<int64_t>{n, k}, fmt, 29);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+
+    auto op = MatMul::create(attrs, Backend::CUDA);
+    const std::vector<TensorView> ins = {da.view, db.view};
+    TensorView o = dc.view;
+    auto launch = [&] { cuda_launch(*op, o, ins); };
+
+    std::vector<double> staged, direct;
+    for (int r = 0; r < rounds; ++r) {
+        double s[2], d[2];
+        for (int rep = 0; rep < 2; ++rep) {
+            knob->store(0);
+            s[rep] = cuda_median_ms(launch, 3, 11, 8);
+            knob->store(1);
+            d[rep] = cuda_median_ms(launch, 3, 11, 8);
+        }
+        staged.push_back(std::min(s[0], s[1]));
+        direct.push_back(std::min(d[0], d[1]));
+    }
+    knob->store(-1);
+    auto med = [](std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    // The two arms must agree bit for bit: same decode, same k order, only a
+    // different read. A bench that timed a wrong arm would still time it.
+    HostTensor got[2];
+    for (int arm = 0; arm < 2; ++arm) {
+        knob->store(arm);
+        cuda_launch(*op, o, ins);
+        CudaBuffer::sync();
+        from_device(dc, got[arm]);
+    }
+    knob->store(-1);
+    const bool same = got[0].bytes == got[1].bytes;
+    const double s = med(staged), d = med(direct);
+    const char* name = fmt == DataType::q4_0 ? "q4_0" : (fmt == DataType::q4_1 ? "q4_1" : "q8_0");
+    std::printf("    %-8s %-20s | %s %8.4f  %s %8.4f | %5.2fx%s\n", name,
+                matmul_geometry(m, n, k, false, true).c_str(), arm_tag, s, ref_tag, d, d / s,
+                same ? "" : "  ARMS DIFFER");
 }
 
 /// The same row-major product through cuBLAS. cuBLAS is column-major, so it is
@@ -451,6 +513,34 @@ NNOPS_BENCH(cuda_matmul_q4) {
             const char* name = fmt == DataType::q4_0 ? "q4_0 NT" :
                                fmt == DataType::q4_1 ? "q4_1 NT" : "q8_0 NT";
             run_q4(s[0], s[1], s[2], fmt, true, name);
+        }
+    }
+}
+
+/// The narrow-m route's read, both arms in one binary: the decode shapes where
+/// the block stream is the whole cost.
+NNOPS_BENCH(cuda_matmul_q4_ab) {
+    print_cuda_header("CUDA MatMul w4a16 narrow-m: staged block stream vs per-column read");
+    const int64_t shapes[][3] = {{1, 4096, 4096},  {4, 4096, 4096},  {8, 4096, 4096},
+                                 {16, 4096, 4096}, {1, 32000, 4096}, {4, 32000, 4096},
+                                 {8, 32000, 4096}, {16, 32000, 4096}};
+    for (const auto& s : shapes) {
+        for (DataType fmt : {DataType::q4_0, DataType::q4_1, DataType::q8_0}) {
+            run_q4_ab(s[0], s[1], s[2], fmt, 3, &::nnops::detail::cuda_q4_narrow, "staged",
+                      "direct");
+        }
+    }
+}
+
+/// The tile's B fill, both arms in one binary: the prefill shapes, where the
+/// block decode is repeated once per m block of the grid.
+NNOPS_BENCH(cuda_matmul_q4_fill) {
+    print_cuda_header("CUDA MatMul w4a16 tile B fill: four-lane block vs per-vector decode");
+    const int64_t shapes[][3] = {{128, 4096, 4096}, {512, 4096, 4096}, {64, 8192, 2048}};
+    for (const auto& s : shapes) {
+        for (DataType fmt : {DataType::q4_0, DataType::q4_1, DataType::q8_0}) {
+            run_q4_ab(s[0], s[1], s[2], fmt, 3, &::nnops::detail::cuda_q4_fill, "split",
+                      "per-vec");
         }
     }
 }

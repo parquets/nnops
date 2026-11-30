@@ -94,6 +94,17 @@ inline std::atomic<int> cuda_conv_tile{0};
 /// gather is paid once per n block, so the width is what it trades.
 inline std::atomic<int> cuda_c3_wide{-1};
 
+/// CUDA w4a16 narrow-m route: -1 automatic (the staged read for q8_0, the
+/// per-column one otherwise), 0 stages the block stream through shared memory
+/// (lanes of a warp covering one column's run), 1 reads each column's blocks
+/// straight from global memory, one lane a column. The bench compares them.
+inline std::atomic<int> cuda_q4_narrow{-1};
+
+/// CUDA w4a16 tile B fill: 0 has the four lanes of a block read it between them
+/// (two payload words a lane, the header by shuffle), 1 keeps the per-vector
+/// decode where each lane reads the whole block again. The bench compares them.
+inline std::atomic<int> cuda_q4_fill{0};
+
 /// CPU int8: 1 hides NEON i8mm (SMMLA) so the SDOT route is taken. The feature
 /// scan runs once, so set this before the first CpuFeatures::get().
 inline std::atomic<int> disable_i8mm{0};

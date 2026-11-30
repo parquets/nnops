@@ -58,6 +58,21 @@ GemmParams q4_gemm_params(const Q4Call& call)
     return p;
 }
 
+/// One row block of the narrow loop on either read: the staged block stream or
+/// the per-column global read.
+template <class Elem, int BM>
+void q4_narrow_launch(const GemmParams& q, const Q4Call& call, int block_bytes, bool direct,
+                      dim3 grid, cudaStream_t stream)
+{
+    if (direct) {
+        q4_small_nt_direct_kernel<Elem, BM><<<grid, detail::kSmallNTCols, 0, stream>>>(
+            q, call.b_row_blocks, call.fmt, block_bytes);
+    } else {
+        q4_small_nt_kernel<Elem, BM><<<grid, detail::kSmallNTCols, 0, stream>>>(
+            q, call.b_row_blocks, call.fmt, block_bytes);
+    }
+}
+
 /// The narrow-m GEMV: column-parallel, decode in registers, one f32 plane per
 /// split and the dense reduce (which carries the whole epilogue).
 template <class Elem> bool q4_launch_small_nt(const Q4Call& call, cudaStream_t stream)
@@ -76,15 +91,27 @@ template <class Elem> bool q4_launch_small_nt(const Q4Call& call, cudaStream_t s
     const int block_bytes = int(data_type_block_bytes(DataType(call.fmt)));
     const dim3 grid(static_cast<unsigned>((p.n + detail::kSmallNTCols - 1) / detail::kSmallNTCols),
                     1, static_cast<unsigned>(splits));
-    if (p.m == 1) {
-        q4_small_nt_kernel<Elem, 1><<<grid, detail::kSmallNTCols, 0, stream>>>(
-            q, call.b_row_blocks, call.fmt, block_bytes);
-    } else if (p.m <= 4) {
-        q4_small_nt_kernel<Elem, 4><<<grid, detail::kSmallNTCols, 0, stream>>>(
-            q, call.b_row_blocks, call.fmt, block_bytes);
+    // Which read of the block stream: `-1` automatic, 0 forces the staged read,
+    // 1 the per-column one this kernel shipped with. Automatic takes the staged
+    // read where it measured ahead — q8_0's 34-byte block costs nine loads a
+    // column (1.2-2.0x), and one row against a vocab-sized weight is the case
+    // where the stream is the whole call (1.1-1.25x at n = 32000).
+    int arm = ::nnops::detail::cuda_q4_narrow.load(std::memory_order_relaxed);
+    if (arm < 0) {
+        arm = (DataType(call.fmt) == DataType::q8_0 || (p.m == 1 && p.n >= 16384)) ? 0 : 1;
+    }
+    const bool direct = arm == 1;
+    // The row block is the instantiation: a product with eight rows does not pay
+    // for sixteen lanes' worth of accumulator chains.
+    const int rows = p.m == 1 ? 1 : (p.m <= 4 ? 4 : (p.m <= 8 ? 8 : detail::kSmallMRows));
+    if (rows == 1) {
+        q4_narrow_launch<Elem, 1>(q, call, block_bytes, direct, grid, stream);
+    } else if (rows == 4) {
+        q4_narrow_launch<Elem, 4>(q, call, block_bytes, direct, grid, stream);
+    } else if (rows == 8) {
+        q4_narrow_launch<Elem, 8>(q, call, block_bytes, direct, grid, stream);
     } else {
-        q4_small_nt_kernel<Elem, detail::kSmallMRows><<<grid, detail::kSmallNTCols, 0, stream>>>(
-            q, call.b_row_blocks, call.fmt, block_bytes);
+        q4_narrow_launch<Elem, detail::kSmallMRows>(q, call, block_bytes, direct, grid, stream);
     }
     detail::launch_splitk_reduce<Elem>(q, stream);
     detail::gemm_workspace_free(ws, stream);
