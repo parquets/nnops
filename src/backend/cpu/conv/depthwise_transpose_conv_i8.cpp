@@ -22,7 +22,7 @@
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/simd_kernel/simd_int8_lane.hpp"
 #include "backend/cpu/simd_kernel/simd_quant.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -73,7 +73,7 @@ struct DwtI8Plane {
 /// clamp windows map onto each other under the same −128.
 template <class TAct>
 Status dwtconv_i8_plane(const TensorView& in, bool act_u8, DwtI8Plane& pl,
-                        PoolArray<int8_t>& buf, const ComputeContext& ctx)
+                        ScratchArray<int8_t>& buf, const ComputeContext& ctx)
 {
     constexpr bool kFpAct = !std::is_same_v<TAct, int8_t> && !std::is_same_v<TAct, uint8_t>;
 
@@ -150,7 +150,7 @@ Status dwtconv_i8_plane(const TensorView& in, bool act_u8, DwtI8Plane& pl,
 /// (w − zp_w) as int16 lanes: [KH·KW][stride], the channels padded with zeros so
 /// a 16-lane load never reaches into the next tap's storage.
 Status dwtconv_i8_weight(const TensorView& weight, int64_t KH, int64_t KW, int64_t C,
-                         PoolArray<int16_t>& buf, int64_t& stride)
+                         ScratchArray<int16_t>& buf, int64_t& stride)
 {
     stride = (C + kI8Lane - 1) / kI8Lane * kI8Lane;
     if (C <= 0) {
@@ -211,7 +211,7 @@ Status dwtconv_i8(const DwtConvGeom& gm, TensorView& output,
     const int64_t in_row = pl.row_stride;
     const bool relu = gm.epilogue.type == EpilogueActivateType::Relu;
 
-    PoolArray<float> req_arr;
+    ScratchArray<float> req_arr(ctx);
     const float* req = nullptr;
     if constexpr (kIntOut) {
         if (!req_arr.reset(static_cast<size_t>(C))) {
@@ -424,7 +424,7 @@ Status dwtconv_i8_layout(const DwtConvGeom& gm, TensorView& output,
                          std::span<const TensorView> inputs, const DwtI8Plane& pl,
                          const ComputeContext& ctx)
 {
-    PoolArray<int16_t> wq;
+    ScratchArray<int16_t> wq(ctx);
     int64_t wq_c = 0;
     const Status st = dwtconv_i8_weight(inputs[1], gm.KH, gm.KW, gm.C, wq, wq_c);
     if (!is_ok(st)) {
@@ -438,7 +438,7 @@ Status dwtconv_i8_act(const DwtConvGeom& gm, TensorView& output, std::span<const
                       bool act_u8, const ComputeContext& ctx)
 {
     DwtI8Plane pl;
-    PoolArray<int8_t> plane;
+    ScratchArray<int8_t> plane(ctx);
     const Status st = dwtconv_i8_plane<TAct>(inputs[0], act_u8, pl, plane, ctx);
     if (!is_ok(st)) {
         return st;

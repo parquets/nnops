@@ -35,7 +35,7 @@
 /// The tile block is the one axis a task pays U for twice: every block streams
 /// the whole weight blob, while an oc chunk reads a disjoint slice of it for the
 /// same bytes. So the block count is taken as the fewest that fill the pool and
-/// keep the arena inside one pooled allocation — at 1 thread that is the whole
+/// keep the arena inside one scratch allocation — at 1 thread that is the whole
 /// plane whenever it fits (1.10x on a 36 MB U, flat where the U is already
 /// L3-resident), bounded by an L2-sized working set because V and M spilling
 /// past it costs more than the passes it saves.

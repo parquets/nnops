@@ -40,7 +40,7 @@
 #include "nnops/detail/simd/simd.hpp"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -210,15 +210,15 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
 
     // Weight repack: [G][KH][KW][IC/G][OC/G].
     const int64_t wt_g_stride = KH * KW * IC_per_G * OC_span;
-    PoolArray<T> wt(static_cast<size_t>(G * wt_g_stride));
+    ScratchArray<T> wt(ctx, static_cast<size_t>(G * wt_g_stride));
 
     // Per-worker tap lists: the output row's (kh, ih) pairs, then one output
     // column residue's (kw, iw shift) pairs. Both are per-*class* facts, so the
     // divisibility tests leave the pixel loop entirely.
     const int64_t slots = std::max(1, ctx.cpu.worker_count());
     const int64_t tap_cap = KH + SW * KW;
-    PoolArray<int64_t> tap_keys(static_cast<size_t>(slots * tap_cap));
-    PoolArray<int64_t> tap_vals(static_cast<size_t>(slots * tap_cap));
+    ScratchArray<int64_t> tap_keys(ctx, static_cast<size_t>(slots * tap_cap));
+    ScratchArray<int64_t> tap_vals(ctx, static_cast<size_t>(slots * tap_cap));
     if (!wt || !tap_keys || !tap_vals) {
         return;
     }

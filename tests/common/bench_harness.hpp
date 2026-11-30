@@ -4,6 +4,9 @@
 ///
 /// No external dependencies. Uses std::chrono for timing.
 
+#include "nnops/core/compute_context.hpp"
+#include "pool_arena.hpp"
+
 #include <chrono>
 #include <functional>
 #include <iostream>
@@ -11,6 +14,15 @@
 #include <vector>
 
 namespace nnops::test {
+
+/// A bench ComputeContext with the reference arena installed: per-call scratch
+/// reuses the shared pool instead of hitting aligned new/delete every call.
+inline nnops::ComputeContext bench_context()
+{
+    nnops::ComputeContext ctx;
+    nnops::extras::install_pool_arena(ctx);
+    return ctx;
+}
 
 struct BenchResult {
     std::string name;

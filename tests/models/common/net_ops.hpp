@@ -9,6 +9,7 @@
 /// the free list in model_io.hpp, so a steady-state pass allocates nothing.
 
 #include "nnops/core/openmp_backend.hpp"
+#include "pool_arena.hpp"
 #include "nnops/ops/activation.hpp"
 #include "nnops/ops/clamp.hpp"
 #include "nnops/ops/conv2d.hpp"
@@ -106,7 +107,12 @@ inline nnops::OpenMPSplit model_split()
 /// wrapper; so does the NNOPS_MODEL_THREADS switch above.
 inline nnops::ComputeContext& context()
 {
-    static nnops::ComputeContext ctx;
+    // Operator scratch comes from this arena; the library itself owns none.
+    static nnops::ComputeContext ctx = [] {
+        nnops::ComputeContext c;
+        nnops::extras::install_pool_arena(c);
+        return c;
+    }();
     static int installed = -1;
     const int want = model_threads();
     if (want != 0 && want != installed) {

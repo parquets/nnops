@@ -11,11 +11,11 @@ reference activations — comes from an artifact directory exported once by
 `export/export_model.py`:
 
 ```
-models/data/<model>/manifest.txt    name dtype offset nbytes dims...
-models/data/<model>/data.bin        the tensors' raw f32 bytes, concatenated
+tests/models/data/<model>/manifest.txt    name dtype offset nbytes dims...
+tests/models/data/<model>/data.bin        the tensors' raw f32 bytes, concatenated
 ```
 
-`models/data/` is generated and git-ignored; regenerate it (or delete it and
+`tests/models/data/` is generated and git-ignored; regenerate it (or delete it and
 watch the tests skip).
 
 ## Exporting
@@ -24,14 +24,14 @@ Needs a Python environment with torch and torchvision — this repo was develope
 against the conda env `pat_pytorch` (torch 2.1 / torchvision 0.16):
 
 ```bash
-conda run -n pat_pytorch python models/export/export_model.py --model resnet18
-conda run -n pat_pytorch python models/export/export_model.py --model mobilenetv2
+conda run -n pat_pytorch python tests/models/export/export_model.py --model resnet18
+conda run -n pat_pytorch python tests/models/export/export_model.py --model mobilenetv2
 ```
 
 Weights come from torchvision's download cache; `--random-weights` skips the
 download and uses a seeded initialization instead (the comparison stays
 meaningful, the logits just are not ImageNet). `--input-seed` picks another
-input; `--out` writes somewhere other than `models/data/<model>`.
+input; `--out` writes somewhere other than `tests/models/data/<model>`.
 
 The input is seeded N(0,1) noise rather than a real image: the test measures
 numerical agreement with PyTorch, not accuracy, and noise exercises every
@@ -41,8 +41,8 @@ channel without dragging an image decoder into the build.
 
 ```bash
 cmake --build build --config Release --target model_resnet18 model_mobilenetv2
-./build/models/Release/model_resnet18.exe
-./build/models/Release/model_mobilenetv2.exe
+./build/tests/models/Release/model_resnet18.exe
+./build/tests/models/Release/model_mobilenetv2.exe
 ```
 
 or through CTest (`ctest -R model_`). Both are registered as tests and return
@@ -117,7 +117,7 @@ starts and the reported `forward` is the steady state.
 BatchNorm statistics are folded from the exported `running_mean` /
 `running_var`, so the networks run in eval mode exactly as exported.
 
-## The LLM demo (`models/llm/`)
+## The LLM demo (`tests/models/llm/`)
 
 The one runner here that is not a torchvision replay. `qwen2_model.cpp` builds
 a Qwen2/Qwen2.5 decoder out of the operator set — q4_1 projections and
@@ -130,11 +130,11 @@ only, the q4_1 route there is w4a16).
 
 ```bash
 cmake --build build --config Release --target nnops_qwen2_llm
-./build/models/llm/Release/nnops_qwen2_llm.exe --preset qwen2.5-0.5b     --dtype f16 --bench --threads 6
+./build/tests/models/llm/Release/nnops_qwen2_llm.exe --preset qwen2.5-0.5b     --dtype f16 --bench --threads 6
 ```
 
 The numbers, the phase breakdown and the CUDA comparison live in
-`models/llm/README.md`.
+`tests/models/llm/README.md`.
 
 ## Adding a model
 

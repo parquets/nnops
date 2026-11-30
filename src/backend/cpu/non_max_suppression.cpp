@@ -24,7 +24,7 @@
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -97,7 +97,8 @@ struct Candidate {
 
 template <typename T>
 void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
-              TensorView& count_out, std::span<const TensorView> inputs)
+              TensorView& count_out, std::span<const TensorView> inputs,
+              const ComputeContext& ctx)
 {
     const auto& boxes = inputs[0];
     const auto& scores = inputs[1];
@@ -142,12 +143,12 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
     }
 
     const size_t keep_cap = static_cast<size_t>(std::min(max_out, N));
-    PoolArray<Candidate> cand(static_cast<size_t>(N));
-    PoolArray<Box> corners(static_cast<size_t>(N));
+    ScratchArray<Candidate> cand(ctx, static_cast<size_t>(N));
+    ScratchArray<Box> corners(ctx, static_cast<size_t>(N));
     // The selected set of the current (batch, class), as separate planes so the
     // suppression check is a straight vector walk.
-    PoolArray<float> sx1(keep_cap), sy1(keep_cap), sx2(keep_cap), sy2(keep_cap),
-        sarea(keep_cap);
+    ScratchArray<float> sx1(ctx, keep_cap), sy1(ctx, keep_cap), sx2(ctx, keep_cap),
+        sy2(ctx, keep_cap), sarea(ctx, keep_cap);
 
     for (int64_t bi = 0; bi < B && written < cap; ++bi) {
         const int64_t base_b = bi * bs0;
@@ -257,10 +258,9 @@ Status nms_cpu(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
                TensorView& num_selected, std::span<const TensorView> inputs,
                const ComputeContext& ctx, void* /*workspace*/)
 {
-    (void)ctx;  // one (batch, class) at a time; see the file comment
     if (!dispatch_f32_f16(inputs[0].data_type(), "nms_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;
-            nms_impl<T>(attrs, indices, num_selected, inputs);
+            nms_impl<T>(attrs, indices, num_selected, inputs, ctx);
         })) {
         return Status::unsupported;
     }

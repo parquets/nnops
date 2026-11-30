@@ -87,7 +87,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/simd/simd.hpp"
 
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <cmath>
 #include <span>
@@ -459,7 +459,7 @@ void la_token_step(const LaTask<T>& a, int64_t t)
 /// per-token loop resumes at: S when every chunk ran, or the start of
 /// the first chunk whose cumulative decay left f32's exponent range.
 template <typename T>
-int64_t la_chunk_route(const LaTask<T>& a)
+int64_t la_chunk_route(const LaTask<T>& a, const ComputeContext& ctx)
 {
     constexpr int L = simd_lane_for<T>;
     const int64_t S = a.S, Dk = a.Dk, Dv = a.Dv, Gqq = a.Gqq, CK = a.CK;
@@ -482,7 +482,7 @@ int64_t la_chunk_route(const LaTask<T>& a)
     constexpr int64_t C = kChunk;
     constexpr int NV = static_cast<int>((C + L - 1) / L); // a C×C row
     const int64_t W = Dk > Dv ? Dk : Dv;
-    PoolPtr ck_owner(sizeof(float) *
+    ScratchPtr ck_owner(ctx, sizeof(float) *
                      static_cast<size_t>(C * Dk * 6 + C * C + C * Dv * 2 + C + 2 * W));
     float* cum = ck_owner.as<float>(); // [C][Dk] log decay, then Qe
     float* ep = cum + C * Dk;          // [C][Dk] exp(+cum)
@@ -555,7 +555,7 @@ int64_t la_chunk_route(const LaTask<T>& a)
             }
         }
         // The tail chunk leaves the transposed columns past ct holding
-        // whatever the pool had; every reader stays inside ct, but a
+        // whatever the scratch held; every reader stays inside ct, but a
         // zero keeps the unused lanes from carrying a NaN.
         for (int64_t i = 0; i < Dk && ct < C; ++i) {
             for (int64_t s = ct; s < C; ++s) {
@@ -1003,8 +1003,8 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         // Per-task scratch, all f32: the state matrix, the per-token key / value
         // / gate rows, the gate-folded key, the delta, and one query row plus
         // its q·k for each query head under this value head.
-        PoolPtr state_owner(sizeof(float) * static_cast<size_t>(Dk) * static_cast<size_t>(Dv));
-        PoolPtr rows_owner(sizeof(float) * static_cast<size_t>(4 * Dk + 2 * Dv + Gqq * (Dk + 1)));
+        ScratchPtr state_owner(ctx, sizeof(float) * static_cast<size_t>(Dk) * static_cast<size_t>(Dv));
+        ScratchPtr rows_owner(ctx, sizeof(float) * static_cast<size_t>(4 * Dk + 2 * Dv + Gqq * (Dk + 1)));
         float* Sf = state_owner.as<float>();
         float* kc = rows_owner.as<float>();
         float* vc = kc + Dk;
@@ -1014,7 +1014,7 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         float* qbuf = dv + Dv;
         float* qk_h = qbuf + Gqq * Dk;
 
-        PoolPtr wt_owner;
+        ScratchPtr wt_owner(ctx);
         float* wq = nullptr;
         float* wk = nullptr;
         float* wv = nullptr;
@@ -1022,7 +1022,7 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
             const int64_t cq = Gqq * CK * Dk;
             const int64_t ck = CK * Dk;
             const int64_t cv = CK * Dv;
-            wt_owner = PoolPtr(sizeof(float) * static_cast<size_t>(cq + ck + cv));
+            wt_owner = ScratchPtr(ctx, sizeof(float) * static_cast<size_t>(cq + ck + cv));
             wq = wt_owner.as<float>();
             wk = wq + cq;
             wv = wk + ck;
@@ -1111,7 +1111,7 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         const int route = route_override();
         int64_t t_done = 0;
         if (route > 0 || (route == 0 && S >= kChunkMinSeq)) {
-            t_done = la_chunk_route(a);
+            t_done = la_chunk_route(a, ctx);
         }
         for (int64_t t = t_done; t < S; ++t) {
             la_token_step(a, t);

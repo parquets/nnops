@@ -40,7 +40,7 @@
 #include "backend/cpu/simd_kernel/simd_quant.hpp" // quant_kernel::quantization
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -378,10 +378,10 @@ bool tconv2d_int8_depthwise(const ConvChannels& gm, TensorView& output,
         return false;
     }
 
-    PoolArray<float> wd(static_cast<size_t>(karea * C));
-    PoolArray<float> rows(static_cast<size_t>(slots * row_len));
-    PoolArray<float> plane(static_cast<size_t>(plane_elems));
-    PoolArray<float> lane_scale(static_cast<size_t>(C));
+    ScratchArray<float> wd(ctx, static_cast<size_t>(karea * C));
+    ScratchArray<float> rows(ctx, static_cast<size_t>(slots * row_len));
+    ScratchArray<float> plane(ctx, static_cast<size_t>(plane_elems));
+    ScratchArray<float> lane_scale(ctx, static_cast<size_t>(C));
     if (!wd || !rows || !plane || !lane_scale) {
         return false;
     }
@@ -506,12 +506,12 @@ bool tconv2d_int8(const ConvChannels& gm, TensorView& output,
     cc = std::min(cc, std::max<int64_t>(1, elem_cap / (npix * karea)));
     cc = std::min(cc, std::max<int64_t>(1, elem_cap / (slots * gm.OW)));
 
-    PoolArray<int32_t> col(static_cast<size_t>(npix * karea * cc));
-    PoolArray<int8_t> aux(static_cast<size_t>(icg * karea * cc));
-    PoolArray<int32_t> rows(static_cast<size_t>(slots * gm.OW * cc));
-    PoolArray<float> b_scale(static_cast<size_t>(karea * cc));
-    PoolArray<int32_t> b_zp(static_cast<size_t>(karea * cc));
-    PoolArray<float> lane_scale(static_cast<size_t>(cc));
+    ScratchArray<int32_t> col(ctx, static_cast<size_t>(npix * karea * cc));
+    ScratchArray<int8_t> aux(ctx, static_cast<size_t>(icg * karea * cc));
+    ScratchArray<int32_t> rows(ctx, static_cast<size_t>(slots * gm.OW * cc));
+    ScratchArray<float> b_scale(ctx, static_cast<size_t>(karea * cc));
+    ScratchArray<int32_t> b_zp(ctx, static_cast<size_t>(karea * cc));
+    ScratchArray<float> lane_scale(ctx, static_cast<size_t>(cc));
     if (!col || !aux || !rows || !b_scale || !b_zp || !lane_scale) {
         return false;
     }
@@ -775,7 +775,7 @@ Status tconv2d_int8_act(const TransposeConv2DAttributes& attrs, const ConvChanne
     // it is ever read, but the batch walk still forms in_n.
     act.ptr = reinterpret_cast<const int8_t*>(input.ptr<TAct>());
 
-    PoolArray<int8_t> plane;
+    ScratchArray<int8_t> plane(ctx);
     if (in_place) {
         act.ptr = input.ptr<int8_t>();
         act.n_stride = input.stride_elems(0);

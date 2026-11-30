@@ -27,7 +27,7 @@
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -191,7 +191,7 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
     const int64_t chunks = std::max<int64_t>(1, std::min(want, axis_dim / min_chunk));
 
     if (chunks > 1 && k <= kMaxMergeK && units * chunks * k <= (int64_t{1} << 20)) {
-        PoolArray<Pair> partial(static_cast<size_t>(units * chunks * k));
+        ScratchArray<Pair> partial(ctx, static_cast<size_t>(units * chunks * k));
         // Floor division keeps the last chunk at least as long as the others.
         const int64_t chunk_len = axis_dim / chunks;
 
@@ -235,7 +235,7 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
 
     auto process_outer = [&](int64_t outer) {
         // Per-thread heap to avoid allocation in hot loop
-        PoolArray<Pair> heap(static_cast<size_t>(k));
+        ScratchArray<Pair> heap(ctx, static_cast<size_t>(k));
 
         for (int64_t inner = 0; inner < inner_size; ++inner) {
             const int64_t in_base = (outer > 0 ? detail::axis_group_offset(outer, pre) : 0) +

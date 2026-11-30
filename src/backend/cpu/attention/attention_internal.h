@@ -1078,9 +1078,8 @@ constexpr int kFlashHeadBatchMax = 4;
 /// the shortest slice worth its partial-output merge.
 constexpr int64_t kFlashMaxSplits = 8;
 constexpr int64_t kFlashMinSlice = 128;
-/// Scratch one attention plan may ask the pool for. Above the pool's 32 MiB
-/// size class the request bypasses the pool, so the head batch and split count
-/// are reduced to stay under this.
+/// Scratch one attention plan may ask the allocator for. The head batch and
+/// split count are reduced to stay under this.
 constexpr size_t kFlashScratchBudget = 16u << 20;
 
 // ---- decode route geometry -----------------------------------------------
@@ -1094,7 +1093,7 @@ constexpr int64_t kDecodeMinSlice = 256; ///< shortest slice worth its merge pas
 
 // ---- route entries -------------------------------------------------------
 // Each route file defines one; the dispatch in attention.cpp calls it after
-// validating the dtype. Scratch is the pooled workspace from the plan.
+// validating the dtype. Scratch is the plan's workspace, from ctx.
 
 void attention_standard_cpu(const AttentionConfig& cfg, TensorView& output,
                             std::span<const TensorView> inputs, const ComputeContext& ctx,

@@ -182,9 +182,9 @@ void run_one(const Case& c, int nt, int rounds)
                        ref_buf.data(), TensorLayout::Dense);
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const TensorView ins[] = {in_cl, w_view};
     TensorView outs[] = {out};
@@ -280,9 +280,9 @@ void run_one_i8(const Case& c, int nt, int rounds)
     TensorView out(descs[0].dims, DataType::u8, out_buf.data(), TensorLayout::NDHWC);
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
     const TensorView ins[] = {in, wt};
     TensorView outs[] = {out};
     auto arm = [&]() { op->compute(outs, ins, use_ctx); };
@@ -346,9 +346,9 @@ void run_one_prepack(const Case& c, int nt, int rounds)
     TensorView outs[] = {out};
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const TensorView raw_ins[] = {in_cl, w};
     const TensorView packed_ins[] = {in_cl, wpacked};

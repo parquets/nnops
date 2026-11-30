@@ -201,7 +201,7 @@ struct AttentionPlan {
     int decode_splits = 1;
     int64_t decode_elems = 0;  ///< decode-path f32 scratch elements per slot
     int64_t num_slots = 0;     ///< scratch slots (worker threads, else tasks)
-    size_t workspace_size = 0; ///< pooled scratch bytes (0 → no tiled route)
+    size_t workspace_size = 0; ///< scratch bytes (0 → no tiled route)
 };
 
 /// Resolve tile sizes + scratch bytes for f32/f16 (tiles and element size
@@ -215,8 +215,8 @@ AttentionPlan get_attention_plan(const AttentionConfig& cfg, std::span<const Ten
 /// Tiled attention kernel (f32 / f16), routed standard, flash or decode by the
 /// plan. Inputs are laid out by the operator front-end and addressed through
 /// the cfg slots. outputs[0] is the attention output; K/V are read-only, so a
-/// cache written by the caller is never modified here. Scratch comes from the
-/// internal pool, sized by get_attention_plan; @p workspace is unused. Returns
+/// cache written by the caller is never modified here. Scratch comes from
+/// @p ctx, sized by get_attention_plan; @p workspace is unused. Returns
 /// Status::unsupported unless Q, the output, the optional mask and the gate
 /// share one f32 or f16 dtype; a named cfg.output_gate whose slot is not
 /// exactly the output's geometry returns Status::invalid_argument.

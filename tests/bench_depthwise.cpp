@@ -166,9 +166,9 @@ void run_case(const DepthwiseCase& c, const std::vector<int>& threads, int iters
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         call(use_ctx);                // warm-up / first touch
 

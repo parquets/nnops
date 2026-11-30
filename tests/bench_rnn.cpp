@@ -274,9 +274,9 @@ void run_recurrent(const RecurrentCase& c, const std::vector<int>& threads, int 
     std::vector<double> gflops, ms_per_step;
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) { compute(use_ctx); }
 
@@ -448,9 +448,9 @@ void ab_gru_lbr(int64_t steps, int64_t B, int64_t I, int64_t H,
     std::printf("    ");
     for (size_t i = 0; i < threads.size(); ++i) {
         BenchPool pool(threads[i]);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : nnops::test::bench_context();
         time_it(*op_merged, use_ctx);
         time_it(*op_split, use_ctx);
 
@@ -611,9 +611,9 @@ void ab_rnn_prepack(RecurrentMode mode, int64_t steps, int64_t B, int64_t I,
     std::printf("    ");
     for (size_t i = 0; i < threads.size(); ++i) {
         BenchPool pool(threads[i]);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : nnops::test::bench_context();
         time_it(ins, use_ctx);
         (void)time_it(ins_packed, use_ctx);
 
@@ -786,9 +786,9 @@ void ab_rnn_q8(RecurrentMode mode, int64_t steps, int64_t B, int64_t I, int64_t 
     std::printf("    ");
     for (size_t i = 0; i < threads.size(); ++i) {
         BenchPool pool(threads[i]);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (threads[i] > 1) ? ctx : nnops::test::bench_context();
         time_it(ins_fp, use_ctx);
         time_it(ins_q8, use_ctx);
 

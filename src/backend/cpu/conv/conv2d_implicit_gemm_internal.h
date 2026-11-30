@@ -18,7 +18,7 @@
 /// its own dtype ladder.
 
 #include "conv2d_implicit_gemm.h"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -114,7 +114,7 @@ void with_stage(const ComputeContext& ctx, int64_t n, int64_t stage_len, Body bo
     const int nslots = std::max(ctx.cpu.thread_slot_count(), 1);
     const bool par = nslots > 1 && n > 1;
     // One char array keeps this helper type-agnostic.
-    PoolArray<char> stages(static_cast<size_t>(nslots * stage_len));
+    ScratchArray<char> stages(ctx, static_cast<size_t>(nslots * stage_len));
     auto run = [&](int64_t s) {
         char* const stage =
             stages.data() +

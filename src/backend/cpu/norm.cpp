@@ -34,7 +34,7 @@
 #include "common/gate_combine.hpp"
 #include "common/index.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #if defined(NNOPS_ARCH_X86_64)
 #include "x86_64/quant.hpp"
@@ -64,10 +64,10 @@ namespace {
 // ============================================================
 
 /// Flattened inner index -> stride offset (non-trailing axis).
-inline PoolArray<int64_t> compute_inner_offsets(const TensorView& X, int64_t axis,
-                                                int64_t norm_size)
+inline ScratchArray<int64_t> compute_inner_offsets(const ComputeContext& ctx, const TensorView& X,
+                                                   int64_t axis, int64_t norm_size)
 {
-    return build_offsets(X, axis, X.rank() - 1, norm_size);
+    return build_offsets(ctx, X, axis, X.rank() - 1, norm_size);
 }
 
 /// Base offset of row `row` in the outer dims [0, axis-1].
@@ -339,8 +339,8 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
     auto* y_ptr = output.ptr<T>();
 
     if (attrs.spatial) {
-        PoolArray<float> ns_f(static_cast<size_t>(C));
-        PoolArray<float> nb_f(static_cast<size_t>(C));
+        ScratchArray<float> ns_f(ctx, static_cast<size_t>(C));
+        ScratchArray<float> nb_f(ctx, static_cast<size_t>(C));
         for (int64_t c = 0; c < C; ++c) {
             float inv_std = 1.0f / std::sqrt(s_load(&v_ptr[c]) + epsilon);
             ns_f[static_cast<size_t>(c)] = inv_std * s_load(&s_ptr[c]);
@@ -404,8 +404,8 @@ void layer_norm_general_scalar(const T* x_ptr, const T* s_ptr, const T* b_ptr, T
                                float epsilon, bool add_to, bool has_bias, bool one_plus,
                                const ComputeContext& ctx)
 {
-    const auto inner_offsets = compute_inner_offsets(X, axis, norm_size);
-    const auto y_inner_offsets = compute_inner_offsets(Y, axis, norm_size);
+    const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
+    const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
     const bool scale_is_scalar = (scale.numel() == 1);
 
     const auto process_row = [&](int64_t row) {
@@ -552,8 +552,8 @@ void rms_norm_general_scalar(const T* x_ptr, const T* s_ptr, T* y_ptr, int64_t n
                              const TensorView& Y, const TensorView& scale, float epsilon,
                              bool add_to, bool one_plus, const ComputeContext& ctx)
 {
-    const auto inner_offsets = compute_inner_offsets(X, axis, norm_size);
-    const auto y_inner_offsets = compute_inner_offsets(Y, axis, norm_size);
+    const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
+    const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
     const bool scale_is_scalar = (scale.numel() == 1);
 
     const auto process_row = [&](int64_t row) {
@@ -695,8 +695,8 @@ void l2_norm_general_scalar(const T* x_ptr, T* y_ptr, int64_t num_rows, int64_t 
                             int64_t axis, const TensorView& X, const TensorView& Y, float epsilon,
                             bool add_to, const ComputeContext& ctx)
 {
-    const auto inner_offsets = compute_inner_offsets(X, axis, norm_size);
-    const auto y_inner_offsets = compute_inner_offsets(Y, axis, norm_size);
+    const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
+    const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
 
     const auto process_row = [&](int64_t row) {
         const int64_t x_base = outer_base(X, row, axis);
@@ -859,8 +859,8 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
 
     // Channels are contiguous inside each pixel, so a group is
     // channels_per_group consecutive elements at every spatial offset.
-    const auto x_sp = build_offsets(X, 1, rank - 2, spatial_size);
-    const auto y_sp = build_offsets(output, 1, rank - 2, spatial_size);
+    const auto x_sp = build_offsets(ctx, X, 1, rank - 2, spatial_size);
+    const auto y_sp = build_offsets(ctx, output, 1, rank - 2, spatial_size);
     const int64_t x_n = X.stride_elems(0);
     const int64_t y_n = output.stride_elems(0);
 
@@ -979,12 +979,12 @@ void norm_quant_rows(const NormAttributes& attrs, TensorView& output,
         float x_scale, x_zp;
         row_qparam(x_qp, row, x_scale, x_zp);
 
-        PoolPtr rowbuf_owner;
+        ScratchPtr rowbuf_owner(ctx);
         float* rowbuf;
         if (out_is_f32) {
             rowbuf = output.ptr<float>(row_idx);
         } else {
-            rowbuf_owner = PoolPtr(static_cast<size_t>(n) * sizeof(float));
+            rowbuf_owner = ScratchPtr(ctx, static_cast<size_t>(n) * sizeof(float));
             rowbuf = rowbuf_owner.as<float>();
         }
 

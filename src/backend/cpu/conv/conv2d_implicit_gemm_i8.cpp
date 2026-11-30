@@ -194,8 +194,8 @@ inline void pack_block_i8(int8_t* dst, int64_t panel_slot, int8_t* stage, const 
 /// The once-per-call SME int8 B prepack; see SmeFpShared.
 struct SmeI8Shared {
     std::vector<int64_t> start_prefix;
-    PoolArray<int8_t> b;
-    PoolArray<int8_t> stage;
+    ScratchArray<int8_t> b;
+    ScratchArray<int8_t> stage;
     int64_t total_starts = 0;
     int64_t region_bytes = 0;
     int64_t slot_max = 0;
@@ -248,7 +248,7 @@ template <class TAct, class TOut> struct I8ConvCtx {
     int8_t* shared_ptr = nullptr;
     bool shared = false;
     const int8_t* panels = nullptr;
-    PoolArray<int32_t> r_b_all;
+    ScratchArray<int32_t> r_b_all;
 
     int64_t a_pack_stride = 0; ///< packed-A panels at the front of the A region
     int64_t acc_size = 0; ///< per-slot int32 accumulator elements
@@ -419,6 +419,9 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     const bool has_bias = inputs.size() > 2;
     c.attrs = &attrs;
     c.ctx = &ctx;
+    c.r_b_all.bind(ctx);
+    c.sme.b.bind(ctx);
+    c.sme.stage.bind(ctx);
 
     c.N = input.shape(0);
     c.IC = input.shape(3);
@@ -922,7 +925,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
         c.base + c.sc.off_acc + slot * c.acc_size * static_cast<int64_t>(sizeof(int32_t)));
 
     // The SME route's per-task A slab; B is the shared prepack.
-    PoolArray<int8_t> sme_a;
+    ScratchArray<int8_t> sme_a(*c.ctx);
 #if defined(NNOPS_ARCH_SME)
     if (c.use_sme) {
         const int64_t kd4 = align4(c.kdim_max);
@@ -1420,7 +1423,7 @@ void pack_weight_sme_i8(const TensorView& weight, TensorView& packed, const Conv
     const int8_t* const w = weight.ptr<int8_t>();
     int8_t* const blob = packed.ptr<int8_t>();
     const int64_t nr = g.nr;
-    PoolArray<int8_t> stage(karea > 1 ? static_cast<size_t>(g.kdim_max * nr) : 0);
+    ScratchArray<int8_t> stage(ctx, karea > 1 ? static_cast<size_t>(g.kdim_max * nr) : 0);
 
     for (int64_t gg = 0; gg < groups; ++gg) {
         const int8_t* const w_group = w + gg * oc_per_group;
@@ -1482,7 +1485,7 @@ void conv_packed_weight_pack_i8(const TensorView& weight, TensorView& packed,
     // accumulated whole and copied in.
     const int64_t OC = weight.shape(3);
     const int64_t karea = g.kdim_max / g.icn_block;
-    PoolArray<int32_t> sums;
+    ScratchArray<int32_t> sums(ctx);
     sums.zero(static_cast<size_t>(OC));
     write_weight_sums(weight.ptr<int8_t>(), OC, ic_per_group, karea, weight, sums.data(), ctx);
     std::memcpy(packed.ptr<char>() + g.sums_off, sums.data(),

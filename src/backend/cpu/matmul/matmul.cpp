@@ -27,7 +27,7 @@
 #include "matmul_tile_impl.h" // the plan-driven skeleton both families instantiate
 #include "matmul_helper.h"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
-#include "backend/cpu/common/memory_pool.hpp" // internal scratch-memory pool
+#include "backend/cpu/common/scratch.hpp" // context-bound scratch
 #if defined(NNOPS_ARCH_SME)
 #include "backend/cpu/aarch64/sme/mma_sme.hpp" // available_sme — the ZA route gate
 #endif

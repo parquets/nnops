@@ -140,7 +140,7 @@ endif()
 
 # ---- Source subdirectories ----
 # Enabled before the subdirectories so a model runner that registers its own
-# check (models/llm) can add_test() in its directory.
+# check (tests/models/llm) can add_test() in its directory.
 if(NNOPS_BUILD_TESTS)
     enable_testing()
 endif()
@@ -176,8 +176,8 @@ if(NNOPS_BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
-# ---- End-to-end model tests (need exported artifacts, see models/README.md) ----
+# ---- End-to-end model tests (need exported artifacts, see tests/models/README.md) ----
 if(NNOPS_BUILD_MODELS)
     enable_testing()
-    add_subdirectory(models)
+    add_subdirectory(tests/models)
 endif()

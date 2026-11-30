@@ -17,7 +17,7 @@
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -127,7 +127,7 @@ void roi_align_impl(const RoiAlignAttributes& attrs, TensorView& output,
         const float inv_count =
             1.0f / static_cast<float>(grid_h * grid_w);
 
-        PoolArray<float> acc_arr(static_cast<size_t>(C));
+        ScratchArray<float> acc_arr(ctx, static_cast<size_t>(C));
         float* acc = acc_arr.data();
 
         for (int64_t ph = 0; ph < OH; ++ph) {

@@ -30,7 +30,7 @@
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 

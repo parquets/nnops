@@ -37,7 +37,7 @@
 #include "simd_kernel/simd_norm.hpp"
 #include "simd_kernel/simd_rope.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,7 +49,7 @@ using namespace nnops::simd;
 
 namespace {
 
-void compute_cos_sin_tables(PoolArray<float>& cos_table, PoolArray<float>& sin_table,
+void compute_cos_sin_tables(ScratchArray<float>& cos_table, ScratchArray<float>& sin_table,
                             int64_t blocks, int64_t seq_len, int64_t rotary_dim,
                             const int64_t* starts, const RoPEAttributes& attrs,
                             const ComputeContext& ctx)
@@ -173,8 +173,8 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
     const float* cos_src = nullptr;
     const float* sin_src = nullptr;
     int64_t tbl_stride = half;
-    PoolArray<float> cos_table;
-    PoolArray<float> sin_table;
+    ScratchArray<float> cos_table(ctx);
+    ScratchArray<float> sin_table(ctx);
 
     if (has_table) {
         const auto& ct = inputs[3];

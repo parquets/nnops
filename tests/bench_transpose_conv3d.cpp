@@ -165,9 +165,9 @@ void run_one(const Case& c, int nt, int rounds)
                       TensorLayout::NDHWC);
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const TensorView ins_cl[] = {in_cl_view, w_view};
     TensorView outs_cl[] = {out_cl};

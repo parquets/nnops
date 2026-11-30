@@ -114,9 +114,9 @@ struct AbResult {
 template <class FA, class FB>
 AbResult measure_ab(int nt, FA&& a, FB&& b, int iters, int rounds) {
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     auto run_a = [&]() { a(use_ctx); };
     auto run_b = [&]() { b(use_ctx); };
@@ -505,7 +505,7 @@ struct AbWino {
         {
             // A worker count without a grid hook: prepack still runs serially,
             // but thread_slot_count() reports the team the row will run on.
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             const int team = nt;
             ctx.cpu.num_threads = [team]() { return team; };
             ctx.cpu.thread_id = []() { return 0; };
@@ -866,9 +866,9 @@ NNOPS_BENCH(conv2d_mobile_graph) {
             ops.push_back(std::make_unique<AbFp<float>>(c));
         }
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (auto& op : ops) { op->run_nhwc(use_ctx); }   // warm-up
 
@@ -961,7 +961,7 @@ NNOPS_BENCH(conv2d_filter_prepacked_int8) {
 NNOPS_BENCH(conv2d_head_cache_probe) {
     const Shape c{"head 1x1 7x7 320->1280", 1, 320, 7, 7, 1280, 1, 1};
     AbPacked<float> l(c);
-    const ComputeContext ctx;
+    const ComputeContext ctx = nnops::test::bench_context();
     const int iters = 24, rounds = 5;
 
     // A scrub of size S leaves the filter wherever it fits: below the 2 MB L2

@@ -25,7 +25,7 @@
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -343,7 +343,7 @@ Status depthwise_transpose_conv_cpu(const DepthwiseTransposeConv2DAttributes& at
     // [C, 1, KH, KW] order — what a grouped TransposeConv2D hands
     // over — has its channels a plane apart, so it is repacked once here rather
     // than read strided through every tap.
-    PoolArray<std::byte> w_per_tap;
+    ScratchArray<std::byte> w_per_tap(ctx);
     TensorView w_hwcm;
     std::array<TensorView, 3> operands;
     if (weight.rank() == 4) {

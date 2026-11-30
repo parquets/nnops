@@ -55,7 +55,7 @@ set(TEST_SOURCES
     test_cpu_backend.cpp
     test_status.cpp
     test_cpu_features.cpp
-    test_memory_pool.cpp
+    test_scratch_allocator.cpp
     test_mma_packed.cpp
     test_rnn.cpp
     test_pad.cpp
@@ -113,7 +113,8 @@ function(nnops_add_test_demo src)
     if(NNOPS_BUILD_CUDA)
         target_link_libraries(${name} PRIVATE CUDA::cudart)
     endif()
-    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/tests/extras)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -176,7 +177,8 @@ if(NNOPS_BUILD_BENCHMARKS)
         if(NNOPS_BUILD_CUDA)
             target_link_libraries(${name} PRIVATE CUDA::cudart)
         endif()
-        target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+        target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/tests/extras)
     endfunction()
 
     set(BENCH_SOURCES
