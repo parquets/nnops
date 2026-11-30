@@ -72,7 +72,7 @@ struct Conv2DGemmPlan {
     bool pointwise = false;    ///< k1s1p0: the GEMM reads the input tensor itself,
                                ///< so no gather and icn_block spans all of
                                ///< ic_per_group
-    size_t workspace_size = 0; ///< pooled scratch bytes; 0 is "nothing to pool",
+    size_t workspace_size = 0; ///< scratch bytes; 0 is "no scratch",
                                ///< never "unsupported" — that is icn_block == 0
 
     // ---- GEMM tiles and per-slot regions ----------------------------------
@@ -270,8 +270,8 @@ Conv2DGemmPlan get_conv2d_implicit_gemm_plan(const Conv2DAttributes& attrs,
                                              bool use_thread_slots = false, int64_t num_slots = 0);
 
 /// Conv2D through the implicit-GEMM route: f32/f16, or an s8 weight × a
-/// u8/s8/f16/f32 activation → f32/f16/s8/u8. Scratch is
-/// pooled internally; @p workspace is vestigial. Every unsupported combination
+/// u8/s8/f16/f32 activation → f32/f16/s8/u8. Scratch comes from
+/// @p ctx; @p workspace is vestigial. Every unsupported combination
 /// returns Status::unsupported, which the op turns into the reference kernel.
 Status conv2d_implicit_gemm_kernel(const Conv2DAttributes& attrs, TensorView& output,
                                    std::span<const TensorView> inputs, const ComputeContext& ctx,

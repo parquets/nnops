@@ -22,7 +22,7 @@
 #include "nnops/detail/simd/cpu_features.hpp"
 #include "nnops/detail/half.hpp"
 #include "common/dtype_dispatch.hpp"
-#include "common/memory_pool.hpp"
+#include "common/scratch.hpp"
 
 #if defined(NNOPS_ARCH_X86_64)
 #include "x86_64/quant.hpp"
@@ -118,8 +118,8 @@ void quantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& output
     }
 
     NNOPS_ASSERT(scale.numel() == M);
-    PoolArray<float> s_f32(static_cast<size_t>(M));
-    PoolArray<float> z_f32(static_cast<size_t>(M));
+    ScratchArray<float> s_f32(ctx, static_cast<size_t>(M));
+    ScratchArray<float> z_f32(ctx, static_cast<size_t>(M));
     for (int64_t k = 0; k < M; ++k) {
         s_f32[static_cast<size_t>(k)] = scale.ptr<float>()[k];
         int32_t z = (zp.data_type() == DataType::s8) ? static_cast<int32_t>(zp.ptr<int8_t>()[k]) :
@@ -127,7 +127,7 @@ void quantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& output
         z_f32[static_cast<size_t>(k)] = static_cast<float>(z);
     }
 
-    PoolArray<float> f32_buf;
+    ScratchArray<float> f32_buf(ctx);
     const float* src_ptr;
     if constexpr (std::is_same_v<T, half>) {
         f32_buf.reset(static_cast<size_t>(numel));
@@ -231,8 +231,8 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
     }
 
     NNOPS_ASSERT(scale.numel() == M);
-    PoolArray<float> s_f32(static_cast<size_t>(M));
-    PoolArray<float> z_f32(static_cast<size_t>(M));
+    ScratchArray<float> s_f32(ctx, static_cast<size_t>(M));
+    ScratchArray<float> z_f32(ctx, static_cast<size_t>(M));
     for (int64_t k = 0; k < M; ++k) {
         s_f32[static_cast<size_t>(k)] = scale.ptr<float>()[k];
         int32_t z = (zp.data_type() == DataType::s8) ? static_cast<int32_t>(zp.ptr<int8_t>()[k]) :
@@ -240,7 +240,7 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
         z_f32[static_cast<size_t>(k)] = static_cast<float>(z);
     }
 
-    PoolArray<float> f32_buf;
+    ScratchArray<float> f32_buf(ctx);
     float* dst_f32;
     if constexpr (std::is_same_v<T, half>) {
         f32_buf.reset(static_cast<size_t>(numel));

@@ -53,7 +53,7 @@
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/simd_kernel/simd_im2col.hpp"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/conv/depthwise_conv_internal.h" // DepthwiseConvAttributes mapping
 #include "backend/cpu/matmul/matmul_helper.h"
@@ -214,8 +214,8 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
         const Conv3DBlock blk =
             conv3d_choose_block(gm, kdim, static_cast<int64_t>(sizeof(T)), kConv3dColCapBytes);
         const int64_t nblk_max = blk.od_chunk * blk.roi_h * gm.OW;
-        PoolArray<T> col(pointwise ? 0 : static_cast<size_t>(nblk_max * kdim));
-        PoolArray<T> stage(direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G));
+        ScratchArray<T> col(ctx, pointwise ? 0 : static_cast<size_t>(nblk_max * kdim));
+        ScratchArray<T> stage(ctx, direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G));
         if ((!pointwise && !col) || (!direct && !stage)) {
             return Status::out_of_memory;
         }
@@ -246,8 +246,8 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
     const int64_t slots = std::min<int64_t>(tasks, workers);
     const int64_t nblk_max = blk.od_chunk * blk.roi_h * gm.OW;
 
-    PoolArray<T> col(pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * slots));
-    PoolArray<T> stage(direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G * slots));
+    ScratchArray<T> col(ctx, pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * slots));
+    ScratchArray<T> stage(ctx, direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G * slots));
     if ((!pointwise && !col) || (!direct && !stage)) {
         return Status::out_of_memory;
     }

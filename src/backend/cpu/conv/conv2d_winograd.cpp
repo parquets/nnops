@@ -12,7 +12,7 @@
 #include "backend/cpu/aarch64/sme/mma_sme.hpp"       // available_sme, the ZA panel width
 #endif
 #include "backend/cpu/simd_kernel/simd_winograd.hpp" // the F(2,3) and F(4,3) transforms
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/assert.hpp"
@@ -486,7 +486,7 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     // loses more than the U passes it saves — 224x224 64ch measured 1.07x of
     // the 12-tile block. A U that no longer fits L2 is worth streaming less
     // often, so the cap follows it; past 12 MiB the arena stops being one
-    // pooled allocation, which is dearer than any pass count.
+    // scratch allocation, which is dearer than any pass count.
     const int64_t esz = static_cast<int64_t>(data_type_size(dt));
     const int64_t slots = std::max<int64_t>(1, (num_slots > 0) ? num_slots : nt);
     constexpr int64_t kArena = 24 << 20;
@@ -575,8 +575,8 @@ Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
     }
     const TensorDesc outs[] = {output.desc()};
     // Slot sizing: per worker when the caller reports worker ids; a single slot
-    // when there is no pool (a serial run reuses it task after task); else one per
-    // task (see Conv2DWinogradPlan::num_slots).
+    // when the run is serial (it is reused task after task); else one per task
+    // (see Conv2DWinogradPlan::num_slots).
     const bool serial = !ctx.cpu.parallel_for;
     const Conv2DWinogradPlan plan = get_conv2d_winograd_plan(
         attrs, descs, outs, ctx.cpu.thread_count(), serial || ctx.cpu.thread_slot_count() > 0,
@@ -584,7 +584,7 @@ Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
     NNOPS_ASSERT(plan.workspace_size > 0 &&
                  "conv2d_winograd_kernel: unsupported conv geometry (k3s1 only)");
 
-    PoolPtr scratch(plan.workspace_size);
+    ScratchPtr scratch(ctx, plan.workspace_size);
     const bool f43 = plan.order == WinoOrder::F43;
     if (dt == DataType::f32) {
         if (f43) {

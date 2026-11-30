@@ -33,7 +33,7 @@
 
 #include "backend/cpu/conv/conv3d_implicit_gemm_internal.h"
 #include "backend/cpu/simd_kernel/simd_im2col.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/matmul/matmul.h"
 #if defined(NNOPS_ARCH_SME)
 #include "backend/cpu/aarch64/sme/pack_i8_sme.hpp" // pack_b_i8_sme — the ZA blob's pack
@@ -283,8 +283,8 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
 
     if (!task_grid) {
         const int64_t nblk_max = blk.od_chunk * blk.roi_h * gm.OW;
-        PoolArray<uint8_t> col(pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * esz_a));
-        PoolArray<uint8_t> stage(direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G * esz_c));
+        ScratchArray<uint8_t> col(ctx, pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * esz_a));
+        ScratchArray<uint8_t> stage(ctx, direct ? 0 : static_cast<size_t>(nblk_max * gm.OC_per_G * esz_c));
         if ((!pointwise && !col) || (!direct && !stage)) {
             return false;
         }
@@ -309,8 +309,8 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
     const int64_t slots = std::min<int64_t>(tasks, workers);
     const int64_t nblk_max = blk.od_chunk * blk.roi_h * gm.OW;
 
-    PoolArray<uint8_t> col(pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * esz_a * slots));
-    PoolArray<uint8_t> stage(direct ? 0 :
+    ScratchArray<uint8_t> col(ctx, pointwise ? 0 : static_cast<size_t>(nblk_max * kdim * esz_a * slots));
+    ScratchArray<uint8_t> stage(ctx, direct ? 0 :
                                            static_cast<size_t>(nblk_max * gm.OC_per_G * esz_c *
                                                                slots));
     if ((!pointwise && !col) || (!direct && !stage)) {

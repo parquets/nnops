@@ -194,8 +194,8 @@ void run_case(const DwtCase& c, const std::vector<int>& threads, int iters, int 
     };
 
     // ---- agreement before timing: both routes must agree ----------------
-    dwt_cl(ComputeContext{});
-    gen_cl(ComputeContext{});
+    dwt_cl(nnops::test::bench_context());
+    gen_cl(nnops::test::bench_context());
     // Both arms write the same channel-last buffer, so compare them in place.
     const double d_gen_cl = max_abs_diff(dwt_cl_buf.data(), gen_cl_buf.data(), out_numel);
 
@@ -210,9 +210,9 @@ void run_case(const DwtCase& c, const std::vector<int>& threads, int iters, int 
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         dwt_cl(use_ctx);   // warm-up / first touch
         gen_cl(use_ctx);
@@ -272,7 +272,7 @@ void run_quantized_arm(const DwtCase& c, const std::vector<int>& threads, int it
     std::vector<float> out_buf(static_cast<size_t>(out_desc.numel()));
     auto out = test::make_channel_first(out_desc, out_buf.data());
 
-    const Status st = op->compute(out, cl_ins, ComputeContext{});
+    const Status st = op->compute(out, cl_ins, nnops::test::bench_context());
     if (st != Status::ok) {
         std::printf("    int8: n/a (compute returned %d)\n", static_cast<int>(st));
         (void)threads;
@@ -285,9 +285,9 @@ void run_quantized_arm(const DwtCase& c, const std::vector<int>& threads, int it
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
         std::vector<double> t_cl;
         for (int r = 0; r < 3; ++r) {
             t_cl.push_back(time_us([&] { op->compute(out, cl_ins, use_ctx); }, iters));

@@ -1,6 +1,6 @@
 #pragma once
 /// @file model_io.hpp
-/// @brief Read a model artifact exported by models/export/export_model.py, and
+/// @brief Read a model artifact exported by tests/models/export/export_model.py, and
 ///        the activation-buffer plumbing the model runners share.
 ///
 /// An artifact is a directory holding two files:
@@ -159,7 +159,7 @@ public:
         std::ifstream manifest(manifest_path);
         if (!manifest) {
             error = "no manifest at " + manifest_path +
-                    " (export it: see models/README.md)";
+                    " (export it: see tests/models/README.md)";
             return false;
         }
 

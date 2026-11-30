@@ -16,9 +16,27 @@
 
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/core/backend.hpp"
+#include <cstddef>
 #include <cstdint>
+#include <new>
 
 namespace nnops {
+
+/// Caller-provided scratch allocator for the CPU operators.
+///
+/// allocate()/deallocate() are reached from operator compute() paths, including
+/// from inside parallel_for bodies, so both must be thread-safe. allocate()
+/// returns a 64-byte aligned block of at least @p bytes (nullptr on failure);
+/// deallocate() receives a block from allocate() requested with the same size
+/// and must not throw. The allocator must outlive every ComputeContext that
+/// references it. The operator library owns no allocator of its own: without
+/// one, the context falls back to 64-byte aligned new/delete.
+class ScratchAllocator {
+public:
+    virtual ~ScratchAllocator() = default;
+    virtual void* allocate(size_t bytes) = 0;
+    virtual void deallocate(void* ptr) noexcept = 0;
+};
 
 /// Execution context passed to operator compute() calls.
 struct ComputeContext {
@@ -27,6 +45,39 @@ struct ComputeContext {
 
     /// CPU hooks: parallelism, worker count, thread id.
     CpuBackend cpu;
+
+    /// Optional caller arena for CPU operator scratch. Null selects the
+    /// default, 64-byte aligned new/delete. See ScratchAllocator for the
+    /// thread-safety and lifetime contract.
+    ScratchAllocator* scratch = nullptr;
+
+    /// Alignment guaranteed for every scratch block (matches the SIMD pack
+    /// paths' 64-byte rows).
+    static constexpr size_t scratch_alignment = 64;
+
+    /// Allocate @p bytes of scratch (64-byte aligned); nullptr on failure.
+    /// Safe to call from worker threads.
+    void* allocate(size_t bytes) const
+    {
+        if (scratch != nullptr) {
+            return scratch->allocate(bytes);
+        }
+        return ::operator new(bytes != 0 ? bytes : 1,
+                              std::align_val_t{scratch_alignment}, std::nothrow);
+    }
+
+    /// Release a block from allocate() (nullptr is a no-op).
+    void deallocate(void* ptr) const noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (scratch != nullptr) {
+            scratch->deallocate(ptr);
+        } else {
+            ::operator delete(ptr, std::align_val_t{scratch_alignment});
+        }
+    }
 
     void* cuda_stream = nullptr;  ///< cudaStream_t, opaque.
 

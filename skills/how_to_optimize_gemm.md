@@ -689,8 +689,8 @@ identical to quantize-then-pack — every dq test compares bit for bit against
 `reference::matmul_dq_ref`, and `matmul_dq_shape_sweep_symmetric` runs the whole
 tiling-boundary table through this route (the non-symmetric sweeps pin the
 materialized one). The stack copy stays in L1; what
-disappears is the full M×K write plus its read, the `PoolPtr` for A_q, and the
-`ctx.cpu.run` that used to carry the pass.
+disappears is the full M×K write plus its read, the scratch block for A_q, and
+the `ctx.cpu.run` that used to carry the pass.
 
 Three gates, each with a reason:
 

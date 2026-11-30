@@ -31,5 +31,5 @@ CTestTestfile.cmake
 Testing/
 __pycache__/
 
-# Exported model artifacts (regenerate with models/export/export_model.py)
-models/data/
+# Exported model artifacts (regenerate with tests/models/export/export_model.py)
+tests/models/data/

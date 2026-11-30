@@ -16,7 +16,7 @@
 #include "matmul_internal.h" // dims, batch walk, PackedBView, route declarations
 #include "matmul_helper.h"   // MatMulPlan, pack/MMA layer, panel geometry
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -321,7 +321,7 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
     bool sweep_a = false;  // Σ_k A[m,k] is needed
     bool sweep_b = false;  // Σ_k B[k,n] is needed
     bool fold_row = false; // the row half is folded into r_fold
-    PoolArray<int32_t> r_a, r_b, r_fold;
+    ScratchArray<int32_t> r_a(ctx), r_b(ctx), r_fold(ctx);
     if constexpr (!R::is_fp) {
         const QuantParams& qa = a.quant_params();
         const QuantParams& qb = b.quant_params();
@@ -543,7 +543,7 @@ Status run_route(const MatMulAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx,
                  const MatMulPlan& plan)
 {
-    PoolPtr scratch(static_cast<size_t>(plan.workspace_size) + R::extra_workspace(output));
+    ScratchPtr scratch(ctx, static_cast<size_t>(plan.workspace_size) + R::extra_workspace(output));
     return matmul_dispatch_tiled<R>(attrs, output, inputs, ctx, plan, scratch.get());
 }
 

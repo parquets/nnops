@@ -254,9 +254,9 @@ struct Layer {
 template <class T>
 double time_median_ms(int nt, Layer<T>& l, int iters, int rounds) {
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
     l.run_nhwc(use_ctx);   // warm-up / page faults
     std::vector<double> t;
     for (int r = 0; r < rounds; ++r) {
@@ -449,7 +449,7 @@ void run_int8_table(DataType act_dt, DataType out_dt, const char* tag) {
     double sum_ms = 0.0, sum_work = 0.0;
     for (const Shape& c : sweep()) {
         Int8Layer l(c, act_dt, out_dt);
-        const Status probe = l.run_nhwc(ComputeContext{});
+        const Status probe = l.run_nhwc(nnops::test::bench_context());
         if (probe != Status::ok) {
             std::printf("    %-45s int8: n/a (compute returned %d)\n", c.name,
                         static_cast<int>(probe));
@@ -459,9 +459,9 @@ void run_int8_table(DataType act_dt, DataType out_dt, const char* tag) {
                             static_cast<double>(c.SH * c.SW);
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             ctx.cpu = pool.cpu;
-            const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+            const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
             l.run_nhwc(use_ctx);
             std::vector<double> t;
             for (int r = 0; r < rounds; ++r) {

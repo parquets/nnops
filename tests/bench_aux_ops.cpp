@@ -121,9 +121,9 @@ struct Row {
 template <class Fn>
 void arm(const Row& row, int nt, Fn&& run) {
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
     (void)use_ctx;
 
     std::vector<double> times;

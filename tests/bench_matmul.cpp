@@ -314,9 +314,9 @@ GeMMReport run_geMM(const GeMMCase& c, const std::vector<int>& threads, int iter
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         // Warm-up; also faults the pages.
         for (int i = 0; i < 2; ++i) {
@@ -411,9 +411,9 @@ GeMMReport run_geMM_i8(const GeMMCase& c, const std::vector<int>& threads, int i
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
             op->compute(output, ins, use_ctx, nullptr);
@@ -507,9 +507,9 @@ GeMMReport run_geMM_q4(const GeMMCase& c, const std::vector<int>& threads, int i
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
             op->compute(output, ins, use_ctx, nullptr);
@@ -802,9 +802,9 @@ void bench_f16_vs_bf16_ab(int64_t M, int64_t K, int64_t N,
                 static_cast<long long>(N), rounds, iters);
     for (int nt : {1, 4}) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext use = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext use = (nt > 1) ? ctx : nnops::test::bench_context();
 
         std::vector<double> v16, vbf;
         for (int r = 0; r < rounds; ++r) {
@@ -927,7 +927,7 @@ void sweep_fp(const char* tag, const std::vector<SweepShape>& shapes,
         std::vector<double> gflops;
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             gflops.push_back(g.time_budget(ctx, target_ms));
         }
@@ -1002,7 +1002,7 @@ void sweep_i8(const std::vector<SweepShape>& shapes, const std::vector<int>& thr
         std::vector<double> gops;
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             gops.push_back(g.time_budget(ctx, target_ms));
         }
@@ -1087,7 +1087,7 @@ void sweep_q4(const char* tag, const std::vector<SweepShape>& shapes,
         double bw_first = 0.0, bw_last = 0.0;
         for (size_t i = 0; i < threads.size(); ++i) {
             BenchPool pool(threads[i]);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (threads[i] > 1) { ctx.cpu = pool.cpu; }
             double gbps = 0.0;
             gflops.push_back(g.time_budget(ctx, target_ms, &gbps));
@@ -1150,7 +1150,7 @@ void m_ladder_q4(const char* tag, int64_t K, int64_t N, const std::vector<int64_
             SweepOpQ4<Act> q(M, K, N, 7, nt, tb);
             SweepOp<Act> d(M, K, N, 7, nt, tb);
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 #if defined(NNOPS_ARCH_X86_64)
             if (packed) { cpu::qblock_fused_max_m_override = 0; }
@@ -1659,7 +1659,7 @@ NNOPS_BENCH(matmul_small_naive_ab) {
         for (int r = 0; r < rounds; ++r) {
             vn.push_back(ns_per_call([&] { op->compute(output, ins, {}, nullptr); }));
             vr.push_back(ns_per_call([&] {
-                cpu::reference::matmul_ref(attrs, output, ins, ComputeContext{}, nullptr);
+                cpu::reference::matmul_ref(attrs, output, ins, nnops::test::bench_context(), nullptr);
             }));
         }
 
@@ -1743,11 +1743,11 @@ void bench_gemv_dtype(const char* tag) {
         std::vector<double> vd, vt, vp;
         for (int r = 0; r < rounds; ++r) {
             vd.push_back(ns_per_call(
-                [&] { op_direct->compute(output, ins_direct, ComputeContext{}, nullptr); }));
+                [&] { op_direct->compute(output, ins_direct, nnops::test::bench_context(), nullptr); }));
             vt.push_back(ns_per_call(
-                [&] { op_tb->compute(output, ins_tb, ComputeContext{}, nullptr); }));
+                [&] { op_tb->compute(output, ins_tb, nnops::test::bench_context(), nullptr); }));
             vp.push_back(ns_per_call(
-                [&] { op_packed->compute(output, ins_packed, ComputeContext{}, nullptr); }));
+                [&] { op_packed->compute(output, ins_packed, nnops::test::bench_context(), nullptr); }));
         }
 
         const double md = median(vd), mt = median(vt), mp = median(vp);
@@ -1761,10 +1761,10 @@ void bench_gemv_dtype(const char* tag) {
 
         // The direct route's parallel unit is an N block, not a packing task.
         std::printf("      direct ladder:");
-        const ComputeContext serial{};
+        const ComputeContext serial = nnops::test::bench_context();
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             ctx.cpu = pool.cpu;
             const ComputeContext& use_ctx = (nt > 1) ? ctx : serial;
             const double ns = ns_per_call([&] {
@@ -2074,7 +2074,7 @@ void qblock_fused_ab(const char* tag) {
             for (int nt : threads) {
                 SweepOpQ4<Act> q(M, K, N, 7, nt, tb != 0);
                 BenchPool pool(nt);
-                ComputeContext ctx;
+                ComputeContext ctx = nnops::test::bench_context();
                 if (nt > 1) { ctx.cpu = pool.cpu; }
 
                 // The route measured second inherits the other's cache state
@@ -2361,9 +2361,9 @@ GeMMReport run_geMM_dq(DqCase<T>& dc, const char* name,
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
             op->compute(dc.c, dc.ins, use_ctx, nullptr);
@@ -2427,7 +2427,7 @@ void sweep_dq(const char* tag, const std::vector<SweepShape>& shapes,
         std::vector<double> g;
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             g.push_back(time_budget_gflops(
                 [&] { op->compute(dc.c, dc.ins, ctx, nullptr); }, flops, target_ms));
@@ -2457,9 +2457,9 @@ void bench_dq_vs_fp_ab(int64_t M, int64_t K, int64_t N, bool tb = false,
     auto op_fp = MatMul::create(attrs_fp, Backend::CPU);
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N)
                        * static_cast<double>(K);
@@ -2641,9 +2641,9 @@ void bench_dq_weight_zp_ab(int64_t M, int64_t K, int64_t N, bool tb, int nt,
     auto op_fold = MatMul::create(attrs, Backend::CPU);
 
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     if (nt > 1) { ctx.cpu = pool.cpu; }
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N)
                        * static_cast<double>(K);
@@ -2745,7 +2745,7 @@ NNOPS_BENCH(matmul_dq_vs_fp_sweep) {
         std::printf("   %5lld |", static_cast<long long>(S));
         for (int nt : {1, 4}) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             const double g_dq = time_budget_gflops(
                 [&] { op_dq->compute(dc.c, dc.ins, ctx, nullptr); }, flops, 100.0);

@@ -403,7 +403,7 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
         const T* a = x + m0 * x_ld;
         const T* b_panel = packed_w + (n0 / w_nr) * w_ldd;
 #if defined(NNOPS_ARCH_SME)
-        PoolArray<T> a_packed;  // the ZA path's packed A, per (m block, k block)
+        ScratchArray<T> a_packed(ctx);  // the ZA path's packed A, per (m block, k block)
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
             if (za) {
                 constexpr int64_t kZaRows = 2 * aarch64::sme_mr;

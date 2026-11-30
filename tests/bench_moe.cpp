@@ -272,9 +272,9 @@ void run_table(const char* tag) {
         Layer<T> l(c);
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             ctx.cpu = pool.cpu;
-            const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+            const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
             const int iters = c.T <= 8 ? 20 : (c.T <= 128 ? 8 : 3);
             l.run(use_ctx);   // warm-up / page faults
@@ -378,7 +378,7 @@ void bench_pack_ab(const char* tag, const std::vector<int>& threads, int rounds)
         std::printf("    %-26s", c.name);
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 
             const int iters = (c.M <= 1 || nt == 1) ? 8 : 3;

@@ -124,9 +124,9 @@ struct AbResult {
 template <class FA, class FB>
 AbResult measure_ab(int nt, FA&& a, FB&& b, int iters, int rounds) {
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     ctx.cpu = pool.cpu;
-    const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+    const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     auto run_a = [&]() { (void)a(use_ctx); };
     auto run_b = [&]() { (void)b(use_ctx); };
@@ -367,8 +367,8 @@ void run_table(const char* tag, bool quant) {
     double sum_a = 0.0, sum_b = 0.0, sum_bytes = 0.0;
     for (const PoolShape& c : pool_sweep()) {
         PoolPair<T> l(c, quant);
-        const Status sa = l.run_1d(ComputeContext{});
-        const Status sb = l.run_2d(ComputeContext{});
+        const Status sa = l.run_1d(nnops::test::bench_context());
+        const Status sb = l.run_2d(nnops::test::bench_context());
         if (!is_ok(sa) || !is_ok(sb)) {
             std::printf("    %-42s %7lld %7lld | %s%s%s\n", c.name,
                         (long long)c.L, (long long)l.OL,

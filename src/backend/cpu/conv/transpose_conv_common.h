@@ -29,7 +29,7 @@
 #include "nnops/core/tensor_view.hpp"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/simd_kernel/simd_tconv_row.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/matmul/matmul.h"
 
 #include <algorithm>
@@ -170,9 +170,9 @@ bool tconv_route(const G& gm, TensorView& output, std::span<const TensorView> in
     const int64_t cc = tconv_oc_chunk(ocg, npix, karea, gm.OW, slots,
                                          static_cast<int64_t>(sizeof(T)), direct_w != 0);
 
-    PoolArray<T> col(static_cast<size_t>(npix * karea * cc));
-    PoolArray<T> aux(static_cast<size_t>((direct_w ? npix : icg) * karea * cc));
-    PoolArray<T> rows(static_cast<size_t>(slots * gm.OW * cc));
+    ScratchArray<T> col(ctx, static_cast<size_t>(npix * karea * cc));
+    ScratchArray<T> aux(ctx, static_cast<size_t>((direct_w ? npix : icg) * karea * cc));
+    ScratchArray<T> rows(ctx, static_cast<size_t>(slots * gm.OW * cc));
     if (!col || !aux || !rows) {
         return false;
     }
@@ -232,8 +232,8 @@ bool tconv_depthwise(const G& gm, TensorView& output, std::span<const TensorView
         return false;
     }
 
-    PoolArray<T> wd(static_cast<size_t>(karea * C));
-    PoolArray<T> rows(static_cast<size_t>(slots * row_len));
+    ScratchArray<T> wd(ctx, static_cast<size_t>(karea * C));
+    ScratchArray<T> rows(ctx, static_cast<size_t>(slots * row_len));
     if (!wd || !rows) {
         return false;
     }

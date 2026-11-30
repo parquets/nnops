@@ -7,7 +7,7 @@ graph shape; there is no tokenizer and no pretrained checkpoint.
 
 ```sh
 cmake --build build --config Release --target nnops_qwen2_llm
-./build/models/llm/Release/nnops_qwen2_llm --preset qwen2.5-0.5b --dtype f16 \
+./build/tests/models/llm/Release/nnops_qwen2_llm --preset qwen2.5-0.5b --dtype f16 \
     --prompt 16 --steps 8 --threads 20
 ```
 
@@ -26,7 +26,7 @@ decode  1  token   41937 -> next   41937   12.14 ms
 ## Model
 
 The graph is HuggingFace's `Qwen2ForCausalLM` forward (and llama.cpp's
-`models/qwen2.cpp`), with Qwen2.5's values: RMSNorm epsilon 1e-6, RoPE theta
+`tests/models/qwen2.cpp`), with Qwen2.5's values: RMSNorm epsilon 1e-6, RoPE theta
 1e6, NeoX (split-half) rotation over the whole head, biases on q/k/v, SwiGLU,
 and a tied output projection on the 0.5B.
 
@@ -59,7 +59,7 @@ matrix is kept: the q4_1 blocks are the storage, the embedding table included
 biases are dense, in the activation dtype. A tied `lm_head` is the embedding
 table itself.
 
-Presets (`models/llm/qwen2_config.hpp`):
+Presets (`tests/models/llm/qwen2_config.hpp`):
 
 | preset | layers | hidden | heads / kv | head_dim | FFN | notes |
 |---|---|---|---|---|---|---|
@@ -88,7 +88,7 @@ outside the timed path). The host schedules a 4-thread OpenMP region across a
 estimate of the kernel's own cost.
 
 ```sh
-./build/models/llm/Release/nnops_qwen2_llm --preset qwen2.5-0.5b --dtype f32 \
+./build/tests/models/llm/Release/nnops_qwen2_llm --preset qwen2.5-0.5b --dtype f32 \
     --bench --threads 4
 ```
 

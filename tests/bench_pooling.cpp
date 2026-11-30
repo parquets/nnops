@@ -221,9 +221,9 @@ void run_layout_case(const LayoutCase& c, const std::vector<int>& threads,
 
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int m = 0; m < 2; ++m) {
             auto& arm = (m == 0) ? avg_arm : max_arm;
@@ -344,9 +344,9 @@ void run_window_case(const WindowCase& c, const std::vector<int>& threads,
         std::printf("    %-10s", m.name);
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             ctx.cpu = pool.cpu;
-            const ComputeContext& use = (nt > 1) ? ctx : ComputeContext{};
+            const ComputeContext& use = (nt > 1) ? ctx : nnops::test::bench_context();
 
             set_pool_route(false);
             const Status sa = op->compute(oa, x, use, nullptr);

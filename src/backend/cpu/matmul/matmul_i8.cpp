@@ -25,7 +25,7 @@
 #include "matmul_internal.h"  // dims, batch walk, the quantized entry points
 #include "backend/cpu/simd_kernel/simd_int8_reduce.hpp"
 #include "backend/cpu/simd_kernel/simd_quant.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #if defined(NNOPS_ARCH_SME)
 #include "backend/cpu/aarch64/sme/mma_sme.hpp" // available_sme — the ZA route gate
 #endif
@@ -343,7 +343,7 @@ void quantize_activation(const TensorView& a, TensorView& aq, const ComputeConte
         return;
     }
 
-    PoolArray<float> scale_buf, zero_buf;
+    ScratchArray<float> scale_buf(ctx), zero_buf(ctx);
     const float* scale_arr = qp.scale_data;
     if (scale_arr == nullptr) {
         scale_buf.assign(static_cast<size_t>(rows), qp.scale);
@@ -420,18 +420,18 @@ Status matmul_dq(const MatMulAttributes& attrs, TensorView& output,
     // The optional bias rides `inputs` through both branches: the fused one
     // passes the array through, the materialised one substitutes A_q for A.
     if (!plan.split_n && !attrs.transpose_a && !dq_needs_compensation(a, b, a_bias_offset, M, N)) {
-        PoolPtr scratch(static_cast<size_t>(plan.workspace_size) +
+        ScratchPtr scratch(ctx, static_cast<size_t>(plan.workspace_size) +
                         DqRoute<T, T>::extra_workspace(output));
         return matmul_dispatch_tiled<DqRoute<T, T>>(attrs, output, inputs, ctx, plan,
                                                     scratch.get());
     }
 
-    PoolPtr aq_buf(static_cast<size_t>(a.numel()));
+    ScratchPtr aq_buf(ctx, static_cast<size_t>(a.numel()));
     TensorView aq(a.shape_span(), attrs.act_quant_dtype, aq_buf.get(), TensorLayout::Dense,
                   a.quant_params());
     quantize_activation<T>(a, aq, ctx);
 
-    PoolPtr scratch(static_cast<size_t>(plan.workspace_size) + DqRoute<T>::extra_workspace(output));
+    ScratchPtr scratch(ctx, static_cast<size_t>(plan.workspace_size) + DqRoute<T>::extra_workspace(output));
     if (inputs.size() > 2) {
         const TensorView ins[] = {aq, b, inputs[2]};
         return matmul_dispatch_tiled<DqRoute<T>>(attrs, output, ins, ctx, plan, scratch.get());
@@ -539,7 +539,7 @@ Status matmul_dispatch_quant(const MatMulAttributes& attrs, TensorView& output,
         // arises when a weight prepacked for an integral output is dequantized.
         const int64_t N = b.shape(0);
         const int64_t K = matmul_dims(attrs, a, b).K;
-        PoolArray<int8_t> dense_buf(static_cast<size_t>(K) * static_cast<size_t>(N));
+        ScratchArray<int8_t> dense_buf(ctx, static_cast<size_t>(K) * static_cast<size_t>(N));
         matmul_packed_b_sme_i8_unpack(b, K, dense_buf.data(), ctx);
         const int64_t shape[] = {K, N};
         const TensorView dense(shape, DataType::s8, dense_buf.data(), TensorLayout::Dense,

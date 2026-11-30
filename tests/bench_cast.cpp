@@ -191,9 +191,9 @@ void run_case(const Case& c, int64_t n, const std::vector<int>& threads) {
                 bytes / (1024.0 * 1024.0));
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         std::vector<double> times;
         for (int round = 0; round < 3; ++round) {

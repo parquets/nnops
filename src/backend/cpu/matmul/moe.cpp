@@ -47,7 +47,7 @@
 
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/common/gate_combine.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -239,11 +239,11 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     // the fixed order keeps the tie-break and the weights bit-reproducible.
     // Anything that finalizes route_weight must happen here — phase B reads it
     // from worker threads.
-    PoolArray<int32_t> route_expert(static_cast<size_t>(total));
-    PoolArray<float> route_weight(static_cast<size_t>(total));
+    ScratchArray<int32_t> route_expert(ctx, static_cast<size_t>(total));
+    ScratchArray<float> route_weight(ctx, static_cast<size_t>(total));
     {
-        PoolArray<float> probs(static_cast<size_t>(E));
-        PoolArray<char> used(static_cast<size_t>(E));
+        ScratchArray<float> probs(ctx, static_cast<size_t>(E));
+        ScratchArray<char> used(ctx, static_cast<size_t>(E));
 
         for (int64_t t = 0; t < num_tokens; ++t) {
             const T* logits = rout_ptr + t * rout_row_stride;
@@ -325,7 +325,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     // Group the routes by expert: counts -> exclusive prefix sum -> slots, so
     // one expert's routes are contiguous; route_row[s] maps a slot back to the
     // token it came from.
-    PoolArray<int32_t> expert_off;
+    ScratchArray<int32_t> expert_off(ctx);
     expert_off.zero(static_cast<size_t>(E) + 1);
     for (int64_t r = 0; r < total; ++r) {
         ++expert_off[static_cast<size_t>(route_expert[static_cast<size_t>(r)]) + 1];
@@ -334,10 +334,10 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
         expert_off[static_cast<size_t>(e) + 1] += expert_off[static_cast<size_t>(e)];
     }
 
-    PoolArray<int32_t> slot(static_cast<size_t>(total));
-    PoolArray<int32_t> route_row(static_cast<size_t>(total));
+    ScratchArray<int32_t> slot(ctx, static_cast<size_t>(total));
+    ScratchArray<int32_t> route_row(ctx, static_cast<size_t>(total));
     {
-        PoolArray<int32_t> cursor;
+        ScratchArray<int32_t> cursor(ctx);
         cursor.reset(static_cast<size_t>(E));
         std::memcpy(cursor.data(), expert_off.data(), static_cast<size_t>(E) * sizeof(int32_t));
         for (int64_t t = 0; t < num_tokens; ++t) {
@@ -351,9 +351,8 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
         }
     }
 
-    auto& pool = MemoryPool::instance();
-    PoolPtr gather_owner(static_cast<size_t>(total) * static_cast<size_t>(H) * sizeof(T));
-    PoolPtr eout_owner(static_cast<size_t>(total) * static_cast<size_t>(H) * sizeof(T));
+    ScratchPtr gather_owner(ctx, static_cast<size_t>(total) * static_cast<size_t>(H) * sizeof(T));
+    ScratchPtr eout_owner(ctx, static_cast<size_t>(total) * static_cast<size_t>(H) * sizeof(T));
     T* gather = gather_owner.as<T>();
     T* eout = eout_owner.as<T>();
 
@@ -369,22 +368,22 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     // compact I-wide row.
     const int64_t fc1_width = (gated && !swi_separate) ? 2 * I : I;
 
-    PoolPtr gates_owner;
-    PoolPtr values_owner;
-    PoolPtr gv_owner;
+    ScratchPtr gates_owner(ctx);
+    ScratchPtr values_owner(ctx);
+    ScratchPtr gv_owner(ctx);
     T* gates = nullptr;
     T* values = nullptr;
     T* gv = nullptr;
     if (!swi_block) {
-        gates_owner = PoolPtr(static_cast<size_t>(total) * static_cast<size_t>(I) * sizeof(T));
+        gates_owner = ScratchPtr(ctx, static_cast<size_t>(total) * static_cast<size_t>(I) * sizeof(T));
         gates = gates_owner.as<T>();
     }
     if (swi_separate) {
-        values_owner = PoolPtr(static_cast<size_t>(total) * static_cast<size_t>(I) * sizeof(T));
+        values_owner = ScratchPtr(ctx, static_cast<size_t>(total) * static_cast<size_t>(I) * sizeof(T));
         values = values_owner.as<T>();
     }
     if (gated && !swi_separate) {
-        gv_owner = PoolPtr(static_cast<size_t>(total) * static_cast<size_t>(2 * I) * sizeof(T));
+        gv_owner = ScratchPtr(ctx, static_cast<size_t>(total) * static_cast<size_t>(2 * I) * sizeof(T));
         gv = gv_owner.as<T>();
     }
 

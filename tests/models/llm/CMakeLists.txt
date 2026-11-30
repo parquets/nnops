@@ -13,7 +13,8 @@ if(NNOPS_BUILD_CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(nnops_qwen2_llm PRIVATE CUDA::cudart)
 endif()
-target_include_directories(nnops_qwen2_llm PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(nnops_qwen2_llm PRIVATE ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/tests/extras)
 
 # The demo carries its own prefill-vs-stepwise check, so a tiny run is the
 # LLM-side regression test: q8 cache, RoPE positions and both attention routes.

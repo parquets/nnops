@@ -250,9 +250,9 @@ void run_shape(const Shape& c, const std::vector<int>& threads) {
     std::printf("  %-28s %s |", c.name, std::is_same_v<T, float> ? "f32" : "f16");
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         std::vector<double> chunk, token;
         for (int round = 0; round < 3; ++round) {

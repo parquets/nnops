@@ -1,6 +1,6 @@
 """Export a torchvision classifier to an nnops model artifact.
 
-The artifact is what models/resnet18.cpp and models/mobilenetv2.cpp consume:
+The artifact is what tests/models/resnet18.cpp and tests/models/mobilenetv2.cpp consume:
 
     <out>/manifest.txt   one line per tensor:  name dtype offset nbytes d0 d1 ...
     <out>/data.bin       raw little-endian tensor data, concatenated
@@ -15,8 +15,8 @@ keeps the artifact free of any JPEG/decoder dependency.
 
 Usage (from the repo root, with the conda env that has torch):
 
-    conda run -n pat_pytorch python models/export/export_model.py --model resnet18
-    conda run -n pat_pytorch python models/export/export_model.py --model mobilenetv2
+    conda run -n pat_pytorch python tests/models/export/export_model.py --model resnet18
+    conda run -n pat_pytorch python tests/models/export/export_model.py --model mobilenetv2
 
 Weights come from torchvision (its download cache is used when present). Pass
 --random-weights to skip the download and use a seeded random initialization
@@ -120,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=sorted(MODELS), required=True)
     parser.add_argument("--out", default=None,
-                        help="output directory (default models/data/<model>)")
+                        help="output directory (default tests/models/data/<model>)")
     parser.add_argument("--input-seed", type=int, default=0)
     parser.add_argument("--random-weights", action="store_true",
                         help="no download; seeded random initialization")

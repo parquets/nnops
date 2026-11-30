@@ -2,9 +2,9 @@
 #
 # Each runner rebuilds a torchvision network out of nnops operators and checks
 # it layer by layer against the activations PyTorch recorded. The checkpoints
-# live in models/data/<model>/, which is generated (and not committed) — see
-# models/README.md. A runner whose artifact is missing exits 77, which CTest
-# reports as skipped rather than failed.
+# live in tests/models/data/<model>/, which is generated (and not committed) —
+# see tests/models/README.md. A runner whose artifact is missing exits 77, which
+# CTest reports as skipped rather than failed.
 
 set(MODEL_SOURCES
     resnet18.cpp
@@ -16,7 +16,7 @@ foreach(src ${MODEL_SOURCES})
     add_executable(model_${name} "${src}")
     target_link_libraries(model_${name} PRIVATE nnops_cpu)
     target_include_directories(model_${name} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/extras)
     target_compile_definitions(model_${name} PRIVATE
         NNOPS_MODEL_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     add_test(NAME model_${name} COMMAND model_${name})

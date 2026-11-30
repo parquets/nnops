@@ -130,9 +130,9 @@ std::vector<double> measure(const std::vector<int>& threads, int iters,
     std::vector<double> gflops;
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) { body(use_ctx); }   // warm-up / page faults
 
@@ -882,9 +882,9 @@ void print_dtype_ab(const char* name, const DtypeArm& a, const char* la,
     std::printf("  %s\n    %s\n", name, a.note.c_str());
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) { a.run(use_ctx); b.run(use_ctx); }   // warm-up
 
@@ -1170,9 +1170,9 @@ void bench_gqa_qk8_ab(const char* tag, int64_t B, int64_t Sq, int64_t Sk, int64_
     std::printf("    ");
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
         std::vector<double> ns_fp, ns_q8, ns_qp8;
         for (int r = 0; r < 3; ++r) {
             for (auto* arm : {op_fp.get(), op_q8.get(), op_qp8.get()}) {

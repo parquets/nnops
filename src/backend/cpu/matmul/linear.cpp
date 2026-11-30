@@ -31,7 +31,7 @@
 #include "nnops/detail/half.hpp"
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "backend/cpu/simd_kernel/tiled_map.hpp"
 #include "backend/cpu/common/gate_combine.hpp"
@@ -118,7 +118,7 @@ Status linear_gated_impl(const LinearAttributes& attrs, TensorView& output,
                          const ComputeContext& ctx, void* workspace)
 {
     const int64_t n = n2 / 2;
-    PoolPtr tmp(static_cast<size_t>(rows) * static_cast<size_t>(n2) * sizeof(T));
+    ScratchPtr tmp(ctx, static_cast<size_t>(rows) * static_cast<size_t>(n2) * sizeof(T));
     if (!tmp) {
         return Status::out_of_memory;
     }
@@ -284,7 +284,7 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
     if (attrs.add_to && !fold) {
         // MatMul writes a compact temporary; the residual is added after its epilogue.
         const int64_t out_rows = ov.total_rows();
-        PoolPtr tmp(static_cast<size_t>(out_rows) * static_cast<size_t>(N) *
+        ScratchPtr tmp(ctx, static_cast<size_t>(out_rows) * static_cast<size_t>(N) *
                     data_type_size(out_dt));
         TensorView mt(ov.shape_span(), out_dt, tmp.get());
         matmul_cpu(ma, mt, min, ctx, workspace);

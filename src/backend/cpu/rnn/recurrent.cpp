@@ -675,7 +675,7 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
     const ScratchSize sz = scratch_size(run);
     const size_t bytes =
         static_cast<size_t>(sz.elems) * sizeof(T) + static_cast<size_t>(sz.qbytes) + 4096;
-    PoolPtr owner(bytes);
+    ScratchPtr owner(ctx, bytes);
     if (!owner) {
         return Status::out_of_memory;
     }

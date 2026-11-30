@@ -14,7 +14,7 @@
 ///
 /// Usage:  model_resnet18 [artifact-dir] [--atol X] [--rtol Y]
 /// Exit:   0 all checkpoints pass, 1 a checkpoint failed, 77 no artifact
-///         (the test is skipped — export it first, see models/README.md).
+///         (the test is skipped — export it first, see tests/models/README.md).
 ///
 /// The graph runs NHWC (see net_ops.hpp): the convs read HWIO filters, the
 /// maxpool reduces over NHWC, and each checkpoint is reordered back to NCHW

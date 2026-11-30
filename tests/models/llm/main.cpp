@@ -13,6 +13,7 @@
 #include "models/llm/qwen2_model.hpp"
 
 #include "nnops/core/openmp_backend.hpp"
+#include "pool_arena.hpp"
 
 #ifdef NNOPS_HAS_CUDA
 #include <cuda_runtime.h>
@@ -392,6 +393,7 @@ int main(int argc, char** argv)
                 args.dtype.c_str(), static_cast<long long>(capacity));
 
     ComputeContext ctx;
+    nnops::extras::install_pool_arena(ctx);
     ctx.cpu = openmp_backend(args.threads);
     void* stream = nullptr;
     if (args.cuda) {

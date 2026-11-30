@@ -14,7 +14,7 @@
 
 #include "attention_internal.h"
 #include "backend/cpu/common/dtype_dispatch.hpp"
-#include "backend/cpu/common/memory_pool.hpp" // internal scratch-memory pool
+#include "backend/cpu/common/scratch.hpp" // context-bound scratch
 #include "nnops/ops/group_query_attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 
@@ -110,7 +110,7 @@ Status attention_single(const AttentionConfig& cfg, TensorView& output,
     const TensorDesc outs[] = {output.desc()};
     const AttentionPlan plan = get_attention_plan(cfg, descs, outs, ctx.cpu.worker_count(),
                                                   ctx.cpu.thread_slot_count() > 0);
-    PoolPtr scratch(plan.workspace_size);
+    ScratchPtr scratch(ctx, plan.workspace_size);
 
     if (plan.use_decode) {
         attention_decode_cpu(cfg, output, inputs, ctx, plan, scratch.get());

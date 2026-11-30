@@ -21,7 +21,7 @@
 #include "backend/common/row_scales.hpp"
 
 #include "backend/cpu/common/common_utils.hpp"
-#include "backend/cpu/common/memory_pool.hpp"
+#include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/matmul/matmul_helper.h"
 #if defined(NNOPS_ARCH_SME)

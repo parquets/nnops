@@ -176,7 +176,7 @@ Status pack_weights_impl(const RecurrentParams& p, const TensorView& w, const Te
 
     // The interleave staging area, then the pool the pack's scratch lives in.
     const int64_t elems = h.total_cols * std::max(h.input, h.hidden);
-    PoolPtr owner(static_cast<size_t>(elems) * sizeof(T) + 4096);
+    ScratchPtr owner(ctx, static_cast<size_t>(elems) * sizeof(T) + 4096);
     if (!owner) {
         return Status::out_of_memory;
     }
@@ -214,7 +214,7 @@ Status pack_weights_q8(const RecurrentParams& p, const TensorView& w, const Tens
 
     // The interleave staging area, then one direction's bias row in f32.
     const int64_t raw_bytes = align_up64(h.total_cols * std::max(h.input, h.hidden));
-    PoolPtr owner(static_cast<size_t>(raw_bytes) +
+    ScratchPtr owner(ctx, static_cast<size_t>(raw_bytes) +
                   static_cast<size_t>(2 * G * h.hidden) * sizeof(float) + 4096);
     if (!owner) {
         return Status::out_of_memory;

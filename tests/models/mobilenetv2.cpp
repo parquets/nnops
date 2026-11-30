@@ -22,7 +22,7 @@
 ///
 /// Usage:  model_mobilenetv2 [artifact-dir] [--atol X] [--rtol Y]
 /// Exit:   0 all checkpoints pass, 1 a checkpoint failed, 77 no artifact
-///         (the test is skipped — export it first, see models/README.md).
+///         (the test is skipped — export it first, see tests/models/README.md).
 
 #include "common/model_check.hpp"
 #include "common/model_io.hpp"

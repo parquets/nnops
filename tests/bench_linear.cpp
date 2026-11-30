@@ -121,13 +121,6 @@ double median(std::vector<double> v) {
     return v.empty() ? 0.0 : v[v.size() / 2];
 }
 
-/// Drop the pooled scratch before a cell so every cell starts from the same
-/// allocator state; without it, later sections ran their decode rows up to 3x
-/// slower than the same row in isolation, their free lists warm with other sizes.
-void fresh_state() {
-    nnops::release_scratch_memory();
-}
-
 std::vector<int> thread_ladder() {
     std::vector<int> threads{1, 2, 4, 8};
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
@@ -210,7 +203,6 @@ struct FpProblem {
     }
 
     double run(OpBase& op, const ComputeContext& ctx, double target_ms) {
-        fresh_state();   // warm the pool inside the call, not in the reading
         return time_gflops(
             [&] {
                 op.compute(std::span<TensorView>(&out, 1),
@@ -239,7 +231,7 @@ void bench_fp_vs_matmul(const char* tag, const std::vector<Shape>& shapes,
                     static_cast<long long>(s.K), static_cast<long long>(s.N));
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 
             std::vector<double> vl, vm;
@@ -367,7 +359,6 @@ struct QuantProblem {
     }
 
     double run(OpBase& op, const ComputeContext& ctx, double target_ms) {
-        fresh_state();   // warm the pool inside the call, not in the reading
         return time_gflops(
             [&] {
                 op.compute(std::span<TensorView>(&out, 1),
@@ -385,7 +376,7 @@ void bench_quant_row(const Shape& s, DataType a_dt, DataType out_dt, int nt,
                      double target_ms, int rounds, bool with_bias = false) {
     QuantProblem<OutT> p(s, a_dt, out_dt, 1, with_bias);
     BenchPool pool(nt);
-    ComputeContext ctx;
+    ComputeContext ctx = nnops::test::bench_context();
     if (nt > 1) { ctx.cpu = pool.cpu; }
 
     std::vector<double> vl, vm;
@@ -470,7 +461,7 @@ NNOPS_BENCH(linear_bias_epilogue) {
 
             std::vector<double> g;
             for (int r = 0; r < kRounds; ++r) {
-                g.push_back(p.run(*p.linear, ComputeContext{}, kBudgetMs));
+                g.push_back(p.run(*p.linear, nnops::test::bench_context(), kBudgetMs));
             }
             const double gf = median(g);
             if (base == 0.0) { base = gf; }
@@ -529,7 +520,7 @@ void bench_prepack_vs_raw(const char* tag, const std::vector<Shape>& shapes,
                     static_cast<long long>(s.K), static_cast<long long>(s.N));
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 
             std::vector<double> vp, vr;
@@ -588,7 +579,7 @@ void bench_prepack_i8_vs_raw(const std::vector<Shape>& shapes,
                     static_cast<long long>(s.K), static_cast<long long>(s.N));
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 
             std::vector<double> vp, vr;
@@ -712,7 +703,7 @@ void bench_q4_vs_dense(const char* tag, const std::vector<Shape>& shapes,
                     static_cast<long long>(s.K), static_cast<long long>(s.N));
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
 
             std::vector<double> vq, vd;
@@ -869,7 +860,7 @@ NNOPS_BENCH(linear_threads) {
                     static_cast<long long>(s.K), static_cast<long long>(s.N));
         for (int nt : threads) {
             BenchPool pool(nt);
-            ComputeContext ctx;
+            ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             std::printf(" %7.1f", p.run(*p.linear, ctx, kBudgetMs));
         }
@@ -945,20 +936,18 @@ NNOPS_BENCH(linear_gated_swiglu) {
 
         std::vector<double> vg, vc;
         for (int r = 0; r < kRounds; ++r) {
-            fresh_state();
             vg.push_back(time_gflops(
                 [&] {
-                    op_gated->compute(out, ins, ComputeContext{}, nullptr);
+                    op_gated->compute(out, ins, nnops::test::bench_context(), nullptr);
                 },
                 flops, kBudgetMs));
-            fresh_state();
             vc.push_back(time_gflops(
                 [&] {
-                    op_plain->compute(tmp, ins, ComputeContext{}, nullptr);
+                    op_plain->compute(tmp, ins, nnops::test::bench_context(), nullptr);
                     const TensorView gate_in[] = {gate};
-                    op_silu->compute(gate, gate_in, ComputeContext{}, nullptr);
+                    op_silu->compute(gate, gate_in, nnops::test::bench_context(), nullptr);
                     const TensorView mul_ins[] = {gate, value};
-                    op_mul->compute(out, mul_ins, ComputeContext{}, nullptr);
+                    op_mul->compute(out, mul_ins, nnops::test::bench_context(), nullptr);
                 },
                 flops, kBudgetMs));
         }

@@ -156,9 +156,9 @@ void run_shape(const Shape& s, DataType dt, const std::vector<int>& threads) {
                 dt == DataType::f16 ? "f16" : "f32");
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         std::vector<double> vn, vc, vf;
         for (int round = 0; round < 3; ++round) {
@@ -253,9 +253,9 @@ void run_gated_shape(const Shape& s, DataType dt, const std::vector<int>& thread
                 dt == DataType::f16 ? "f16" : "f32");
     for (int nt : threads) {
         BenchPool pool(nt);
-        ComputeContext ctx;
+        ComputeContext ctx = nnops::test::bench_context();
         ctx.cpu = pool.cpu;
-        const ComputeContext& use_ctx = (nt > 1) ? ctx : ComputeContext{};
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         std::vector<double> chain, fused;
         for (int round = 0; round < 3; ++round) {

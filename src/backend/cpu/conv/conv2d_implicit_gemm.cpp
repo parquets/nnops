@@ -6,7 +6,7 @@
 /// region) or per task.
 ///
 /// One axis selects the family: the weight's dtype (fp or quantized, in
-/// conv2d_gemm_run). Everything else — the plan prologue, the pooled arena, the
+/// conv2d_gemm_run). Everything else — the plan prologue, the scratch arena, the
 /// column split, the dtype ladders' shape — is written once; each family owns
 /// its own leaf. The decomposition is (batch, group) × oh-chunks × oc-chunks.
 /// Output tiles are disjoint, so the route is bit-identical to serial execution.
@@ -77,7 +77,7 @@
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"  // epilogue pass
 #include "backend/cpu/simd_kernel/simd_im2col.hpp"    // tiled im2col gathers
 #include "backend/cpu/simd_kernel/simd_stem_conv.hpp" // the tiny filter's direct 3x3
-#include "backend/cpu/common/memory_pool.hpp"         // internal scratch-memory pool
+#include "backend/cpu/common/scratch.hpp"         // context-bound scratch
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/assert.hpp"
@@ -232,8 +232,8 @@ void stem_conv_plane(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T*
 /// elements apart.
 template <class T> struct SmeFpShared {
     std::vector<int64_t> start_prefix;
-    PoolArray<T> b;
-    PoolArray<T> stage;
+    ScratchArray<T> b;
+    ScratchArray<T> stage;
     int64_t total_starts = 0;
     int64_t region_elems = 0;
     int64_t slot_max = 0;
@@ -276,7 +276,7 @@ template <class T> struct FpConvCtx {
     const T* panels = nullptr;
     int64_t total = 0;
     bool per_thread = false;
-    PoolArray<T> bias_pad;
+    ScratchArray<T> bias_pad;
     SmeFpShared<T> sme;
 };
 
@@ -499,6 +499,9 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
     const auto& weight = inputs[1];
     c.attrs = &attrs;
     c.ctx = &ctx;
+    c.bias_pad.bind(ctx);
+    c.sme.b.bind(ctx);
+    c.sme.stage.bind(ctx);
     c.has_bias = inputs.size() > 2;
 
     // Channel-last [N, H, W, C]: a "row" is one spatial line and a pixel's
@@ -836,7 +839,7 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
     T* const pack_buf = reinterpret_cast<T*>(slot_ptr + c.sc.off_pack);
 
     // The SME route's per-task A slab; B is the shared prepack.
-    PoolArray<T> sme_a;
+    ScratchArray<T> sme_a(*c.ctx);
 #if defined(NNOPS_ARCH_SME)
     if (c.use_sme) {
         constexpr int64_t kSmeARows = 2 * aarch64::sme_mr;
@@ -1106,11 +1109,17 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     }
 
     const bool has_bias = inputs.size() > 2;
-    const bool epi_active = attrs.epilogue.type != EpilogueActivateType::None;
-    const bool epi_folded = !attrs.add_to && !has_bias &&
+    // Mirror fp_finish: a clip bound alone is an active epilogue (it needs the
+    // pass), and add_to keeps the residual tile for that pass unless
+    // pre-activation reorders it. Sizing must not decide this differently.
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const bool clipped = attrs.epilogue.min_clip > -kInf || attrs.epilogue.max_clip < kInf;
+    const bool epi_active = attrs.epilogue.type != EpilogueActivateType::None || clipped;
+    const bool epi_folded = !attrs.add_to && !has_bias && !clipped &&
                             (attrs.epilogue.type == EpilogueActivateType::Relu ||
                              attrs.epilogue.type == EpilogueActivateType::Relu6);
-    const bool keep_orig = !quant && attrs.add_to && epi_active && !epi_folded;
+    const bool pre_act = attrs.add_to && attrs.residual_pre_activation;
+    const bool keep_orig = !quant && attrs.add_to && epi_active && !epi_folded && !pre_act;
 
     // The residual tile set must cover the task's whole row range for one oc
     // block; split the rows further until it fits (parallelism, not memory).
@@ -1292,7 +1301,7 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
     return (chunks < std::min(workers, tasks) || plane_items >= workers) ? 1 : chunks;
 }
 
-/// The shared prologue: descriptors from the views, one plan, one pooled arena,
+/// The shared prologue: descriptors from the views, one plan, one scratch arena,
 /// then the family's leaf. A zeroed plan (icn_block 0) is the "unsupported
 /// dtype combination" answer, refused before anything is allocated.
 Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
@@ -1343,9 +1352,9 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
         return is_ok(r) ? Status::ok : r;
     }
 
-    // A pointwise call with no add_to needs no scratch, but the pool rejects a
-    // zero-byte request: ask for the smallest arena instead.
-    PoolPtr scratch(plan.workspace_size ? plan.workspace_size : 1);
+    // A pointwise call with no add_to needs no scratch; a zero-byte request is
+    // awkward for an allocator, so ask for one byte instead.
+    ScratchPtr scratch(ctx, plan.workspace_size ? plan.workspace_size : 1);
     if (!scratch) {
         return Status::out_of_memory;
     }
@@ -1623,7 +1632,7 @@ void pack_weight_sme(const TensorView& weight, TensorView& packed, const ConvPac
     const T* const w = weight.ptr<T>();
     T* const blob = packed.ptr<T>();
     const int64_t nr = g.nr;
-    PoolArray<T> stage(karea > 1 ? static_cast<size_t>(g.kdim_max * nr) : 0);
+    ScratchArray<T> stage(ctx, karea > 1 ? static_cast<size_t>(g.kdim_max * nr) : 0);
 
     for (int64_t gg = 0; gg < groups; ++gg) {
         const T* const w_group = w + gg * oc_per_group;
