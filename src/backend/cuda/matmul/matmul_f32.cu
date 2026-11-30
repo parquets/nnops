@@ -298,19 +298,30 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
             const int c = 4 * g;
             const int gn = n_tile + col0 + c;
             // The whole operator epilogue, per element; the vector store only
-            // changes how the four results leave.
-            float v[4];
+            // changes how the four results leave. A group that runs past N is
+            // done a column at a time: the epilogue's own loads (bias, the beta
+            // term, the residual) must not run past the tensors, and for an N
+            // that is not a multiple of four they did.
+            if (gn + 4 <= N) {
+                float v[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                v[q] = gemm_epilogue_element<float>(epi, acc[r][c + q], gm, gn + q, crow);
-            }
-            if (vec4 && gn + 4 <= N) {
-                *reinterpret_cast<float4*>(crow + gn) = make_float4(v[0], v[1], v[2], v[3]);
+                for (int q = 0; q < 4; ++q) {
+                    v[q] = gemm_epilogue_element<float>(epi, acc[r][c + q], gm, gn + q, crow);
+                }
+                if (vec4) {
+                    *reinterpret_cast<float4*>(crow + gn) = make_float4(v[0], v[1], v[2], v[3]);
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        crow[gn + q] = v[q];
+                    }
+                }
             } else {
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     if (gn + q < N) {
-                        crow[gn + q] = v[q];
+                        crow[gn + q] =
+                            gemm_epilogue_element<float>(epi, acc[r][c + q], gm, gn + q, crow);
                     }
                 }
             }
