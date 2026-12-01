@@ -303,11 +303,12 @@ void run_recurrent(const RecurrentCase& c, const std::vector<int>& threads, int 
 
 void bench_case(const RecurrentCase& c) {
     const int iters = 20;
-    std::vector<int> threads{1, 2, 4};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4});
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
     if (c.bf16)     { run_recurrent<bfloat16>(c, threads, iters); }
     else if (c.f16) { run_recurrent<half>(c, threads, iters); }
     else            { run_recurrent<float>(c, threads, iters); }
@@ -473,7 +474,7 @@ void ab_gru_lbr(int64_t steps, int64_t B, int64_t I, int64_t H,
 }
 
 NNOPS_BENCH(gru_lbr_ab) {
-    const std::vector<int> threads{1, 2, 4, 8};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     ab_gru_lbr<float>(32, 1, 128, 128, threads, 20, 9);
     ab_gru_lbr<float>(32, 8, 128, 128, threads, 20, 9);
     ab_gru_lbr<float>(64, 1, 64, 256, threads, 20, 9);
@@ -635,7 +636,7 @@ void ab_rnn_prepack(RecurrentMode mode, int64_t steps, int64_t B, int64_t I,
 }
 
 NNOPS_BENCH(rnn_prepack_ab) {
-    const std::vector<int> threads{1, 4};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 4});
     // A decode step: the pack is most of the call, so this is where hoisting it
     // out is worth the most.
     ab_rnn_prepack<float>(RecurrentMode::Lstm, 1, 1, 256, 256, threads, 50, 9);
@@ -810,7 +811,7 @@ void ab_rnn_q8(RecurrentMode mode, int64_t steps, int64_t B, int64_t I, int64_t 
 }
 
 NNOPS_BENCH(rnn_q8_ab) {
-    const std::vector<int> threads{1, 4};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 4});
     ab_rnn_q8<float>(RecurrentMode::Lstm, 1, 1, 256, 256, threads, 50, 9);
     ab_rnn_q8<float>(RecurrentMode::Lstm, 8, 1, 256, 256, threads, 20, 9);
     ab_rnn_q8<float>(RecurrentMode::Lstm, 32, 8, 128, 128, threads, 20, 9);

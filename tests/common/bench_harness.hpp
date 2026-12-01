@@ -39,6 +39,31 @@ inline nnops::ComputeContext bench_context()
     return ctx;
 }
 
+/// The thread ladder a bench runs: NNOPS_BENCH_THREADS="1,4" pins it with the
+/// same spelling the benches' private parsers use, otherwise the bench's own
+/// default list stands.
+inline std::vector<int> bench_thread_pin(std::vector<int> fallback)
+{
+    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
+        std::vector<int> pinned;
+        for (const char* p = env; *p;) {
+            char* end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end != p && v > 0) {
+                pinned.push_back(static_cast<int>(v));
+            }
+            p = (end != p) ? end : p + 1;
+            if (*p == ',') {
+                ++p;
+            }
+        }
+        if (!pinned.empty()) {
+            return pinned;
+        }
+    }
+    return fallback;
+}
+
 struct BenchResult {
     std::string name;
     double elapsed_ms;

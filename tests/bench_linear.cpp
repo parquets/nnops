@@ -131,7 +131,8 @@ std::vector<int> thread_ladder() {
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
-    return threads;
+    threads = nnops::test::bench_thread_pin(threads);
+    return nnops::test::bench_thread_pin(threads);
 }
 
 /// Iterate @p fn until @p target_ms of wall clock has elapsed; return GFLOPS.

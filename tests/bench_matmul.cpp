@@ -358,11 +358,12 @@ void print_report(const GeMMReport& r) {
 
 void bench_case(const GeMMCase& c) {
     const int iters = 20;
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
     GeMMReport rep = c.f16 ? run_geMM<half>(c, threads, iters)
                            : run_geMM<float>(c, threads, iters);
     print_report(rep);
@@ -436,11 +437,12 @@ GeMMReport run_geMM_i8(const GeMMCase& c, const std::vector<int>& threads, int i
 
 void bench_i8_case(const GeMMCase& c) {
     const int iters = 20;
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
     print_report(run_geMM_i8(c, threads, iters));
 }
 
@@ -532,11 +534,12 @@ GeMMReport run_geMM_q4(const GeMMCase& c, const std::vector<int>& threads, int i
 template <typename T> void bench_q4_case(const GeMMCase& c, DataType fmt = DataType::q4_1)
 {
     const int iters = 20;
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
     print_report(run_geMM_q4<T>(c, threads, iters, fmt));
 }
 
@@ -831,12 +834,13 @@ void bench_f16_vs_bf16_ab(int64_t M, int64_t K, int64_t N,
 struct SweepShape { int64_t M, K, N; };
 
 std::vector<int> sweep_threads() {
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
-    return threads;
+    threads = nnops::test::bench_thread_pin(threads);
+    return nnops::test::bench_thread_pin(threads);
 }
 
 void print_sweep_header(const std::vector<int>& threads, const char* unit) {
@@ -1587,7 +1591,7 @@ NNOPS_BENCH(matmul_f16_pack_k_flip) {
 #ifdef NNOPS_ARCH_AARCH64
 NNOPS_BENCH(matmul_bf16_nn) {
     // Only 1T and 4T: the kernel owns 1T, and 4T is about the split.
-    std::vector<int> threads{1, 4};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 4});
     print_report(run_geMM<bfloat16>({"bf16 nn 512x512x256", 512, 512, 256},
                                     threads, 20));
 }
@@ -1695,11 +1699,12 @@ void bench_gemv_dtype(const char* tag) {
         return v[v.size() / 2];
     };
 
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
 
     std::printf("  GEMV direct (no pack) vs packed  %s  rounds=%d iters=%d\n",
                 tag, rounds, iters);
@@ -2053,7 +2058,7 @@ void qblock_fused_ab(const char* tag) {
 #if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
     const int64_t K = 4096, N = 4096;
     const std::vector<int64_t> ms{1, 2, 4, 8, 16, 32, 64, 128};
-    const std::vector<int> threads{1, 4};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 4});
 
     auto median = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
@@ -2122,7 +2127,7 @@ NNOPS_BENCH(matmul_q4_vs_f32_gemv) {
     // per-element decode. Above M = 4 the dense side leaves this route, which is
     // matmul_q4_m_ladder's comparison, not this one.
     const std::vector<int64_t> ms{1, 2, 4};
-    const std::vector<int> threads{1, 2, 4, 8};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     m_ladder_q4<float>("f32", 4096, 4096, ms, threads, 60.0);
     m_ladder_q4<float>("f32", 2048, 2048, ms, threads, 60.0);
     m_ladder_q4<float>("f32", 1024, 1024, ms, threads, 60.0);
@@ -2136,7 +2141,7 @@ NNOPS_BENCH(matmul_q4_f32_packed) {
     // cells compare Q4_1 against dense f32 rather than two routes. The dense
     // arm has no switch — its GEMV is the route a dense B takes to M = 4 anyway.
     const std::vector<int64_t> ms{1, 2, 4, 8, 16};
-    const std::vector<int> threads{1, 8};
+    const std::vector<int> threads = nnops::test::bench_thread_pin({1, 8});
     m_ladder_q4<float>("f32", 4096, 4096, ms, threads, 40.0, false, /*packed=*/true);
     m_ladder_q4<float>("f32", 4096, 4096, ms, threads, 40.0, true,  /*packed=*/true);
     m_ladder_q4<float>("f32", 2048, 2048, ms, threads, 40.0, false, /*packed=*/true);
@@ -2389,11 +2394,12 @@ void bench_dq_case(const char* name, int64_t M, int64_t K, int64_t N,
                    QuantGranularity gran = QuantGranularity::PerToken,
                    DataType act_dt = DataType::s8) {
     const int iters = 20;
-    std::vector<int> threads{1, 2, 4, 8};
+    std::vector<int> threads = nnops::test::bench_thread_pin({1, 2, 4, 8});
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
         threads.push_back(hw);
     }
+    threads = nnops::test::bench_thread_pin(threads);
     DqCase<T> dc(M, K, N, tb, gran, act_dt);
     print_report(run_geMM_dq(dc, name, threads, iters));
 }
@@ -2910,6 +2916,26 @@ NNOPS_BENCH(matmul_f16_size_sweep)
                    },
                    sweep_threads(), 120.0);
 }
+
+#ifdef NNOPS_ARCH_AARCH64
+NNOPS_BENCH(matmul_bf16_size_sweep)
+{
+    // Same ladder as f16 so the two tables read side by side; bf16 carries a
+    // different B panel (the BFMMLA layout) and its own tile geometry.
+    sweep_fp<bfloat16>("bf16",
+                       {
+                           {128, 128, 128},
+                           {256, 256, 256},
+                           {384, 384, 384},
+                           {512, 512, 512},
+                           {768, 768, 768},
+                           {1024, 1024, 1024},
+                           {1536, 1536, 1536},
+                           {2048, 2048, 2048},
+                       },
+                       sweep_threads(), 120.0);
+}
+#endif
 
 NNOPS_BENCH(matmul_i8_size_sweep)
 {
