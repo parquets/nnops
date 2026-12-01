@@ -12,9 +12,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(CumSumAttributes, cumsum_cpu)
 NNOPS_DECLARE_CUDA(CumSumAttributes, cumsum_cuda)
 
-Status cumsum_output_desc(const CumSumAttributes&, std::span<const TensorDesc> inputs,
+Status cumsum_output_desc(const CumSumAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -22,9 +24,16 @@ Status cumsum_output_desc(const CumSumAttributes&, std::span<const TensorDesc> i
     return Status::ok;
 }
 
-Status cumsum_validate(const CumSumAttributes&, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status cumsum_validate(const CumSumAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     // The running sum is a float recurrence; there is no integer route.
     if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
@@ -44,7 +53,7 @@ Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return cumsum_validate(attrs, i, o);
+            return cumsum_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -59,6 +68,9 @@ Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(cumsum)
+bool cumsum_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, input);
+}
 
 } // namespace nnops

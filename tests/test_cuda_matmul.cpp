@@ -107,7 +107,7 @@ void run_case(const MatmulCase& c, const char* what)
     std::vector<TensorDesc> descs = {a.view.desc(), b.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    const std::vector<TensorDesc> outs = desc_one(attrs, matmul_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -616,7 +616,7 @@ void run_i8_case(const I8Case& c, const char* what)
         descs.push_back(biasv.desc());
     }
 
-    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+    const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
     const std::vector<int64_t> odims(od.dims.begin(),
                                      od.dims.begin() + od.rank);
     const size_t obytes = static_cast<size_t>(numel_of(odims)) *
@@ -940,7 +940,7 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
         descs.push_back(bias_t.view.desc());
     }
 
-    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+    const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
     const auto seed = [&](uint64_t s) {
         return beta != 0.0f ? make_host_random(od.dims, od.dtype, false, s, 0.0f, 0.5f) :
                               make_host_zeroed(od.dims, od.dtype, false);
@@ -1145,7 +1145,7 @@ void run_dq_case(const DqCase& c, const char* what)
         descs.push_back(biasv.desc());
     }
 
-    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+    const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
     NNOPS_EXPECT_TRUE(od.dtype == c.adt);
     const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
     const size_t obytes = static_cast<size_t>(numel_of(odims)) *

@@ -9,7 +9,7 @@
 /// is a kernel bug.
 ///
 /// Contracts these cases pin beyond "matches the reference":
-/// - A prepacked filter is invisible. conv2d_prepack is query then
+/// - A prepacked filter is invisible. conv2d_prepack_weight is query then
 ///   fill: an empty output view describes the buffer, the caller owns and
 ///   sizes it, and the packed run must agree with the raw one byte for byte —
 ///   otherwise "should I prepack?" would be a numerical decision.
@@ -200,7 +200,7 @@ static void prepack_into(const Conv2DAttributes& attrs, std::span<const TensorVi
             act = in[1].desc();
         }
         TensorDesc d;
-        if (!is_ok(conv2d_prepack_desc(attrs, in[0], act, ctx, d))) {
+        if (!is_ok(conv2d_prepack_weight_desc(attrs, in[0], act, ctx, d))) {
             return;
         }
         std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
@@ -209,7 +209,7 @@ static void prepack_into(const Conv2DAttributes& attrs, std::span<const TensorVi
                             in[0].quant_params());
         return;
     }
-    NNOPS_EXPECT_TRUE(is_ok(conv2d_prepack(attrs, in[0], out[0], ctx)));
+    NNOPS_EXPECT_TRUE(is_ok(conv2d_prepack_weight(attrs, in[0], out[0], ctx)));
 }
 
 /// Prepack @p w through the op's query-then-fill contract; @p blob must outlive
@@ -846,7 +846,7 @@ NNOPS_TEST(conv2d_fp_clip) {
 }
 
 // ============================================================
-// The prepacked filter — conv2d_prepack on the im2col route
+// The prepacked filter — conv2d_prepack_weight on the im2col route
 // ============================================================
 //
 // A graph engine prepacks a filter once, at load time, and hands the blob to
@@ -1029,7 +1029,7 @@ NNOPS_TEST(conv2d_recommend_prepack_matches_ref) {
             attrs.padding = {fc.ph, fc.pw};
             attrs.algorithm = ConvAlgorithm::Winograd;
             TensorDesc qd;
-            NNOPS_EXPECT_EQ(conv2d_prepack_desc(attrs, w_v, in_v.desc(), ComputeContext{}, qd),
+            NNOPS_EXPECT_EQ(conv2d_prepack_weight_desc(attrs, w_v, in_v.desc(), ComputeContext{}, qd),
                             Status::ok);
             NNOPS_EXPECT_TRUE(is_wino_weight(qd.layout));
             NNOPS_EXPECT_EQ(qd.dims[0], int64_t{36});

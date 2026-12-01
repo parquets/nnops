@@ -32,8 +32,10 @@ Status check_permute_dtype(const TensorDesc& in)
 // ============================================================
 
 Status space_to_depth_output_desc(const SpaceToDepthAttributes& attrs,
-                                  std::span<const TensorDesc> inputs, TensorDesc& out)
+                                  const TensorDesc& input, TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -48,10 +50,16 @@ Status space_to_depth_output_desc(const SpaceToDepthAttributes& attrs,
     return Status::ok;
 }
 
-Status space_to_depth_validate(const SpaceToDepthAttributes& attrs,
-                               std::span<const TensorDesc> inputs,
-                               std::span<const TensorDesc> outputs)
+Status space_to_depth_validate(const SpaceToDepthAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const TensorDesc& in = inputs[0];
     NNOPS_TRY(check_permute_dtype(in));
@@ -66,7 +74,7 @@ Status space_to_depth_validate(const SpaceToDepthAttributes& attrs,
     }
 
     TensorDesc want;
-    NNOPS_TRY(space_to_depth_output_desc(attrs, inputs, want));
+    NNOPS_TRY(space_to_depth_output_desc(attrs, inputs[0], want));
     const TensorDesc& y = outputs[0];
     if (y.dtype != in.dtype || y.layout != in.layout || y.rank != 4) {
         return Status::invalid_argument;
@@ -87,7 +95,7 @@ Status space_to_depth(const SpaceToDepthAttributes& attrs, TensorView& out, Tens
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return space_to_depth_validate(attrs, i, o);
+            return space_to_depth_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -106,9 +114,11 @@ Status space_to_depth(const SpaceToDepthAttributes& attrs, TensorView& out, Tens
 // PixelShuffle
 // ============================================================
 
-Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs,
-                                 std::span<const TensorDesc> inputs, TensorDesc& out)
+Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs, const TensorDesc& input,
+                                 TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -123,10 +133,16 @@ Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs,
     return Status::ok;
 }
 
-Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs,
-                              std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs)
+Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs, const TensorDesc& input,
+                              const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const TensorDesc& in = inputs[0];
     NNOPS_TRY(check_permute_dtype(in));
@@ -141,7 +157,7 @@ Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs,
     }
 
     TensorDesc want;
-    NNOPS_TRY(pixel_shuffle_output_desc(attrs, inputs, want));
+    NNOPS_TRY(pixel_shuffle_output_desc(attrs, inputs[0], want));
     const TensorDesc& y = outputs[0];
     if (y.dtype != in.dtype || y.layout != in.layout || y.rank != 4) {
         return Status::invalid_argument;
@@ -162,7 +178,7 @@ Status pixel_shuffle(const PixelShuffleAttributes& attrs, TensorView& out, Tenso
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return pixel_shuffle_validate(attrs, i, o);
+            return pixel_shuffle_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

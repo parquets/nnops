@@ -122,6 +122,48 @@ Status check_head_sink(std::span<const TensorDesc> inputs, size_t slot, const Te
     return Status::ok;
 }
 
+/// Drop the trailing empty slots so the positional span ends at the last input
+/// the caller actually supplied; interior empty slots stay in place.
+template <class T>
+size_t trim(const T* slots, size_t size)
+{
+    size_t n = size;
+    while (n > 0 && ::nnops::detail::absent(slots[n - 1])) {
+        --n;
+    }
+    return n;
+}
+
+template <class T>
+size_t flatten(const AttentionInputsT<T>& in, T* slots)
+{
+    slots[0] = in.query;
+    slots[1] = in.key;
+    slots[2] = in.value;
+    slots[3] = in.attention_bias;
+    slots[4] = in.key_padding_mask;
+    slots[5] = in.head_sink;
+    slots[6] = in.cu_seqlens_q;
+    slots[7] = in.cu_seqlens_k;
+    slots[8] = in.output_gate;
+    return trim(slots, kMaxInputs);
+}
+
+template <class T>
+size_t flatten(const CausalAttentionInputsT<T>& in, T* slots)
+{
+    slots[0] = in.query;
+    slots[1] = in.k_cache;
+    slots[2] = in.v_cache;
+    slots[3] = in.kv_seqlens;
+    slots[4] = in.position_ids;
+    slots[5] = in.k_scale;
+    slots[6] = in.v_scale;
+    slots[7] = in.head_sink;
+    slots[8] = in.output_gate;
+    return trim(slots, kMaxInputs);
+}
+
 } // anonymous namespace
 
 namespace backend::cpu {
@@ -138,19 +180,33 @@ Status attention_op_cuda(const AttentionAttributes& attrs, bool causal,
 } // namespace backend::cuda
 #endif
 
-Status attention_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out)
+Status attention_output_desc(const AttentionAttributes&, const AttentionInputsDesc& in,
+                             TensorDesc& out)
 {
-    if (inputs.empty() || inputs[0].rank < 1) {
+    if (in.query.rank < 1) {
         return Status::invalid_argument;
     }
-    out = inputs[0];
+    out = in.query;
     return Status::ok;
 }
 
-Status attention_validate(const AttentionAttributes& attrs,
-                          std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs)
+Status causal_attention_output_desc(const AttentionAttributes&,
+                                    const CausalAttentionInputsDesc& in, TensorDesc& out)
 {
+    if (in.query.rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = in.query;
+    return Status::ok;
+}
+
+Status attention_validate(const AttentionAttributes& attrs, const AttentionInputsDesc& in,
+                          const TensorDesc& out)
+{
+    TensorDesc slots[kMaxInputs];
+    const std::span<const TensorDesc> inputs(slots, flatten(in, slots));
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, kMaxInputs, 1));
     NNOPS_TRY(check_common(attrs, outputs));
     if (!is_layout_supported(inputs[0].layout, LayoutSupport::Any)) {
@@ -274,9 +330,12 @@ Status attention_validate(const AttentionAttributes& attrs,
 }
 
 Status causal_attention_validate(const AttentionAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs)
+                                 const CausalAttentionInputsDesc& in, const TensorDesc& out)
 {
+    TensorDesc slots[kMaxInputs];
+    const std::span<const TensorDesc> inputs(slots, flatten(in, slots));
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, kMaxInputs, 1));
     NNOPS_TRY(check_common(attrs, outputs));
     if (!is_layout_supported(inputs[0].layout, LayoutSupport::Any)) {
@@ -362,9 +421,11 @@ namespace {
 
 /// The shared front half of both compute entries: the mandatory views must hold
 /// data, the optional ones may be empty anywhere in the span, so the bf16 gate
-/// is applied per present view instead of through check_views().
-Status check_call(Backend be, const AttentionAttributes& attrs, bool causal,
-                  std::span<TensorView> outputs, std::span<const TensorView> inputs)
+/// is applied per present view instead of through check_views(). The descriptor
+/// rule is the caller's, since it reads the named struct.
+template <class ValidateFn>
+Status check_call(Backend be, std::span<TensorView> outputs, std::span<const TensorView> inputs,
+                  ValidateFn&& validate)
 {
     if (outputs.size() != 1 || outputs[0].is_empty()) {
         return Status::invalid_argument;
@@ -386,26 +447,13 @@ Status check_call(Backend be, const AttentionAttributes& attrs, bool causal,
             return Status::unsupported;
         }
     }
-
-    detail::SmallVector<TensorDesc, kMaxInputs> in_d;
-    for (const auto& v : inputs) {
-        in_d.push_back(v.desc());
-    }
-    const TensorDesc out_d = outputs[0].desc();
-    return causal
-               ? causal_attention_validate(
-                     attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                     std::span<const TensorDesc>(&out_d, 1))
-               : attention_validate(attrs,
-                                    std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                                    std::span<const TensorDesc>(&out_d, 1));
+    return validate(outputs[0].desc());
 }
 
 Status dispatch(const AttentionAttributes& attrs, bool causal, TensorView& out,
                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     TensorView outs[] = {out};
-    NNOPS_TRY(check_call(ctx.backend, attrs, causal, outs, inputs));
     switch (ctx.backend) {
     case Backend::CPU:
         return backend::cpu::attention_op_cpu(attrs, causal, outs, inputs, ctx);
@@ -418,49 +466,30 @@ Status dispatch(const AttentionAttributes& attrs, bool causal, TensorView& out,
     }
 }
 
-/// Drop the trailing empty slots so the positional span ends at the last input
-/// the caller actually supplied; interior empty slots stay in place.
-size_t trim(std::span<const TensorView> slots)
-{
-    size_t n = slots.size();
-    while (n > 0 && slots[n - 1].is_empty()) {
-        --n;
-    }
-    return n;
-}
-
 } // anonymous namespace
 
 Status attention(const AttentionAttributes& attrs, TensorView& out,
                  const AttentionInputs& in, const ComputeContext& ctx)
 {
-    const TensorView slots[kMaxInputs] = {in.query,
-                                          in.key,
-                                          in.value,
-                                          in.attention_bias,
-                                          in.key_padding_mask,
-                                          in.head_sink,
-                                          in.cu_seqlens_q,
-                                          in.cu_seqlens_k,
-                                          in.output_gate};
-    return dispatch(attrs, /*causal=*/false, out,
-                    std::span<const TensorView>(slots, trim(slots)), ctx);
+    TensorView slots[kMaxInputs];
+    const std::span<const TensorView> views(slots, flatten(in, slots));
+    TensorView outs[] = {out};
+    NNOPS_TRY(check_call(ctx.backend, outs, views, [&](const TensorDesc& out_d) {
+        return attention_validate(attrs, attention_descs(in), out_d);
+    }));
+    return dispatch(attrs, /*causal=*/false, out, views, ctx);
 }
 
 Status causal_attention(const AttentionAttributes& attrs, TensorView& out,
                         const CausalAttentionInputs& in, const ComputeContext& ctx)
 {
-    const TensorView slots[kMaxInputs] = {in.query,
-                                          in.k_cache,
-                                          in.v_cache,
-                                          in.kv_seqlens,
-                                          in.position_ids,
-                                          in.k_scale,
-                                          in.v_scale,
-                                          in.head_sink,
-                                          in.output_gate};
-    return dispatch(attrs, /*causal=*/true, out,
-                    std::span<const TensorView>(slots, trim(slots)), ctx);
+    TensorView slots[kMaxInputs];
+    const std::span<const TensorView> views(slots, flatten(in, slots));
+    TensorView outs[] = {out};
+    NNOPS_TRY(check_call(ctx.backend, outs, views, [&](const TensorDesc& out_d) {
+        return causal_attention_validate(attrs, causal_attention_descs(in), out_d);
+    }));
+    return dispatch(attrs, /*causal=*/true, out, views, ctx);
 }
 
 } // namespace nnops

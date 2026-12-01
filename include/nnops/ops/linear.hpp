@@ -29,7 +29,7 @@
 /// the two.
 ///
 /// prepack is the same caller-driven pair as MatMul's, with the weight's
-/// transpose fixed: linear_prepack_desc() answers the blob, linear_prepack()
+/// transpose fixed: linear_prepack_weight_desc() answers the blob, linear_prepack_weight()
 /// fills the caller's buffer. For f32/f16 the blob is the GEMM's uniform
 /// nr-wide panels over the whole K, which is what removes the per-call RHS
 /// pack — and why alpha must be 1. An s8 weight is packed into the same panels
@@ -101,8 +101,8 @@ struct LinearAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status linear_output_desc(const LinearAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out);
+Status linear_output_desc(const LinearAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out);
 
 /// Execute: every buffer is the caller's; bias may be an empty view.
 Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
@@ -110,12 +110,12 @@ Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
 
 /// Prepack query: the blob to allocate for this [N, K] weight, or unsupported
 /// when the weight has no packed form.
-Status linear_prepack_desc(const LinearAttributes& attrs, const TensorView& weight,
-                           const ComputeContext& ctx, TensorDesc& out);
+Status linear_prepack_weight_desc(const LinearAttributes& attrs, const TensorView& weight,
+                                  const ComputeContext& ctx, TensorDesc& out);
 
 /// Fill the caller's buffer from the raw [N, K] weight. For a quantized weight
 /// the buffer must carry the source's QuantParams.
-Status linear_prepack(const LinearAttributes& attrs, const TensorView& weight,
-                      TensorView& dst, const ComputeContext& ctx);
+Status linear_prepack_weight(const LinearAttributes& attrs, const TensorView& weight,
+                             TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

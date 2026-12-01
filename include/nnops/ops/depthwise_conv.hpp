@@ -2,7 +2,7 @@
 /// @file depthwise_conv.hpp
 /// @brief DepthwiseConv operator — per-channel 2D/3D convolution on NHWC/NDHWC.
 ///
-/// One filter per input channel and no cross-channel mixing — the first half of
+/// One weight per input channel and no cross-channel mixing — the first half of
 /// a depthwise-separable convolution. The output has the input's channel count
 /// and layout; the optional bias is [C].
 ///
@@ -10,7 +10,7 @@
 /// (Input [N, IH, IW, C], Weight HWCM [KH][KW][C]), rank 5 is 3D
 /// (Input [N, ID, IH, IW, C], Weight [KD][KH][KW][C]).
 ///
-/// The route reads the raw HWCM filter: every tap is a contiguous run of C
+/// The route reads the raw HWCM weight: every tap is a contiguous run of C
 /// channels, the pattern the channel-lane kernel loads as one vector. It covers
 /// f32/f16 and the quantized s8/u8 pairs (PerTensor activation, PerChannel
 /// weight).
@@ -66,9 +66,10 @@ struct DepthwiseConvAttributes {
 /// Output descriptor; descriptor-only, no allocation, no data read. The spatial
 /// rank follows the input rank (4→2D, 5→3D).
 Status depthwise_conv_output_desc(const DepthwiseConvAttributes& attrs,
-                                  std::span<const TensorDesc> inputs, TensorDesc& out);
+                                  const TensorDesc& input, const TensorDesc& weight,
+                                  const TensorDesc& bias, TensorDesc& out);
 
-/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// Execute: every buffer is the caller's; bias may be an empty view. The weight
 /// is read raw — the HWCM [KH][KW][C] order has no packed form.
 Status depthwise_conv(const DepthwiseConvAttributes& attrs, TensorView& out,
                       TensorView input, TensorView weight, TensorView bias,

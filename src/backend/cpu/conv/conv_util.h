@@ -66,7 +66,7 @@ struct ConvAxes {
     bool add_to = false;
     bool pre_act = false; ///< fold add_to's old value in before the epilogue
 
-    /// Filter taps: one output value reduces KD·KH·KW input positions.
+    /// Weight taps: one output value reduces KD·KH·KW input positions.
     int64_t karea() const noexcept { return KD * KH * KW; }
     /// Output positions one image produces.
     int64_t npix() const noexcept { return OD * OH * OW; }
@@ -87,7 +87,7 @@ struct ConvAxes {
 };
 
 /// A grouped dense convolution's channel counts on top of the shared axes. The
-/// routes differ only in where they read them from — Conv3D's filter is DHWIO
+/// routes differ only in where they read them from — Conv3D's weight is DHWIO
 /// (OC last), the transposed forms lead with IC — so the members are shared and
 /// each entry does its own read.
 struct ConvChannels : ConvAxes {
@@ -166,7 +166,7 @@ inline int64_t conv_strip_cols(int64_t in_rows, int64_t channels, int64_t esz, i
     return std::clamp<int64_t>(w & ~int64_t{15}, 16, ow);
 }
 
-/// Channel chunks over the filter axis: the split that minimizes
+/// Channel chunks over the weight axis: the split that minimizes
 /// waves × passes. A count the pool cannot divide evenly costs a whole extra
 /// wave (21 tasks on 20 workers run in two), so the choice is by makespan, not
 /// by pool width. One chunk whenever the grid already fills the pool.
@@ -228,13 +228,13 @@ inline TensorView lift_wide(const TensorView& v)
                       v.layout(), v.quant_params());
 }
 
-/// An NHWC conv filter (rank 3) → its 2D order:
+/// An NHWC conv weight (rank 3) → its 2D order:
 /// HWIO [K, IC/G, OC] → [1, K, IC/G, OC].
 ///
 /// The rank-3 row is IC/G·OC, which is not the rank-4 row (K·OC), so the lifted
-/// view is built dense — a filter is addressed by its dims anyway, never by its
+/// view is built dense — a weight is addressed by its dims anyway, never by its
 /// pitch.
-inline TensorView lift_filter_wide(const TensorView& w)
+inline TensorView lift_weight_wide(const TensorView& w)
 {
     const int64_t s[4] = {1, w.shape(0), w.shape(1), w.shape(2)};
     return TensorView(std::span<const int64_t>(s, 4), w.data_type(), view_data(w), w.layout(),

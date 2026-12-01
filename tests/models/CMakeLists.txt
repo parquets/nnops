@@ -15,6 +15,12 @@ foreach(src ${MODEL_SOURCES})
     get_filename_component(name "${src}" NAME_WE)   # e.g. resnet18
     add_executable(model_${name} "${src}")
     target_link_libraries(model_${name} PRIVATE nnops_cpu)
+    # nnops_cpu pulls in nnops_cuda and NNOPS_HAS_CUDA when the backend is on,
+    # and the runners upload their inputs through the runtime directly.
+    if(NNOPS_BUILD_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(model_${name} PRIVATE CUDA::cudart)
+    endif()
     target_include_directories(model_${name} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/extras)
     target_compile_definitions(model_${name} PRIVATE

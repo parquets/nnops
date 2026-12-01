@@ -10,9 +10,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(RoiAlignAttributes, roi_align_cpu)
 NNOPS_DECLARE_CUDA(RoiAlignAttributes, roi_align_cuda)
 
-Status roi_align_output_desc(const RoiAlignAttributes& attrs, std::span<const TensorDesc> inputs,
-                             TensorDesc& out)
+Status roi_align_output_desc(const RoiAlignAttributes& attrs, const TensorDesc& input,
+                             const TensorDesc& rois, const TensorDesc& batch, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, rois, batch};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     out = TensorDesc{};
     if (inputs.empty()) {
         return Status::invalid_argument;
@@ -29,9 +34,17 @@ Status roi_align_output_desc(const RoiAlignAttributes& attrs, std::span<const Te
     return Status::ok;
 }
 
-Status roi_align_validate(const RoiAlignAttributes& attrs, std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs)
+Status roi_align_validate(const RoiAlignAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& rois_desc, const TensorDesc& batch,
+                          const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, rois_desc, batch};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
 
     const TensorDesc& x = inputs[0];
@@ -94,7 +107,7 @@ Status roi_align(const RoiAlignAttributes& attrs, TensorView& out, TensorView in
     NNOPS_TRY(detail::validate_views<3>(
         ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return roi_align_validate(attrs, i, o);
+            return roi_align_validate(attrs, i[0], i[1], i.size() > 2 ? i[2] : TensorDesc{}, o[0]);
         }));
 
     const std::span<const TensorView> view_in(ins, n);

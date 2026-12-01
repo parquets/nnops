@@ -77,7 +77,7 @@ void run_case(const DwCase& c, const char* what)
     std::vector<TensorDesc> descs = {act.view.desc(), wgt.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    const std::vector<TensorDesc> outs = desc_one(attrs, depthwise_transpose_conv2d_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return depthwise_transpose_conv2d_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 

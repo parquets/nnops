@@ -157,23 +157,35 @@ struct NormAttributes {
 ///   [gate,]                      gate_activation (RMSNormGated)
 ///   [mod_scale, mod_shift,       modulate (+ modulation_gate)
 ///    mod_gate]
-struct NormInputs {
-    TensorView input;
-    TensorView scale;
-    TensorView bias;
-    TensorView mean;      ///< BatchNorm
-    TensorView variance;  ///< BatchNorm
-    TensorView residual;  ///< add_residual
-    TensorView gate;      ///< gate_activation (RMSNormGated)
-    TensorView mod_scale; ///< modulate
-    TensorView mod_shift; ///< modulate
-    TensorView mod_gate;  ///< modulation_gate (AdaLN-Zero)
+template <class T>
+struct NormInputsT {
+    T input;
+    T scale;
+    T bias;
+    T mean;      ///< BatchNorm
+    T variance;  ///< BatchNorm
+    T residual;  ///< add_residual
+    T gate;      ///< gate_activation (RMSNormGated)
+    T mod_scale; ///< modulate
+    T mod_shift; ///< modulate
+    T mod_gate;  ///< modulation_gate (AdaLN-Zero)
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using NormInputs = NormInputsT<TensorView>;
+using NormInputsDesc = NormInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline NormInputsDesc norm_descs(const NormInputs& in)
+{
+    return {in.input.desc(), in.scale.desc(), in.bias.desc(), in.mean.desc(), in.variance.desc(), in.residual.desc(), in.gate.desc(), in.mod_scale.desc(), in.mod_shift.desc(), in.mod_gate.desc()};
+}
 
 /// Output descriptor; the output has X's shape, with the storage dtype chosen
 /// by `output_dtype` on the quantized-input path.
-Status norm_output_desc(const NormAttributes& attrs,
-                        std::span<const TensorDesc> inputs, TensorDesc& out);
+Status norm_output_desc(const NormAttributes& attrs, const NormInputsDesc& inputs,
+                        TensorDesc& out);
 
 /// Execute.
 Status norm(const NormAttributes& attrs, TensorView& out, const NormInputs& inputs,
@@ -181,7 +193,6 @@ Status norm(const NormAttributes& attrs, TensorView& out, const NormInputs& inpu
 
 /// In-place contract: the CPU row kernels read before they store, so `out` may
 /// take the storage of an input with the same element geometry.
-bool norm_supports_inplace(std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs) noexcept;
+bool norm_supports_inplace(const NormInputsDesc& inputs, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

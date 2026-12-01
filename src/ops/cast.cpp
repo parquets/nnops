@@ -26,9 +26,10 @@ constexpr Status cast_dtype_ok(DataType d)
 
 } // anonymous namespace
 
-Status cast_output_desc(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
-                        TensorDesc& out)
+Status cast_output_desc(const CastAttributes& attrs, const TensorDesc& input, TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -37,9 +38,16 @@ Status cast_output_desc(const CastAttributes& attrs, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status cast_validate(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs)
+Status cast_validate(const CastAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     if (outputs[0].dtype != attrs.to) {
         return Status::invalid_argument;
@@ -63,7 +71,7 @@ Status cast(const CastAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return cast_validate(attrs, i, o);
+            return cast_validate(attrs, i[0], o[0]);
         }));
     if (out.data_type() != attrs.to) {
         return Status::invalid_argument;
@@ -83,6 +91,9 @@ Status cast(const CastAttributes& attrs, TensorView& out, TensorView input,
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(cast)
+bool cast_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, input);
+}
 
 } // namespace nnops

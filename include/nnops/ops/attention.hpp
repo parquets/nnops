@@ -197,35 +197,62 @@ struct AttentionAttributes {
 };
 
 /// The explicit form's inputs, named. See the file header for each shape.
-struct AttentionInputs {
-    TensorView query;
-    TensorView key;
-    TensorView value;
-    TensorView attention_bias;
-    TensorView key_padding_mask;
-    TensorView head_sink;
-    TensorView cu_seqlens_q;
-    TensorView cu_seqlens_k;
-    TensorView output_gate;
+template <class T>
+struct AttentionInputsT {
+    T query;
+    T key;
+    T value;
+    T attention_bias;
+    T key_padding_mask;
+    T head_sink;
+    T cu_seqlens_q;
+    T cu_seqlens_k;
+    T output_gate;
 };
 
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using AttentionInputs = AttentionInputsT<TensorView>;
+using AttentionInputsDesc = AttentionInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline AttentionInputsDesc attention_descs(const AttentionInputs& in)
+{
+    return {in.query.desc(), in.key.desc(), in.value.desc(), in.attention_bias.desc(), in.key_padding_mask.desc(), in.head_sink.desc(), in.cu_seqlens_q.desc(), in.cu_seqlens_k.desc(), in.output_gate.desc()};
+}
+
 /// The KV-cache form's inputs, named. See the file header for each shape.
-struct CausalAttentionInputs {
-    TensorView query;
-    TensorView k_cache;
-    TensorView v_cache;
-    TensorView kv_seqlens;
-    TensorView position_ids;
-    TensorView k_scale;
-    TensorView v_scale;
-    TensorView head_sink;
-    TensorView output_gate;
+template <class T>
+struct CausalAttentionInputsT {
+    T query;
+    T k_cache;
+    T v_cache;
+    T kv_seqlens;
+    T position_ids;
+    T k_scale;
+    T v_scale;
+    T head_sink;
+    T output_gate;
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using CausalAttentionInputs = CausalAttentionInputsT<TensorView>;
+using CausalAttentionInputsDesc = CausalAttentionInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline CausalAttentionInputsDesc causal_attention_descs(const CausalAttentionInputs& in)
+{
+    return {in.query.desc(), in.k_cache.desc(), in.v_cache.desc(), in.kv_seqlens.desc(), in.position_ids.desc(), in.k_scale.desc(), in.v_scale.desc(), in.head_sink.desc(), in.output_gate.desc()};
+}
 
 /// ---- functional API -------------------------------------------------------
 
-/// Output descriptor: Q's shape in both forms.
-Status attention_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out);
+/// Output descriptors: Q's shape, one query per contract.
+Status attention_output_desc(const AttentionAttributes& attrs,
+                             const AttentionInputsDesc& inputs, TensorDesc& out);
+Status causal_attention_output_desc(const AttentionAttributes& attrs,
+                                    const CausalAttentionInputsDesc& inputs, TensorDesc& out);
 
 /// Explicit key/value attention: self- (key/value == query) and cross-
 /// attention (Sk != Sq) alike. Masks are inputs; nothing is derived.

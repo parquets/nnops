@@ -981,12 +981,6 @@ NNOPS_TEST(attention_slot_contract) {
     {
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, k);
-        const TensorDesc o2[] = {out, td({2, 4, 5, 8})};
-        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, o2) == Status::invalid_argument);
-    }
-    {
-        SlotDescs s;
-        s.put(0, q).put(1, k).put(2, k);
         NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
     }
     {

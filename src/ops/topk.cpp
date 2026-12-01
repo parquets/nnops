@@ -20,9 +20,11 @@ Status topk_cuda(const TopKAttributes& attrs, TensorView& values, TensorView& in
 }
 #endif
 
-Status topk_output_desc(const TopKAttributes& attrs, std::span<const TensorDesc> inputs,
+Status topk_output_desc(const TopKAttributes& attrs, const TensorDesc& input,
                         TensorDesc& values, TensorDesc& indices)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty() || inputs[0].rank < 1) {
         return Status::invalid_argument;
     }
@@ -35,9 +37,16 @@ Status topk_output_desc(const TopKAttributes& attrs, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status topk_validate(const TopKAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs)
+Status topk_validate(const TopKAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& values, const TensorDesc& indices)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {values, indices};
+    const std::span<const TensorDesc> outputs(out_arr, 2);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 2));
 
     const auto& in = inputs[0];
@@ -73,7 +82,7 @@ Status topk(const TopKAttributes& attrs, TensorView& values, TensorView& indices
     NNOPS_TRY(detail::validate_views<2>(
         ctx.backend, outs, ins, 1, 1, 2,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return topk_validate(attrs, i, o);
+            return topk_validate(attrs, i[0], o[0], o[1]);
         }));
 
     switch (ctx.backend) {

@@ -36,9 +36,11 @@ Status check_slice_attrs(const SliceAttributes& attrs, const TensorDesc& in)
 
 } // anonymous namespace
 
-Status slice_output_desc(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
+Status slice_output_desc(const SliceAttributes& attrs, const TensorDesc& input,
                          TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -47,9 +49,16 @@ Status slice_output_desc(const SliceAttributes& attrs, std::span<const TensorDes
     return Status::ok;
 }
 
-Status slice_validate(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs)
+Status slice_validate(const SliceAttributes& attrs, const TensorDesc& input,
+                      const TensorDesc& out_desc)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out_desc};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
 
     const auto& in = inputs[0];
@@ -90,7 +99,7 @@ Status slice(const SliceAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return slice_validate(attrs, i, o);
+            return slice_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

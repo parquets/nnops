@@ -21,9 +21,9 @@
 /// fp routes; the integer routes ignore it, since requantization belongs in the
 /// output QuantParams.
 ///
-/// prepack is a caller-driven pair: matmul_prepack_desc() answers the blob that
+/// prepack is a caller-driven pair: matmul_prepack_weight_desc() answers the blob that
 /// sizes the buffer (unsupported when this B has no packed form), and
-/// matmul_prepack() fills the caller's storage. A float blob holds the whole K,
+/// matmul_prepack_weight() fills the caller's storage. A float blob holds the whole K,
 /// which is what makes it independent of the per-call plan -- and why alpha,
 /// which otherwise rides the RHS pack, must be 1. The segmented int8 blob has
 /// its panel correction block read at the call's kc, so the plan pins kc to one
@@ -101,8 +101,8 @@ inline bool is_fp_quant_matmul(DataType a, DataType b, const QuantParams& a_qp) 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status matmul_output_desc(const MatMulAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out);
+Status matmul_output_desc(const MatMulAttributes& attrs, const TensorDesc& a,
+                          const TensorDesc& b, const TensorDesc& bias, TensorDesc& out);
 
 /// Execute: every buffer is the caller's; bias may be an empty view.
 Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
@@ -110,13 +110,13 @@ Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
 
 /// Prepack query: the blob to allocate for this B, or unsupported when the
 /// route has no packed form (a non-CPU backend, or a dtype with none).
-Status matmul_prepack_desc(const MatMulAttributes& attrs, const TensorView& weight,
-                           const ComputeContext& ctx, TensorDesc& out);
+Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorView& weight,
+                                  const ComputeContext& ctx, TensorDesc& out);
 
 /// Fill the caller's buffer from the raw B, in the order
 /// `attrs.transpose_b` says. The buffer must be the blob the query described
 /// and, for a quantized B, carry the source weight's QuantParams.
-Status matmul_prepack(const MatMulAttributes& attrs, const TensorView& weight,
-                      TensorView& dst, const ComputeContext& ctx);
+Status matmul_prepack_weight(const MatMulAttributes& attrs, const TensorView& weight,
+                             TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

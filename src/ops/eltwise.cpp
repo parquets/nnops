@@ -14,9 +14,14 @@ NNOPS_DECLARE_CUDA(EltwiseAttributes, eltwise_cuda)
 NNOPS_DECLARE_VULKAN(EltwiseAttributes, eltwise_vulkan)
 NNOPS_DECLARE_METAL(EltwiseAttributes, eltwise_metal)
 
-Status eltwise_output_desc(const EltwiseAttributes&, std::span<const TensorDesc> inputs,
-                           TensorDesc& out)
+Status eltwise_output_desc(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
+                           const TensorDesc& b_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -24,9 +29,16 @@ Status eltwise_output_desc(const EltwiseAttributes&, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status eltwise_validate(const EltwiseAttributes&, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status eltwise_validate(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     const auto& a = inputs[0];
     const auto& b = inputs[1];
@@ -40,7 +52,7 @@ Status eltwise_validate(const EltwiseAttributes&, std::span<const TensorDesc> in
         a.dtype != DataType::s8 && a.dtype != DataType::u8) {
         return Status::unsupported;
     }
-    // A packed or prepacked tag describes a filter, never an activation.
+    // A packed or prepacked tag describes a weight, never an activation.
     const auto is_activation = [](TensorLayout l) {
         return l == TensorLayout::Dense || is_channel_last(l);
     };
@@ -60,7 +72,7 @@ Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, Te
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return eltwise_validate(attrs, i, o);
+            return eltwise_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -83,6 +95,10 @@ Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, Te
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(eltwise)
+bool eltwise_supports_inplace(const TensorDesc& a, const TensorDesc& b,
+                              const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, a, b);
+}
 
 } // namespace nnops

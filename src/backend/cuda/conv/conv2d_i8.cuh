@@ -2,9 +2,9 @@
 /// @file conv2d_i8.cuh
 /// @brief The quantized Conv2D route's entry, called by conv2d_cuda.
 ///
-/// The kernel pair, its split-K reduce and the packed-filter geometry live in
+/// The kernel pair, its split-K reduce and the packed-weight geometry live in
 /// conv2d_i8.cu; conv2d.cu owns the float family and the operator entry. The
-/// route admits a pre-quantized u8/s8 activation against an s8 HWIO filter (raw
+/// route admits a pre-quantized u8/s8 activation against an s8 HWIO weight (raw
 /// or PackedHWIOCuda) and answers everything else with unsupported.
 
 #include "nnops/core/compute_context.hpp"

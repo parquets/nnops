@@ -31,8 +31,8 @@ struct EmbedAttributes {
     // Reserved for future: float scale, int64_t padding_idx, etc.
 };
 
-Status embed_output_desc(const EmbedAttributes& attrs, std::span<const TensorDesc> inputs,
-                         TensorDesc& out);
+Status embed_output_desc(const EmbedAttributes& attrs, const TensorDesc& weight,
+                         const TensorDesc& indices, TensorDesc& out);
 /// `weight` first, `indices` second; a quantized weight must carry its
 /// per-row QuantParams on the view (checked at compute time).
 Status embed(const EmbedAttributes& attrs, TensorView& out, TensorView weight,

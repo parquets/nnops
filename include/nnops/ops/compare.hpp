@@ -31,8 +31,8 @@ struct CompareAttributes {
 };
 
 /// Output descriptor: the broadcast shape, u8 (0 or 1 per element).
-Status compare_output_desc(const CompareAttributes& attrs, std::span<const TensorDesc> inputs,
-                           TensorDesc& out);
+Status compare_output_desc(const CompareAttributes& attrs, const TensorDesc& a,
+                           const TensorDesc& b, TensorDesc& out);
 Status compare(const CompareAttributes& attrs, TensorView& out, TensorView a, TensorView b,
                const ComputeContext& ctx = {});
 
@@ -48,8 +48,8 @@ struct LogicalAttributes {
 };
 
 /// Output descriptor: identity for Not, the broadcast shape otherwise; u8.
-Status logical_output_desc(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
-                           TensorDesc& out);
+Status logical_output_desc(const LogicalAttributes& attrs, const TensorDesc& a,
+                           const TensorDesc& b, TensorDesc& out);
 /// `b` is read only when type != Not; pass an empty view for Not.
 Status logical(const LogicalAttributes& attrs, TensorView& out, TensorView a, TensorView b,
                const ComputeContext& ctx = {});

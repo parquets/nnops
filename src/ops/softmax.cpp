@@ -12,9 +12,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(SoftmaxAttributes, softmax_cpu)
 NNOPS_DECLARE_CUDA(SoftmaxAttributes, softmax_cuda)
 
-Status softmax_output_desc(const SoftmaxAttributes&, std::span<const TensorDesc> inputs,
+Status softmax_output_desc(const SoftmaxAttributes& attrs, const TensorDesc& input,
                            TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -22,9 +24,16 @@ Status softmax_output_desc(const SoftmaxAttributes&, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status softmax_validate(const SoftmaxAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status softmax_validate(const SoftmaxAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     NNOPS_TRY(detail::check_rank(inputs[0].rank, 1));
     if (!(attrs.temperature > 0.0f)) {
@@ -54,7 +63,7 @@ Status softmax(const SoftmaxAttributes& attrs, TensorView& out, TensorView input
     NNOPS_TRY(detail::validate_views<2>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return softmax_validate(attrs, i, o);
+            return softmax_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -69,6 +78,9 @@ Status softmax(const SoftmaxAttributes& attrs, TensorView& out, TensorView input
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(softmax)
+bool softmax_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, input);
+}
 
 } // namespace nnops

@@ -3,8 +3,8 @@
 /// @brief 2D convolution over NHWC activations.
 ///
 /// Input [N, IH, IW, IC] (channel-last), weight HWIO [KH, KW, IC/G, OC] — there
-/// the tensor's *shape* is the filter itself — output [N, OH, OW, OC], bias
-/// [OC]. The activation and the filter order must pair (see validate()). Groups
+/// the tensor's *shape* is the weight itself — output [N, OH, OW, OC], bias
+/// [OC]. The activation and the weight order must pair (see validate()). Groups
 /// and dilation are supported.
 ///
 /// Data types: f32/f16 on every input and output (the floating-point route), or
@@ -15,13 +15,13 @@
 /// (the raw accumulate, added before the activation, never scaled) on s8/u8.
 ///
 /// Routes are explicit. ImplicitGemm is the general tiled im2col + GEMM path and
-/// handles any geometry, with a raw filter or its packed panels. Winograd is
+/// handles any geometry, with a raw weight or its packed panels. Winograd is
 /// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 (dilation 1)
 /// and only when conv2d() is handed the transform-domain U from
-/// conv2d_prepack(), not the raw filter. Depthwise is the groups == OC == IC/G
-/// case and reads the raw [KH][KW][1][OC] filter. A weight that does not belong
+/// conv2d_prepack_weight(), not the raw weight. Depthwise is the groups == OC == IC/G
+/// case and reads the raw [KH][KW][1][OC] weight. A weight that does not belong
 /// to the named route is refused at the call's entry, never silently rerouted.
-/// Shape inference is unaffected: conv2d_output_desc reads the raw filter, so
+/// Shape inference is unaffected: conv2d_output_desc reads the raw weight, so
 /// the caller passes the raw weight there and U only to compute.
 ///
 /// winograd_applicable() is the library's recommendation, not a validity gate:
@@ -52,9 +52,9 @@ namespace nnops {
 /// shape: the caller names the route, and validate() refuses a weight that does
 /// not belong to it.
 enum class ConvAlgorithm : uint8_t {
-    ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry, raw or packed filter)
+    ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry, raw or packed weight)
     Winograd,          ///< F(2×2, 3×3) / F(4×4, 3×3), k3s1 only, requires prepacked U
-    Depthwise,         ///< groups == OC == IC/G == 1, raw [KH][KW][1][OC] filter
+    Depthwise,         ///< groups == OC == IC/G == 1, raw [KH][KW][1][OC] weight
 };
 
 /// Winograd transform order (the output tile side). Recommend lets the prepack
@@ -133,9 +133,9 @@ struct Conv2DAttributes {
     DataType act_quant_dtype = DataType::s8;
 
     /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
-    /// the default. `Winograd` requires a k3s1 fp filter and the U blob from
-    /// conv2d_prepack(); `Depthwise` requires groups == OC == IC/G == 1 and the
-    /// raw [KH][KW][1][OC] filter. A weight that does not belong to the named
+    /// the default. `Winograd` requires a k3s1 fp weight and the U blob from
+    /// conv2d_prepack_weight(); `Depthwise` requires groups == OC == IC/G == 1 and the
+    /// raw [KH][KW][1][OC] weight. A weight that does not belong to the named
     /// route is refused at validate(), never silently rerouted.
     ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
 
@@ -161,7 +161,7 @@ inline bool winograd_applicable(const Conv2DAttributes& attrs,
            ic_per_group >= 32 && ih >= floor && iw >= floor;
 }
 
-/// Recommendation, not a validity gate: true when the filter geometry is the
+/// Recommendation, not a validity gate: true when the weight geometry is the
 /// depthwise one (groups == OC and IC/G == 1, channel-last).
 bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
@@ -179,8 +179,8 @@ ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status conv2d_output_desc(const Conv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out);
+Status conv2d_output_desc(const Conv2DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out);
 
 /// Execute: every buffer is the caller's; bias may be an empty view.
 Status conv2d(const Conv2DAttributes& attrs, TensorView& out, TensorView input,
@@ -190,14 +190,14 @@ Status conv2d(const Conv2DAttributes& attrs, TensorView& out, TensorView input,
 /// route has no packed form (Depthwise). `activation` is optional and is read
 /// only to pick the Winograd order under WinogradOrder::Recommend; the query
 /// reads metadata only.
-Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weight,
-                           std::optional<TensorDesc> activation, const ComputeContext& ctx,
-                           TensorDesc& out);
+Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorView& weight,
+                                  std::optional<TensorDesc> activation,
+                                  const ComputeContext& ctx, TensorDesc& out);
 
-/// Fill the caller's buffer from the raw filter. The Winograd order is read
+/// Fill the caller's buffer from the raw weight. The Winograd order is read
 /// back from `dst`'s leading dimension, so the query and the fill cannot
 /// disagree.
-Status conv2d_prepack(const Conv2DAttributes& attrs, const TensorView& weight,
-                      TensorView& dst, const ComputeContext& ctx);
+Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& weight,
+                             TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

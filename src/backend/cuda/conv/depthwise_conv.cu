@@ -6,7 +6,7 @@
 ///
 /// The channel axis is dense, so the lane spans channels: a thread owns one
 /// 16 B vector of channels (four f32 or eight f16) and every tap is then two
-/// 128-bit loads, the activation vector and the filter vector. The filter is
+/// 128-bit loads, the activation vector and the weight vector. The weight is
 /// the raw HWCM [KH][KW][C] form, whose taps are contiguous runs of C — the
 /// kernel reads it as it lies, no prepack. A channel count that is not a vector
 /// multiple is covered by a second, scalar launch over the remainder; an
@@ -15,7 +15,7 @@
 /// A square unit-stride kernel walks two output rows per thread.
 /// Consecutive rows share K-1 of their input rows, so the walk fetches
 /// ROWS+K-1 input vectors per tap column for ROWS rows, and each one feeds up
-/// to K accumulators; the filter column stays in registers across the walk.
+/// to K accumulators; the weight column stays in registers across the walk.
 /// Two rows beat four and eight here (0.380 vs 0.383 vs 0.394 ms summed over
 /// the layer set): deeper shares more (1.5 vs 2.0 input vectors per output),
 /// but the shorter block keeps the grid wider, and on this part the grid wins.
@@ -198,7 +198,7 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
 /// Square stride-1 kernel, `kRows` output rows per thread. Consecutive output
 /// rows share K-1 input rows, so a thread loads `kRows+K-1` input vectors per
 /// tap column for `kRows` rows instead of `kRows*K`, and each one feeds up to K
-/// accumulators. The filter column is loaded once per (kd, kw) and held in
+/// accumulators. The weight column is loaded once per (kd, kw) and held in
 /// registers across the walk.
 constexpr int kDwRows = 2;
 
@@ -394,7 +394,7 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     g.PH = attrs.padding[1];
     g.PW = attrs.padding[2];
 
-    // The pixel stride: a pixel is C channels wide, a row IW of them, and the filter
+    // The pixel stride: a pixel is C channels wide, a row IW of them, and the weight
     // is [tap][C].
     g.in_pix_stride = C;
     g.in_row_stride = input.row_stride_elems();

@@ -11,9 +11,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(EmbedAttributes, embed_cpu)
 NNOPS_DECLARE_CUDA(EmbedAttributes, embed_cuda)
 
-Status embed_output_desc(const EmbedAttributes&, std::span<const TensorDesc> inputs,
-                         TensorDesc& out)
+Status embed_output_desc(const EmbedAttributes& attrs, const TensorDesc& weight,
+                         const TensorDesc& indices, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {weight, indices};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -21,9 +26,16 @@ Status embed_output_desc(const EmbedAttributes&, std::span<const TensorDesc> inp
     return Status::ok;
 }
 
-Status embed_validate(const EmbedAttributes&, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs)
+Status embed_validate(const EmbedAttributes& attrs, const TensorDesc& weight_desc,
+                      const TensorDesc& indices_desc, const TensorDesc& out_desc)
 {
+    const TensorDesc in_desc[] = {weight_desc, indices_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out_desc};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
 
     const auto& weight = inputs[0];
@@ -61,7 +73,7 @@ Status embed(const EmbedAttributes& attrs, TensorView& out, TensorView weight,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return embed_validate(attrs, i, o);
+            return embed_validate(attrs, i[0], i[1], o[0]);
         }));
     // An int8 weight must carry its dequantization parameters.
     if ((weight.data_type() == DataType::s8 || weight.data_type() == DataType::u8) &&

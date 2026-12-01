@@ -65,200 +65,191 @@
 
 namespace nnops {
 
-Status activation_validate(const ActivationAttributes& attrs,
-                           std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs);
+Status activation_validate(const ActivationAttributes& attrs, const TensorDesc& input,
+                           const TensorDesc& slope_desc, const TensorDesc& out);
 
-Status argminmax_validate(const ArgMinMaxAttributes& attrs,
-                          std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs);
+Status argminmax_validate(const ArgMinMaxAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& out);
 
-Status attention_validate(const AttentionAttributes& attrs,
-                          std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs);
+Status attention_validate(const AttentionAttributes& attrs, const AttentionInputsDesc& in,
+                          const TensorDesc& out);
 
 Status causal_attention_validate(const AttentionAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs);
+                                 const CausalAttentionInputsDesc& in, const TensorDesc& out);
 
-Status cast_validate(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status cast_validate(const CastAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& out);
 
-Status clamp_validate(const ClampAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status clamp_validate(const ClampAttributes& attrs, const TensorDesc& input,
+                      const TensorDesc& out);
 
-Status compare_validate(const CompareAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status compare_validate(const CompareAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out);
 
-Status logical_validate(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status logical_validate(const LogicalAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out);
 
 Status concat_validate(const ConcatAttributes& attrs, std::span<const TensorDesc> inputs,
                        std::span<const TensorDesc> outputs);
 
-Status conv1d_validate(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status conv1d_validate(const Conv1DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out);
 
-Status conv2d_validate(const Conv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out);
 
-Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status conv3d_validate(const Conv3DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out);
 
-Status cumsum_validate(const CumSumAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status cumsum_validate(const CumSumAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out);
 
-Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs,
-                               std::span<const TensorDesc> inputs,
-                               std::span<const TensorDesc> outputs);
+Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& weight, const TensorDesc& bias,
+                               const TensorDesc& out);
 
-Status depthwise_transpose_conv2d_validate(
-    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-    std::span<const TensorDesc> outputs);
+Status depthwise_transpose_conv2d_validate(const DepthwiseTransposeConv2DAttributes& attrs,
+                                           const TensorDesc& input,
+                                           const TensorDesc& weight_desc,
+                                           const TensorDesc& bias_desc, const TensorDesc& out);
 
-Status eltwise_validate(const EltwiseAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status eltwise_validate(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out);
 
-Status embed_validate(const EmbedAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status embed_validate(const EmbedAttributes& attrs, const TensorDesc& weight_desc,
+                      const TensorDesc& indices_desc, const TensorDesc& out_desc);
 
-Status flatten_validate(const FlattenAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status flatten_validate(const FlattenAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out);
 
-Status gather_validate(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status gather_validate(const GatherAttributes& attrs, const TensorDesc& data_desc,
+                       const TensorDesc& indices, const TensorDesc& out);
 
 Status gather_elements_validate(const GatherElementsAttributes& attrs,
-                                std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs);
+                                const TensorDesc& data_desc, const TensorDesc& indices_desc,
+                                const TensorDesc& out);
 
-Status gather_nd_validate(const GatherNDAttributes& attrs, std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs);
+Status gather_nd_validate(const GatherNDAttributes& attrs, const TensorDesc& data_desc,
+                          const TensorDesc& indices_desc, const TensorDesc& out);
 
-Status grid_sample_validate(const GridSampleAttributes& attrs,
-                            std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs);
+Status grid_sample_validate(const GridSampleAttributes& attrs, const TensorDesc& input,
+                            const TensorDesc& grid, const TensorDesc& out);
 
-Status gru_validate(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs);
+Status gru_validate(const GruAttributes& attrs, const RecurrentInputsDesc& in,
+                    const TensorDesc& y, const TensorDesc& y_h);
 
-Status linear_validate(const LinearAttributes& attrs,
-                       std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status linear_validate(const LinearAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out);
 
 Status linear_attention_validate(const LinearAttentionAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs);
+                                 const LinearAttentionInputsDesc& in, const TensorDesc& out,
+                                 const TensorDesc& state);
 
-Status lstm_validate(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status lstm_validate(const LstmAttributes& attrs, const RecurrentInputsDesc& in,
+                     const TensorDesc& y, const TensorDesc& y_h, const TensorDesc& y_c);
 
-Status matmul_validate(const MatMulAttributes& attrs,
-                       std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status matmul_validate(const MatMulAttributes& attrs, const TensorDesc& a_desc,
+                       const TensorDesc& b_desc, const TensorDesc& bias_desc,
+                       const TensorDesc& out);
 
-Status moe_validate(const MoEAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs);
+Status moe_validate(const MoEAttributes&, const MoEInputsDesc& in, const TensorDesc& out);
 
 Status multi_latent_attention_validate(const MultiLatentAttentionAttributes& attrs,
-                                       std::span<const TensorDesc> inputs,
-                                       std::span<const TensorDesc> outputs);
+                                       const MultiLatentAttentionInputsDesc& in,
+                                       const TensorDesc& out_desc);
 
 Status non_max_suppression_validate(const NonMaxSuppressionAttributes& attrs,
-                                    std::span<const TensorDesc> inputs,
-                                    std::span<const TensorDesc> outputs);
+                                    const NonMaxSuppressionInputsDesc& in,
+                                    const TensorDesc& indices, const TensorDesc& num_selected);
 
-Status norm_validate(const NormAttributes& attrs,
-                     std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status norm_validate(const NormAttributes& attrs, const NormInputsDesc& in,
+                     const TensorDesc& out);
 
-Status pad_validate(const PadAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs);
+Status pad_validate(const PadAttributes& attrs, const TensorDesc& input,
+                    const TensorDesc& out);
 
-Status permute_validate(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status permute_validate(const PermuteAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out_desc);
 
-Status space_to_depth_validate(const SpaceToDepthAttributes& attrs,
-                               std::span<const TensorDesc> inputs,
-                               std::span<const TensorDesc> outputs);
+Status space_to_depth_validate(const SpaceToDepthAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& out);
 
-Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs,
-                              std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs);
+Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs, const TensorDesc& input,
+                              const TensorDesc& out);
 
-Status pool1d_validate(const Pool1DAttributes& attrs,
-                       std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status pool1d_validate(const Pool1DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out);
 
-Status pooling_validate(const PoolingAttributes& attrs,
-                        std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status pooling_validate(const PoolingAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out);
 
-Status quantize_linear_validate(const QuantLinearAttributes& attrs,
-                                std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs);
+Status quantize_linear_validate(const QuantLinearAttributes& attrs, const TensorDesc& input,
+                                const TensorDesc& scale, const TensorDesc& zero_point,
+                                const TensorDesc& out);
 
-Status dequantize_linear_validate(const QuantLinearAttributes& attrs,
-                                  std::span<const TensorDesc> inputs,
-                                  std::span<const TensorDesc> outputs);
+Status dequantize_linear_validate(const QuantLinearAttributes& attrs, const TensorDesc& input,
+                                  const TensorDesc& scale, const TensorDesc& zero_point,
+                                  const TensorDesc& out);
 
-Status reduce_validate(const ReduceAttributes& attrs,
-                       std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status reduce_validate(const ReduceAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out);
 
-Status resize_validate(const ResizeAttributes& attrs,
-                       std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status resize_validate(const ResizeAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out);
 
-Status rnn_validate(const RnnAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs);
+Status rnn_validate(const RnnAttributes& attrs, const RecurrentInputsDesc& in,
+                    const TensorDesc& y, const TensorDesc& y_h);
 
-Status roi_align_validate(const RoiAlignAttributes& attrs,
-                          std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs);
+Status roi_align_validate(const RoiAlignAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& rois_desc, const TensorDesc& batch,
+                          const TensorDesc& out);
 
-Status rope_validate(const RoPEAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status rope_validate(const RoPEAttributes& attrs, const RoPEInputsDesc& in,
+                     const TensorDesc& out);
 
 Status scatter_elements_validate(const ScatterElementsAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs);
+                                 const TensorDesc& data_desc, const TensorDesc& indices_desc,
+                                 const TensorDesc& updates_desc, const TensorDesc& out);
 
-Status scatter_nd_validate(const ScatterNDAttributes& attrs,
-                           std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs);
+Status scatter_nd_validate(const ScatterNDAttributes& attrs, const TensorDesc& data_desc,
+                           const TensorDesc& indices_desc, const TensorDesc& updates_desc,
+                           const TensorDesc& out);
 
-Status slice_validate(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status slice_validate(const SliceAttributes& attrs, const TensorDesc& input,
+                      const TensorDesc& out_desc);
 
-Status softmax_validate(const SoftmaxAttributes& attrs,
-                        std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs);
+Status softmax_validate(const SoftmaxAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out);
 
-Status split_validate(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status split_validate(const SplitAttributes& attrs, const TensorDesc& input,
+                      std::span<const TensorDesc> outs);
 
-Status tile_validate(const TileAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status tile_validate(const TileAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& out);
 
-Status expand_validate(const ExpandAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs);
+Status expand_validate(const ExpandAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out);
 
-Status topk_validate(const TopKAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs);
+Status topk_validate(const TopKAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& values, const TensorDesc& indices);
 
 Status transpose_conv2d_validate(const TransposeConv2DAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs);
+                                 const TensorDesc& input, const TensorDesc& weight,
+                                 const TensorDesc& bias, const TensorDesc& out);
 
 Status transpose_conv3d_validate(const TransposeConv3DAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs);
+                                 const TensorDesc& input, const TensorDesc& weight,
+                                 const TensorDesc& bias, const TensorDesc& out);
 
-Status unary_validate(const UnaryAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status unary_validate(const UnaryAttributes& attrs, const TensorDesc& input,
+                      const TensorDesc& out);
 
-Status where_validate(const WhereAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs);
+Status where_validate(const WhereAttributes& attrs, const TensorDesc& cond_desc,
+                      const TensorDesc& x_desc, const TensorDesc& y_desc,
+                      const TensorDesc& out);
 
 }  // namespace nnops

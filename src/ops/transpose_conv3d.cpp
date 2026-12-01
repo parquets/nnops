@@ -18,8 +18,14 @@ NNOPS_DECLARE_CUDA(TransposeConv3DAttributes, transpose_conv3d_cuda)
 // ---- shape inference and validation ----------------------------------------
 
 Status transpose_conv3d_output_desc(const TransposeConv3DAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out)
+                                    const TensorDesc& input, const TensorDesc& weight,
+                                    const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -34,9 +40,16 @@ Status transpose_conv3d_output_desc(const TransposeConv3DAttributes& attrs,
 }
 
 Status transpose_conv3d_validate(const TransposeConv3DAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs)
+                                 const TensorDesc& input, const TensorDesc& weight,
+                                 const TensorDesc& bias, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     (void)attrs;
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
@@ -62,14 +75,7 @@ Status transpose_conv3d(const TransposeConv3DAttributes& attrs, TensorView& out,
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(transpose_conv3d_validate(
-        attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-        std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(transpose_conv3d_validate(attrs, input.desc(), weight.desc(), bias.desc(), out.desc()));
 
     const std::span<const TensorView> view_in(ins, n);
     if (ctx.backend == Backend::CPU) {

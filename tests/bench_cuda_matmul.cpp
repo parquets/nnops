@@ -695,7 +695,7 @@ NNOPS_BENCH(cuda_matmul_f16_nn) {
         // The oracle is the CPU route, so the kernel is checked against the
         // operator contract rather than against another device engine.
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
         cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
@@ -742,7 +742,7 @@ NNOPS_BENCH(cuda_matmul_f16_tn) {
         DeviceTensor dc_man = to_device(hc);
 
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
         cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
@@ -1035,7 +1035,7 @@ NNOPS_BENCH(cuda_matmul_simt_tiles) {
         HostTensor href;
         if (side == 1024) {
             const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-            const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+            const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
             href = make_host_zeroed(od.dims, od.dtype, false);
             const TensorView cpu_ins[] = {ha.view, hb.view};
             cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
@@ -1308,7 +1308,7 @@ NNOPS_BENCH(cuda_matmul_f32_poses) {
         DeviceTensor dc_simt = to_device(hc);
 
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
         cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
@@ -1375,7 +1375,7 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
         HostTensor href;
         if (side <= 1024) {
             const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-            const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
+            const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); }, descs).front();
             href = make_host_zeroed(od.dims, od.dtype, false);
             const TensorView cpu_ins[] = {ha.view, hb.view};
             cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);

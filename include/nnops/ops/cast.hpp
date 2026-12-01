@@ -41,15 +41,13 @@ struct CastAttributes {
 
 /// Output descriptor; descriptor-only, no allocation, no data read. The output
 /// takes attrs.to, so the caller allocates with that dtype.
-Status cast_output_desc(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
-                        TensorDesc& out);
+Status cast_output_desc(const CastAttributes& attrs, const TensorDesc& input, TensorDesc& out);
 
 /// Execute; the backend is ctx.backend.
 Status cast(const CastAttributes& attrs, TensorView& out, TensorView input,
             const ComputeContext& ctx = {});
 
 /// In-place contract: the CPU kernels read before they store.
-bool cast_supports_inplace(std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs) noexcept;
+bool cast_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

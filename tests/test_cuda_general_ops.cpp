@@ -50,8 +50,8 @@ BackendOp topk_op(const TopKAttributes& attrs)
                            : std::vector<TensorDesc>{};
             },
             [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
-                return topk(attrs, o[0], o[1], i[0],
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return topk(attrs, o[0], o[1], i[0], ctx);
             }};
 }
 
@@ -327,7 +327,7 @@ NNOPS_TEST(cuda_reduce_axes) {
                                   static_cast<long long>(shape.size()),
                                   static_cast<long long>(axis), static_cast<int>(type),
                                   keepdims ? 1 : 0);
-                    check(free_op(attrs, reduce_output_desc,
+                    check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
                                       [](auto& a, auto o, auto i, auto& c) {
                                           return reduce(a, o[0], i[0], c);
                                       }), {&a}, 4e-6,
@@ -344,7 +344,7 @@ NNOPS_TEST(cuda_reduce_axes) {
         ReduceAttributes attrs;
         attrs.type = type;
         attrs.axes.push_back(-1);
-        check(free_op(attrs, reduce_output_desc,
+        check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
                           [](auto& a, auto o, auto i, auto& c) {
                               return reduce(a, o[0], i[0], c);
                           }), {&h}, 2e-3, "reduce f16");
@@ -362,7 +362,7 @@ NNOPS_TEST(cuda_softmax_axes) {
             SoftmaxAttributes attrs;
             attrs.axis = axis;
             attrs.log_softmax = log_softmax;
-            check(free_op(attrs, softmax_output_desc,
+            check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return softmax(a, o[0], i[0], c);
                               }), {&a}, 2e-6,
@@ -373,7 +373,7 @@ NNOPS_TEST(cuda_softmax_axes) {
                                     -4.0f, 4.0f, TensorLayout::NHWC);
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    check(free_op(attrs, softmax_output_desc,
+    check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return softmax(a, o[0], i[0], c);
                       }), {&h}, 2e-3,
@@ -410,7 +410,7 @@ NNOPS_TEST(cuda_cumsum_modes) {
                 attrs.axis = axis;
                 attrs.reverse = reverse;
                 attrs.exclusive = exclusive;
-                check(free_op(attrs, cumsum_output_desc,
+                check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, 4e-5,
                       "cumsum");
             }
@@ -434,48 +434,48 @@ NNOPS_TEST(cuda_cast_numeric_pairs) {
     }
     CastAttributes to_s32;
     to_s32.to = DataType::s32;
-    check(free_op(to_s32, cast_output_desc,
+    check(free_op(to_s32, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->s32");
 
     CastAttributes to_u8;
     to_u8.to = DataType::u8;
-    check(free_op(to_u8, cast_output_desc,
+    check(free_op(to_u8, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->u8");
 
     CastAttributes to_f16;
     to_f16.to = DataType::f16;
     HostTensor small = make_host_random(shape, DataType::f32, false, 13, -1000.0f, 1000.0f);
-    check(free_op(to_f16, cast_output_desc,
+    check(free_op(to_f16, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&small}, 0.0, "cast f32->f16");
 
     CastAttributes to_f32;
     to_f32.to = DataType::f32;
     HostTensor h16 = make_host_random(shape, DataType::f16, false, 17, -1000.0f, 1000.0f);
-    check(free_op(to_f32, cast_output_desc,
+    check(free_op(to_f32, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&h16}, 0.0, "cast f16->f32");
 
     HostTensor i32 = make_host_int(shape, DataType::s32, 19, -100000, 100000);
     CastAttributes to_s8;
     to_s8.to = DataType::s8;
-    check(free_op(to_s8, cast_output_desc,
+    check(free_op(to_s8, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->s8");
 
     CastAttributes to_f32b;
     to_f32b.to = DataType::f32;
-    check(free_op(to_f32b, cast_output_desc,
+    check(free_op(to_f32b, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->f32");
 
     HostTensor i64 = make_host_int(shape, DataType::s64, 23, -(int64_t{1} << 40),
                                    int64_t{1} << 40);
     CastAttributes to_s32b;
     to_s32b.to = DataType::s32;
-    check(free_op(to_s32b, cast_output_desc,
+    check(free_op(to_s32b, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i64}, 0.0, "cast s64->s32");
 
     CastAttributes to_s64;
     to_s64.to = DataType::s64;
     HostTensor i8 = make_host_int(shape, DataType::s8, 29, -128, 127);
-    check(free_op(to_s64, cast_output_desc,
+    check(free_op(to_s64, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i8}, 0.0, "cast s8->s64");
 }
 
@@ -489,17 +489,17 @@ NNOPS_TEST(cuda_clamp_and_residual) {
     ClampAttributes a;
     a.min_val = -0.5f;
     a.max_val = 0.75f;
-    check(free_op(a, clamp_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 0.0, "clamp f32");
 
     // add_to reads the destination; the test starts both sides from zero, so
     // the check is the clamped sum against the CPU's same order.
     a.add_to = true;
-    check(free_op(a, clamp_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 1e-7, "clamp f32 add_to");
 
     HostTensor h = make_host_random(shape, DataType::f16, false, 37, -2.0f, 2.0f);
-    check(free_op(a, clamp_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&h}, 0.0, "clamp f16 add_to");
 }
 
@@ -518,7 +518,7 @@ NNOPS_TEST(cuda_compare_broadcast) {
                           CompareType::GreaterOrEqual, CompareType::LessOrEqual}) {
         CompareAttributes attrs;
         attrs.type = t;
-        check(free_op(attrs, compare_output_desc,
+        check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return compare_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
               "compare f32");
     }
@@ -526,7 +526,7 @@ NNOPS_TEST(cuda_compare_broadcast) {
     HostTensor ia = make_host_int(a_shape, DataType::s32, 47, -5, 5);
     HostTensor ib = make_host_int(b_shape, DataType::s32, 53, -5, 5);
     CompareAttributes eq;
-    check(free_op(eq, compare_output_desc,
+    check(free_op(eq, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return compare_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
           "compare s32");
 }
@@ -539,19 +539,23 @@ NNOPS_TEST(cuda_logical_broadcast) {
     for (LogicalType t : {LogicalType::And, LogicalType::Or, LogicalType::Xor}) {
         LogicalAttributes attrs;
         attrs.type = t;
-        check(free_op(attrs, logical_output_desc,
+        check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
               "logical u8");
     }
     LogicalAttributes not_a;
     not_a.type = LogicalType::Not;
-    check(free_op(not_a, logical_output_desc,
-                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&a}, 0.0, "logical not");
+    check(free_op(not_a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) {
+                        return logical(a, o[0], i[0],
+                                       i.size() > 1 ? i[1] : TensorView{}, c);
+                    }),
+          {&a}, 0.0, "logical not");
 
     HostTensor ia = make_host_int(a_shape, DataType::s32, 67, -2, 2);
     HostTensor ib = make_host_int(b_shape, DataType::s32, 71, -2, 2);
     LogicalAttributes attrs;
-    check(free_op(attrs, logical_output_desc,
+    check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
           "logical s32");
 }
@@ -565,13 +569,13 @@ NNOPS_TEST(cuda_where_broadcast) {
     HostTensor cond = int_t({2, 1, 4}, DataType::u8, 73, 0, 1);
     HostTensor x = make_host_random(out_shape, DataType::f32, false, 79, -1.0f, 1.0f);
     HostTensor y = rand_t({3, 4}, DataType::f32, false, 83, -1.0f, 1.0f);
-    check(free_op(WhereAttributes{}, where_output_desc,
+    check(free_op(WhereAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return where_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &x, &y}, 0.0,
           "where f32 broadcast");
 
     HostTensor ix = make_host_int(out_shape, DataType::s32, 89, -9, 9);
     HostTensor iy = int_t({3, 4}, DataType::s32, 97, -9, 9);
-    check(free_op(WhereAttributes{}, where_output_desc,
+    check(free_op(WhereAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return where_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &ix, &iy}, 0.0,
           "where s32 broadcast");
 }
@@ -582,15 +586,15 @@ NNOPS_TEST(cuda_where_broadcast) {
 
 NNOPS_TEST(cuda_flatten_pitched_and_dtypes) {
     HostTensor a = rand_t({2, 3, 5, 4}, DataType::f32, true, 101);
-    check(free_op(FlattenAttributes{}, flatten_output_desc,
+    check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&a}, 0.0,
           "flatten f32 pitched");
     HostTensor h = rand_t({4, 9}, DataType::f16, false, 103);
-    check(free_op(FlattenAttributes{}, flatten_output_desc,
+    check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&h}, 0.0,
           "flatten f16");
     HostTensor i = int_t({3, 7}, DataType::s32, 107, -100, 100);
-    check(free_op(FlattenAttributes{}, flatten_output_desc,
+    check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&i}, 0.0,
           "flatten s32");
 }
@@ -599,19 +603,19 @@ NNOPS_TEST(cuda_pixel_shuffle_pair) {
     SpaceToDepthAttributes sd;
     sd.block_size = 2;
     HostTensor a = as_nhwc(rand_t({2, 4, 6, 3}, DataType::f32, false, 109));
-    check(free_op(sd, space_to_depth_output_desc,
+    check(free_op(sd, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a}, 0.0,
           "space_to_depth f32 b2");
 
     SpaceToDepthAttributes sd3;
     sd3.block_size = 3;
     HostTensor a3 = as_nhwc(rand_t({1, 6, 6, 5}, DataType::f16, false, 113));
-    check(free_op(sd3, space_to_depth_output_desc,
+    check(free_op(sd3, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a3}, 0.0,
           "space_to_depth f16 b3");
 
     HostTensor ai = as_nhwc(int_t({1, 4, 4, 3}, DataType::s8, 127, -128, 127));
-    check(free_op(sd, space_to_depth_output_desc,
+    check(free_op(sd, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&ai}, 0.0,
           "space_to_depth s8 b2");
 
@@ -619,25 +623,25 @@ NNOPS_TEST(cuda_pixel_shuffle_pair) {
     ps.block_size = 2;
     ps.mode = PixelShuffleMode::Dcr;
     HostTensor c = as_nhwc(rand_t({2, 3, 4, 8}, DataType::f32, false, 131));
-    check(free_op(ps, pixel_shuffle_output_desc,
+    check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
           "pixel_shuffle dcr f32");
 
     ps.mode = PixelShuffleMode::Crd;
-    check(free_op(ps, pixel_shuffle_output_desc,
+    check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
           "pixel_shuffle crd f32");
 
     ps.block_size = 3;
     ps.mode = PixelShuffleMode::Dcr;
     HostTensor c3 = as_nhwc(rand_t({1, 2, 3, 18}, DataType::f16, false, 137));
-    check(free_op(ps, pixel_shuffle_output_desc,
+    check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c3}, 0.0,
           "pixel_shuffle f16 b3");
 
     ps.block_size = 2;
     HostTensor ci = as_nhwc(int_t({1, 3, 3, 4}, DataType::s8, 139, -128, 127));
-    check(free_op(ps, pixel_shuffle_output_desc,
+    check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&ci}, 0.0,
           "pixel_shuffle s8");
 }
@@ -649,13 +653,13 @@ NNOPS_TEST(cuda_pixel_shuffle_pair) {
 NNOPS_TEST(cuda_embed_fp_and_indices) {
     HostTensor w = rand_t({16, 8}, DataType::f32, false, 149, -1.0f, 1.0f);
     HostTensor idx = int_t({2, 3}, DataType::s64, 151, -2, 20); // clamped
-    check(free_op(EmbedAttributes{}, embed_output_desc,
+    check(free_op(EmbedAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return embed_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&w, &idx}, 0.0,
           "embed f32 s64");
 
     HostTensor hw = rand_t({11, 5}, DataType::f16, false, 157, -1.0f, 1.0f);
     HostTensor i32 = int_t({7}, DataType::s32, 163, 0, 10);
-    check(free_op(EmbedAttributes{}, embed_output_desc,
+    check(free_op(EmbedAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return embed_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&hw, &i32}, 0.0,
           "embed f16 s32");
 }
@@ -735,7 +739,7 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         HostTensor zp = int_t({1}, DataType::s8, 193, -5, 5);
         QuantLinearAttributes a;
         a.output_dtype = DataType::s8;
-        check(free_op(a, quantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-tensor");
     }
@@ -746,7 +750,7 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::u8;
-        check(free_op(a, quantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-token");
     }
@@ -757,7 +761,7 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = 1;
         a.output_dtype = DataType::s8;
-        check(free_op(a, quantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-channel");
     }
@@ -769,7 +773,7 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::s8;
-        check(free_op(a, quantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&hx, &scale, &zp}, 0.0,
               "quantize f16 per-token");
     }
@@ -784,7 +788,7 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::f32;
-        check(free_op(a, dequantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
               1e-6, "dequantize per-token f32");
     }
@@ -795,7 +799,7 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = 1;
         a.output_dtype = DataType::f16;
-        check(free_op(a, dequantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&xu, &scale, &zp},
               0.0, "dequantize per-channel f16");
     }
@@ -804,7 +808,7 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         HostTensor zp = int_t({1}, DataType::s8, 277, -5, 5);
         QuantLinearAttributes a;
         a.output_dtype = DataType::f32;
-        check(free_op(a, dequantize_linear_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
               1e-6, "dequantize per-tensor");
     }
@@ -827,7 +831,7 @@ NNOPS_TEST(cuda_grid_sample_2d) {
                 a.mode = mode;
                 a.padding_mode = pad;
                 a.align_corners = align;
-                check(free_op(a, grid_sample_output_desc,
+                check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
                                   [](auto& a, auto o, auto i, auto& c) {
                                       return grid_sample(a, o[0], i[0], i[1], c);
                                   }), {&x, &grid}, 1e-6,
@@ -839,7 +843,7 @@ NNOPS_TEST(cuda_grid_sample_2d) {
     HostTensor hx = as_nhwc(rand_t({1, 4, 5, 3}, DataType::f16, false, 311, -1.0f, 1.0f));
     GridSampleAttributes a;
     a.add_to = true;
-    check(free_op(a, grid_sample_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return grid_sample(a, o[0], i[0], i[1], c);
                       }), {&hx, &grid}, 2e-3,
@@ -852,7 +856,7 @@ NNOPS_TEST(cuda_grid_sample_3d) {
     for (GridSampleMode mode : {GridSampleMode::Bilinear, GridSampleMode::Nearest}) {
         GridSampleAttributes a;
         a.mode = mode;
-        check(free_op(a, grid_sample_output_desc,
+        check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
                           [](auto& a, auto o, auto i, auto& c) {
                               return grid_sample(a, o[0], i[0], i[1], c);
                           }), {&x, &grid}, 1e-6,
@@ -861,7 +865,7 @@ NNOPS_TEST(cuda_grid_sample_3d) {
     GridSampleAttributes a;
     a.padding_mode = GridSamplePaddingMode::Reflection;
     a.align_corners = true;
-    check(free_op(a, grid_sample_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return grid_sample(a, o[0], i[0], i[1], c);
                       }), {&x, &grid}, 1e-6,
@@ -881,7 +885,7 @@ NNOPS_TEST(cuda_roi_align) {
     a.output_height = 2;
     a.output_width = 3;
     a.sampling_ratio = 0;
-    check(free_op(a, roi_align_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
                       }), {&x, &rois, &batch}, 1e-6,
@@ -890,7 +894,7 @@ NNOPS_TEST(cuda_roi_align) {
     a.sampling_ratio = 2;
     a.mode = RoiAlignMode::Max;
     a.coordinate_mode = RoiAlignCoordinateMode::OutputHalfPixel;
-    check(free_op(a, roi_align_output_desc,
+    check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
                       }), {&x, &rois}, 1e-6,
@@ -902,7 +906,7 @@ NNOPS_TEST(cuda_roi_align) {
     h.output_width = 2;
     h.sampling_ratio = 1;
     h.add_to = true;
-    check(free_op(h, roi_align_output_desc,
+    check(free_op(h, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
                       [](auto& a, auto o, auto i, auto& c) {
                           return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
                       }), {&hx, &rois}, 0.0,
@@ -926,14 +930,14 @@ NNOPS_TEST(cuda_pool1d_modes) {
             a.stride = 2;
             a.padding = 1;
             a.exclude_pad = !max_mode;
-            check(free_op(a, pool1d_output_desc,
+            check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return pool1d(a, o[0], i[0], c);
                               }), {&x}, tol,
                   "pool1d window");
 
             a.global = true;
-            check(free_op(a, pool1d_output_desc,
+            check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return pool1d(a, o[0], i[0], c);
                               }), {&x}, tol,
@@ -942,7 +946,7 @@ NNOPS_TEST(cuda_pool1d_modes) {
             a.global = false;
             a.output_size = 4;
             a.padding = 0;
-            check(free_op(a, pool1d_output_desc,
+            check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return pool1d(a, o[0], i[0], c);
                               }), {&x}, tol,
@@ -954,7 +958,7 @@ NNOPS_TEST(cuda_pool1d_modes) {
             a.kernel_shape = 0;
             a.stride = 0;
             a.output_size = 5;
-            check(free_op(a, pool1d_output_desc,
+            check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return pool1d(a, o[0], i[0], c);
                               }), {&x}, tol,
@@ -966,7 +970,7 @@ NNOPS_TEST(cuda_pool1d_modes) {
             same.stride = 2;
             same.auto_pad = Pool1DAttributes::AutoPad::SAME_UPPER;
             same.exclude_pad = !max_mode;
-            check(free_op(same, pool1d_output_desc,
+            check(free_op(same, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
                               [](auto& a, auto o, auto i, auto& c) {
                                   return pool1d(a, o[0], i[0], c);
                               }), {&x}, tol,

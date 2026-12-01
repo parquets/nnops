@@ -7,7 +7,7 @@
 ///
 ///     M = pixels, N = oc block, K = karea × ic block, tap-major
 ///     A = the activation tile (the input row itself for a 1x1)
-///     B = the weight, packed from TensorFlow's HWIO filter
+///     B = the weight, packed from TensorFlow's HWIO weight
 ///
 /// A pixel's channels are contiguous, so a tap is one copy in both the input and
 /// the A row, and the weight's contiguous axis is the output channel, so a B
@@ -18,7 +18,7 @@
 ///     get_conv2d_implicit_gemm_plan;
 ///   * one scratch layout (Conv2DGemmScratch / gemm_scratch_layout): every
 ///     region 64-byte aligned, all offsets computed in that one function;
-///   * the prepacked-filter geometry (ConvPackedWeight) — a function of the
+///   * the prepacked-weight geometry (ConvPackedWeight) — a function of the
 ///     attributes and the channel counts alone, no activation and no thread
 ///     count. The plan adopts its block sizes, so the panels prepackWeights
 ///     builds and the panels the kernel addresses are one decision;
@@ -57,7 +57,7 @@ struct Conv2DGemmPlan {
     int64_t icn_block = 0;     ///< input-channel block (kdim = icn_block × karea)
     int64_t ocn_block = 0;     ///< output-channel block (the GEMM's N tile)
     int64_t oh_chunks = 1;     ///< parallel row chunks per (batch, group)
-    int64_t oc_chunks = 1;     ///< filter chunks per (batch, group); the grid is
+    int64_t oc_chunks = 1;     ///< weight chunks per (batch, group); the grid is
                                ///< N·G × oh_chunks × oc_chunks
     int64_t num_slots = 0;     ///< scratch slots (worker threads, else tasks)
     int64_t pack_size = 0;     ///< per-slot packed-B elements
@@ -67,7 +67,7 @@ struct Conv2DGemmPlan {
                                ///< arena head (0 when no per-call plane is
                                ///< materialized)
     int64_t shared_elems = 0;  ///< shared packed-B elements at the arena head
-                               ///< (0 → the filter is read from the caller's
+                               ///< (0 → the weight is read from the caller's
                                ///< blob, or each task packs its own panels)
     bool pointwise = false;    ///< k1s1p0: the GEMM reads the input tensor itself,
                                ///< so no gather and icn_block spans all of
@@ -84,7 +84,7 @@ struct Conv2DGemmPlan {
                                ///< region (0 on fp)
     int64_t stage_size = 0;    ///< per-slot tap-major weight staging tile
                                ///< (0 when no task packs: a 1x1 packs in
-                               ///< place, and a filter packed once — shared
+                               ///< place, and a weight packed once — shared
                                ///< or prepacked — never restages)
 };
 
@@ -119,20 +119,20 @@ inline int64_t gemm_panel_slot(int64_t kc, int64_t nr_max, int64_t esz, bool qua
 }
 
 /// Packed-B panel-set elements: @p panels_per_oc panels at k-length @p kdim —
-/// one (ic block, oc block) at the whole filter's kdim.
+/// one (ic block, oc block) at the whole weight's kdim.
 inline int64_t gemm_set_elems(int64_t panels_per_oc, int64_t kdim, int64_t nr_max, int64_t esz,
                               bool quant, bool bf16 = false) noexcept
 {
     return panels_per_oc * gemm_panel_slot(kdim, nr_max, esz, quant, bf16);
 }
 
-/// Geometry of the prepacked filter (PackedHWIO, and the SME variant's own
+/// Geometry of the prepacked weight (PackedHWIO, and the SME variant's own
 /// fields): the blob is
 /// [group][oc block][k block][panel][k][nr], panels of `nr` output channels.
 /// The two outer axes are the reader's own loop nest — the driver walks oc block
 /// → pixel pass → k block → panel ([conv2d_implicit_gemm.cpp], the
-/// task) — so one oc block's whole filter is one contiguous run taken in order,
-/// and a cold filter streams once instead of in `panels_oc`-strided slices.
+/// task) — so one oc block's whole weight is one contiguous run taken in order,
+/// and a cold weight streams once instead of in `panels_oc`-strided slices.
 /// The trailing k block packs a shorter k, hence a shorter panel stride.
 struct ConvPackedWeight {
     int64_t nr = 0;           ///< panel width (output channels per panel)
@@ -159,10 +159,10 @@ struct ConvPackedWeight {
     int64_t sme_region = 0;    ///< elements of one 64-column block at kdim_max
 
     // A quantized blob carries Σ_k weight[oc, k] per output channel — the
-    // epilogue's R_b, which the raw path re-derives from the filter on every
-    // call. It is a filter property, so prepacking is where it belongs, and it
+    // epilogue's R_b, which the raw path re-derives from the weight on every
+    // call. It is a weight property, so prepacking is where it belongs, and it
     // is layout-free: a plain int32[OC] table after the panels, computed from
-    // the raw filter, never from the packed bytes (whose format differs per
+    // the raw weight, never from the packed bytes (whose format differs per
     // arch).
 
     /// Element offset of the panel holding output channel @p oc (panel-aligned)
@@ -194,29 +194,29 @@ struct ConvPackedWeight {
 ConvPackedWeight conv_packed_weight(const Conv2DAttributes& attrs, int64_t ic_per_group,
                                              int64_t oc_per_group, DataType weight_dtype);
 
-/// The ZA-tile geometry of the same filter (PackedHWIOSme): nr 64, the same
+/// The ZA-tile geometry of the same weight (PackedHWIOSme): nr 64, the same
 /// icn_block as the NEON blob, one whole-K block per 64 output channels and ic
-/// block. Only fp filters take it.
+/// block. Only fp weights take it.
 ConvPackedWeight conv_packed_weight_sme(const Conv2DAttributes& attrs, int64_t ic_per_group,
                                         int64_t oc_per_group, DataType weight_dtype);
 
 /// The blob @p weight prepacks into — the query half of the two-step prepack,
 /// what conv2d_prepack returns. Shape [OC, ⌈elems / OC⌉] with an
 /// explicit pitch, so numel() is exactly the buffer the pack writes; rank 0 for
-/// a filter with no prepacked form.
+/// a weight with no prepacked form.
 TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
-/// Fill @p packed — sized from conv_packed_weight_desc — from the raw filter.
+/// Fill @p packed — sized from conv_packed_weight_desc — from the raw weight.
 void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                              TensorView& packed, const ComputeContext& ctx);
 
-/// Whether a quantized filter takes the direct int8 stem kernel
+/// Whether a quantized weight takes the direct int8 stem kernel
 /// (simd_kernel/simd_stem_conv.hpp): at most four input channels under a
 /// square 3x3/5x5, an integer destination, no per-channel requant epilogue and
 /// zero weight zero points. A 7x7 keeps the panel GEMM — its 37 k groups make
 /// the GEMM's eight-pixel blocking about 4x the direct kernel at one pixel per
 /// dot. prepackWeights asks the same question: on a NEON answer the blob would
-/// steer compute() off the kernel that reads the raw filter, so it queries no
+/// steer compute() off the kernel that reads the raw weight, so it queries no
 /// packed form (the float stem's rule). AArch64-only, like the kernel.
 bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weight);
 
@@ -253,7 +253,7 @@ inline Conv2DGemmScratch gemm_scratch_layout(const Conv2DGemmPlan& p, int64_t es
 }
 
 /// Resolve the plan (block sizes, parallel decomposition, workspace bytes) from
-/// the descriptors. The im2col route needs the HWIO filter or its
+/// the descriptors. The im2col route needs the HWIO weight or its
 /// prepacked blob. A zeroed plan — `icn_block == 0`, not workspace_size — is the
 /// unsupported-dtype answer, which the kernel turns into Status::unsupported.
 /// Supported: f32/f16 on every tensor, or the int8 route — an s8 weight, a

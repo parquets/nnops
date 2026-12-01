@@ -28,7 +28,7 @@
 ///
 /// Structure: ONE dispatch over (batch, group, tile row, tile block, oc-chunk) —
 /// the grid flattens the tile rows into tile blocks. Each task transforms its
-/// tiles into V, runs the pos GEMMs for its slice of the filter, and writes
+/// tiles into V, runs the pos GEMMs for its slice of the weight, and writes
 /// those tiles back. Tile rows, blocks and oc ranges are disjoint, so no task
 /// reads another's scratch and the phases need no barrier between them.
 ///
@@ -53,7 +53,7 @@
 /// it redoes the input transform per chunk (under 1% of such a task) and stops
 /// at two M-panels of work per task. It is what a 14x14 plane needs — 7 tile
 /// rows and one 8-wide tile block is 7 tasks, and on this host 20 threads ran
-/// ResNet-18's layer3.x slower than 4 (0.59 vs 0.45 ms) until the filter rows
+/// ResNet-18's layer3.x slower than 4 (0.59 vs 0.45 ms) until the weight rows
 /// were split.
 ///
 /// Numeric order (each load-bearing):
@@ -67,7 +67,7 @@
 ///     once, so the residual reads the pre-existing output in place.
 ///
 /// This kernel must never fall back to the reference conv2d: U is not an HWIO
-/// filter, so the reference would silently compute garbage. A dtype mismatch is
+/// weight, so the reference would silently compute garbage. A dtype mismatch is
 /// a hard assert.
 ///
 /// Winograd is NOT always faster, and this kernel makes no attempt to hide that:
@@ -147,7 +147,7 @@ WinoU wino_u(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
 /// decides — and it decides for the U's traffic too (the blob is streamed once
 /// per tile block, so what it costs is bytes per tile, not bytes): F(4,3) from
 /// 28x28 up at any team size, and from 14x14 on a pool of four or fewer. The
-/// channel counts are carried for the callers and tests that describe a filter
+/// channel counts are carried for the callers and tests that describe a weight
 /// by them; the decision does not read them.
 ///
 /// f16 gets the same choice; its GEMM accumulates in f16, and F(4,3)'s Aᵀ/Bᵀ
@@ -159,8 +159,8 @@ WinoU wino_u(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
 /// item grid) — the grid an over-subscribed pool hands out says nothing about
 /// how many cores the transforms run on.
 ///
-/// Pass the output extent when the caller knows it — a filter alone picks the
-/// safe order. The policy is what `ConvAlgorithm::Winograd` means for a filter:
+/// Pass the output extent when the caller knows it — a weight alone picks the
+/// safe order. The policy is what `ConvAlgorithm::Winograd` means for a weight:
 /// compute never re-decides it, it reads the order back off the U.
 WinoOrder wino_pick_order(DataType dt, int64_t ic_per_group, int64_t oc_per_group,
                           int64_t out_h = 0, int64_t out_w = 0,
@@ -182,7 +182,7 @@ struct Conv2DWinogradPlan {
     int64_t tile_block = 0; ///< tiles per task, flattened, up to 24
 
     int64_t num_tile_blocks = 1; ///< ceil(tiles / tile_block)
-    int64_t oc_chunks = 1;       ///< parallel filter-row chunks per plane; 1
+    int64_t oc_chunks = 1;       ///< parallel weight-row chunks per plane; 1
                                  ///< unless the plane is too small for the pool
     int64_t num_tasks = 0;       ///< N · G · num_tile_blocks · oc_chunks
 

@@ -2,10 +2,10 @@
 /// @brief CUDA Conv3D — the 3-D implicit GEMM of conv3d_common.cuh, posed as a
 ///        forward gather.
 ///
-/// The activation is NDHWC and the filter DHWIO [KD][KH][KW][IC/G][OC], so the
-/// reduction's k index (tap·IC/G + ic) is the filter's own innermost order and
+/// The activation is NDHWC and the weight DHWIO [KD][KH][KW][IC/G][OC], so the
+/// reduction's k index (tap·IC/G + ic) is the weight's own innermost order and
 /// its OC axis is contiguous. Both are walked through their strides anyway, so
-/// a padded filter reads correctly.
+/// a padded weight reads correctly.
 ///
 /// What is refused: the quantized family (a prepacked DHWIO blob is the CPU's),
 /// and any dtype the kernel has no instantiation for.
@@ -38,7 +38,7 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
     // The quantized family has no CUDA route, and the prepacked blob is the
-    // CPU im2col route's — this kernel reads the raw filter's own strides.
+    // CPU im2col route's — this kernel reads the raw weight's own strides.
     if (is_quantized_conv3d(wgt.data_type()) || is_packed_conv3d_weight(wgt.layout())) {
         return Status::unsupported;
     }
@@ -96,11 +96,11 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     p.w_kw = wgt.stride_elems(2);
     p.w_ic = wgt.stride_elems(3);
     p.w_oc = wgt.stride_elems(4);
-    // A group steps along the filter's OC axis, whose stride is one.
+    // A group steps along the weight's OC axis, whose stride is one.
     p.w_group = p.ocg * p.w_oc;
 
     // 16 B copies: a tap's channel run is contiguous and aligned, and so is the
-    // filter's output channel run — DHWIO puts OC innermost with stride one.
+    // weight's output channel run — DHWIO puts OC innermost with stride one.
     const int64_t ch = 16 / int64_t(data_type_size(dt));
     p.fill_vec = p.in_c == 1 && p.icg % ch == 0 && p.in_w % ch == 0 &&
                  p.in_batch % ch == 0 &&

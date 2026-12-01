@@ -67,7 +67,7 @@ void run_case(const PoolCase& c, const char* what)
                                      c.layout);
 
     const TensorDesc in_desc = in.view.desc();
-    const std::vector<TensorDesc> outs = desc_one(attrs, pooling_output_desc, {&in_desc, 1});
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pooling_output_desc(at, d, o); }, {&in_desc, 1});
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_TRUE(od.layout == c.layout);
@@ -105,8 +105,6 @@ PoolingAttributes window(PoolingType type, int64_t k, int64_t stride = 1,
     a.dilation = {dilation, dilation, dilation};
     return a;
 }
-
-}  // namespace
 
 // ============================================================
 // NHWC
@@ -274,7 +272,7 @@ void run_quant_pool(std::vector<int64_t> shape, PoolingAttributes attrs, DataTyp
     const TensorView ins[] = {with_quant_params(x.view, xq)};
     const HostTensor* owners[] = {&x};
 
-    run_quant_op(free_op(attrs, pooling_output_desc,
+    run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pooling_output_desc(at, d, o); },
                          [](const PoolingAttributes& a, std::span<TensorView> o,
                             std::span<const TensorView> i, const ComputeContext& c) {
                              return pooling(a, o[0], i[0], c);

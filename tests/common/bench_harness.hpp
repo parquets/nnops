@@ -1,4 +1,6 @@
 #pragma once
+
+#include "common/desc_span_api.hpp"
 /// @file bench_harness.hpp
 /// @brief Minimal benchmarking utilities for nnops.
 ///

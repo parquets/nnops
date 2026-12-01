@@ -74,7 +74,7 @@ void run_case(const LinearCase& c, const char* what)
     std::vector<TensorDesc> descs = {x.view.desc(), w.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    const std::vector<TensorDesc> outs = desc_one(attrs, linear_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -128,7 +128,7 @@ void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bo
         descs.push_back(b.view.desc());
     }
 
-    const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
+    const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); }, descs).front();
 
     const auto seed = [&](uint64_t s) {
         return add_to ? make_host_random(od.dims, od.dtype, false, s, 0.0f, 0.5f) :
@@ -354,7 +354,7 @@ NNOPS_TEST(cuda_linear_i8) {
             descs.push_back(biasv.desc());
         }
 
-        const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); }, descs).front();
         const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
         int64_t on = 1;
         for (auto d : odims) { on *= d; }
@@ -593,7 +593,7 @@ NNOPS_TEST(cuda_linear_dq) {
         const TensorView ins[] = {xv, wv, bv};
 
         const std::vector<TensorDesc> descs = {xv.desc(), wv.desc(), bv.desc()};
-        const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); }, descs).front();
         NNOPS_EXPECT_TRUE(od.dtype == DataType::f32);
         const int64_t n = od.dims[0] * od.dims[1];
         std::vector<float> out_cpu(static_cast<size_t>(n), 0.0f);

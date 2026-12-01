@@ -8,7 +8,7 @@
 ///   - conv2d.cu     — the f32/f16/bf16 tensor-core kernels, their launchers
 ///                     and the operator entry (conv2d_cuda);
 ///   - conv2d_i8.cu  — the quantized kernel pair (16x8x32 s8 MMA), its split-K
-///                     reduce, and its own prepacked filter (PackedHWIOCuda).
+///                     reduce, and its own prepacked weight (PackedHWIOCuda).
 ///
 /// Both walk the same activation geometry and cut the same reduction, so what
 /// is genuinely common lives here: the parameter block, the A-tile row walk,
@@ -42,8 +42,8 @@ struct ConvParams {
 
     int64_t in_batch = 0, in_c = 0, in_h = 0, in_w = 0;
     int64_t out_batch = 0, out_c = 0, out_h = 0, out_w = 0;
-    // Filter strides in elements: n is the output channel, ic the input channel
-    // within the group, kh/kw the tap. A padded filter is not k-contiguous, so
+    // Weight strides in elements: n is the output channel, ic the input channel
+    // within the group, kh/kw the tap. A padded weight is not k-contiguous, so
     // the k-flattened (N, K) view only exists when w_k_dense holds.
     int64_t w_n = 0, w_ic = 0, w_kh = 0, w_kw = 0;
     bool w_k_dense = false;
@@ -67,9 +67,9 @@ struct ConvParams {
     int32_t* partial_i32 = nullptr; ///< the same planes for the int8 route
 
     // ---- int8 route (pre-quantized activation) ----------------------------
-    // The activation's parameters are per-tensor; the filter's per-channel
+    // The activation's parameters are per-tensor; the weight's per-channel
     // arrays are device copies staged by the host entry. R_b is the per-output-
-    // channel filter sum the compensation needs, also device-resident.
+    // channel weight sum the compensation needs, also device-resident.
     int32_t zp_x = 0;
     float sc_x = 1.0f;
     const int32_t* zp_w = nullptr;
@@ -77,7 +77,7 @@ struct ConvParams {
     const float* sc_w = nullptr;
     float sc_w_scalar = 1.0f;
     int32_t* r_b = nullptr;
-    /// A PackedHWIOCuda blob, or null for a raw HWIO filter. When set, the
+    /// A PackedHWIOCuda blob, or null for a raw HWIO weight. When set, the
     /// k-major panel is a plain copy out of it and the per-channel sums come
     /// from its tail instead of the separate reduction kernel.
     const void* w_panel = nullptr;

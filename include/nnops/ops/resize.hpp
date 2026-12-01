@@ -67,8 +67,8 @@ struct ResizeAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; 2D [N, IH, IW, C] -> [N, OH, OW, C], 3D adds a D axis.
-Status resize_output_desc(const ResizeAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out);
+Status resize_output_desc(const ResizeAttributes& attrs, const TensorDesc& input,
+                          TensorDesc& out);
 
 /// Execute.
 Status resize(const ResizeAttributes& attrs, TensorView& out, TensorView input,

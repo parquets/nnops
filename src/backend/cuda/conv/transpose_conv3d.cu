@@ -12,16 +12,16 @@
 /// reduction with fewer contributing taps rather than fewer output voxels —
 /// that is what makes this the same kernel with a predicate.
 ///
-/// **The filter's order is the one thing this pose pays that Conv3D does not.**
+/// **The weight's order is the one thing this pose pays that Conv3D does not.**
 /// [IC][OC/G][KD][KH][KW] puts the tap axes innermost, so a panel row's output
-/// channel run is a stride of KD·KH·KW elements: every B fill reads the filter
+/// channel run is a stride of KD·KH·KW elements: every B fill reads the weight
 /// element by element, one 2-byte load a channel, and every block re-reads it.
-/// One transposed copy into the workspace — the filter is at most a megabyte and
+/// One transposed copy into the workspace — the weight is at most a megabyte and
 /// the panel gather is that many times over — turns the pose into Conv3D's
 /// DHWIO order, whose 16 B copy path takes over.
 
 #include "conv3d_common.cuh"
-#include "../matmul/gemm_common.cuh" // the workspace the packed filter lives in
+#include "../matmul/gemm_common.cuh" // the workspace the packed weight lives in
 #include "nnops/ops/transpose_conv3d.hpp"
 
 #include <algorithm>
@@ -34,12 +34,12 @@ namespace {
 using namespace conv3d;
 
 /// [IC][OC/G][KD][KH][KW] → DHWIO [KD][KH][KW][IC/G][OC/G] per group, the order
-/// Conv3D's filter is in. One 16 B copy a thread along the output channels; the
+/// Conv3D's weight is in. One 16 B copy a thread along the output channels; the
 /// reads walk the tap axes, which is the only order the source has. A row is
 /// rounded up to the vector width, so a channel count that is not a multiple of
 /// it still stores vectors — the tail is padding the fill never reads.
 template <class Elem, int THREADS>
-__global__ void tconv3d_filter_pack_kernel(const Elem* src, Elem* dst, C3Params p, int ocp)
+__global__ void tconv3d_weight_pack_kernel(const Elem* src, Elem* dst, C3Params p, int ocp)
 {
     constexpr int CH = 16 / int(sizeof(Elem));
     using Vec = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
@@ -100,11 +100,11 @@ void tconv3d_pack(const C3Params& p, Elem* dst, cudaStream_t stream)
     const int64_t total = int64_t(p.groups) * p.kd * p.kh * p.kw * p.icg * (ocp / CH);
     const unsigned blocks =
         static_cast<unsigned>(std::min<int64_t>((total + kThreads - 1) / kThreads, 4096));
-    tconv3d_filter_pack_kernel<Elem, kThreads>
+    tconv3d_weight_pack_kernel<Elem, kThreads>
         <<<blocks, kThreads, 0, stream>>>(static_cast<const Elem*>(p.w), dst, p, ocp);
 }
 
-/// The packed filter's strides: Conv3D's DHWIO order, one group's taps blocked
+/// The packed weight's strides: Conv3D's DHWIO order, one group's taps blocked
 /// together, the output channel run contiguous at `ocp` a row.
 void tconv3d_packed_strides(C3Params& p, int ocp)
 {
@@ -187,10 +187,10 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
     p.w_kd = wgt.stride_elems(2);
     p.w_kh = wgt.stride_elems(3);
     p.w_kw = wgt.stride_elems(4);
-    // A group steps along the filter's IC axis.
+    // A group steps along the weight's IC axis.
     p.w_group = p.icg * p.w_ic;
 
-    // 16 B copies: a tap's channel run is contiguous and aligned. The filter's
+    // 16 B copies: a tap's channel run is contiguous and aligned. The weight's
     // output channel run is a stride in this order and becomes contiguous in the
     // packed one, which is what the pack below is for.
     const int64_t ch = 16 / int64_t(data_type_size(dt));
@@ -254,8 +254,8 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
                     static_cast<unsigned>(ceil_div(int64_t(p.ocg), bn)),
                     static_cast<unsigned>(int64_t(act.shape(0)) * p.groups));
 
-    // The packed filter, transposed into Conv3D's order once a call. The copy is
-    // the filter's own bytes against the panel gather's blocks times that, and
+    // The packed weight, transposed into Conv3D's order once a call. The copy is
+    // the weight's own bytes against the panel gather's blocks times that, and
     // it is what makes the fill's 16 B path the one that runs.
     const int ocp = fp32 ? tconv3d_packed_row<float>(p.ocg)
                          : tconv3d_packed_row<__half>(p.ocg);

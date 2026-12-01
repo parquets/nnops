@@ -31,8 +31,8 @@ struct SoftmaxAttributes {
 
 /// Output descriptor; descriptor-only, no allocation, no data read. Softmax
 /// preserves the input's shape.
-Status softmax_output_desc(const SoftmaxAttributes& attrs,
-                           std::span<const TensorDesc> inputs, TensorDesc& out);
+Status softmax_output_desc(const SoftmaxAttributes& attrs, const TensorDesc& input,
+                           TensorDesc& out);
 
 /// Execute. The walk is stride-driven, so Dense and channel-last both work;
 /// the output must carry the input's dtype.
@@ -41,7 +41,6 @@ Status softmax(const SoftmaxAttributes& attrs, TensorView& out, TensorView input
 
 /// In-place contract: the CPU kernel reads before it stores, so `out` may take
 /// the storage of an input with the same element geometry.
-bool softmax_supports_inplace(std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs) noexcept;
+bool softmax_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

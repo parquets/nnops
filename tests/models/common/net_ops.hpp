@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../common/desc_span_api.hpp"
 /// @file net_ops.hpp
 /// @brief One-line wrappers around the nnops operators a CNN forward pass
 ///        needs: shape inference, buffer allocation and execution in one call.
@@ -374,9 +376,9 @@ inline const TensorView& winograd_weight(const TensorView& w,
     // Two-step prepack: query the U descriptor, allocate it, fill it. The
     // activation rides along so the order can weigh the plane it will run on.
     TensorDesc qd;
-    require_ok(nnops::conv2d_prepack_desc(attrs, w, x.desc(), ctx, qd), "conv2d/wino query");
+    require_ok(nnops::conv2d_prepack_weight_desc(attrs, w, x.desc(), ctx, qd), "conv2d/wino query");
     Buf u = alloc(qd);
-    require_ok(nnops::conv2d_prepack(attrs, w, u.view, ctx), "conv2d/wino prepack");
+    require_ok(nnops::conv2d_prepack_weight(attrs, w, u.view, ctx), "conv2d/wino prepack");
 
     detail::WeightCopy& slot = cache[key];
     slot.shape.assign(w.shape(), w.shape() + w.rank());
@@ -431,12 +433,12 @@ inline const TensorView& packed_weight(const TensorView& w,
     // The query answers unsupported when the filter has no packed form: a 3x3
     // over at most four channels is convoluted in place by the direct route, so
     // the raw filter is what compute() wants.
-    if (!nnops::is_ok(nnops::conv2d_prepack_desc(use, w, std::nullopt, ctx, qd)) ||
+    if (!nnops::is_ok(nnops::conv2d_prepack_weight_desc(use, w, std::nullopt, ctx, qd)) ||
         qd.rank < 2) {
         return w;
     }
     Buf blob = alloc(qd, w.quant_params());
-    require_ok(nnops::conv2d_prepack(use, w, blob.view, ctx), "conv2d packed prepack");
+    require_ok(nnops::conv2d_prepack_weight(use, w, blob.view, ctx), "conv2d packed prepack");
 
     return detail::store_copy(cache, w, std::move(blob));
 }
@@ -564,7 +566,7 @@ inline Buf depthwise_conv(const TensorView& x, const TensorView& w, const Tensor
     attrs.stride = {1, stride, stride};
     attrs.padding = {0, pad, pad};
     const TensorView in[] = {x, depthwise_weight(x, w), b};
-    return run_conv("depthwise_conv", attrs, nnops::depthwise_conv_output_desc,
+    return run_conv("depthwise_conv", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::depthwise_conv_output_desc(a, d, o); },
                     nnops::depthwise_conv, in);
 }
 
@@ -576,7 +578,7 @@ inline Buf depthwise_conv(const TensorView& x, const TensorView& w,
     attrs.stride = {1, stride, stride};
     attrs.padding = {0, pad, pad};
     const TensorView in[] = {x, depthwise_weight(x, w)};
-    return run_conv("depthwise_conv", attrs, nnops::depthwise_conv_output_desc,
+    return run_conv("depthwise_conv", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::depthwise_conv_output_desc(a, d, o); },
                     nnops::depthwise_conv, in);
 }
 
@@ -588,7 +590,7 @@ inline Buf batch_norm(const TensorView& x, const TensorView& scale,
     attrs.type = nnops::NormType::BatchNorm;
     attrs.epsilon = eps;
     const TensorView in[] = {x, scale, bias, mean, var};
-    return run_free("batch_norm", attrs, nnops::norm_output_desc,
+    return run_free("batch_norm", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::norm_output_desc(a, d, o); },
                     [](const nnops::NormAttributes& a, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         nnops::NormInputs n;
@@ -607,7 +609,7 @@ inline Buf relu(const TensorView& x)
     nnops::ActivationAttributes attrs;
     attrs.type = nnops::ActivationType::Relu;
     const TensorView in[] = {x};
-    return run_free("relu", attrs, nnops::activation_output_desc,
+    return run_free("relu", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::activation_output_desc(a, d, o); },
                     [](const nnops::ActivationAttributes& a, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         return nnops::activation(a, o, i[0], {}, ctx);
@@ -622,7 +624,7 @@ inline Buf relu6(const TensorView& x)
     attrs.min_val = 0.0f;
     attrs.max_val = 6.0f;
     const TensorView in[] = {x};
-    return run_free("relu6", attrs, nnops::clamp_output_desc,
+    return run_free("relu6", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::clamp_output_desc(a, d, o); },
                     [](const nnops::ClampAttributes& a, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         return nnops::clamp(a, o, i[0], ctx);
@@ -806,7 +808,7 @@ inline Buf depthwise_bn_act(const TensorView& x, const TensorView& w,
     if (residual != nullptr) { attrs.add_to = true; }
     const detail::Folded& f = detail::folded(w, bn);
     const TensorView in[] = {x, depthwise_weight(x, f.weight.view), f.bias.view};
-    return run_conv("depthwise_fused", attrs, nnops::depthwise_conv_output_desc,
+    return run_conv("depthwise_fused", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::depthwise_conv_output_desc(a, d, o); },
                     nnops::depthwise_conv, in, residual);
 }
 
@@ -815,7 +817,7 @@ inline Buf add(const TensorView& a, const TensorView& b)
     nnops::EltwiseAttributes attrs;
     attrs.type = nnops::EltwiseType::Add;
     const TensorView in[] = {a, b};
-    return run_free("add", attrs, nnops::eltwise_output_desc,
+    return run_free("add", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::eltwise_output_desc(a, d, o); },
                     [](const nnops::EltwiseAttributes& e, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         return nnops::eltwise(e, o, i[0], i[1], ctx);
@@ -834,7 +836,7 @@ inline Buf max_pool(const TensorView& x, int64_t kernel, int64_t stride,
     attrs.stride = {1, stride, stride};
     attrs.padding = {0, pad, pad};
     const TensorView in[] = {x};
-    return run_free("max_pool", attrs, nnops::pooling_output_desc,
+    return run_free("max_pool", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::pooling_output_desc(a, d, o); },
                     [](const nnops::PoolingAttributes& a, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         return nnops::pooling(a, o, i[0], ctx);
@@ -850,7 +852,7 @@ inline Buf global_avg_pool(const TensorView& x)
     attrs.type = nnops::PoolingType::Average;
     attrs.global = true;
     const TensorView in[] = {x};
-    return run_free("global_avg_pool", attrs, nnops::pooling_output_desc,
+    return run_free("global_avg_pool", attrs, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::pooling_output_desc(a, d, o); },
                     [](const nnops::PoolingAttributes& a, TensorView& o,
                        std::span<const TensorView> i, const nnops::ComputeContext& ctx) {
                         return nnops::pooling(a, o, i[0], ctx);
@@ -874,13 +876,13 @@ inline const TensorView& packed_linear_weight(const TensorView& w)
     const nnops::LinearAttributes attrs;
     TensorDesc q;
     // A weight with no packed form answers unsupported and carries no shape.
-    if (!is_ok(nnops::linear_prepack_desc(attrs, w, context(), q)) || q.rank < 2) {
+    if (!is_ok(nnops::linear_prepack_weight_desc(attrs, w, context(), q)) || q.rank < 2) {
         return w;
     }
 
     Buf blob = alloc(q, w.quant_params());
     TensorView pack = blob.view;
-    require_ok(nnops::linear_prepack(attrs, w, pack, context()), "packed_linear_weight");
+    require_ok(nnops::linear_prepack_weight(attrs, w, pack, context()), "packed_linear_weight");
 
     return detail::store_copy(cache, w, std::move(blob));
 }
@@ -891,7 +893,7 @@ inline Buf linear(const TensorView& x, const TensorView& w, const TensorView& b)
     // panels — the descriptor leads with N, so the output shape is the same.
     const TensorView wl = prepack_enabled() ? packed_linear_weight(w) : w;
     const TensorView in[] = {x, wl, b};
-    return run_conv("linear", nnops::LinearAttributes{}, nnops::linear_output_desc,
+    return run_conv("linear", nnops::LinearAttributes{}, [](auto& a, std::span<const TensorDesc> d, TensorDesc& o) { return nnops::linear_output_desc(a, d, o); },
                     nnops::linear, in);
 }
 

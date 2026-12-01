@@ -3,7 +3,7 @@
 ///        table.
 ///
 /// Two routes, named by the caller. ColGemm is the universal pixel/col-GEMM
-/// path. Depthwise is the groups == IC == OC geometry, whose filter is
+/// path. Depthwise is the groups == IC == OC geometry, whose weight is
 /// [IC, OC/G, KH, KW] = [C, 1, KH, KW]; the depthwise kernels read that form in
 /// place (the entry repacks it to the per-tap [KH][KW][C] order once per call).
 /// A weight that does not belong to the named route is refused, never silently
@@ -43,8 +43,14 @@ bool depthwise_applicable(const TransposeConv2DAttributes& attrs, const TensorDe
 // ---- shape inference and validation ----------------------------------------
 
 Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out)
+                                    const TensorDesc& input, const TensorDesc& weight,
+                                    const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -69,9 +75,16 @@ Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& attrs,
 }
 
 Status transpose_conv2d_validate(const TransposeConv2DAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs)
+                                 const TensorDesc& input, const TensorDesc& weight,
+                                 const TensorDesc& bias, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     // The fp routes fold the residual in before the epilogue; the quantized
@@ -84,7 +97,7 @@ Status transpose_conv2d_validate(const TransposeConv2DAttributes& attrs,
 
     switch (attrs.algorithm) {
     case TransposeConv2DAlgorithm::Depthwise: {
-        // The depthwise entry reads the [C, 1, KH, KW] filter the grouped op
+        // The depthwise entry reads the [C, 1, KH, KW] weight the grouped op
         // carries; the quantized route stays on ColGemm.
         NNOPS_TRY(detail::require(depthwise_applicable(attrs, inputs[1])));
         NNOPS_TRY(detail::require(is_fp(inputs[0].dtype), Status::unsupported));
@@ -110,14 +123,7 @@ Status transpose_conv2d(const TransposeConv2DAttributes& attrs, TensorView& out,
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(transpose_conv2d_validate(
-        attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-        std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(transpose_conv2d_validate(attrs, input.desc(), weight.desc(), bias.desc(), out.desc()));
 
     const std::span<const TensorView> view_in(ins, n);
     switch (attrs.algorithm) {

@@ -7,18 +7,18 @@
 /// route has nothing to work with: it would run one column wide. The class view
 /// is what that geometry wants instead. Cutting the outputs by residue class
 /// removes the stride from the kernel — a class is a stride-1 correlation with a
-/// flipped, cropped filter (see the header) — and nothing is left to do but
+/// flipped, cropped weight (see the header) — and nothing is left to do but
 /// multiply-accumulate.
 ///
 /// The walk lanes the channel inside a 16 B vector, so a tap is
 /// one activation vector against one strided weight vector. The weight is the
-/// scalar side — the filter is [C][1][KH][KW], so a channel step is w_ic
+/// scalar side — the weight is [C][1][KH][KW], so a channel step is w_ic
 /// elements — and one output per thread is what measured fastest here: a window
 /// over rows hoists `Vec` weights into a register array that ptxas then keeps in
 /// local memory (a 32-128 byte stack frame on every windowed instantiation),
 /// which costs more than the loads it saves.
 ///
-/// The other lever the CPU route has is not here: the filter is read in place.
+/// The other lever the CPU route has is not here: the weight is read in place.
 /// Its [C][1][KH][KW] order costs a strided load per tap, but a per-call
 /// [KH][KW][C] repack plus its launch does not pay for itself on kernels this
 /// short.
@@ -336,7 +336,7 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
     p.output = output.ptr<void>();
     p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
 
-    // The kernels address the filter by these three strides alone, so both
+    // The kernels address the weight by these three strides alone, so both
     // accepted forms are read in place — [C][1][KH][KW], and the per-tap
     // [KH][KW][C] an NHWC activation may carry.
     if (wgt.rank() == 3) {

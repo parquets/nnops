@@ -1,15 +1,15 @@
 /// @file conv3d.cpp
 /// @brief Conv3D operator dispatch — descriptor checks, kernel selection and the
-///        packed filter.
+///        packed weight.
 ///
-/// The weight is DHWIO [KD][KH][KW][IC/G][OC] — TensorFlow's conv3d filter — or
-/// the blob conv3d_prepack() packed it into (PackedDHWIO, PackedDHWIOSme on an
+/// The weight is DHWIO [KD][KH][KW][IC/G][OC] — TensorFlow's conv3d weight — or
+/// the blob conv3d_prepack_weight() packed it into (PackedDHWIO, PackedDHWIOSme on an
 /// SME machine). A packed blob is addressed as the GEMM's B and nothing else, so
 /// it is refused by every shape it was not packed for.
 ///
 /// Routes are explicit. ImplicitGemm is the grouped im2col + GEMM path and
-/// handles any geometry, with a raw or packed filter. Depthwise is the
-/// groups == OC == IC/G case: the channel-lane kernel reads the raw filter as
+/// handles any geometry, with a raw or packed weight. Depthwise is the
+/// groups == OC == IC/G case: the channel-lane kernel reads the raw weight as
 /// [KD][KH][KW][C] — the DHWIO order with the singleton axis dropped — so the
 /// hand-over converts nothing. A weight that does not belong to the named route
 /// is refused by conv3d_validate(), never silently rerouted.
@@ -32,10 +32,10 @@ bool is_fp(DataType dtype) noexcept
     return dtype == DataType::f32 || dtype == DataType::f16 || dtype == DataType::bf16;
 }
 
-/// The depthwise kernels walk the filter as a dense [KD][KH][KW][C] run, so a
+/// The depthwise kernels walk the weight as a dense [KD][KH][KW][C] run, so a
 /// padded row is the one thing the hand-over cannot carry: it would read the pad
-/// as channels. A pitched filter stays on the grouped route.
-bool dense_filter_run(const TensorDesc& w) noexcept
+/// as channels. A pitched weight stays on the grouped route.
+bool dense_weight_run(const TensorDesc& w) noexcept
 {
     if (w.row_stride_elems == 0) {
         return true;  // unknown pitch means compact
@@ -65,13 +65,18 @@ bool depthwise_applicable(const Conv3DAttributes& attrs, const TensorDesc& weigh
 
 // ---- shape inference and validation ----------------------------------------
 
-Status conv3d_output_desc(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out)
+Status conv3d_output_desc(const Conv3DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
-    // A raw filter is DHWIO, so OC is its last axis; a packed blob leads with
+    // A raw weight is DHWIO, so OC is its last axis; a packed blob leads with
     // OC. Anything else is malformed and is caught by validate().
     const bool raw = inputs[1].rank == 5 && is_channel_last_weight_3d(inputs[1].layout);
     std::vector<TensorDesc> outs =
@@ -94,9 +99,17 @@ Status conv3d_output_desc(const Conv3DAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status conv3d_validate(const Conv3DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     NNOPS_TRY(
@@ -106,12 +119,12 @@ Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc
     const auto& wt = inputs[1];
     switch (attrs.algorithm) {
     case Conv3DAlgorithm::Depthwise:
-        // The channel-lane kernel reads the raw DHWIO filter in place; a packed
+        // The channel-lane kernel reads the raw DHWIO weight in place; a packed
         // blob has no depthwise reading and is refused.
         NNOPS_TRY(detail::require(is_channel_last_weight_3d(wt.layout) && wt.rank == 5));
         NNOPS_TRY(detail::require(depthwise_applicable(attrs, wt)));
         NNOPS_TRY(detail::require(wt.dims[3] * attrs.groups == inputs[0].dims[4]));
-        NNOPS_TRY(detail::require(dense_filter_run(wt)));
+        NNOPS_TRY(detail::require(dense_weight_run(wt)));
         NNOPS_TRY(detail::require(is_fp(inputs[0].dtype) && is_fp(wt.dtype) &&
                                   is_fp(outputs[0].dtype)));
         NNOPS_TRY(detail::require(wt.dtype == inputs[0].dtype &&
@@ -119,7 +132,7 @@ Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc
         break;
 
     case Conv3DAlgorithm::ImplicitGemm:
-        // A DHWIO filter (its channel counts must split into the attribute's
+        // A DHWIO weight (its channel counts must split into the attribute's
         // groups) or the packed form prepack produced.
         if (is_channel_last_weight_3d(wt.layout)) {
             NNOPS_TRY(detail::require(wt.rank == 5));
@@ -132,7 +145,7 @@ Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc
         break;
     }
 
-    // A quantized filter quantizes its activation per call and requantizes into
+    // A quantized weight quantizes its activation per call and requantizes into
     // the same float, so a floating-point activation and output are one type:
     // conv3d_output_desc reports the activation's dtype for such a call, and
     // this refuses the view that asks for the other one instead of converting
@@ -160,13 +173,7 @@ Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView inpu
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(conv3d_validate(attrs_in, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                              std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(conv3d_validate(attrs_in, input.desc(), weight.desc(), bias.desc(), out.desc()));
 
     // auto_pad lives in the descriptor; kernels only see explicit leading
     // padding.
@@ -191,7 +198,7 @@ Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView inpu
         dw.padding = attrs.padding;
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
-        // The filter as [KD][KH][KW][C]: the innermost row is the channel run
+        // The weight as [KD][KH][KW][C]: the innermost row is the channel run
         // in both orders, so the pitch and the layout are all that change.
         const int64_t wsh[4] = {weight.shape(0), weight.shape(1), weight.shape(2),
                                 weight.shape(4)};
@@ -228,18 +235,18 @@ Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView inpu
 
 // ---- prepack ---------------------------------------------------------------
 
-Status conv3d_prepack_desc(const Conv3DAttributes& attrs, const TensorView& weight,
+Status conv3d_prepack_weight_desc(const Conv3DAttributes& attrs, const TensorView& weight,
                            const ComputeContext& ctx, TensorDesc& out)
 {
     if (weight.rank() != 5 || !is_channel_last_weight_3d(weight.layout())) {
         return Status::invalid_argument;
     }
-    // Depthwise reads the raw filter in place; a GEMM blob would be useless and
+    // Depthwise reads the raw weight in place; a GEMM blob would be useless and
     // slower.
     if (attrs.algorithm == Conv3DAlgorithm::Depthwise) {
         return Status::unsupported;
     }
-    // Only the CPU im2col route has a packed filter.
+    // Only the CPU im2col route has a packed weight.
     if (ctx.backend != Backend::CPU) {
         return Status::unsupported;
     }
@@ -251,7 +258,7 @@ Status conv3d_prepack_desc(const Conv3DAttributes& attrs, const TensorView& weig
     return Status::ok;
 }
 
-Status conv3d_prepack(const Conv3DAttributes& attrs, const TensorView& weight, TensorView& dst,
+Status conv3d_prepack_weight(const Conv3DAttributes& attrs, const TensorView& weight, TensorView& dst,
                       const ComputeContext& ctx)
 {
     if (weight.rank() != 5 || !is_channel_last_weight_3d(weight.layout()) || dst.is_empty()) {

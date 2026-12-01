@@ -7,7 +7,7 @@
 /// the NHWC image, then a stride-residue scatter of the col into a
 /// scratch row and a merge that owns that row — and differ only in the geometry
 /// and in which walk folds the col back (simd_col2im.hpp). So the rank supplies
-/// a walk and everything else lives here: the filter permutation, the operand
+/// a walk and everything else lives here: the weight permutation, the operand
 /// views, the oc chunk split, the row scratch and the merge.
 ///
 /// `rows_per_n` counts the output rows of one image — OH in 2-D, OD·OH in 3-D —
@@ -73,7 +73,7 @@ template <typename T, typename G> struct TconvChunkCall {
 };
 
 /// The oc chunk: how many output channels one GEMM plus one per-worker row
-/// scratch fit the col cap — half of it when the filter is walked per call
+/// scratch fit the col cap — half of it when the weight is walked per call
 /// (direct_w), because `aux` then also holds a col copy.
 inline int64_t tconv_oc_chunk(int64_t ocg, int64_t npix, int64_t karea, int64_t OW,
                                  int64_t slots, int64_t esz, bool direct_w)
@@ -86,7 +86,7 @@ inline int64_t tconv_oc_chunk(int64_t ocg, int64_t npix, int64_t karea, int64_t 
     return cc;
 }
 
-/// One oc chunk: B for the chunk — the filter as [IC/G] × [KH·KW·nc], permuted,
+/// One oc chunk: B for the chunk — the weight as [IC/G] × [KH·KW·nc], permuted,
 /// or its own [IC][OC/G][taps] rows read in place with oc still the faster
 /// axis — then per batch item the GEMM, the direct-weight col transpose, and the
 /// scatter and merge of each output row.
@@ -149,7 +149,7 @@ void tconv_chunk(const TconvChunkCall<T, G>& c, Walk&& walk, const ComputeContex
     }
 }
 
-/// The whole NHWC col route: the col, the filter staging and the row
+/// The whole NHWC col route: the col, the weight staging and the row
 /// scratch are pooled once, then one chunk call per (group, oc chunk).
 template <typename T, typename G, class Walk>
 bool tconv_route(const G& gm, TensorView& output, std::span<const TensorView> inputs,
@@ -208,9 +208,9 @@ bool tconv_route(const G& gm, TensorView& output, std::span<const TensorView> in
 }
 
 /// The depthwise route: the input itself is the col, so there is no
-/// GEMM — the filter is permuted to [taps][C] and each tap is one weighted vector
+/// GEMM — the weight is permuted to [taps][C] and each tap is one weighted vector
 /// add over the image. `walk(src, row, row_index, wd, m, nc)` gets the permuted
-/// filter so its tap indexes `wd` rather than the source. Returns false when the
+/// weight so its tap indexes `wd` rather than the source. Returns false when the
 /// row scratch would not fit.
 template <typename T, typename G, class Walk>
 bool tconv_depthwise(const G& gm, TensorView& output, std::span<const TensorView> inputs,

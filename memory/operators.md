@@ -10,7 +10,7 @@ metadata:
 
 # Implemented Operators
 
-All operators are free functions: `<op>(attrs, out, ins..., ctx)`, `<op>_output_desc(...)`, and for the weight operators the two-step `<op>_prepack_desc` / `<op>_prepack`. There is no operator class.
+All operators are free functions: `<op>(attrs, out, ins..., ctx)`, `<op>_output_desc(...)`, and for the weight operators the two-step `<op>_prepack_weight_desc` / `<op>_prepack_weight`. There is no operator class.
 Reference project patterns from onnxruntime (OpKernel + attributes struct), ComputeLibrary (IOperator + kernel dispatch), and TensorRT (plugin capability interfaces).
 
 ## Epilogue (Core Type)
@@ -47,7 +47,7 @@ Reference project patterns from onnxruntime (OpKernel + attributes struct), Comp
 - **Attributes:** `DepthwiseConv2DAttributes` — kernel_size[2], stride[2], dilation[2], padding[2], epilogue, add_to
 - **Input:** `[N, C, IH, IW]`, weight `[C, 1, KH, KW]`, optional bias `[C]`
 - **Output:** `[N, C, OH, OW]` (channel-first layout)
-- **Formula:** Per-channel convolution — each input channel is convolved with its own independent KH×KW filter. No cross-channel mixing.
+- **Formula:** Per-channel convolution — each input channel is convolved with its own independent KH×KW weight. No cross-channel mixing.
 - **CPU SIMD Kernel** (`src/backend/cpu/depthwise_conv2d.cpp`): Height-4 blocking (process 4 output rows simultaneously to reuse kernel weights), width SIMD via `simd_lane_for<T>` (8 lanes), region splitting (pad regions → scalar, interior → SIMD), kernel weight pre-load into registers, N×C parallel via `ctx.cpu.run`. Falls back to reference when SIMD unavailable.
 - **Data types:** f32 and f16 (templated `depthwise_conv2d_impl<T>`, dtype dispatch at entry)
 - **CUDA Kernel** ([depthwise_conv2d.cu](src/backend/cuda/depthwise_conv2d.cu)): Grid = N×C blocks, one per (sample, channel). Epilogue fusion via `device_apply_epilogue()` supporting all 8 activation types. Handles stride, dilation, padding. Optional bias. Supports add_to.

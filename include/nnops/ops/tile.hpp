@@ -22,8 +22,7 @@ struct TileAttributes {
     std::vector<int64_t> repeats;
 };
 
-Status tile_output_desc(const TileAttributes& attrs, std::span<const TensorDesc> inputs,
-                        TensorDesc& out);
+Status tile_output_desc(const TileAttributes& attrs, const TensorDesc& input, TensorDesc& out);
 Status tile(const TileAttributes& attrs, TensorView& out, TensorView input,
             const ComputeContext& ctx = {});
 
@@ -32,7 +31,7 @@ struct ExpandAttributes {
     std::vector<int64_t> shape;
 };
 
-Status expand_output_desc(const ExpandAttributes& attrs, std::span<const TensorDesc> inputs,
+Status expand_output_desc(const ExpandAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out);
 Status expand(const ExpandAttributes& attrs, TensorView& out, TensorView input,
               const ComputeContext& ctx = {});

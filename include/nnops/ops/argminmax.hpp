@@ -38,8 +38,8 @@ struct ArgMinMaxAttributes {
 
 /// Output descriptor: the axis dim becomes the index (s64), dropped or kept as
 /// size 1 per `keepdims`.
-Status argminmax_output_desc(const ArgMinMaxAttributes& attrs,
-                             std::span<const TensorDesc> inputs, TensorDesc& out);
+Status argminmax_output_desc(const ArgMinMaxAttributes& attrs, const TensorDesc& input,
+                             TensorDesc& out);
 
 /// Execute with `attrs.type` selecting the comparison direction.
 Status argminmax(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,

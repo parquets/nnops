@@ -59,9 +59,10 @@ TensorDesc expand_desc(const ExpandAttributes& attrs, const TensorDesc& in)
 // Tile
 // ============================================================
 
-Status tile_output_desc(const TileAttributes& attrs, std::span<const TensorDesc> inputs,
-                        TensorDesc& out)
+Status tile_output_desc(const TileAttributes& attrs, const TensorDesc& input, TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -76,9 +77,16 @@ Status tile_output_desc(const TileAttributes& attrs, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status tile_validate(const TileAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs)
+Status tile_validate(const TileAttributes& attrs, const TensorDesc& input,
+                     const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const auto& in = inputs[0];
     NNOPS_TRY(check_repeat_dtype(in));
@@ -101,7 +109,7 @@ Status tile(const TileAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return tile_validate(attrs, i, o);
+            return tile_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -120,9 +128,11 @@ Status tile(const TileAttributes& attrs, TensorView& out, TensorView input,
 // Expand
 // ============================================================
 
-Status expand_output_desc(const ExpandAttributes& attrs, std::span<const TensorDesc> inputs,
+Status expand_output_desc(const ExpandAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -130,9 +140,16 @@ Status expand_output_desc(const ExpandAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status expand_validate(const ExpandAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status expand_validate(const ExpandAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const auto& in = inputs[0];
     NNOPS_TRY(check_repeat_dtype(in));
@@ -159,7 +176,7 @@ Status expand(const ExpandAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return expand_validate(attrs, i, o);
+            return expand_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

@@ -38,9 +38,14 @@ TensorDesc broadcast_bool_desc(std::span<const TensorDesc> inputs)
 // Compare
 // ---------------------------------------------------------------------------
 
-Status compare_output_desc(const CompareAttributes&, std::span<const TensorDesc> inputs,
-                           TensorDesc& out)
+Status compare_output_desc(const CompareAttributes& attrs, const TensorDesc& a_desc,
+                           const TensorDesc& b_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -48,9 +53,16 @@ Status compare_output_desc(const CompareAttributes&, std::span<const TensorDesc>
     return Status::ok;
 }
 
-Status compare_validate(const CompareAttributes&, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status compare_validate(const CompareAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     const auto& a = inputs[0];
     const auto& b = inputs[1];
@@ -82,7 +94,7 @@ Status compare(const CompareAttributes& attrs, TensorView& out, TensorView a, Te
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return compare_validate(attrs, i, o);
+            return compare_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -101,9 +113,14 @@ Status compare(const CompareAttributes& attrs, TensorView& out, TensorView a, Te
 // Logical
 // ---------------------------------------------------------------------------
 
-Status logical_output_desc(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
-                           TensorDesc& out)
+Status logical_output_desc(const LogicalAttributes& attrs, const TensorDesc& a_desc,
+                           const TensorDesc& b_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -119,9 +136,16 @@ Status logical_output_desc(const LogicalAttributes& attrs, std::span<const Tenso
     return Status::ok;
 }
 
-Status logical_validate(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status logical_validate(const LogicalAttributes& attrs, const TensorDesc& a_desc,
+                        const TensorDesc& b_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     const bool unary = (attrs.type == LogicalType::Not);
     const size_t n_in = unary ? 1 : 2;
 
@@ -166,7 +190,7 @@ Status logical(const LogicalAttributes& attrs, TensorView& out, TensorView a, Te
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, std::span<const TensorView>(ins, have), n, n, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return logical_validate(attrs, i, o);
+            return logical_validate(attrs, i[0], i.size() > 1 ? i[1] : TensorDesc{}, o[0]);
         }));
 
     const std::span<const TensorView> view_in(ins, n);

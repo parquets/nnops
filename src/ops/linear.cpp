@@ -3,7 +3,7 @@
 ///        dtype rule, and the packed-weight prepack.
 ///
 /// Linear is MatMul with a transposed RHS: the weight is [N, K] and the product is
-/// X × Wᵀ, so linear_prepack() packs MatMul's transposed RHS over the whole K at
+/// X × Wᵀ, so linear_prepack_weight() packs MatMul's transposed RHS over the whole K at
 /// load time. For an integer GEMM (s8/u8 A against s8 B) the output dtype follows
 /// output_dtype when it names a known type — f32/f16 dequantize, s32/s8/u8 stay
 /// integral — defaulting to f32; the fp path keeps the input dtype the shape
@@ -23,9 +23,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(LinearAttributes, linear_cpu)
 NNOPS_DECLARE_CUDA(LinearAttributes, linear_cuda)
 
-Status linear_output_desc(const LinearAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out)
+Status linear_output_desc(const LinearAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2 || inputs[0].rank < 1 || inputs[1].rank < 1) {
         return Status::invalid_argument;
     }
@@ -47,9 +52,17 @@ Status linear_output_desc(const LinearAttributes& attrs,
     return Status::ok;
 }
 
-Status linear_validate(const LinearAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status linear_validate(const LinearAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     NNOPS_TRY(
         detail::require(is_layout_supported(inputs[0].layout, LayoutSupport::Any)));
@@ -103,7 +116,7 @@ Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<3>(
         ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return linear_validate(attrs, i, o);
+            return linear_validate(attrs, i[0], i[1], i.size() > 2 ? i[2] : TensorDesc{}, o[0]);
         }));
 
     // Backend capabilities that are not descriptor rules.
@@ -133,7 +146,7 @@ Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
     }
 }
 
-Status linear_prepack_desc(const LinearAttributes& attrs, const TensorView& weight,
+Status linear_prepack_weight_desc(const LinearAttributes& attrs, const TensorView& weight,
                            const ComputeContext& ctx, TensorDesc& out)
 {
     if (weight.rank() != 2) {
@@ -158,7 +171,7 @@ Status linear_prepack_desc(const LinearAttributes& attrs, const TensorView& weig
     return Status::ok;
 }
 
-Status linear_prepack(const LinearAttributes& attrs, const TensorView& weight,
+Status linear_prepack_weight(const LinearAttributes& attrs, const TensorView& weight,
                       TensorView& dst, const ComputeContext& ctx)
 {
     if (weight.rank() != 2 || dst.is_empty()) {

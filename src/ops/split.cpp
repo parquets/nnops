@@ -18,9 +18,11 @@ Status split_cuda(const SplitAttributes& attrs, std::span<TensorView> outputs,
                   std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
-Status split_output_desc(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
+Status split_output_desc(const SplitAttributes& attrs, const TensorDesc& input,
                          std::span<TensorDesc> outs)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -44,9 +46,12 @@ Status split_output_desc(const SplitAttributes& attrs, std::span<const TensorDes
     return Status::ok;
 }
 
-Status split_validate(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs)
+Status split_validate(const SplitAttributes& attrs, const TensorDesc& input,
+                      std::span<const TensorDesc> outs)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+    const std::span<const TensorDesc> outputs = outs;
+
     const int64_t n = attrs.output_count();
     if (n <= 0) {
         return Status::invalid_argument;
@@ -105,7 +110,7 @@ Status split(const SplitAttributes& attrs, std::span<TensorView> outputs, Tensor
     NNOPS_TRY(detail::validate_views<16>(
         ctx.backend, outputs, ins, 1, 1, static_cast<size_t>(n > 0 ? n : 1),
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return split_validate(attrs, i, o);
+            return split_validate(attrs, i[0], o);
         }));
 
     switch (ctx.backend) {

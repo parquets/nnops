@@ -4,13 +4,13 @@
 ///
 /// The operator is split one file per arithmetic family:
 ///
-///   - depthwise_conv.cpp    — the float route (lane on C, raw HWCM filter) and
+///   - depthwise_conv.cpp    — the float route (lane on C, raw HWCM weight) and
 ///                             the entry point's dtype dispatch;
 ///   - depthwise_conv_i8.cpp — the quantized route (s8/u8 activation and weight,
 ///                             dequantized per row into a staging vector).
 ///
 /// Both run the same task grid — a strip of rows, cut to fit L2, with the
-/// filter axis splitting a strip into channel chunks when the grid cannot fill
+/// weight axis splitting a strip into channel chunks when the grid cannot fill
 /// the pool — and walk the same window, so the params live here and the grid
 /// arithmetic is conv_util.h's. Only the channel tile differs (16 lanes fp, 8
 /// quantized).
@@ -24,7 +24,7 @@
 
 namespace nnops::backend::cpu {
 
-/// The window and the filter's access strides, filled from the activation and
+/// The window and the weight's access strides, filled from the activation and
 /// the destination. Channel-last: a pixel and a tap are both C elements wide,
 /// and a 2-D call leaves the D axis at its defaults.
 inline kernel::DwConvParams dwconv_params(const DepthwiseConvAttributes& attrs,
@@ -54,7 +54,7 @@ inline kernel::DwConvParams dwconv_params(const DepthwiseConvAttributes& attrs,
     p.in_row_stride = in.row_stride_elems();
     p.in_d_stride = p.IH * p.in_row_stride;
     p.pix_stride = C;   // a pixel holds all C channels, and so does a tap
-    p.w_tap_stride = C; // the raw HWCM filter is [tap][C]
+    p.w_tap_stride = C; // the raw HWCM weight is [tap][C]
     return p;
 }
 

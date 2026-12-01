@@ -1,12 +1,12 @@
 /// @file depthwise_conv.cpp
 /// @brief SIMD CPU depthwise 2D/3D convolution on NHWC/NDHWC.
 ///
-/// Keeps the raw HWCM filter [KH][KW][C] (TF depthwise order, multiplier
+/// Keeps the raw HWCM weight [KH][KW][C] (TF depthwise order, multiplier
 /// dropped) and puts the lane on channels; all channel blocks of a row group are
 /// swept inside one task so the group's input rows stay in cache across the
 /// sweep. No prepack step is involved — the storage order already is the access
 /// pattern. A task owns a strip of four rows cut to fit L2, and when the grid
-/// cannot fill the pool the filter axis splits a strip into channel chunks.
+/// cannot fill the pool the weight axis splits a strip into channel chunks.
 ///
 /// Spatial rank comes from the input rank (4 → 2D, 5 → 3D). One kernel covers
 /// both: the KD loop is always present, and for 2D KD = 1 makes it a single
@@ -84,7 +84,7 @@ void dwconv_fp_impl(const DepthwiseConvAttributes& attrs, TensorView& output,
                                           p.KW, p.DW, p.SW);
     const int64_t strips = (OW + strip - 1) / strip;
     const int64_t groups = N * OD * hgroups * strips;
-    // The filter axis splits a group only when the grid cannot fill the pool;
+    // The weight axis splits a group only when the grid cannot fill the pool;
     // one chunk keeps the block loop inside the task and the strip in cache.
     const int64_t chunks = conv_channel_chunks(groups, nblocks, ctx.cpu.thread_count());
     const int64_t blocks_per = (nblocks + chunks - 1) / chunks;

@@ -12,9 +12,9 @@
 ///
 /// This file owns the integer tiles end to end: the activation plane, the s8
 /// panel packer and the per-call SME prepack, the task body, and the s8
-/// filter's load-time prepack. The float route and everything the two families
+/// weight's load-time prepack. The float route and everything the two families
 /// share — the plan, the scratch layout, the shared driver, the prepacked
-/// filter's geometry — live in conv2d_implicit_gemm.cpp.
+/// weight's geometry — live in conv2d_implicit_gemm.cpp.
 ///
 /// What not to "fix" later:
 ///
@@ -25,7 +25,7 @@
 ///    an fp activation is quantized into it, a u8 one shifted to s8 with its
 ///    zero point moved by -128, and a dense s8 one read in place.
 ///  * R_b is read from the prepacked blob when there is one; the serial walk
-///    over the raw filter is the fallback, because a second pool dispatch
+///    over the raw weight is the fallback, because a second pool dispatch
 ///    costs more than the pass (1.18x at 2T, 1.9x at 20T).
 ///  * On AArch64 SME the SMOPA tile is 16 rows x 64 columns, so a task's A is
 ///    packed into [m/16][k/4][256] and B is prepacked per (group, task oc
@@ -39,7 +39,7 @@
 #endif
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"    // dequant / requant epilogues
 #include "backend/cpu/simd_kernel/simd_im2col.hpp"      // tiled im2col gathers
-#include "backend/cpu/simd_kernel/simd_stem_conv.hpp"   // the tiny filter's direct route
+#include "backend/cpu/simd_kernel/simd_stem_conv.hpp"   // the tiny weight's direct route
 #include "backend/cpu/simd_kernel/simd_int8_reduce.hpp" // int8_row_sum / int8_col_sum_slab
 #include "backend/cpu/simd_kernel/simd_quant.hpp"       // quant_kernel::quantization
 #include "nnops/detail/simd/simd.hpp"
@@ -293,7 +293,7 @@ void prepare_i8_input(I8ConvCtx<TAct, TOut>& c, const TensorView& input,
 }
 
 /// R_b[oc] = Σ_k weight[oc,k] over the whole K. A packed blob carries it, so
-/// the walk below is only for a filter too large for the arena, and it is
+/// the walk below is only for a weight too large for the arena, and it is
 /// serial because a second pool dispatch costs more than the pass.
 ///
 /// In HWIO one output channel's K values are a *strided* column, so the sum
@@ -319,10 +319,10 @@ template <class TAct, class TOut> void compute_i8_r_b(I8ConvCtx<TAct, TOut>& c)
     }
 }
 
-/// The shared SME int8 filter prepack. Per (group, task oc start, ic block),
+/// The shared SME int8 weight prepack. Per (group, task oc start, ic block),
 /// the same layout the fp route uses; `ocn_block` need not be a 64-column
 /// multiple, so the region is cut at the tasks' own oc steps.
-template <class TAct, class TOut> void pack_i8_sme_filter_shared(I8ConvCtx<TAct, TOut>& c)
+template <class TAct, class TOut> void pack_i8_sme_weight_shared(I8ConvCtx<TAct, TOut>& c)
 {
 #if defined(NNOPS_ARCH_SME)
     if (!c.use_sme) {
@@ -442,7 +442,7 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     c.oc_per_group = c.OC / c.G;
 
     // The SMOPA tiles are 16 rows x 64 columns: one pass is four 16-column
-    // groups, so the filter has to fill them. A caller's NEON panel blob has no
+    // groups, so the weight has to fill them. A caller's NEON panel blob has no
     // reader here; the ZA blob does, at the same 64-column width.
 #if defined(NNOPS_ARCH_SME)
     c.use_sme = c.sme_blob || (!c.prepacked && aarch64::available_sme() &&
@@ -540,7 +540,7 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     }
 
     compute_i8_r_b(c);
-    pack_i8_sme_filter_shared(c);
+    pack_i8_sme_weight_shared(c);
     prepare_i8_input(c, input, ctx);
 
     // The gather's out-of-image source: one channel run of the padded value, so
@@ -942,7 +942,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
     const int64_t r0 = chunk * c.OH / c.oh_chunks;
     const int64_t r1 = (chunk + 1) * c.OH / c.oh_chunks;
     // Over *panels*, like the fp route: a task starts where a panel does. A ZA
-    // blob's blocks are the filter's own 64-column ones, not the NEON panels
+    // blob's blocks are the weight's own 64-column ones, not the NEON panels
     // the split is measured in; its plan keeps the group whole.
     const int64_t oc_lo =
         c.sme_blob ? 0 : oc_chunk * c.pg.panels_oc / c.oc_chunks * I8ConvCtx<TAct, TOut>::nr_max;
@@ -1075,7 +1075,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
 
 // ---- main kernel ----------------------------------------------------------
 
-/// The quantized tiny filter: at most four input channels under a square
+/// The quantized tiny weight: at most four input channels under a square
 /// 3x3/5x5 takes the direct plane kernel (simd_stem_conv.hpp) — no gather, no
 /// panel, no plan. Like the float route's stem, it is a NEON answer: an SME
 /// machine keeps the ZA GEMM for these shapes, and a 7x7 keeps the panel GEMM
@@ -1309,12 +1309,12 @@ bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weig
     (void)weight;
     return false;
 #else
-    // Everything the direct kernel needs is readable from the filter and the
+    // Everything the direct kernel needs is readable from the weight and the
     // attributes alone — no activation — which is what lets prepackWeights give
     // the same answer the compute-time gate does. The one thing the weight
     // cannot say is whether the activation arrives as fp (the plane route) or
     // pre-quantized; an fp activation declines the stem at compute time, and
-    // then the per-call pack of a filter this small is cheap.
+    // then the per-call pack of a weight this small is cheap.
     if (weight.rank() != 4 || weight.data_type() != DataType::s8 ||
         !is_channel_last_weight(weight.layout())) {
         return false;
@@ -1335,7 +1335,7 @@ bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weig
 }
 
 // =========================================================================
-//  The prepacked filter — the s8 panels and the R_b table
+//  The prepacked weight — the s8 panels and the R_b table
 // =========================================================================
 //
 // The float panels' prepack lives with the float route; this is the int8 half:
@@ -1386,7 +1386,7 @@ void pack_weight_i8(const TensorView& weight, TensorView& packed,
 }
 
 /// Σ_k weight[oc, k] per output channel over a group's whole K — the table the
-/// int8 epilogue compensates with. Written from the *raw* HWIO filter.
+/// int8 epilogue compensates with. Written from the *raw* HWIO weight.
 void write_weight_sums(const int8_t* w, int64_t OC, int64_t ic_per_group, int64_t karea,
                        const TensorView& weight, int32_t* out, const ComputeContext& ctx)
 {

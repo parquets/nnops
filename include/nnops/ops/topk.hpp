@@ -37,7 +37,7 @@ struct TopKAttributes {
 
 /// Both output descriptors in one query: Values carry the input dtype with the
 /// axis dim replaced by k, Indices are s64 in the same shape.
-Status topk_output_desc(const TopKAttributes& attrs, std::span<const TensorDesc> inputs,
+Status topk_output_desc(const TopKAttributes& attrs, const TensorDesc& input,
                         TensorDesc& values, TensorDesc& indices);
 
 /// Execute; the two outputs are listed directly.

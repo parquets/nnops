@@ -12,9 +12,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(WhereAttributes, where_cpu)
 NNOPS_DECLARE_CUDA(WhereAttributes, where_cuda)
 
-Status where_output_desc(const WhereAttributes&, std::span<const TensorDesc> inputs,
-                         TensorDesc& out)
+Status where_output_desc(const WhereAttributes& attrs, const TensorDesc& cond_desc,
+                         const TensorDesc& x_desc, const TensorDesc& y_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {cond_desc, x_desc, y_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 3) {
         return Status::invalid_argument;
     }
@@ -36,9 +41,16 @@ Status where_output_desc(const WhereAttributes&, std::span<const TensorDesc> inp
     return Status::ok;
 }
 
-Status where_validate(const WhereAttributes&, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs)
+Status where_validate(const WhereAttributes& attrs, const TensorDesc& cond_desc,
+                      const TensorDesc& x_desc, const TensorDesc& y_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {cond_desc, x_desc, y_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& cond = inputs[0];
     const auto& x = inputs[1];
@@ -76,7 +88,7 @@ Status where(const WhereAttributes& attrs, TensorView& out, TensorView cond, Ten
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 3, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return where_validate(attrs, i, o);
+            return where_validate(attrs, i[0], i[1], i[2], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -91,6 +103,10 @@ Status where(const WhereAttributes& attrs, TensorView& out, TensorView cond, Ten
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(where)
+bool where_supports_inplace(const TensorDesc& cond, const TensorDesc& x, const TensorDesc& y,
+                            const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, cond, x, y);
+}
 
 } // namespace nnops

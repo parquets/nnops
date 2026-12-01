@@ -62,8 +62,8 @@ struct ActivationAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status activation_output_desc(const ActivationAttributes& attrs,
-                              std::span<const TensorDesc> inputs, TensorDesc& out);
+Status activation_output_desc(const ActivationAttributes& attrs, const TensorDesc& input,
+                              const TensorDesc& slope, TensorDesc& out);
 
 /// Execute. `slope` is the PRelu second input ([C] or [1]); every other type
 /// takes none and the caller passes an empty view, which is also left out of
@@ -73,7 +73,7 @@ Status activation(const ActivationAttributes& attrs, TensorView& out, TensorView
 
 /// In-place contract: the CPU kernels read before they store, so `out` may take
 /// the storage of an input with the same element geometry.
-bool activation_supports_inplace(std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs) noexcept;
+bool activation_supports_inplace(const TensorDesc& input, const TensorDesc& slope,
+                                 const TensorDesc& out) noexcept;
 
 }  // namespace nnops

@@ -7,13 +7,13 @@
 ///
 ///   - conv3d_implicit_gemm.cpp    — the float route (f32/f16), its scalar
 ///                                   gather fallback and the entry point;
-///   - conv3d_implicit_gemm_i8.cpp — the quantized route: an s8 filter against
+///   - conv3d_implicit_gemm_i8.cpp — the quantized route: an s8 weight against
 ///                                   a pre-quantized u8/s8 (or per-call
 ///                                   quantized fp) activation, int32 accumulate.
 ///
-/// What they share is here: the geometry, the filter's B reading (DHWIO is
+/// What they share is here: the geometry, the weight's B reading (DHWIO is
 /// already the GEMM's k-major order — the difference per group is only what an
-/// element *is*), the prepacked-filter blob, and the block decomposition the
+/// element *is*), the prepacked-weight blob, and the block decomposition the
 /// col budget picks. The epilogue is where they part: the fp route scatters
 /// with the shared epilogue, the quantized one hands the whole
 /// dequantize/requantize to MatMul's output pass.
@@ -48,7 +48,7 @@ inline int conv3d_grid_override()
     return v;
 }
 
-/// The channel counts of one call. A raw DHWIO filter carries them at dims[3]
+/// The channel counts of one call. A raw DHWIO weight carries them at dims[3]
 /// (IC/G) and dims[4] (OC); a blob leads with OC and has no channel axis left,
 /// so IC/G is the activation's split. False when the counts cannot split.
 inline bool conv3d_fill_channels(ConvChannels& gm, const TensorView& act,
@@ -70,13 +70,13 @@ inline bool conv3d_fill_channels(ConvChannels& gm, const TensorView& act,
     return gm.IC_per_G > 0 && gm.OC_per_G > 0;
 }
 
-/// True when the filter reads as one dense [IC/G·KD·KH·KW][OC/G] matrix per
+/// True when the weight reads as one dense [IC/G·KD·KH·KW][OC/G] matrix per
 /// group — the GEMM's B. DHWIO already stores a tap's channels-in/outputs as
-/// one contiguous row, so the raw filter needs no repack: element
+/// one contiguous row, so the raw weight needs no repack: element
 /// (tap, ic, oc) is at (tap·IC/G + ic)·OC + oc, which is exactly row
-/// tap·IC/G + ic with a pitch of OC. A filter that departs from that (a padded
+/// tap·IC/G + ic with a pitch of OC. A weight that departs from that (a padded
 /// pitch, a foreign layout) has no B reading and takes the scalar gather.
-inline bool conv3d_filter_is_matrix(const TensorView& w, const ConvChannels& gm) noexcept
+inline bool conv3d_weight_is_matrix(const TensorView& w, const ConvChannels& gm) noexcept
 {
     if (is_packed_conv3d_weight(w.layout())) {
         return true;
@@ -88,8 +88,8 @@ inline bool conv3d_filter_is_matrix(const TensorView& w, const ConvChannels& gm)
            w.stride_elems(2) == gm.IC_per_G * gm.OC;
 }
 
-/// One group's sub-blob in the prepacked filter: MatMul's whole-K PackedB
-/// panel set for an fp filter, the group's dense k-major matrix for an s8 one
+/// One group's sub-blob in the prepacked weight: MatMul's whole-K PackedB
+/// panel set for an fp weight, the group's dense k-major matrix for an s8 one
 /// — or, for PackedDHWIOSme, MatMul's ZA whole-K block layout for either.
 struct Conv3DPackedWeight {
     int64_t group_elems = 0; ///< elements one group occupies
@@ -105,13 +105,13 @@ Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group
                                              int64_t oc_per_group, int64_t groups,
                                              DataType weight_dtype, bool sme = false) noexcept;
 
-/// The blob the filter prepacks into — the query half of the two-step pack,
+/// The blob the weight prepacks into — the query half of the two-step pack,
 /// what conv3d_prepack returns. Shape [OC, ⌈elems / OC⌉] with an
-/// explicit pitch, like the other conv blobs; rank 0 for a filter with no
+/// explicit pitch, like the other conv blobs; rank 0 for a weight with no
 /// packed form.
 TensorDesc conv3d_packed_weight_desc(const Conv3DAttributes& attrs, const TensorDesc& weight);
 
-/// Fill @p packed, sized from conv3d_packed_weight_desc, from the raw filter.
+/// Fill @p packed, sized from conv3d_packed_weight_desc, from the raw weight.
 void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& weight,
                                TensorView& packed, const ComputeContext& ctx);
 
@@ -120,7 +120,7 @@ void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& 
 void conv3d_packed_weight_pack_i8(const Conv3DAttributes& attrs, const TensorView& weight,
                                   TensorView& packed, const ComputeContext& ctx);
 
-/// Group @p g's B, [kdim][OC/G], from either the raw filter (a pitched view
+/// Group @p g's B, [kdim][OC/G], from either the raw weight (a pitched view
 /// into the caller's tensor — no copy) or the prepacked blob.
 TensorView conv3d_weight_group(const TensorView& weight, const ConvChannels& gm, int64_t g);
 

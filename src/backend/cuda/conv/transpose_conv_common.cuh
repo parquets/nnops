@@ -3,7 +3,7 @@
 ///        TransposeConv2D CUDA routes.
 ///
 /// A transposed convolution scatters: every input pixel contributes its whole
-/// filter to a neighbourhood of outputs, so posed head-on it is not a GEMM. The
+/// weight to a neighbourhood of outputs, so posed head-on it is not a GEMM. The
 /// obvious repair — walk the output pixels and treat the KH·KW taps as the
 /// reduction, zeroing the K positions a stride skips — costs SH·SW times the
 /// MACs (4x on the stride-2 upsamplers that are this op's main use).
@@ -48,7 +48,7 @@ struct ConvParams {
 
     int64_t in_batch = 0, in_c = 0, in_h = 0, in_w = 0;
     int64_t out_batch = 0, out_c = 0, out_h = 0, out_w = 0;
-    // Filter strides in elements for [IC][OC/G][KH][KW]: the output channel, the
+    // Weight strides in elements for [IC][OC/G][KH][KW]: the output channel, the
     // input channel within the group, and the two taps. A class re-points the
     // tap strides and adds a base offset; neither makes k contiguous.
     int64_t w_n = 0, w_ic = 0, w_kh = 0, w_kw = 0;

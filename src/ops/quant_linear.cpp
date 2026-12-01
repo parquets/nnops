@@ -68,8 +68,14 @@ QuantLinearAttributes dequantize_attrs(const QuantLinearAttributes& attrs)
 } // namespace
 
 Status quantize_linear_output_desc(const QuantLinearAttributes& attrs,
-                                   std::span<const TensorDesc> inputs, TensorDesc& out)
+                                   const TensorDesc& input, const TensorDesc& scale,
+                                   const TensorDesc& zero_point, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, scale, zero_point};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -77,9 +83,17 @@ Status quantize_linear_output_desc(const QuantLinearAttributes& attrs,
     return Status::ok;
 }
 
-Status quantize_linear_validate(const QuantLinearAttributes&, std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs)
+Status quantize_linear_validate(const QuantLinearAttributes& attrs, const TensorDesc& input,
+                                const TensorDesc& scale, const TensorDesc& zero_point,
+                                const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, scale, zero_point};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     return check_quant_linear_dtypes(inputs, outputs, true);
 }
 
@@ -91,7 +105,7 @@ Status quantize_linear(const QuantLinearAttributes& attrs, TensorView& out, Tens
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 3, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return quantize_linear_validate(attrs, i, o);
+            return quantize_linear_validate(attrs, i[0], i[1], i.size() > 2 ? i[2] : TensorDesc{}, o[0]);
         }));
 
     switch (ctx.backend) {
@@ -107,8 +121,14 @@ Status quantize_linear(const QuantLinearAttributes& attrs, TensorView& out, Tens
 }
 
 Status dequantize_linear_output_desc(const QuantLinearAttributes& attrs,
-                                     std::span<const TensorDesc> inputs, TensorDesc& out)
+                                     const TensorDesc& input, const TensorDesc& scale,
+                                     const TensorDesc& zero_point, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, scale, zero_point};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -116,9 +136,17 @@ Status dequantize_linear_output_desc(const QuantLinearAttributes& attrs,
     return Status::ok;
 }
 
-Status dequantize_linear_validate(const QuantLinearAttributes&, std::span<const TensorDesc> inputs,
-                                  std::span<const TensorDesc> outputs)
+Status dequantize_linear_validate(const QuantLinearAttributes& attrs, const TensorDesc& input,
+                                  const TensorDesc& scale, const TensorDesc& zero_point,
+                                  const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, scale, zero_point};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     return check_quant_linear_dtypes(inputs, outputs, false);
 }
 
@@ -133,7 +161,7 @@ Status dequantize_linear(const QuantLinearAttributes& attrs_in, TensorView& out,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 3, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return dequantize_linear_validate(attrs, i, o);
+            return dequantize_linear_validate(attrs, i[0], i[1], i.size() > 2 ? i[2] : TensorDesc{}, o[0]);
         }));
 
     switch (ctx.backend) {

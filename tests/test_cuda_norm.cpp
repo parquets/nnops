@@ -93,8 +93,8 @@ BackendOp norm_op(const NormAttributes& attrs)
                                                            : std::vector<TensorDesc>{};
             },
             [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
-                return norm(attrs, o[0], norm_inputs(attrs, i),
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return norm(attrs, o[0], norm_inputs(attrs, i), ctx);
             }};
 }
 
@@ -240,7 +240,7 @@ void run_case(const NormCase& c, const char* what)
     in_descs.reserve(ins.size());
     for (const auto& v : ins) { in_descs.push_back(v.desc()); }
 
-    const std::vector<TensorDesc> outs = desc_one(attrs, norm_output_desc, in_descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return norm_output_desc(at, d, o); }, in_descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_TRUE(od.layout == c.layout);

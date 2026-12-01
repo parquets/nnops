@@ -3,12 +3,12 @@
 /// @brief DepthwiseTransposeConv2D — per-channel transposed 2D convolution, the
 ///        backward of DepthwiseConv, on an NHWC/NDHWC tensor.
 ///
-/// One filter per channel and no cross-channel mixing, so the output has the
+/// One weight per channel and no cross-channel mixing, so the output has the
 /// input's channel count. The input is [N, IH, IW, C] (channel-last); the
 /// weight is [KH][KW][C] (TensorLayout::HWCM) — TensorFlow's depthwise order with the
 /// multiplier dropped, so every tap is a run of C contiguous channels and the
 /// channel lane reads it as one vector. The [C, 1, KH, KW] form is accepted too,
-/// for the grouped TransposeConv2D that hands its filter over unconverted; the
+/// for the grouped TransposeConv2D that hands its weight over unconverted; the
 /// entry repacks it.
 ///
 /// Bias [C] is optional. The output is [N, OH, OW, C] with
@@ -104,11 +104,12 @@ struct DepthwiseTransposeConv2DAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status depthwise_transpose_conv2d_output_desc(
-    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-    TensorDesc& out);
+Status depthwise_transpose_conv2d_output_desc(const DepthwiseTransposeConv2DAttributes& attrs,
+                                              const TensorDesc& input,
+                                              const TensorDesc& weight,
+                                              const TensorDesc& bias, TensorDesc& out);
 
-/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// Execute: every buffer is the caller's; bias may be an empty view. The weight
 /// is read raw — the per-tap [KH][KW][C] order or the [C][1][KH][KW] form a
 /// grouped TransposeConv2D carries — and there is no packed form.
 Status depthwise_transpose_conv2d(const DepthwiseTransposeConv2DAttributes& attrs,

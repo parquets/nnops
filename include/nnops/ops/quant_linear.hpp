@@ -45,14 +45,16 @@ inline QuantGranularity resolve_quant_granularity(const TensorView& scale,
 
 /// x (f32/f16), y_scale (f32), y_zero_point (s8/u8) → y (s8/u8).
 Status quantize_linear_output_desc(const QuantLinearAttributes& attrs,
-                                   std::span<const TensorDesc> inputs, TensorDesc& out);
+                                   const TensorDesc& input, const TensorDesc& scale,
+                                   const TensorDesc& zero_point, TensorDesc& out);
 Status quantize_linear(const QuantLinearAttributes& attrs, TensorView& out, TensorView input,
                        TensorView scale, TensorView zero_point, const ComputeContext& ctx = {});
 
 /// x (s8/u8), x_scale (f32), x_zero_point (s8/u8) → y (f32/f16). An integer
 /// attrs.output_dtype is read as f32 — a dequantized output is always float.
 Status dequantize_linear_output_desc(const QuantLinearAttributes& attrs,
-                                     std::span<const TensorDesc> inputs, TensorDesc& out);
+                                     const TensorDesc& input, const TensorDesc& scale,
+                                     const TensorDesc& zero_point, TensorDesc& out);
 Status dequantize_linear(const QuantLinearAttributes& attrs, TensorView& out, TensorView input,
                          TensorView scale, TensorView zero_point, const ComputeContext& ctx = {});
 

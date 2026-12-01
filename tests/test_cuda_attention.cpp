@@ -239,7 +239,7 @@ void expect_explicit(const std::vector<int64_t>& qdims, int64_t Sk, int64_t H, i
         attrs.output_gate = EpilogueActivateType::Silu;
     }
     auto in = build_explicit(qdims, Sk, H, Hkv, o, dt, 101);
-    run_op_close(test::attention_op(attrs, o.causal), in, tol_abs, tol_rel, what);
+    run_op_close(test::attention_op(attrs, /*causal=*/false), in, tol_abs, tol_rel, what);
 }
 
 // ============================================================
@@ -371,7 +371,7 @@ void expect_cache(const std::vector<int64_t>& qdims, int64_t Sk_new, int64_t H, 
         attrs.output_gate = EpilogueActivateType::Silu;
     }
     auto in = build_cache(qdims, Sk_new, H, Hkv, o, 201);
-    run_op_close(test::attention_op(attrs, o.causal), in, tol_abs, tol_rel, what);
+    run_op_close(test::attention_op(attrs, /*causal=*/true), in, tol_abs, tol_rel, what);
 }
 
 // ============================================================

@@ -38,9 +38,14 @@ Status check_gather_layouts(const TensorDesc& data, const TensorDesc& indices)
 // Gather
 // ============================================================
 
-Status gather_output_desc(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out)
+Status gather_output_desc(const GatherAttributes& attrs, const TensorDesc& data_desc,
+                          const TensorDesc& indices_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -67,9 +72,16 @@ Status gather_output_desc(const GatherAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status gather_validate(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status gather_validate(const GatherAttributes& attrs, const TensorDesc& data_desc,
+                       const TensorDesc& indices, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
@@ -92,7 +104,7 @@ Status gather(const GatherAttributes& attrs, TensorView& out, TensorView data,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return gather_validate(attrs, i, o);
+            return gather_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -111,9 +123,15 @@ Status gather(const GatherAttributes& attrs, TensorView& out, TensorView data,
 // GatherElements
 // ============================================================
 
-Status gather_elements_output_desc(const GatherElementsAttributes&,
-                                   std::span<const TensorDesc> inputs, TensorDesc& out)
+Status gather_elements_output_desc(const GatherElementsAttributes& attrs,
+                                   const TensorDesc& data, const TensorDesc& indices,
+                                   TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data, indices};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -123,10 +141,16 @@ Status gather_elements_output_desc(const GatherElementsAttributes&,
     return Status::ok;
 }
 
-Status gather_elements_validate(const GatherElementsAttributes& attrs,
-                                std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs)
+Status gather_elements_validate(const GatherElementsAttributes& attrs, const TensorDesc& data_desc,
+                                const TensorDesc& indices_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
@@ -158,7 +182,7 @@ Status gather_elements(const GatherElementsAttributes& attrs, TensorView& out, T
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return gather_elements_validate(attrs, i, o);
+            return gather_elements_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -177,9 +201,14 @@ Status gather_elements(const GatherElementsAttributes& attrs, TensorView& out, T
 // GatherND
 // ============================================================
 
-Status gather_nd_output_desc(const GatherNDAttributes& attrs,
-                             std::span<const TensorDesc> inputs, TensorDesc& out)
+Status gather_nd_output_desc(const GatherNDAttributes& attrs, const TensorDesc& data_desc,
+                             const TensorDesc& indices_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -202,9 +231,16 @@ Status gather_nd_output_desc(const GatherNDAttributes& attrs,
     return Status::ok;
 }
 
-Status gather_nd_validate(const GatherNDAttributes& attrs, std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs)
+Status gather_nd_validate(const GatherNDAttributes& attrs, const TensorDesc& data_desc,
+                          const TensorDesc& indices_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
@@ -238,7 +274,7 @@ Status gather_nd(const GatherNDAttributes& attrs, TensorView& out, TensorView da
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return gather_nd_validate(attrs, i, o);
+            return gather_nd_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {

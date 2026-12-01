@@ -11,9 +11,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(PermuteAttributes, permute_cpu)
 NNOPS_DECLARE_CUDA(PermuteAttributes, permute_cuda)
 
-Status permute_output_desc(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
+Status permute_output_desc(const PermuteAttributes& attrs, const TensorDesc& input,
                            TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -32,9 +34,16 @@ Status permute_output_desc(const PermuteAttributes& attrs, std::span<const Tenso
     return Status::ok;
 }
 
-Status permute_validate(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status permute_validate(const PermuteAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out_desc)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out_desc};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
 
     const auto& in = inputs[0];
@@ -80,7 +89,7 @@ Status permute(const PermuteAttributes& attrs, TensorView& out, TensorView input
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return permute_validate(attrs, i, o);
+            return permute_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

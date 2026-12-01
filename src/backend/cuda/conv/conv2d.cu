@@ -4,10 +4,10 @@
 /// The convolution is posed as a GEMM: M is the output pixel axis, N the output
 /// channels of one group, K the reduction over IC/G × KH × KW. The activation is
 /// the gathered operand and therefore lives on A, whose shared-memory tile is
-/// filled tap by tap with a bounds check that zeroes the padding ring; the filter
+/// filled tap by tap with a bounds check that zeroes the padding ring; the weight
 /// is B, read straight out of global memory. An NHWC activation carries the
-/// channels innermost, so the filter is HWIO and the k-flattening is
-/// channel-major inside a tap (k = tap·ICG + ic); the filter's fill and the
+/// channels innermost, so the weight is HWIO and the k-flattening is
+/// channel-major inside a tap (k = tap·ICG + ic); the weight's fill and the
 /// gather walk are both built for that order.
 ///
 /// Shape indices follow the library's convention: an NHWC activation's dims are
@@ -26,17 +26,17 @@
 /// the epilogue once. That is what takes 14x14x256 k3 from 0.21 to 0.066 ms and
 /// the 7x7x512 tail from 0.059 to 0.023 ms.
 ///
-/// A 1x1 filter at unit stride is never gathered at all: it is the dense GEMM's
+/// A 1x1 weight at unit stride is never gathered at all: it is the dense GEMM's
 /// `[pixels][IC] x [IC][OC]` with the activation row as A, so
 /// conv_pointwise_gemm hands that pose to the matmul engine — its shallow tile,
 /// which is the shape a short-K product wants — once the reduction is deep
 /// enough to beat this kernel. Everything below that threshold stays here.
 ///
 /// f32, f16 and bf16 in the dense kernels; a Winograd weight never reaches them
-/// (the dispatch refuses it) and a prepacked filter is opaque to them. The
-/// quantized family (an s8 filter against a pre-quantized u8/s8 activation) is
+/// (the dispatch refuses it) and a prepacked weight is opaque to them. The
+/// quantized family (an s8 weight against a pre-quantized u8/s8 activation) is
 /// conv2d_i8.cu: its own kernel pair, its own split-K reduce and its own
-/// prepacked filter. What both families walk — the parameter block, the A-tile
+/// prepacked weight. What both families walk — the parameter block, the A-tile
 /// row walk, the tap decode, the output addressing and the split-K planner —
 /// is conv2d_common.cuh.
 
@@ -52,8 +52,8 @@
 namespace nnops::backend::cuda {
 namespace {
 
-/// Element (n, k) of one group's filter, walked through its own strides so a
-/// padded or sliced filter tensor is read correctly. The k-flattening is
+/// Element (n, k) of one group's weight, walked through its own strides so a
+/// padded or sliced weight tensor is read correctly. The k-flattening is
 /// channel-major inside a tap (HWIO): k = tap·ICG + ic.
 template <class Elem>
 __device__ inline Elem conv_weight(const ConvParams& p, const void* base, int n, int k)
@@ -300,7 +300,7 @@ void conv_gemm_h_kernel(ConvParams p)
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, ConvHPanel<S, Elem>{sA}, stage, in, m0, k0);
         }
-        // The filter is HWIO with the channel innermost, so a whole 16 B vector
+        // The weight is HWIO with the channel innermost, so a whole 16 B vector
         // is eight consecutive output channels of one k, and the k stride is the
         // group's channel count.
         if (p.weight_vec && n_full && k0 + BK <= K) {
@@ -743,7 +743,7 @@ void conv_gemm_f_kernel(ConvParams p)
         } else {
             conv_fill_a<float, S::threads, BM, BK>(p, ConvFPanel<S>{sA}, stage, in, m0, k0);
         }
-        // The filter is HWIO with the channel innermost, so a vector is four
+        // The weight is HWIO with the channel innermost, so a vector is four
         // consecutive output channels of one k and the k stride is the group's
         // channel count. The B panel keeps the [k][n] order the loop reads.
         if (p.weight_vec && n_full && k0 + BK <= K) {
@@ -1055,11 +1055,11 @@ constexpr int64_t kConvPointwiseF16WidePixels = 16384;
 constexpr int64_t kConvPointwisePoseMinIc = 128;
 constexpr int64_t kConvPointwisePoseMaxIc = 256;
 
-/// `[ic][oc]` to `[oc][ic]` through a 32x32 shared tile. The 1x1 route's filter
+/// `[ic][oc]` to `[oc][ic]` through a 32x32 shared tile. The 1x1 route's weight
 /// is at most a few hundred KB, so this is one launch and one copy, and the pose
 /// it buys is worth 3-8% of the product at these depths.
 template <class Elem>
-__global__ void conv_filter_transpose_kernel(const Elem* __restrict__ src, Elem* __restrict__ dst,
+__global__ void conv_weight_transpose_kernel(const Elem* __restrict__ src, Elem* __restrict__ dst,
                                              int rows, int cols)
 {
     __shared__ Elem tile[32][33];
@@ -1082,9 +1082,9 @@ __global__ void conv_filter_transpose_kernel(const Elem* __restrict__ src, Elem*
     }
 }
 
-/// A 1x1 filter at unit stride, no padding and one group is a plain GEMM, the
+/// A 1x1 weight at unit stride, no padding and one group is a plain GEMM, the
 /// same reduction the CPU route takes as its pointwise plan: the pixel axis is
-/// M, the channels are K, and the HWIO filter's `[IC][OC]` rows are B n-major.
+/// M, the channels are K, and the HWIO weight's `[IC][OC]` rows are B n-major.
 ///
 /// The conv kernel would still gather that A row tap by tap through a
 /// shared-memory panel and carry the split-K planner; the dense engine reads the
@@ -1150,7 +1150,7 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     p.b = wgt.ptr<void>();
     p.c = output.ptr<void>();
     // Short-K f16/bf16 takes the engine's k-major B pose: one transposed copy of
-    // the filter into the workspace, and the panel is read instead of
+    // the weight into the workspace, and the panel is read instead of
     // `ldmatrix.trans`'d. The knob's 0 is the bench's n-major arm.
     const DataType dt = act.data_type();
     const int pose = ::nnops::detail::cuda_conv_pw_pose.load(std::memory_order_relaxed);
@@ -1162,11 +1162,11 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
             const dim3 grid(unsigned(ceil_div(oc, 32)), unsigned(ceil_div(ic, 32)));
             const dim3 block(32, 8);
             if (dt == DataType::f16) {
-                conv_filter_transpose_kernel<__half><<<grid, block, 0, stream>>>(
+                conv_weight_transpose_kernel<__half><<<grid, block, 0, stream>>>(
                     static_cast<const __half*>(wgt.ptr<void>()), static_cast<__half*>(fws.ptr),
                     int(ic), int(oc));
             } else {
-                conv_filter_transpose_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+                conv_weight_transpose_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(wgt.ptr<void>()),
                     static_cast<__nv_bfloat16*>(fws.ptr), int(ic), int(oc));
             }
@@ -1213,7 +1213,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
-    // The quantized family is an s8 filter against a pre-quantized u8/s8
+    // The quantized family is an s8 weight against a pre-quantized u8/s8
     // activation; it owns its own kernel pair (conv2d_i8.cu).
     if (is_quantized_conv2d(wgt.data_type())) {
         if (output.numel() == 0) {
@@ -1234,7 +1234,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
         return Status::unsupported;
     }
     // The int8 blob is the quantized kernel's, and this route would read its
-    // descriptor as an HWIO filter.
+    // descriptor as an HWIO weight.
     if (is_packed_conv_weight(wgt.layout()) || is_wino_weight(wgt.layout()) ||
         is_cuda_conv_weight(wgt.layout())) {
         return Status::unsupported;
@@ -1289,9 +1289,9 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.max_clip = attrs.epilogue.max_clip;
     p.add_to = attrs.add_to;
 
-    // The filter's own strides. `w_k_dense` says the k axis (IC/G·KH·KW) is
-    // contiguous, which is what lets the kernel pose the filter as a plain
-    // [OC/G][K] matrix; a padded filter row is not, and then B is gathered
+    // The weight's own strides. `w_k_dense` says the k axis (IC/G·KH·KW) is
+    // contiguous, which is what lets the kernel pose the weight as a plain
+    // [OC/G][K] matrix; a padded weight row is not, and then B is gathered
     // element by element instead.
     // HWIO [KH][KW][IC/G][OC]
     p.w_kh = wgt.stride_elems(0);
@@ -1301,7 +1301,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.w_k_dense = p.w_n == 1 && p.w_ic == p.oc && p.w_kw == int64_t(p.icg) * p.oc &&
                   p.w_kh == int64_t(p.kw) * p.icg * p.oc;
 
-    // A 16 B cp.async down the filter's contiguous axis: HWIO rows are OC long,
+    // A 16 B cp.async down the weight's contiguous axis: HWIO rows are OC long,
     // and a group's base moves by a whole number of rows.
     const int64_t esz = static_cast<int64_t>(data_type_size(dt));
     const int64_t row = int64_t(p.oc) * esz;

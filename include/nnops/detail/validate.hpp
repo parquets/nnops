@@ -17,6 +17,7 @@
 #include "nnops/detail/bf16.hpp"  // bf16_{cpu,cuda}_enabled (per-backend gate)
 
 #include <cstddef>
+#include <type_traits>
 #include <span>
 
 namespace nnops::detail {
@@ -151,6 +152,19 @@ constexpr bool is_movement_dtype(DataType d) noexcept
     return d == DataType::f32 || d == DataType::f16 || d == DataType::bf16 ||
            d == DataType::s8 || d == DataType::u8 || d == DataType::s32 ||
            d == DataType::s64;
+}
+
+/// Whether a slot is absent: a view with no storage, or a rank-0 descriptor.
+/// The shape queries and the kernels agree on this one test, whether the caller
+/// built the operator's named inputs out of views or out of descriptors.
+template <class T>
+constexpr bool absent(const T& v) noexcept
+{
+    if constexpr (std::is_same_v<T, TensorDesc>) {
+        return v.rank == 0;
+    } else {
+        return v.is_empty();
+    }
 }
 
 /// Rank must lie in [lo, hi]; hi < 0 means unbounded.

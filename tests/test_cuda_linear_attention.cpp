@@ -186,11 +186,7 @@ void run_route(Backend be, const LinearAttentionAttributes& attrs, std::vector<T
                const std::vector<TensorView>& ins, const char* what)
 {
     const test::BackendOp op = test::linear_attention_op(attrs);
-    if (!op) {
-        throw std::runtime_error(std::string(what) + ": create failed");
-    }
-    const Status st =
-        op.compute(be, outs, ins);
+    const Status st = op.compute(be, outs, ins);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": compute returned " + to_string(st));
     }

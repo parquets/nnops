@@ -40,8 +40,8 @@
 ///   block, with the pose's own head of the source index. Its size is what
 ///   decides whether the tap table fits beside it inside three resident blocks.
 /// - **The B fill's fast axis is n, not k**, so a warp's copies are one
-///   contiguous run of the filter. TransposeConv3D's own filter order has the
-///   tap axes innermost, so its entry transposes the filter once a call into
+///   contiguous run of the weight. TransposeConv3D's own weight order has the
+///   tap axes innermost, so its entry transposes the weight once a call into
 ///   Conv3D's DHWIO order and the same 16 B path takes over (3x on a 2x
 ///   upsampling).
 
@@ -118,7 +118,7 @@ template <class Elem, bool TRANS> constexpr int c3_bn()
     return C3Shape<Elem, TRANS>::BN;
 }
 /// One 3-D convolution's geometry, strides and epilogue. The input points at its
-/// batch slice and the output at its batch·group slice; the filter at the
+/// batch slice and the output at its batch·group slice; the weight at the
 /// group's base. Every gather offset is 32-bit, which the host guarantees by
 /// refusing a slice whose span leaves the int range.
 struct C3Params {
@@ -145,7 +145,7 @@ struct C3Params {
     float ep_alpha = 0.0f, ep_beta = 1.0f;
     EpilogueActivateType ep = EpilogueActivateType::None;
     int add_to = 0, pre_act = 0;
-    /// 16 B copies are legal: the activation's tap run and the filter's output
+    /// 16 B copies are legal: the activation's tap run and the weight's output
     /// channel run are each contiguous and aligned.
     int fill_vec = 0, w_vec = 0;
 };
@@ -249,7 +249,7 @@ constexpr int kC3TapMax = 27;
 /// The forward pose needs the tap's displacement in each axis and the linear
 /// source offset those displacements add; the transposed pose needs each
 /// displacement split into its quotient and residue by the stride. Both need the
-/// tap's base in the filter, which is the five-stride sum without the output
+/// tap's base in the weight, which is the five-stride sum without the output
 /// channel.
 template <bool TRANS> struct C3Tap;
 template <> struct C3Tap<false> {
@@ -522,10 +522,10 @@ __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
 }
 
 /// Gather one B stage: BK k by BN output channels. A thread owns one k, so its
-/// tap decodes once and the channel runs walk. Conv3D's DHWIO filter has the
+/// tap decodes once and the channel runs walk. Conv3D's DHWIO weight has the
 /// output channel innermost, so a run is one 16 B copy; TransposeConv3D's own
 /// order puts the tap axes innermost, which is why its entry hands this fill a
-/// filter packed into that order and `w_vec` is the same test Conv3D's is.
+/// weight packed into that order and `w_vec` is the same test Conv3D's is.
 ///
 /// `walk` is one state a k row this thread copies: they advance in lockstep with
 /// the stage, so they are kept together.
@@ -541,7 +541,7 @@ __device__ __forceinline__ void c3_fill_b(const C3Params& p, At at, int n0, int6
                   "a fill pass must divide the k stage and stay inside it");
 
     // The channel run is the fast axis, so a warp's copies are one contiguous
-    // run of the filter — the row is what walks, one k at a time.
+    // run of the weight — the row is what walks, one k at a time.
     const int nr = tid % kCols;
     const int n = n0 + nr * CH;
     constexpr int kSteps = BK / kRowsPerPass;

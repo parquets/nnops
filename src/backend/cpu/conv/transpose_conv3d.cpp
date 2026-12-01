@@ -8,7 +8,7 @@
 /// (simd_kernel/simd_col2im.hpp).
 ///
 /// The volume is [ID·IH·IW] × [IC/G] voxels (one voxel stride of IC) and the
-/// filter is permuted to [IC/G] × [KD·KH·KW·nc], so the col comes out
+/// weight is permuted to [IC/G] × [KD·KH·KW·nc], so the col comes out
 /// pixel-major and the scatter adds whole oc vectors. Depthwise, whose channels
 /// are the vector axis, takes the input volume as its own col and weights each
 /// tap instead.
@@ -47,10 +47,10 @@ namespace {
 //
 // The 2-D NHWC col GEMM one axis deeper:
 // A is the volume as [ID·IH·IW] × [IC/G] voxels (a voxel's channels are
-// contiguous), B is the filter as [IC/G] × [KD·KH·KW·nc] taps, and the scatter
+// contiguous), B is the weight as [IC/G] × [KD·KH·KW·nc] taps, and the scatter
 // adds whole oc vectors out of the pixel-major col. It is the 2-D NHWC
 // structure (transpose_conv2d.cpp) one axis deeper — see that file for why the
-// col beats the pixel kernel once the filter stops staying resident.
+// col beats the pixel kernel once the weight stops staying resident.
 //
 // Depthwise has its own route, as in 2-D: one channel per group makes the
 // channel the vector axis, so the "col" is the input volume itself and each tap
@@ -89,9 +89,9 @@ bool tconv3d_gemm(const ConvChannels& gm, TensorView& output,
         return false;
     }
 
-    // Two col orientations, exactly as in 2-D: [tap][oc] needs the filter
-    // permuted; [oc][tap] lets the raw filter slice be B and pays a transpose
-    // per voxel instead. Walk the smaller of the filter and the col.
+    // Two col orientations, exactly as in 2-D: [tap][oc] needs the weight
+    // permuted; [oc][tap] lets the raw weight slice be B and pays a transpose
+    // per voxel instead. Walk the smaller of the weight and the col.
     const bool direct_w = npix * gm.N < gm.IC_per_G;
 
     const Tconv3dColGeom cg = gm.col3_geom();
@@ -136,7 +136,7 @@ bool tconv3d_depthwise(const ConvChannels& gm, TensorView& output,
     return tconv_depthwise<T>(
         gm, output, inputs, ctx, gm.OD * gm.OH, gm.KD * gm.KH * gm.KW, gm.IC,
         [cg, OH](const T* src, T* row, int64_t task, const T* wd, int64_t m, int64_t nc) {
-            // The tap indexes the repacked filter, not a source stride.
+            // The tap indexes the repacked weight, not a source stride.
             tconv3d_col2im_pixel_major<T>(cg, src, m, nc, 0, row, task / OH, task % OH,
                                           [wd, nc](T* dst, const T* s, int64_t len, int64_t tap) {
                                               row_fma(dst, s, wd + tap * nc, len);

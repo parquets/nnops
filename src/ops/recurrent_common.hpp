@@ -355,7 +355,8 @@ inline void recurrent_prepack(Backend backend, const RecurrentSpec& s,
 
 /// The named inputs back to the positional list the kernel reads, trailing
 /// empty slots dropped. The eight slots are ONNX's input order.
-inline size_t recurrent_flatten(const RecurrentInputs& in, TensorView* slots) noexcept
+template <class T>
+inline size_t recurrent_flatten(const RecurrentInputsT<T>& in, T* slots) noexcept
 {
     slots[0] = in.x;
     slots[1] = in.w;
@@ -366,7 +367,7 @@ inline size_t recurrent_flatten(const RecurrentInputs& in, TensorView* slots) no
     slots[6] = in.initial_c;
     slots[7] = in.p;
     size_t n = 8;
-    while (n > 0 && slots[n - 1].is_empty()) {
+    while (n > 0 && absent(slots[n - 1])) {
         --n;
     }
     return n;

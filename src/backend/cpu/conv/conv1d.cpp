@@ -5,10 +5,10 @@
 /// are the 1D ones, so the GEMM sees exactly the geometry a native 1D
 /// implementation builds (pixel-major). Scheduling is the 2D kernel's, not this
 /// file's: a one-row output has no oh axis, so the 2D plan cuts the columns
-/// instead of the filter (wide_split_chunks in conv2d_implicit_gemm.cpp), which
+/// instead of the weight (wide_split_chunks in conv2d_implicit_gemm.cpp), which
 /// is what makes a 1D call faster than the same values lifted by hand.
 ///
-/// The rank-3 view is NWC with an HWIO filter — the memory order only, the
+/// The rank-3 view is NWC with an HWIO weight — the memory order only, the
 /// logical dims stay [N, C, L].
 ///
 /// The one thing that cannot be delegated: a depthwise geometry takes the 2D
@@ -34,7 +34,7 @@ bool is_fp(DataType dtype) noexcept
     return dtype == DataType::f32 || dtype == DataType::f16 || dtype == DataType::bf16;
 }
 
-/// The lifted filter is the 2D HWIO order, so this is Conv2D's predicate verbatim.
+/// The lifted weight is the 2D HWIO order, so this is Conv2D's predicate verbatim.
 bool is_depthwise_geometry(const Conv2DAttributes& attrs, const TensorView& w)
 {
     if (attrs.groups <= 1 || !is_channel_last_weight(w.layout())) {
@@ -62,7 +62,7 @@ Status conv1d_cpu(const Conv1DAttributes& attrs, TensorView& output,
     a.output_dtype = attrs.output_dtype;
     a.act_quant_dtype = attrs.act_quant_dtype;
     // No 2D Winograd: its square tile has no 1-wide analogue, and Auto would
-    // otherwise resolve to it for a k3s1 filter.
+    // otherwise resolve to it for a k3s1 weight.
     a.algorithm = ConvAlgorithm::ImplicitGemm;
 
     if (attrs.auto_pad != Conv1DAttributes::AutoPad::NOTSET) {
@@ -73,7 +73,7 @@ Status conv1d_cpu(const Conv1DAttributes& attrs, TensorView& output,
 
     TensorView in4 = lift_wide(input);
     TensorView out4 = lift_wide(output);
-    TensorView w4 = lift_filter_wide(weight);
+    TensorView w4 = lift_weight_wide(weight);
 
     TensorView operands[3] = {in4, w4, TensorView{}};
     const size_t n_in = inputs.size();

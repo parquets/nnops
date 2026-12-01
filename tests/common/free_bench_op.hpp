@@ -1,4 +1,6 @@
 #pragma once
+
+#include "common/desc_span_api.hpp"
 /// @file free_bench_op.hpp
 /// @brief The object shape the GEMM benchmarks still write, over the free API.
 ///
@@ -121,13 +123,13 @@ public:
         const ComputeContext c = detail::with_backend(ctx, backend_);
         if (outputs[0].is_empty()) {
             TensorDesc d;
-            if (!is_ok(matmul_prepack_desc(attrs_, inputs[0], c, d))) {
+            if (!is_ok(matmul_prepack_weight_desc(attrs_, inputs[0], c, d))) {
                 return;
             }
             outputs[0] = detail::query_view(d, inputs[0]);
             return;
         }
-        (void)matmul_prepack(attrs_, inputs[0], outputs[0], c);
+        (void)matmul_prepack_weight(attrs_, inputs[0], outputs[0], c);
     }
 
 private:
@@ -177,13 +179,13 @@ public:
         const ComputeContext c = detail::with_backend(ctx, backend_);
         if (outputs[0].is_empty()) {
             TensorDesc d;
-            if (!is_ok(linear_prepack_desc(attrs_, inputs[0], c, d))) {
+            if (!is_ok(linear_prepack_weight_desc(attrs_, inputs[0], c, d))) {
                 return;
             }
             outputs[0] = detail::query_view(d, inputs[0]);
             return;
         }
-        (void)linear_prepack(attrs_, inputs[0], outputs[0], c);
+        (void)linear_prepack_weight(attrs_, inputs[0], outputs[0], c);
     }
 
 private:
@@ -570,9 +572,9 @@ public:
         const RecurrentInputs in = detail::recurrent_slots(inputs);
         if (outputs[0].is_empty()) {
             TensorDesc d;
-            const bool ok = mode_ == RecurrentMode::Rnn ? is_ok(rnn_prepack_desc(rnn_, in, c, d))
-                          : mode_ == RecurrentMode::Gru ? is_ok(gru_prepack_desc(gru_, in, c, d))
-                                                        : is_ok(lstm_prepack_desc(lstm_, in, c, d));
+            const bool ok = mode_ == RecurrentMode::Rnn ? is_ok(rnn_prepack_weight_desc(rnn_, in, c, d))
+                          : mode_ == RecurrentMode::Gru ? is_ok(gru_prepack_weight_desc(gru_, in, c, d))
+                                                        : is_ok(lstm_prepack_weight_desc(lstm_, in, c, d));
             if (!ok) {
                 return;
             }
@@ -580,11 +582,11 @@ public:
             return;
         }
         if (mode_ == RecurrentMode::Rnn) {
-            (void)rnn_prepack(rnn_, in, outputs[0], c);
+            (void)rnn_prepack_weight(rnn_, in, outputs[0], c);
         } else if (mode_ == RecurrentMode::Gru) {
-            (void)gru_prepack(gru_, in, outputs[0], c);
+            (void)gru_prepack_weight(gru_, in, outputs[0], c);
         } else {
-            (void)lstm_prepack(lstm_, in, outputs[0], c);
+            (void)lstm_prepack_weight(lstm_, in, outputs[0], c);
         }
     }
 

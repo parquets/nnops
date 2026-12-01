@@ -39,15 +39,15 @@ struct EltwiseAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor: the NumPy broadcast of the two input shapes.
-Status eltwise_output_desc(const EltwiseAttributes& attrs, std::span<const TensorDesc> inputs,
-                           TensorDesc& out);
+Status eltwise_output_desc(const EltwiseAttributes& attrs, const TensorDesc& a,
+                           const TensorDesc& b, TensorDesc& out);
 
 /// Execute; the backend is ctx.backend.
 Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, TensorView b,
                const ComputeContext& ctx = {});
 
 /// In-place contract: the CPU kernels read before they store.
-bool eltwise_supports_inplace(std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs) noexcept;
+bool eltwise_supports_inplace(const TensorDesc& a, const TensorDesc& b,
+                              const TensorDesc& out) noexcept;
 
 }  // namespace nnops

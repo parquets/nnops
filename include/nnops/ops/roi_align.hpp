@@ -77,8 +77,8 @@ struct RoiAlignAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor: [R, OH, OW, C] from the rois input and the attributes.
-Status roi_align_output_desc(const RoiAlignAttributes& attrs,
-                             std::span<const TensorDesc> inputs, TensorDesc& out);
+Status roi_align_output_desc(const RoiAlignAttributes& attrs, const TensorDesc& input,
+                             const TensorDesc& rois, const TensorDesc& batch, TensorDesc& out);
 
 /// Execute. `batch` may be an empty view: the batch indices are then all zero.
 Status roi_align(const RoiAlignAttributes& attrs, TensorView& out, TensorView input,

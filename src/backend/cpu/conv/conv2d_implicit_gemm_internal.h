@@ -6,14 +6,14 @@
 /// split the matmul routes use:
 ///
 ///   - conv2d_implicit_gemm.cpp    — the f32/f16/bf16 route, the plan, the
-///                                   shared driver and the prepacked-filter pack;
+///                                   shared driver and the prepacked-weight pack;
 ///   - conv2d_implicit_gemm_i8.cpp — the quantized route (s8 weight against an
 ///                                   s8/u8/f32/f16 activation, fp or requantized
 ///                                   output) and the int8 panels' prepack.
 ///
 /// What they share is here: the plan's block heuristics (the plan is one
 /// decision for both families, so its constants and the ic-block ladder are
-/// single-sourced), the staging loop the filter packers run on, and the two
+/// single-sourced), the staging loop the weight packers run on, and the two
 /// per-dtype leaves the shared driver calls — each family owns its own leaf and
 /// its own dtype ladder.
 
@@ -61,7 +61,7 @@ constexpr int64_t kPrepackCap = int64_t{8} << 20;
 constexpr int64_t kTaskTileCap = int64_t{64} << 10;
 
 /// Input-channel block: kdim = ic_block × karea lands in ~144–256, and the
-/// packed-B panel (nr_max × kdim) stays near L1/L2. A 1x1 filter has neither a
+/// packed-B panel (nr_max × kdim) stays near L1/L2. A 1x1 weight has neither a
 /// gather nor a karea multiplier, so K runs four times as wide.
 inline int64_t get_ic_block(int64_t karea, int64_t ic_per_group) noexcept
 {
@@ -69,7 +69,7 @@ inline int64_t get_ic_block(int64_t karea, int64_t ic_per_group) noexcept
         return 256;
     }
     // A narrow channel count takes itself whole even when the ladder would split
-    // it: with every channel of a pixel in the block, one filter row's taps are
+    // it: with every channel of a pixel in the block, one weight row's taps are
     // adjacent, so the gather copies one run instead of `KW` runs of two. That
     // is the 3-channel stem's whole loss (IC=3, 7x7).
     if (ic_per_group * karea <= 256) {
@@ -102,7 +102,7 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
                          const Conv2DGemmPlan& plan, void* scratch);
 
 // =========================================================================
-//  The filter prepack's staging loop — shared by the fp and int8 packers
+//  The weight prepack's staging loop — shared by the fp and int8 packers
 // =========================================================================
 
 /// Run @p body over [0, n) with one staging tile per worker — the NHWC
@@ -133,10 +133,10 @@ void with_stage(const ComputeContext& ctx, int64_t n, int64_t stage_len, Body bo
 } // namespace impl
 
 // =========================================================================
-//  The quantized filter prepack (conv2d_implicit_gemm_i8.cpp)
+//  The quantized weight prepack (conv2d_implicit_gemm_i8.cpp)
 // =========================================================================
 
-/// Fill an s8 blob's panels from the raw HWIO filter and write the R_b table
+/// Fill an s8 blob's panels from the raw HWIO weight and write the R_b table
 /// that trails them (Σ_k weight[oc,k] per output channel).
 void conv_packed_weight_pack_i8(const TensorView& weight, TensorView& packed,
                                 const ConvPackedWeight& g, int64_t ic_per_group,

@@ -1,7 +1,7 @@
 /// @file conv3d_implicit_gemm_i8.cpp
 /// @brief CPU Conv3D — the quantized route.
 ///
-/// An s8 filter against a pre-quantized u8/s8 activation (or an fp one
+/// An s8 weight against a pre-quantized u8/s8 activation (or an fp one
 /// quantized inside the GEMM's A pack), MatMulInteger shaped: the same
 /// im2col → GEMM the float route runs, with the int32 accumulate and the
 /// dequantize/requantize left to MatMul's own output pass. That pass is the
@@ -15,20 +15,20 @@
 /// is gathered as fp with 0 padding and quantized by MatMul's fused A pack with
 /// `act_quant_dtype`'s clamp — 0 quantizes to the zero point either way.
 ///
-/// The filter is DHWIO [KD][KH][KW][IC/G][OC] — TensorFlow's order, which is
+/// The weight is DHWIO [KD][KH][KW][IC/G][OC] — TensorFlow's order, which is
 /// the GEMM's B already; each group's per-channel parameters are handed to the
 /// MatMul view as a slice, so the GEMM's per-column scale, zero point and
 /// compensation all index from 0. The bias is fp on an fp destination and
 /// int32 on s8/u8, as on Conv2D.
 ///
-/// The prepacked blob (conv3d_prepack) holds each group's dense
+/// The prepacked blob (conv3d_prepack_weight) holds each group's dense
 /// k-major matrix, not MatMul's segmented s8 panels: those fold one activation
 /// convention's shift into the blob, and this route accepts u8, s8 and fp
 /// activations alike.
 ///
 /// What is refused rather than approximated: add_to (the integer path has no
 /// residual stage), an fp activation against an output of the other float type,
-/// an unsupported destination dtype, and any filter whose k axis is not dense
+/// an unsupported destination dtype, and any weight whose k axis is not dense
 /// (the scalar gather that backs the float route has no quantized twin).
 
 #include "backend/cpu/conv/conv3d_implicit_gemm_internal.h"
@@ -63,7 +63,7 @@ QuantParams per_tensor(const QuantParams& q)
     return r;
 }
 
-/// A group's slice of the filter's per-channel parameters.
+/// A group's slice of the weight's per-channel parameters.
 QuantParams group_params(const QuantParams& q, int64_t off, int64_t n)
 {
     QuantParams r = q;
@@ -96,8 +96,8 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
     if (kdim <= 0 || npix <= 0 || gm.OC_per_G <= 0) {
         return false;
     }
-    // The filter must read as one dense [IC/G·KD·KH·KW][OC/G] matrix per group.
-    if (!conv3d_filter_is_matrix(wgt, gm)) {
+    // The weight must read as one dense [IC/G·KD·KH·KW][OC/G] matrix per group.
+    if (!conv3d_weight_is_matrix(wgt, gm)) {
         return false;
     }
 
@@ -316,7 +316,7 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
         return false;
     }
 
-    // The group's B is read-only, so every task shares it: the raw filter is
+    // The group's B is read-only, so every task shares it: the raw weight is
     // addressed in place and a prepacked blob is fixed at load time.
     const ComputeContext serial_ctx{};
     ctx.cpu.run(0, tasks, [&](int64_t t) {
@@ -418,7 +418,7 @@ void conv3d_packed_weight_pack_i8(const Conv3DAttributes& attrs, const TensorVie
     NNOPS_ASSERT(pg.total > 0 && packed.numel() >= pg.total &&
                  "conv3d_packed_weight_pack_i8: the buffer does not match the geometry");
 
-    // Row k of a group's B is the filter's (tap, ic) row, offset by the group's
+    // Row k of a group's B is the weight's (tap, ic) row, offset by the group's
     // OC/G column run: a dense k-major matrix the NEON panels are built from, or
     // the ZA block layout, whose pack reads the pitched rows in place.
     const int8_t* const src = weight.ptr<int8_t>();

@@ -1,15 +1,15 @@
 /// @file conv2d_i8.cu
 /// @brief CUDA Conv2D — the quantized route.
 ///
-/// A pre-quantized u8/s8 activation against an s8 HWIO filter, MatMulInteger
+/// A pre-quantized u8/s8 activation against an s8 HWIO weight, MatMulInteger
 /// shaped: the 16x8x32 s8 MMA over a 64-pixel by 64-channel CTA tile (128
 /// channels where the group has them), the per-pixel activation sums folded in
 /// during the gather, and the zero-point compensation applied once in the
-/// epilogue. The activation carries its per-tensor parameters; the filter's
+/// epilogue. The activation carries its per-tensor parameters; the weight's
 /// per-channel arrays are staged by the host entry, and its per-output-channel
-/// sums (R_b) are either reduced on the device or read out of a packed filter.
+/// sums (R_b) are either reduced on the device or read out of a packed weight.
 ///
-/// The route also owns its prepacked filter — PackedHWIOCuda, the k-major
+/// The route also owns its prepacked weight — PackedHWIOCuda, the k-major
 /// panels cut at the tile's own geometry plus the sums table (conv2d_pack.h) —
 /// which turns the fill's sixteen strided byte gathers into one `cp.async`.
 ///
@@ -201,7 +201,7 @@ __device__ inline void conv_fill_a_vec_i8(const ConvParams& p, SmemA sA, int sta
     }
 }
 
-/// R_b[oc] = Σ_k filter[oc,k] over the whole reduction, per global channel.
+/// R_b[oc] = Σ_k weight[oc,k] over the whole reduction, per global channel.
 __global__ void conv_i8_col_sums_kernel(ConvParams p)
 {
     const int oc = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
@@ -224,10 +224,10 @@ __global__ void conv_i8_col_sums_kernel(ConvParams p)
 }
 
 // ============================================================
-// int8 packed filter (PackedHWIOCuda)
+// int8 packed weight (PackedHWIOCuda)
 // ============================================================
 
-/// The blob's geometry, derived from the filter's shape and the attributes so
+/// The blob's geometry, derived from the weight's shape and the attributes so
 /// the descriptor query, the pack pass and the kernel cannot disagree. Bytes:
 /// `[group][k tile][oc block]` panels of BN rows at LD bytes, then the
 /// per-channel sums as `[group][OC/G]` int32.
@@ -416,13 +416,13 @@ void conv_gemm_i8_kernel(ConvParams p)
     conv_split_range(K, BK, p.k_splits, blk.split, kt_begin, kt_count);
     const int kt_end = kt_begin + kt_count;
     const int K_split = std::min(K, kt_end * BK) - kt_begin * BK;
-    // The filter gather's bytes per thread per k tile, and whether such a run
+    // The weight gather's bytes per thread per k tile, and whether such a run
     // can cross a tap. It cannot when icg is a multiple of the run, which the
     // tail check below is what makes sufficient.
     constexpr int kBFillK = BK / (S::threads / BN);
     constexpr int kNVec = kBFillK / 16;
-    static_assert(kBFillK % 16 == 0, "the filter gather writes whole 16 B vectors");
-    // A packed-filter panel is kConvI8PackBN rows of the format's own stride, so
+    static_assert(kBFillK % 16 == 0, "the weight gather writes whole 16 B vectors");
+    // A packed-weight panel is kConvI8PackBN rows of the format's own stride, so
     // a tile wider than the blob reads one panel per block of channels.
     constexpr int kNPanels = BN / kConvI8PackBN;
     constexpr int kPanelBytes = kConvI8PackBN * kConvI8PackLD;
@@ -455,7 +455,7 @@ void conv_gemm_i8_kernel(ConvParams p)
                 ra_single += s;
             }
         }
-        // The filter is HWIO with the channel innermost, so its k axis is not
+        // The weight is HWIO with the channel innermost, so its k axis is not
         // contiguous in memory and B is gathered byte-wise into a k-major panel.
         // The loads are the same either way; the store is what the tile pays
         // for. Thirty-two lanes storing one byte each sit on thirty-two rows at
@@ -465,7 +465,7 @@ void conv_gemm_i8_kernel(ConvParams p)
         // store wavefronts were conflicts, against 79,799 on all the ldmatrix
         // reads together.
         //
-        // A prepacked filter removes the gather altogether — and the sixteen
+        // A prepacked weight removes the gather altogether — and the sixteen
         // strided loads with it, which the vector store above leaves alone.
         {
             const int row = tid % BN;
@@ -904,7 +904,7 @@ template <class AElem> void launch_conv_i8(ConvParams& p, cudaStream_t stream)
 } // anonymous namespace
 
 /// The quantized route's CUDA entry: pre-quantized u8/s8 activation against an
-/// s8 HWIO filter, MatMulInteger-shaped output. The weight's
+/// s8 HWIO weight, MatMulInteger-shaped output. The weight's
 /// per-channel parameters are host arrays by contract and staged here, exactly
 /// as the dense GEMM does.
 Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
@@ -951,7 +951,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.ow = static_cast<int>(output.shape(2));
     p.groups = static_cast<int>(attrs.groups);
     // A blob's descriptor leads with OC, so the reduction's channel count comes
-    // from the activation; a raw filter carries it on its third axis.
+    // from the activation; a raw weight carries it on its third axis.
     p.icg = w_packed ? p.ic / p.groups : static_cast<int>(wgt.shape(2));
     p.ocg = p.oc / p.groups;
     p.kh = static_cast<int>(attrs.kernel_size[0]);
@@ -1041,7 +1041,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.out_kind = static_cast<int>(kind);
 
     // ---- workspace: R_b and the staged per-channel arrays -----------------
-    // A packed filter brings its own sums, so it needs no R_b plane.
+    // A packed weight brings its own sums, so it needs no R_b plane.
     const int64_t rb_off = 0;
     int64_t cursor = w_packed ? 0 : int64_t(p.oc) * 4;
     int64_t off_zpw = -1, off_scw = -1;
@@ -1098,7 +1098,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
 }
 
 // ============================================================
-// the int8 route's prepacked filter, for conv2d_prepack
+// the int8 route's prepacked weight, for conv2d_prepack
 // ============================================================
 
 static_assert(kConvI8PackBN == ConvShapeI8::BN && kConvI8PackBK == ConvShapeI8::BK &&

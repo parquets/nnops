@@ -32,7 +32,8 @@ struct ScatterElementsAttributes {
 };
 
 Status scatter_elements_output_desc(const ScatterElementsAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out);
+                                    const TensorDesc& data, const TensorDesc& indices,
+                                    const TensorDesc& updates, TensorDesc& out);
 Status scatter_elements(const ScatterElementsAttributes& attrs, TensorView& out, TensorView data,
                         TensorView indices, TensorView updates, const ComputeContext& ctx = {});
 
@@ -42,8 +43,9 @@ struct ScatterNDAttributes {
     ScatterReduction reduction = ScatterReduction::None;
 };
 
-Status scatter_nd_output_desc(const ScatterNDAttributes& attrs,
-                              std::span<const TensorDesc> inputs, TensorDesc& out);
+Status scatter_nd_output_desc(const ScatterNDAttributes& attrs, const TensorDesc& data,
+                              const TensorDesc& indices, const TensorDesc& updates,
+                              TensorDesc& out);
 Status scatter_nd(const ScatterNDAttributes& attrs, TensorView& out, TensorView data,
                   TensorView indices, TensorView updates, const ComputeContext& ctx = {});
 

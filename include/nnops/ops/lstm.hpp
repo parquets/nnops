@@ -70,7 +70,7 @@ struct LstmAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptors: Y [T, D, B, H], Y_h and Y_c [D, B, H].
-Status lstm_output_desc(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
+Status lstm_output_desc(const LstmAttributes& attrs, const RecurrentInputsDesc& inputs,
                         TensorDesc& y, TensorDesc& y_h, TensorDesc& y_c);
 
 /// Execute; an empty `y_c` asks for no cell output.
@@ -83,9 +83,9 @@ Status lstm(const LstmAttributes& attrs, TensorView& y, TensorView& y_h, TensorV
 /// one. The blob is then the whole weight — a prepacked call adds the bias it
 /// was packed with, not the one in its own inputs. Weights a kernel cannot
 /// pack leave the query unsupported.
-Status lstm_prepack_desc(const LstmAttributes& attrs, const RecurrentInputs& inputs,
-                         const ComputeContext& ctx, TensorDesc& out);
-Status lstm_prepack(const LstmAttributes& attrs, const RecurrentInputs& inputs,
-                    TensorView& dst, const ComputeContext& ctx);
+Status lstm_prepack_weight_desc(const LstmAttributes& attrs, const RecurrentInputs& inputs,
+                                const ComputeContext& ctx, TensorDesc& out);
+Status lstm_prepack_weight(const LstmAttributes& attrs, const RecurrentInputs& inputs,
+                           TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

@@ -42,7 +42,7 @@ struct SpaceToDepthAttributes {
 };
 
 Status space_to_depth_output_desc(const SpaceToDepthAttributes& attrs,
-                                  std::span<const TensorDesc> inputs, TensorDesc& out);
+                                  const TensorDesc& input, TensorDesc& out);
 Status space_to_depth(const SpaceToDepthAttributes& attrs, TensorView& out, TensorView input,
                       const ComputeContext& ctx = {});
 
@@ -58,8 +58,8 @@ struct PixelShuffleAttributes {
     PixelShuffleMode mode = PixelShuffleMode::Dcr;
 };
 
-Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs,
-                                 std::span<const TensorDesc> inputs, TensorDesc& out);
+Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs, const TensorDesc& input,
+                                 TensorDesc& out);
 Status pixel_shuffle(const PixelShuffleAttributes& attrs, TensorView& out, TensorView input,
                      const ComputeContext& ctx = {});
 

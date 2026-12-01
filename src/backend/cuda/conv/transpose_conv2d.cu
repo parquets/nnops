@@ -3,7 +3,7 @@
 ///        class.
 ///
 /// A transposed convolution scatters: every input pixel contributes its whole
-/// filter to a neighbourhood of outputs, so posed head-on it is not a GEMM. The
+/// weight to a neighbourhood of outputs, so posed head-on it is not a GEMM. The
 /// obvious repair — walk the output pixels and treat the KH·KW taps as the
 /// reduction, zeroing the K positions a stride skips — costs SH·SW times the
 /// MACs (4x on the stride-2 upsamplers that are this op's main use).
@@ -20,11 +20,11 @@
 /// and reuses its tile shapes: the exact MAC count, no padding ring, and a
 /// block grid SH·SW times deeper than the undivided one.
 ///
-/// The filter is [IC, OC/G, KH, KW] — the output channel sits *inside* the
+/// The weight is [IC, OC/G, KH, KW] — the output channel sits *inside* the
 /// reduction — so no k-flattening of it is contiguous and B is always gathered
 /// element by element; only the activation keeps the 16 B lane, and an NHWC
 /// activation has a channel axis dense enough to use it. That also rules out the
-/// vectorized filter fill Conv2D's B side has.
+/// vectorized weight fill Conv2D's B side has.
 ///
 /// Two geometries do not reach the GEMM. A group one channel wide on both sides
 /// — a depthwise transposed convolution, where a 64-wide n tile would run
@@ -51,7 +51,7 @@ using tconv::tconv_store;
 
 namespace {
 
-/// Element (n, k) of one group's filter, walked through its own strides. The k
+/// Element (n, k) of one group's weight, walked through its own strides. The k
 /// flattening is channel-fastest inside a tap.
 template <class Elem>
 __device__ inline Elem tconv_weight(const ConvParams& p, const Elem* base, int n, int k)
@@ -253,7 +253,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
     const int64_t in_base = int64_t(zb) * p.in_batch + int64_t(g) * p.icg * p.in_c;
     const int64_t out_base = int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + tc.out_off;
 
-    // A group owns IC/G consecutive input channels, so its filter slice starts
+    // A group owns IC/G consecutive input channels, so its weight slice starts
     // at g·IC/G·w_ic -- the input axis, not the output one.
     Elem const* W = static_cast<Elem const*>(p.weight) + int64_t(g) * p.icg * p.w_ic + tc.w_off;
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
@@ -272,7 +272,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
     Elem* const sBbase = sAbase + ST * S::kAMax;
 
     const int k_tiles = (K + BK - 1) / BK;
-    constexpr int per = S::threads / BK; // filter rows per round
+    constexpr int per = S::threads / BK; // weight rows per round
 
     // One call is one committed group, whether or not it copies anything: the
     // wait's group count has to stay uniform when the reduction runs dry.
@@ -289,7 +289,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, TConvHPanel<S, Elem>{sA}, stage, in, m0, k0);
         }
-        // One filter column per thread into the n-major panel. The output
+        // One weight column per thread into the n-major panel. The output
         // channel sits inside the reduction, so no vector is contiguous here.
         const int col = tid % BK;
         const int k = k0 + col;
@@ -410,7 +410,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
     const int64_t in_base = int64_t(zb) * p.in_batch + int64_t(g) * p.icg * p.in_c;
     const int64_t out_base = int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + tc.out_off;
 
-    // A group owns IC/G consecutive input channels, so its filter slice starts
+    // A group owns IC/G consecutive input channels, so its weight slice starts
     // at g·IC/G·w_ic -- the input axis, not the output one.
     Elem const* W = static_cast<Elem const*>(p.weight) + int64_t(g) * p.icg * p.w_ic + tc.w_off;
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
@@ -429,7 +429,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
     float* const sBbase = sAbase + ST * S::a_panel(false);
 
     const int k_tiles = (K + BK - 1) / BK;
-    constexpr int per = S::threads / BK; // filter rows per round
+    constexpr int per = S::threads / BK; // weight rows per round
 
     auto fill = [&](int kt, int stage) {
         if (kt >= k_tiles) {
@@ -444,7 +444,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, TConvFPanel{sA}, stage, in, m0, k0);
         }
-        // One filter column per thread into the [k][n] panel.
+        // One weight column per thread into the [k][n] panel.
         const int col = tid % BK;
         const int k = k0 + col;
         const int tap = k / p.icg;
@@ -684,7 +684,7 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     p.add_to = attrs.add_to;
     p.pre_act = attrs.add_to && attrs.residual_pre_activation;
 
-    // The filter is [IC][OC/G][KH][KW].
+    // The weight is [IC][OC/G][KH][KW].
     p.w_ic = wgt.stride_elems(0);
     p.w_n = wgt.stride_elems(1);
     p.w_kh = wgt.stride_elems(2);

@@ -18,7 +18,8 @@ constexpr size_t kSlots = 6;
 
 /// The named inputs back to the positional list the kernel reads, trailing
 /// empty slots dropped.
-size_t flatten(const RoPEInputs& in, TensorView* slots)
+template <class T>
+size_t flatten(const RoPEInputsT<T>& in, T* slots)
 {
     slots[0] = in.input;
     slots[1] = in.scale;
@@ -27,7 +28,7 @@ size_t flatten(const RoPEInputs& in, TensorView* slots)
     slots[4] = in.sin;
     slots[5] = in.position_ids;
     size_t n = kSlots;
-    while (n > 0 && slots[n - 1].is_empty()) {
+    while (n > 0 && detail::absent(slots[n - 1])) {
         --n;
     }
     return n;
@@ -47,18 +48,24 @@ Status rope_cuda(const RoPEAttributes& attrs, TensorView& out, std::span<const T
 }
 #endif
 
-Status rope_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out)
+Status rope_output_desc(const RoPEAttributes&, const RoPEInputsDesc& in, TensorDesc& out)
 {
-    if (inputs.empty() || inputs[0].rank < 1) {
+    if (in.input.rank < 1) {
         return Status::invalid_argument;
     }
-    out = identity_output_shape(inputs)[0];
+    out = in.input;
     return Status::ok;
 }
 
-Status rope_validate(const RoPEAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs)
+Status rope_validate(const RoPEAttributes& attrs, const RoPEInputsDesc& in,
+                     const TensorDesc& out)
 {
+    TensorDesc slots[kSlots];
+    const size_t n = flatten(in, slots);
+    const std::span<const TensorDesc> inputs(slots, n);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // [0] x; [1] optional RMSNorm scale, [2] its optional bias; [3]/[4] an
     // optional precomputed cos/sin table; [5] optional int64 [B]
     // position_ids. An omitted slot is a rank-0 desc, so the table pair does
@@ -185,13 +192,7 @@ Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inpu
         }
     }
 
-    detail::SmallVector<TensorDesc, kSlots> in_d;
-    for (const auto& v : in) {
-        in_d.push_back(v.desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(rope_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                            std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(rope_validate(attrs, rope_descs(inputs), out.desc()));
 
     switch (ctx.backend) {
     case Backend::CPU:
@@ -205,10 +206,12 @@ Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inpu
     }
 }
 
-bool rope_supports_inplace(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs,
+bool rope_supports_inplace(const RoPEInputsDesc& in, const TensorDesc& out,
                            Backend backend) noexcept
 {
-    return backend == Backend::CPU && detail::may_alias_any_input(inputs, outputs);
+    return backend == Backend::CPU &&
+           detail::may_alias_any(out, in.input, in.scale, in.bias, in.cos, in.sin,
+                                 in.position_ids);
 }
 
 } // namespace nnops

@@ -17,9 +17,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(PoolingAttributes, pooling_cpu)
 NNOPS_DECLARE_CUDA(PoolingAttributes, pooling_cuda)
 
-Status pooling_output_desc(const PoolingAttributes& attrs, std::span<const TensorDesc> inputs,
+Status pooling_output_desc(const PoolingAttributes& attrs, const TensorDesc& input,
                            TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty() || inputs[0].rank < 3) {
         return Status::invalid_argument;
     }
@@ -45,9 +47,16 @@ Status pooling_output_desc(const PoolingAttributes& attrs, std::span<const Tenso
     return Status::ok;
 }
 
-Status pooling_validate(const PoolingAttributes& attrs, std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs)
+Status pooling_validate(const PoolingAttributes& attrs, const TensorDesc& input,
+                        const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const auto& in = inputs[0];
 
@@ -83,7 +92,7 @@ Status pooling(const PoolingAttributes& attrs_in, TensorView& out, TensorView in
     NNOPS_TRY(detail::validate_views<2>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return pooling_validate(attrs_in, i, o);
+            return pooling_validate(attrs_in, i[0], o[0]);
         }));
 
     PoolingAttributes attrs = attrs_in;

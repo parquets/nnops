@@ -1,4 +1,6 @@
 #pragma once
+
+#include "common/desc_span_api.hpp"
 /// @file test_harness.hpp
 /// @brief Minimal self-contained test framework for nnops.
 ///

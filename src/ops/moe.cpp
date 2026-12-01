@@ -20,7 +20,8 @@ constexpr size_t kMoESlots = 9;
 /// optionals are dropped; an interior absent slot stays, since the slots after
 /// it are still addressed by position. Five slots is the floor (the last
 /// required input is fc2_experts_weights).
-size_t flatten(const MoEInputs& in, TensorView (&slots)[kMoESlots])
+template <class T>
+size_t flatten(const MoEInputsT<T>& in, T (&slots)[kMoESlots])
 {
     slots[0] = in.input;
     slots[1] = in.router_probs;
@@ -33,7 +34,7 @@ size_t flatten(const MoEInputs& in, TensorView (&slots)[kMoESlots])
     slots[8] = in.router_weights;
 
     size_t n = kMoESlots;
-    while (n > 5 && slots[n - 1].is_empty()) {
+    while (n > 5 && detail::absent(slots[n - 1])) {
         --n;
     }
     return n;
@@ -41,19 +42,23 @@ size_t flatten(const MoEInputs& in, TensorView (&slots)[kMoESlots])
 
 } // anonymous namespace
 
-Status moe_output_desc(const MoEAttributes&, std::span<const TensorDesc> inputs,
-                       TensorDesc& out)
+Status moe_output_desc(const MoEAttributes&, const MoEInputsDesc& in, TensorDesc& out)
 {
-    if (inputs.empty() || inputs[0].rank < 1) {
+    if (in.input.rank < 1) {
         return Status::invalid_argument;
     }
-    out = moe_output_shape(inputs)[0];
+    const TensorDesc shape_in[] = {in.input};
+    out = moe_output_shape(shape_in)[0];
     return Status::ok;
 }
 
-Status moe_validate(const MoEAttributes&, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs)
+Status moe_validate(const MoEAttributes&, const MoEInputsDesc& in, const TensorDesc& out)
 {
+    TensorDesc slots[kMoESlots];
+    const size_t n = flatten(in, slots);
+    const std::span<const TensorDesc> inputs(slots, n);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
     // At least 5 inputs (input, router_probs, fc1_w, fc1_b, fc2_w); fc1_b and
     // the tail may be omitted or passed as an empty view, so only the count
     // bounds and the required head are checked here.
@@ -95,13 +100,7 @@ Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,
         }
     }
 
-    std::vector<TensorDesc> in_d;
-    in_d.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(slots[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(moe_validate(attrs, in_d, std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(moe_validate(attrs, moe_descs(inputs), out.desc()));
 
     switch (ctx.backend) {
     case Backend::CPU:

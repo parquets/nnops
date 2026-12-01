@@ -3,8 +3,8 @@
 ///
 /// s8/u8 activation against an s8/u8 per-channel weight, the destination picking
 /// the requantize. The task grid is the fp route's — a strip of four rows cut to
-/// fit L2, the filter axis splitting a strip into channel chunks when the grid
-/// cannot fill the pool — and the raw HWCM filter is dequantized per row per
+/// fit L2, the weight axis splitting a strip into channel chunks when the grid
+/// cannot fill the pool — and the raw HWCM weight is dequantized per row per
 /// block into a staging vector (see kernel::dwconv_block_quant).
 ///
 /// The fp route and the entry point's dtype dispatch are depthwise_conv.cpp.

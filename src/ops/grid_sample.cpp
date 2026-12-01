@@ -11,9 +11,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(GridSampleAttributes, grid_sample_cpu)
 NNOPS_DECLARE_CUDA(GridSampleAttributes, grid_sample_cuda)
 
-Status grid_sample_output_desc(const GridSampleAttributes&, std::span<const TensorDesc> inputs,
-                               TensorDesc& out)
+Status grid_sample_output_desc(const GridSampleAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& grid, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, grid};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2 || inputs[0].rank < 1 || inputs[1].rank < 1) {
         return Status::invalid_argument;
     }
@@ -21,9 +26,16 @@ Status grid_sample_output_desc(const GridSampleAttributes&, std::span<const Tens
     return Status::ok;
 }
 
-Status grid_sample_validate(const GridSampleAttributes&, std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs)
+Status grid_sample_validate(const GridSampleAttributes& attrs, const TensorDesc& input,
+                            const TensorDesc& grid, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, grid};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
@@ -47,7 +59,7 @@ Status grid_sample(const GridSampleAttributes& attrs, TensorView& out, TensorVie
     NNOPS_TRY(detail::validate_views<3>(
         ctx.backend, outs, ins, 2, 2, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return grid_sample_validate(attrs, i, o);
+            return grid_sample_validate(attrs, i[0], i[1], o[0]);
         }));
 
     switch (ctx.backend) {

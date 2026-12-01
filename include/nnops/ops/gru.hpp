@@ -67,7 +67,7 @@ struct GruAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptors: Y [T, D, B, H] and Y_h [D, B, H].
-Status gru_output_desc(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
+Status gru_output_desc(const GruAttributes& attrs, const RecurrentInputsDesc& inputs,
                        TensorDesc& y, TensorDesc& y_h);
 
 /// Execute; Y and Y_h are the caller's buffers.
@@ -80,9 +80,9 @@ Status gru(const GruAttributes& attrs, TensorView& y, TensorView& y_h,
 /// one. The blob is then the whole weight — a prepacked call adds the bias it
 /// was packed with, not the one in its own inputs. Weights a kernel cannot
 /// pack leave the query unsupported.
-Status gru_prepack_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
-                        const ComputeContext& ctx, TensorDesc& out);
-Status gru_prepack(const GruAttributes& attrs, const RecurrentInputs& inputs,
-                   TensorView& dst, const ComputeContext& ctx);
+Status gru_prepack_weight_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
+                               const ComputeContext& ctx, TensorDesc& out);
+Status gru_prepack_weight(const GruAttributes& attrs, const RecurrentInputs& inputs,
+                          TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

@@ -1,6 +1,6 @@
 #pragma once
 /// @file conv1d.hpp
-/// @brief 1D convolution — NHWC input and HWIO filter, with groups and dilation.
+/// @brief 1D convolution — NHWC input and HWIO weight, with groups and dilation.
 ///
 /// 1D is the 2D convolution with a 1-wide second spatial axis, and that is
 /// exactly how it runs: the activation is lifted from [N, L, C] to
@@ -21,18 +21,18 @@
 ///
 /// Reused from Conv2D rather than reimplemented: the im2col/GEMM tiling, the
 /// int8 route, and the depthwise hand-off (a group of one input and one output
-/// channel runs the depthwise kernels on the raw filter, either layout).
+/// channel runs the depthwise kernels on the raw weight, either layout).
 /// Not offered: Winograd (its square tile has no 1-wide analogue) and
-/// prepacked weights (the filter already is the [OC][IC/G·K] matrix the GEMM
+/// prepacked weights (the weight already is the [OC][IC/G·K] matrix the GEMM
 /// wants, so there is no prepack query).
 ///
-/// Parallelism: the 2D plan splits over (batch, group, output-row chunk, filter
+/// Parallelism: the 2D plan splits over (batch, group, output-row chunk, weight
 /// chunk) and a 1D tensor has exactly one output row, so on a wide pool a 1D
 /// call can leave most workers idle — an int8 conv at N = 1 has a single task.
 /// The CPU driver splits the L axis into contiguous chunks when
 /// the plan under-subscribes the pool, each chunk calling the same kernel on a
 /// sub-view; the chunks write disjoint output positions and read the same
-/// filter, so the result is bit-exact whatever the split. See
+/// weight, so the result is bit-exact whatever the split. See
 /// src/backend/cpu/conv/conv1d.cpp for the rule.
 
 #include "nnops/core/status.hpp"
@@ -98,11 +98,11 @@ struct Conv1DAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status conv1d_output_desc(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out);
+Status conv1d_output_desc(const Conv1DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out);
 
-/// Execute: every buffer is the caller's; bias may be an empty view. The filter
-/// is the raw HWIO tensor — there is no packed form, because the filter already
+/// Execute: every buffer is the caller's; bias may be an empty view. The weight
+/// is the raw HWIO tensor — there is no packed form, because the weight already
 /// is the [OC][IC/G·K] matrix the GEMM reads.
 Status conv1d(const Conv1DAttributes& attrs, TensorView& out, TensorView input,
               TensorView weight, TensorView bias, const ComputeContext& ctx = {});

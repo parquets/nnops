@@ -31,7 +31,7 @@ struct SliceAttributes {
 };
 
 /// output = input[starts[0]:ends[0]:steps[0], ...] along the listed axes.
-Status slice_output_desc(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
+Status slice_output_desc(const SliceAttributes& attrs, const TensorDesc& input,
                          TensorDesc& out);
 Status slice(const SliceAttributes& attrs, TensorView& out, TensorView input,
              const ComputeContext& ctx = {});

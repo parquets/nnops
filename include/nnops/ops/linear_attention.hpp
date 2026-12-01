@@ -88,22 +88,34 @@ struct LinearAttentionAttributes {
 };
 
 /// The inputs, named. See the file header.
-struct LinearAttentionInputs {
-    TensorView query;
-    TensorView key;
-    TensorView value;
-    TensorView gate;
-    TensorView conv_weight;
-    TensorView beta;
+template <class T>
+struct LinearAttentionInputsT {
+    T query;
+    T key;
+    T value;
+    T gate;
+    T conv_weight;
+    T beta;
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using LinearAttentionInputs = LinearAttentionInputsT<TensorView>;
+using LinearAttentionInputsDesc = LinearAttentionInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline LinearAttentionInputsDesc linear_attention_descs(const LinearAttentionInputs& in)
+{
+    return {in.query.desc(), in.key.desc(), in.value.desc(), in.gate.desc(), in.conv_weight.desc(), in.beta.desc()};
+}
 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptors: the result keeps Q's batch, heads and sequence at the
 /// value width, and the state is [B, H_v, Dk, Dv].
 Status linear_attention_output_desc(const LinearAttentionAttributes& attrs,
-                                    std::span<const TensorDesc> inputs,
-                                    TensorDesc& out, TensorDesc& state);
+                                    const LinearAttentionInputsDesc& inputs, TensorDesc& out,
+                                    TensorDesc& state);
 
 /// Execute: both buffers are the caller's, and `state` is read and overwritten.
 Status linear_attention(const LinearAttentionAttributes& attrs, TensorView& out,

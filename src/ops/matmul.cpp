@@ -6,7 +6,7 @@
 /// resolves its output from output_dtype -- s32 for the raw MatMulInteger
 /// accumulate, s8/u8 requantized, f32/f16 dequantized -- not from A's dtype.
 ///
-/// matmul_prepack_desc / matmul_prepack are the caller-driven pair: the query
+/// matmul_prepack_weight_desc / matmul_prepack_weight are the caller-driven pair: the query
 /// answers the descriptor that sizes the blob (unsupported when the B has no
 /// packed form, which is an answer rather than a failure), then the fill writes
 /// the caller's buffer. A float blob holds the whole K, which is what makes it
@@ -34,9 +34,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(MatMulAttributes, matmul_cpu)
 NNOPS_DECLARE_CUDA(MatMulAttributes, matmul_cuda)
 
-Status matmul_output_desc(const MatMulAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out)
+Status matmul_output_desc(const MatMulAttributes& attrs, const TensorDesc& a_desc,
+                          const TensorDesc& b_desc, const TensorDesc& bias_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc, bias_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2 || inputs[0].rank < 2 || inputs[1].rank < 2) {
         return Status::invalid_argument;
     }
@@ -51,9 +56,16 @@ Status matmul_output_desc(const MatMulAttributes& attrs,
     return Status::ok;
 }
 
-Status matmul_validate(const MatMulAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status matmul_validate(const MatMulAttributes& attrs, const TensorDesc& a_desc,
+                       const TensorDesc& b_desc, const TensorDesc& bias_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {a_desc, b_desc, bias_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // A, B, [bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     if (!is_layout_supported(inputs[0].layout, LayoutSupport::Any)) {
@@ -86,7 +98,7 @@ Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
     NNOPS_TRY(detail::validate_views<3>(
         ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return matmul_validate(attrs, i, o);
+            return matmul_validate(attrs, i[0], i[1], i.size() > 2 ? i[2] : TensorDesc{}, o[0]);
         }));
 
     // Backend capabilities that are not descriptor rules. The pre-activation
@@ -111,7 +123,7 @@ Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
     }
 }
 
-Status matmul_prepack_desc(const MatMulAttributes& attrs, const TensorView& weight,
+Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorView& weight,
                            const ComputeContext& ctx, TensorDesc& out)
 {
     if (weight.rank() < 2) {
@@ -136,7 +148,7 @@ Status matmul_prepack_desc(const MatMulAttributes& attrs, const TensorView& weig
     return Status::ok;
 }
 
-Status matmul_prepack(const MatMulAttributes& attrs, const TensorView& weight,
+Status matmul_prepack_weight(const MatMulAttributes& attrs, const TensorView& weight,
                       TensorView& dst, const ComputeContext& ctx)
 {
     if (weight.rank() < 2 || dst.is_empty()) {

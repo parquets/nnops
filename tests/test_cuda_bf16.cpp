@@ -134,8 +134,8 @@ nnops::test::Bf16Op conv_bf16_op(const Attrs& attrs, DescFn desc, ComputeFn comp
             [attrs, compute](Backend be, std::span<TensorView> o,
                              std::span<const TensorView> i) {
                 const TensorView bias = i.size() > 2 ? i[2] : TensorView{};
-                return compute(attrs, o[0], i[0], i[1], bias,
-                               be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return compute(attrs, o[0], i[0], i[1], bias, ctx);
             }};
 }
 
@@ -150,8 +150,8 @@ nnops::test::Bf16Op bf16_split_op(const SplitAttributes& attrs, Call call)
             },
             [attrs, call](Backend be, std::span<TensorView> o,
                           std::span<const TensorView> i) {
-                return call(attrs, o, i,
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return call(attrs, o, i, ctx);
             }};
 }
 
@@ -201,10 +201,29 @@ NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> 
     return n;
 }
 
+/// The free-operator twin of conv_bf16_op: `call(attrs, out, ins, ctx)` runs the
+/// operator on the arm's backend.
+template <class Attrs, class DescFn, class Call>
+nnops::test::Bf16Op bf16_free_op(const Attrs& attrs, DescFn desc, Call call)
+{
+    return {[attrs, desc](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                if (!is_ok(desc(attrs, d, o))) {
+                    return std::vector<TensorDesc>{};
+                }
+                return std::vector<TensorDesc>{o};
+            },
+            [attrs, call](Backend be, std::span<TensorView> o,
+                          std::span<const TensorView> i) {
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return call(attrs, o, i, ctx);
+            }};
+}
+
 /// Norm is the named-input operator, so it needs its own adapter.
 nnops::test::Bf16Op norm_bf16_op(const NormAttributes& attrs)
 {
-    return bf16_free_op(attrs, norm_output_desc,
+    return bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return norm_output_desc(at, d, o); },
                         [](const NormAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return norm(a, o[0], norm_inputs(a, i), c);
@@ -222,27 +241,8 @@ nnops::test::Bf16Op topk_bf16_op(const TopKAttributes& attrs)
                            : std::vector<TensorDesc>{};
             },
             [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
-                return topk(attrs, o[0], o[1], i[0],
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
-            }};
-}
-
-/// The free-operator twin of conv_bf16_op: `call(attrs, out, ins, ctx)` runs the
-/// operator on the arm's backend.
-template <class Attrs, class DescFn, class Call>
-nnops::test::Bf16Op bf16_free_op(const Attrs& attrs, DescFn desc, Call call)
-{
-    return {[attrs, desc](std::span<const TensorDesc> d, Backend) {
-                TensorDesc o;
-                if (!is_ok(desc(attrs, d, o))) {
-                    return std::vector<TensorDesc>{};
-                }
-                return std::vector<TensorDesc>{o};
-            },
-            [attrs, call](Backend be, std::span<TensorView> o,
-                          std::span<const TensorView> i) {
-                return call(attrs, o, i,
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return topk(attrs, o[0], o[1], i[0], ctx);
             }};
 }
 
@@ -256,7 +256,7 @@ NNOPS_TEST(cuda_bf16_unary) {
                            UnaryType::Round, UnaryType::Ceil, UnaryType::Floor}) {
         HostTensor a = rnd({2, 3, 7, 11}, true, 17);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(UnaryAttributes{type, false}, unary_output_desc,
+        run_op_bf16(bf16_free_op(UnaryAttributes{type, false}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_unary");
@@ -264,7 +264,7 @@ NNOPS_TEST(cuda_bf16_unary) {
     {
         HostTensor a = rnd({257}, false, 19, 0.05f, 2.0f);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(UnaryAttributes{UnaryType::Sqrt, false}, unary_output_desc,
+        run_op_bf16(bf16_free_op(UnaryAttributes{UnaryType::Sqrt, false}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_unary_sqrt");
@@ -277,7 +277,7 @@ NNOPS_TEST(cuda_bf16_eltwise) {
         HostTensor a = rnd({2, 3, 5, 13}, true, 17);
         HostTensor b = rnd({2, 3, 5, 13}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(EltwiseAttributes{type, false}, eltwise_output_desc,
+        run_op_bf16(bf16_free_op(EltwiseAttributes{type, false}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_eltwise");
@@ -286,7 +286,7 @@ NNOPS_TEST(cuda_bf16_eltwise) {
         HostTensor a = rnd({4, 6, 9}, true, 17);
         HostTensor b = rnd({4, 6, 9}, true, 29, 0.25f, 1.0f);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(EltwiseAttributes{EltwiseType::Div, false}, eltwise_output_desc,
+        run_op_bf16(bf16_free_op(EltwiseAttributes{EltwiseType::Div, false}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_eltwise_div");
@@ -313,7 +313,7 @@ NNOPS_TEST(cuda_bf16_activation) {
                                                            : 1.0f;
         HostTensor a = rnd({2, 5, 9}, true, 17, -2.0f, 2.0f);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, activation_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_activation");
@@ -330,7 +330,7 @@ NNOPS_TEST(cuda_bf16_matmul) {
         HostTensor a = rnd({s[0], 96}, true, 17);
         HostTensor b = rnd({96, s[1]}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(MatMulAttributes{}, matmul_output_desc,
+        run_op_bf16(bf16_free_op(MatMulAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -344,7 +344,7 @@ NNOPS_TEST(cuda_bf16_matmul) {
         HostTensor a = rnd({40, k}, true, 17);
         HostTensor b = rnd({k, 40}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(MatMulAttributes{}, matmul_output_desc,
+        run_op_bf16(bf16_free_op(MatMulAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -361,7 +361,7 @@ NNOPS_TEST(cuda_bf16_matmul) {
         HostTensor a = rnd({attrs.transpose_a ? 48 : 37, attrs.transpose_a ? 37 : 48}, true, 17);
         HostTensor b = rnd({attrs.transpose_b ? 91 : 48, attrs.transpose_b ? 48 : 91}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(attrs, matmul_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -376,7 +376,7 @@ NNOPS_TEST(cuda_bf16_matmul) {
         HostTensor a = rnd({16, 2048}, true, 17);
         HostTensor b = rnd({2048, 256}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(MatMulAttributes{}, matmul_output_desc,
+        run_op_bf16(bf16_free_op(MatMulAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -394,7 +394,7 @@ NNOPS_TEST(cuda_bf16_matmul) {
         HostTensor b = rnd({65, 43}, false, 29);
         HostTensor bias = rnd({43}, false, 31, -0.25f, 0.25f);
         const HostTensor in[] = {a, b, bias};
-        run_op_bf16(bf16_free_op(attrs, matmul_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -412,7 +412,7 @@ NNOPS_TEST(cuda_bf16_matmul_ptx) {
         HostTensor a = rnd({512, 96}, true, 17);
         HostTensor b = rnd({96, 640}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(MatMulAttributes{}, matmul_output_desc,
+        run_op_bf16(bf16_free_op(MatMulAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -426,7 +426,7 @@ NNOPS_TEST(cuda_bf16_matmul_ptx) {
         HostTensor a = rnd({512, 96}, false, 17);
         HostTensor b = rnd({640, 96}, false, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(attrs, matmul_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -440,7 +440,7 @@ NNOPS_TEST(cuda_bf16_matmul_ptx) {
         HostTensor a = rnd({2057, 96}, false, 17);
         HostTensor b = rnd({4103, 96}, false, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(attrs, matmul_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return matmul_output_desc(at, d, o); },
                     [](const MatMulAttributes& at, auto o, auto i, auto& c) {
                         return matmul(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -453,7 +453,7 @@ NNOPS_TEST(cuda_bf16_matmul_ptx) {
         HostTensor x = rnd({640, 96}, true, 17);
         HostTensor w = rnd({512, 96}, true, 29);
         const HostTensor in[] = {x, w};
-        run_op_bf16(bf16_free_op(attrs, linear_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); },
                     [](const LinearAttributes& at, auto o, auto i, auto& c) {
                         return linear(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -470,7 +470,7 @@ NNOPS_TEST(cuda_bf16_linear) {
         HostTensor w = rnd({64, 96}, false, 13);
         HostTensor bias = rnd({64}, false, 19, -0.25f, 0.25f);
         const HostTensor in[] = {x, w, bias};
-        run_op_bf16(bf16_free_op(attrs, linear_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); },
                     [](const LinearAttributes& at, auto o, auto i, auto& c) {
                         return linear(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -484,7 +484,7 @@ NNOPS_TEST(cuda_bf16_linear) {
         HostTensor x = rnd({33, 130}, true, 11);
         HostTensor w = rnd({40, 130}, false, 13);
         const HostTensor in[] = {x, w};
-        run_op_bf16(bf16_free_op(attrs, linear_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return linear_output_desc(at, d, o); },
                     [](const LinearAttributes& at, auto o, auto i, auto& c) {
                         return linear(at, o[0], i[0], i[1],
                                       i.size() > 2 ? i[2] : TensorView{}, c);
@@ -528,7 +528,7 @@ NNOPS_TEST(cuda_bf16_conv2d) {
                              TensorLayout::HWIO);
         std::vector<HostTensor> own = {act, wgt};
         if (c.bias) { own.push_back(rnd({c.oc}, false, 31, -0.25f, 0.25f)); }
-        run_op_bf16(conv_bf16_op(attrs, conv2d_output_desc, conv2d),
+        run_op_bf16(conv_bf16_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv2d_output_desc(at, d, o); }, conv2d),
                     std::span<const HostTensor>(own), kTolAbs, kTolRel,
                     "cuda_bf16_conv2d");
     }
@@ -545,7 +545,7 @@ NNOPS_TEST(cuda_bf16_transpose_conv2d) {
     HostTensor wgt = rnd({6, 4, 3, 3}, false, 29, -0.25f, 0.25f);
     HostTensor bias = rnd({4}, false, 31, -0.25f, 0.25f);
     const HostTensor in[] = {act, wgt, bias};
-    run_op_bf16(conv_bf16_op(attrs, transpose_conv2d_output_desc, transpose_conv2d),
+    run_op_bf16(conv_bf16_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return transpose_conv2d_output_desc(at, d, o); }, transpose_conv2d),
                 std::span<const HostTensor>(in), kTolAbs, kTolRel,
                 "cuda_bf16_transpose_conv2d");
 }
@@ -561,7 +561,7 @@ NNOPS_TEST(cuda_bf16_depthwise_conv) {
     HostTensor w = rnd({3, 3, C}, false, 23, -0.5f, 0.5f, TensorLayout::HWCM);
     HostTensor b = rnd({C}, false, 29, -0.25f, 0.25f);
     const HostTensor ins[] = {in, w, b};
-    run_op_bf16(conv_bf16_op(attrs, depthwise_conv_output_desc, depthwise_conv),
+    run_op_bf16(conv_bf16_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return depthwise_conv_output_desc(at, d, o); }, depthwise_conv),
                 std::span<const HostTensor>(ins), kTolAbs, kTolRel,
                 "cuda_bf16_depthwise_conv");
 }
@@ -577,7 +577,7 @@ NNOPS_TEST(cuda_bf16_depthwise_transpose_conv) {
     HostTensor wgt = rnd({2, 2, C}, false, 29, -0.25f, 0.25f,
                          TensorLayout::HWCM);
     const HostTensor in[] = {act, wgt};
-    run_op_bf16(conv_bf16_op(attrs, depthwise_transpose_conv2d_output_desc,
+    run_op_bf16(conv_bf16_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return depthwise_transpose_conv2d_output_desc(at, d, o); },
                              depthwise_transpose_conv2d),
                 std::span<const HostTensor>(in), kTolAbs, kTolRel,
                 "cuda_bf16_depthwise_transpose_conv");
@@ -594,7 +594,7 @@ NNOPS_TEST(cuda_bf16_pooling) {
         HostTensor a = rnd({1, 9, 11, 8}, false, 13, -1.0f, 1.0f,
                            TensorLayout::NHWC);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, pooling_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pooling_output_desc(at, d, o); },
                         [](const PoolingAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return pooling(a, o[0], i[0], c);
@@ -614,7 +614,7 @@ NNOPS_TEST(cuda_bf16_softmax) {
         HostTensor a = rnd({2, 37, 5}, false, 17, -2.0f, 2.0f,
                            TensorLayout::NHWC);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, softmax_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
                         [](const SoftmaxAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return softmax(a, o[0], i[0], c);
@@ -670,7 +670,7 @@ NNOPS_TEST(cuda_bf16_reduce) {
         attrs.keepdims = true;
         HostTensor a = rnd({3, 4, 13}, true, 17, -1.0f, 1.0f);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, reduce_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
                         [](const ReduceAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return reduce(a, o[0], i[0], c);
@@ -689,7 +689,7 @@ NNOPS_TEST(cuda_bf16_resize) {
         HostTensor a = rnd({1, 7, 9, 4}, false, 17, -1.0f, 1.0f,
                            TensorLayout::NHWC);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, resize_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return resize_output_desc(at, d, o); },
                         [](const ResizeAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return resize(a, o[0], i[0], c);
@@ -706,7 +706,7 @@ NNOPS_TEST(cuda_bf16_cumsum) {
         attrs.reverse = reverse;
         HostTensor a = rnd({3, 11, 5}, true, 17, -1.0f, 1.0f);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, cumsum_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_cumsum");
@@ -721,7 +721,7 @@ NNOPS_TEST(cuda_bf16_move) {
     {
         HostTensor a = rnd({2, 3, 4, 5}, true, 17);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(PermuteAttributes{{0, 1, 3, 2}}, permute_output_desc,
+        run_op_bf16(bf16_free_op(PermuteAttributes{{0, 1, 3, 2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_permute");
@@ -733,7 +733,7 @@ NNOPS_TEST(cuda_bf16_move) {
         attrs.axes = {1, 2};
         HostTensor a = rnd({3, 8, 9}, true, 17);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, slice_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_slice");
@@ -742,7 +742,7 @@ NNOPS_TEST(cuda_bf16_move) {
         HostTensor a = rnd({2, 3, 4}, true, 17);
         HostTensor b = rnd({2, 5, 4}, true, 29);
         const HostTensor in[] = {a, b};
-        run_op_bf16(bf16_free_op(ConcatAttributes{1}, concat_output_desc,
+        run_op_bf16(bf16_free_op(ConcatAttributes{1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_concat");
@@ -762,7 +762,7 @@ NNOPS_TEST(cuda_bf16_move) {
         TileAttributes attrs;
         attrs.repeats = {2, 3};
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, tile_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_tile");
@@ -776,7 +776,7 @@ NNOPS_TEST(cuda_bf16_move) {
         attrs.constant_value = 0.25f;
         HostTensor a = rnd({2, 3, 6, 7}, true, 17);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, pad_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_pad");
@@ -794,7 +794,7 @@ NNOPS_TEST(cuda_bf16_gather_scatter) {
         HostTensor data = rnd({4, 6, 3}, true, 17);
         HostTensor index = idxs({4, 3, 3}, {0, 2, 5, 1, 4, 3, 5, 0, 2, 2, 3, 1});
         const HostTensor in[] = {data, index};
-        run_op_bf16(bf16_free_op(attrs, gather_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_gather");
@@ -808,7 +808,7 @@ NNOPS_TEST(cuda_bf16_gather_scatter) {
         HostTensor index = idxs({4, 3}, {0, 2, 5, 1, 4, 0, 5, 2, 3, 4, 1, 0});
         HostTensor updates = rnd({4, 3}, false, 29);
         const HostTensor in[] = {data, index, updates};
-        run_op_bf16(bf16_free_op(attrs, scatter_elements_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_scatter");
@@ -821,7 +821,7 @@ NNOPS_TEST(cuda_bf16_gather_scatter) {
         HostTensor index = idxs({4, 3}, {0, 2, 5, 1, 4, 0, 5, 2, 3, 4, 1, 0});
         HostTensor updates = rnd({4, 3}, false, 29);
         const HostTensor in[] = {data, index, updates};
-        run_op_bf16(bf16_free_op(attrs, scatter_elements_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }),
                     std::span<const HostTensor>(in), kTolAbs, kTolRel,
                     "cuda_bf16_scatter_add");
@@ -844,7 +844,7 @@ NNOPS_TEST(cuda_bf16_topk_argmax) {
         attrs.axis = 1;
         HostTensor a = distinct({4, 7}, 1);
         const HostTensor in[] = {a};
-        run_op_bf16(bf16_free_op(attrs, argminmax_output_desc,
+        run_op_bf16(bf16_free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return argminmax_output_desc(at, d, o); },
                         [](const ArgMinMaxAttributes& a, std::span<TensorView> o,
                            std::span<const TensorView> i, const ComputeContext& c) {
                             return argmax(a, o[0], i[0], c);

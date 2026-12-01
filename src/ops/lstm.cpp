@@ -66,24 +66,30 @@ constexpr size_t kSlots = 8;
 
 } // anonymous namespace
 
-Status lstm_output_desc(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
+Status lstm_output_desc(const LstmAttributes& attrs, const RecurrentInputsDesc& in,
                         TensorDesc& y, TensorDesc& y_h, TensorDesc& y_c)
 {
-    if (inputs.size() < 3) {
+    if (in.x.rank < 3 || in.r.rank < 3) {
         return Status::invalid_argument;
     }
+    // Position 2 is R; W's slot is not read for the shape.
+    const TensorDesc rec_in[] = {in.x, TensorDesc{}, in.r};
     const std::vector<TensorDesc> shape =
         recurrent_output_shape(attrs.hidden_size, rnn_num_directions(attrs.direction),
-                               /*with_cell=*/true, inputs);
+                               /*with_cell=*/true, rec_in);
     y = shape[0];
     y_h = shape[1];
     y_c = shape[2];
     return Status::ok;
 }
 
-Status lstm_validate(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
-                     std::span<const TensorDesc> outputs)
+Status lstm_validate(const LstmAttributes& attrs, const RecurrentInputsDesc& in,
+                   const TensorDesc& y, const TensorDesc& y_h, const TensorDesc& y_c)
 {
+    TensorDesc slots[8];
+    const std::span<const TensorDesc> inputs(slots, detail::recurrent_flatten(in, slots));
+    const TensorDesc out_arr[] = {y, y_h, y_c};
+    const std::span<const TensorDesc> outputs(out_arr, 3);
     if (attrs.layout != 0) {
         return Status::unsupported;
     }
@@ -98,18 +104,13 @@ Status lstm(const LstmAttributes& attrs, TensorView& y, TensorView& y_h, TensorV
     TensorView outs[] = {y, y_h, y_c};
 
     NNOPS_TRY(detail::recurrent_bf16_gate(ctx.backend, outs, in));
-    detail::SmallVector<TensorDesc, kSlots> in_d;
-    for (const auto& v : in) {
-        in_d.push_back(v.desc());
-    }
-    const TensorDesc out_d[3] = {y.desc(), y_h.desc(), y_c.desc()};
-    NNOPS_TRY(lstm_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                            std::span<const TensorDesc>(out_d, 3)));
+    NNOPS_TRY(lstm_validate(attrs, recurrent_descs(inputs), y.desc(), y_h.desc(),
+                            y_c.desc()));
     return detail::recurrent_run(ctx.backend, lstm_spec(attrs), resolve_lstm_kernel(ctx.backend),
                                  outs, in, ctx);
 }
 
-Status lstm_prepack_desc(const LstmAttributes& attrs, const RecurrentInputs& inputs,
+Status lstm_prepack_weight_desc(const LstmAttributes& attrs, const RecurrentInputs& inputs,
                          const ComputeContext& ctx, TensorDesc& out)
 {
     TensorView slots[kSlots];
@@ -117,7 +118,7 @@ Status lstm_prepack_desc(const LstmAttributes& attrs, const RecurrentInputs& inp
     return detail::recurrent_prepack_query(ctx.backend, lstm_spec(attrs), in, ctx, out);
 }
 
-Status lstm_prepack(const LstmAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
+Status lstm_prepack_weight(const LstmAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
                     const ComputeContext& ctx)
 {
     TensorView slots[kSlots];

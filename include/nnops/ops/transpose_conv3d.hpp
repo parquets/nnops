@@ -63,9 +63,10 @@ struct TransposeConv3DAttributes {
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
 Status transpose_conv3d_output_desc(const TransposeConv3DAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out);
+                                    const TensorDesc& input, const TensorDesc& weight,
+                                    const TensorDesc& bias, TensorDesc& out);
 
-/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// Execute: every buffer is the caller's; bias may be an empty view. The weight
 /// is read raw — [IC][OC/G][KD][KH][KW] — and there is no packed form.
 Status transpose_conv3d(const TransposeConv3DAttributes& attrs, TensorView& out,
                         TensorView input, TensorView weight, TensorView bias,

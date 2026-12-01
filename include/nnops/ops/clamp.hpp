@@ -26,7 +26,7 @@ struct ClampAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status clamp_output_desc(const ClampAttributes& attrs, std::span<const TensorDesc> inputs,
+Status clamp_output_desc(const ClampAttributes& attrs, const TensorDesc& input,
                          TensorDesc& out);
 
 /// Execute; the backend is ctx.backend.
@@ -34,7 +34,6 @@ Status clamp(const ClampAttributes& attrs, TensorView& out, TensorView input,
              const ComputeContext& ctx = {});
 
 /// In-place contract: the CPU kernels read before they store.
-bool clamp_supports_inplace(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) noexcept;
+bool clamp_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

@@ -14,7 +14,7 @@
 /// the valid window [t_lo, t_hi) — every tap in range — runs free of bounds
 /// tests, with the two edges left to the scalar tap loop.
 ///
-/// The lane spans channels and the HWCM filter is read directly. Four residue
+/// The lane spans channels and the HWCM weight is read directly. Four residue
 /// steps share one weight vector per tap, and 16 channels (two vectors) are
 /// swept per pass so a pixel's 64-byte line is touched once.
 ///
@@ -124,7 +124,7 @@ void dwtconv_impl(const DwtConvGeom& gm, TensorView& output,
     const int64_t in_row = input.row_stride_elems();
     const int64_t out_n = output.stride_elems(0);
     const int64_t out_row = output.row_stride_elems();
-    // The raw HWCM [KH][KW][C] filter: one tap is C contiguous channels.
+    // The raw HWCM [KH][KW][C] weight: one tap is C contiguous channels.
     const int64_t w_kh = weight.stride_elems(0);
     const int64_t w_kw = weight.stride_elems(1);
     const int64_t C = gm.C;
@@ -305,7 +305,7 @@ void dwtconv_impl(const DwtConvGeom& gm, TensorView& output,
 }
 
 /// The fp kernels' choice: the per-tap form for the channel lane, the scalar
-/// form when the filter outruns the unrolled tap count.
+/// form when the weight outruns the unrolled tap count.
 template <class T>
 void dwtconv_fp(const DwtConvGeom& gm, TensorView& output, std::span<const TensorView> inputs,
                 const ComputeContext& ctx)
@@ -339,7 +339,7 @@ Status depthwise_transpose_conv_cpu(const DepthwiseTransposeConv2DAttributes& at
         return Status::unsupported;
     }
 
-    // The per-tap form is what the channel lane reads; a filter in the
+    // The per-tap form is what the channel lane reads; a weight in the
     // [C, 1, KH, KW] order — what a grouped TransposeConv2D hands
     // over — has its channels a plane apart, so it is repacked once here rather
     // than read strided through every tap.
@@ -348,7 +348,7 @@ Status depthwise_transpose_conv_cpu(const DepthwiseTransposeConv2DAttributes& at
     std::array<TensorView, 3> operands;
     if (weight.rank() == 4) {
         if (weight.shape(0) != gm.C || weight.shape(1) != 1) {
-            return Status::unsupported; // not one filter per channel
+            return Status::unsupported; // not one weight per channel
         }
         const int64_t taps = gm.KH * gm.KW;
         const size_t es = data_type_size(weight.data_type());

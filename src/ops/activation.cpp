@@ -12,9 +12,14 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ActivationAttributes, activation_cpu)
 NNOPS_DECLARE_CUDA(ActivationAttributes, activation_cuda)
 
-Status activation_output_desc(const ActivationAttributes&, std::span<const TensorDesc> inputs,
-                              TensorDesc& out)
+Status activation_output_desc(const ActivationAttributes& attrs, const TensorDesc& input,
+                              const TensorDesc& slope, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, slope};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -22,9 +27,16 @@ Status activation_output_desc(const ActivationAttributes&, std::span<const Tenso
     return Status::ok;
 }
 
-Status activation_validate(const ActivationAttributes& attrs, std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs)
+Status activation_validate(const ActivationAttributes& attrs, const TensorDesc& input,
+                           const TensorDesc& slope_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, slope_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     const size_t n_in = attrs.type == ActivationType::PRelu ? 2 : 1;
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), n_in, n_in, 1));
     if (attrs.type != ActivationType::PRelu) {
@@ -66,7 +78,7 @@ Status activation(const ActivationAttributes& attrs, TensorView& out, TensorView
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, std::span<const TensorView>(ins, n_in), want, want, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return activation_validate(attrs, i, o);
+            return activation_validate(attrs, i[0], i.size() > 1 ? i[1] : TensorDesc{}, o[0]);
         }));
 
     const std::span<const TensorView> view_in(ins, n_in);
@@ -82,6 +94,10 @@ Status activation(const ActivationAttributes& attrs, TensorView& out, TensorView
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(activation)
+bool activation_supports_inplace(const TensorDesc& input, const TensorDesc& slope,
+                                 const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, input, slope);
+}
 
 } // namespace nnops

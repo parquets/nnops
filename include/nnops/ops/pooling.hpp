@@ -77,8 +77,8 @@ struct PoolingAttributes {
 
 /// Output descriptor for the fixed window / global / adaptive forms; 2D:
 /// [N, IH, IW, C] -> [N, OH, OW, C], 3D adds a D axis, global -> [N, 1, ..., C].
-Status pooling_output_desc(const PoolingAttributes& attrs,
-                           std::span<const TensorDesc> inputs, TensorDesc& out);
+Status pooling_output_desc(const PoolingAttributes& attrs, const TensorDesc& input,
+                           TensorDesc& out);
 
 /// Execute. auto_pad is resolved into explicit leading padding here, before the
 /// kernel sees the attributes.

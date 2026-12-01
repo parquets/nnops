@@ -48,11 +48,11 @@ namespace {
 //
 // The activation is normalised to one s8 plane per call (dwtconv_i8_plane), so
 // every storage type meets one zero-point convention. The weight's zero point
-// folds into the product — a [C, 1, KH, KW] filter broadcasts (w − zp_w) as a
-// scalar, the HWCM filter is staged as int16 lanes once per call.
+// folds into the product — a [C, 1, KH, KW] weight broadcasts (w − zp_w) as a
+// scalar, the HWCM weight is staged as int16 lanes once per call.
 // The activation's cannot: (x − zp_x) does not fit a byte, so it becomes the
 // accumulator's seed, −zp_x·Σ(w − zp_w) over the taps live across the whole
-// window, and the boundary pixels, whose tap set is filtered, take the explicit
+// window, and the boundary pixels, whose tap set is clipped, take the explicit
 // per-tap form instead.
 
 /// The s8 plane the int8 kernels read: one byte per element, the activation's
@@ -182,7 +182,7 @@ Status dwtconv_i8_weight(const TensorView& weight, int64_t KH, int64_t KW, int64
 
 
 /// Spatial int8: the lane spans channels, one 16-channel block of one pixel
-/// per accumulate step, the filter read from the staged int16 copy.
+/// per accumulate step, the weight read from the staged int16 copy.
 template <typename TOut>
 Status dwtconv_i8(const DwtConvGeom& gm, TensorView& output,
                        std::span<const TensorView> inputs, const DwtI8Plane& pl, const int16_t* wq,

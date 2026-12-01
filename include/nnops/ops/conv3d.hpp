@@ -3,16 +3,16 @@
 /// @brief 3D convolution over NDHWC activations.
 ///
 /// Input [N, ID, IH, IW, IC] (channel-last), weight [KD, KH, KW, IC/G, OC] —
-/// TensorFlow's conv3d filter, the shape *is* the filter and the output
+/// TensorFlow's conv3d weight, the shape *is* the weight and the output
 /// channel is contiguous — output [N, OD, OH, OW, OC], optional bias [OC].
-/// Grouped and dilated. The activation and the filter order must pair (see
+/// Grouped and dilated. The activation and the weight order must pair (see
 /// validate()).
 ///
-/// conv3d() takes the raw filter, or the blob conv3d_prepack() built for it
+/// conv3d() takes the raw weight, or the blob conv3d_prepack_weight() built for it
 /// (PackedDHWIO, or PackedDHWIOSme on an AArch64 SME machine). The prepack is
 /// the caller's decision because it allocates the buffer; it is what lets a
 /// repeated call skip the per-call B pack — and, for the SME blob, what puts
-/// each group's GEMM on the ZA tiles — and a prepacked filter is refused by
+/// each group's GEMM on the ZA tiles — and a prepacked weight is refused by
 /// every input it was not packed for.
 
 #include "nnops/core/status.hpp"
@@ -36,8 +36,8 @@ inline constexpr bool is_quantized_conv3d(DataType weight_dtype) noexcept {
 /// shape: the caller names the route, and validate() refuses a weight that does
 /// not belong to it.
 enum class Conv3DAlgorithm : uint8_t {
-    ImplicitGemm = 0,  ///< Grouped im2col + GEMM (any geometry, raw or packed filter)
-    Depthwise,         ///< groups == OC == IC/G == 1, raw [KD][KH][KW][C] filter
+    ImplicitGemm = 0,  ///< Grouped im2col + GEMM (any geometry, raw or packed weight)
+    Depthwise,         ///< groups == OC == IC/G == 1, raw [KD][KH][KW][C] weight
 };
 
 /// Attributes describing a 3D convolution.
@@ -63,7 +63,7 @@ struct Conv3DAttributes {
 
     /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
     /// the default. `Depthwise` requires groups == OC == IC/G == 1 and the raw
-    /// DHWIO filter, which the channel-lane kernel reads as [KD][KH][KW][C]. A
+    /// DHWIO weight, which the channel-lane kernel reads as [KD][KH][KW][C]. A
     /// weight that does not belong to the named route is refused at validate(),
     /// never silently rerouted.
     Conv3DAlgorithm algorithm = Conv3DAlgorithm::ImplicitGemm;
@@ -94,7 +94,7 @@ struct Conv3DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-/// Recommendation, not a validity gate: true when the filter geometry is the
+/// Recommendation, not a validity gate: true when the weight geometry is the
 /// depthwise one (groups == OC and IC/G == 1, channel-last).
 bool depthwise_applicable(const Conv3DAttributes& attrs, const TensorDesc& weight);
 
@@ -111,8 +111,8 @@ inline Conv3DAlgorithm conv3d_recommend(const Conv3DAttributes& attrs,
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status conv3d_output_desc(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out);
+Status conv3d_output_desc(const Conv3DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out);
 
 /// Execute: every buffer is the caller's; bias may be an empty view.
 Status conv3d(const Conv3DAttributes& attrs, TensorView& out, TensorView input,
@@ -120,11 +120,11 @@ Status conv3d(const Conv3DAttributes& attrs, TensorView& out, TensorView input,
 
 /// Prepack query: the blob to allocate for this route, or unsupported when the
 /// route has no packed form (Depthwise). Reads metadata only.
-Status conv3d_prepack_desc(const Conv3DAttributes& attrs, const TensorView& weight,
-                           const ComputeContext& ctx, TensorDesc& out);
+Status conv3d_prepack_weight_desc(const Conv3DAttributes& attrs, const TensorView& weight,
+                                  const ComputeContext& ctx, TensorDesc& out);
 
-/// Fill the caller's buffer from the raw filter.
-Status conv3d_prepack(const Conv3DAttributes& attrs, const TensorView& weight,
-                      TensorView& dst, const ComputeContext& ctx);
+/// Fill the caller's buffer from the raw weight.
+Status conv3d_prepack_weight(const Conv3DAttributes& attrs, const TensorView& weight,
+                             TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

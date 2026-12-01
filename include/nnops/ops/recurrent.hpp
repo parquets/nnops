@@ -65,15 +65,27 @@ inline constexpr int64_t recurrent_gates(RecurrentMode mode) noexcept {
 /// The ONNX input list, named — the three operators share it. The optional
 /// slots are empty views, so a caller may leave every trailing one default.
 /// rnn()/gru()/lstm() flatten these back to positions 0..7 in this order.
-struct RecurrentInputs {
-    TensorView x;              ///< [T, B, I]
-    TensorView w;              ///< [D, G·H, I], or the prepacked blob
-    TensorView r;              ///< [D, G·H, H]
-    TensorView b;              ///< [D, 2·G·H], the W half then the R half
-    TensorView sequence_lens;  ///< [B] int32
-    TensorView initial_h;      ///< [D, B, H]
-    TensorView initial_c;      ///< [D, B, H], LSTM only
-    TensorView p;              ///< peepholes, LSTM only and not implemented
+template <class T>
+struct RecurrentInputsT {
+    T x;              ///< [T, B, I]
+    T w;              ///< [D, G·H, I], or the prepacked blob
+    T r;              ///< [D, G·H, H]
+    T b;              ///< [D, 2·G·H], the W half then the R half
+    T sequence_lens;  ///< [B] int32
+    T initial_h;      ///< [D, B, H]
+    T initial_c;      ///< [D, B, H], LSTM only
+    T p;              ///< peepholes, LSTM only and not implemented
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using RecurrentInputs = RecurrentInputsT<TensorView>;
+using RecurrentInputsDesc = RecurrentInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline RecurrentInputsDesc recurrent_descs(const RecurrentInputs& in)
+{
+    return {in.x.desc(), in.w.desc(), in.r.desc(), in.b.desc(), in.sequence_lens.desc(), in.initial_h.desc(), in.initial_c.desc(), in.p.desc()};
+}
 
 }  // namespace nnops

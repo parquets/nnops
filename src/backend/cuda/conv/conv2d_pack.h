@@ -1,5 +1,5 @@
 /// @file conv2d_pack.h
-/// @brief The CUDA int8 conv's prepacked filter: its descriptor query and its
+/// @brief The CUDA int8 conv's prepacked weight: its descriptor query and its
 ///        pack pass, the pair conv2d_prepack drives.
 ///
 /// The blob is PackedHWIOCuda — per group, one 64-row by 64-byte panel per (k
@@ -8,7 +8,7 @@
 /// The tail rows (an oc block past OC/G) and the tail k of the last tile are
 /// written as zeros, which is what the panel would have gathered anyway, so the
 /// kernel needs no predicate on either axis. After the panels comes the
-/// per-channel filter sum `Σ_k W[oc, k]` in `[group][OC/G]` order: the raw
+/// per-channel weight sum `Σ_k W[oc, k]` in `[group][OC/G]` order: the raw
 /// route recomputes those on the device on every call, and the requant's
 /// zero-point compensation reads them.
 ///
@@ -25,11 +25,11 @@
 
 namespace nnops::backend::cuda {
 
-/// The blob's descriptor for this filter, or a rank-0 one when the geometry has
-/// no blob (anything but an s8 HWIO filter on the implicit-GEMM route).
+/// The blob's descriptor for this weight, or a rank-0 one when the geometry has
+/// no blob (anything but an s8 HWIO weight on the implicit-GEMM route).
 TensorDesc conv_i8_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
-/// Fill `out`, a buffer from the query above, from the raw filter.
+/// Fill `out`, a buffer from the query above, from the raw weight.
 Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                                   TensorView& out, const ComputeContext& ctx);
 

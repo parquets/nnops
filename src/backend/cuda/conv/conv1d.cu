@@ -6,7 +6,7 @@
 /// native 1D implementation builds (pixel-major). Scheduling is the 2D
 /// kernel's, not this file's.
 ///
-/// The rank-3 view is NWC with an HWIO filter — the memory order only, the
+/// The rank-3 view is NWC with an HWIO weight — the memory order only, the
 /// logical dims stay [N, C, L].
 ///
 /// The one thing that cannot be delegated: a depthwise geometry takes the 2D
@@ -52,16 +52,16 @@ TensorView lift_wide(const TensorView& v)
                       v.layout());
 }
 
-/// An HWIO [K, IC/G, OC] filter as [1, K, IC/G, OC]. The innermost row is OC
+/// An HWIO [K, IC/G, OC] weight as [1, K, IC/G, OC]. The innermost row is OC
 /// either way, so the strides the kernel walks are the rank-3 ones.
-TensorView lift_filter_wide(const TensorView& w)
+TensorView lift_weight_wide(const TensorView& w)
 {
     const int64_t s[4] = {1, w.shape(0), w.shape(1), w.shape(2)};
     return TensorView(std::span<const int64_t>(s, 4), w.data_type(), raw(w), w.pitch(),
                       w.layout());
 }
 
-/// The lifted filter is the 2D HWIO order, so this is Conv2D's predicate
+/// The lifted weight is the 2D HWIO order, so this is Conv2D's predicate
 /// verbatim: one input channel a group on both sides.
 bool is_depthwise_geometry(const Conv2DAttributes& attrs, const TensorView& w)
 {
@@ -112,7 +112,7 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
     }
     TensorView in4 = lift_wide(input);
     TensorView out4 = lift_wide(output);
-    TensorView w4 = lift_filter_wide(weight);
+    TensorView w4 = lift_weight_wide(weight);
 
     TensorView operands[3] = {in4, w4, TensorView{}};
     const size_t n_in = inputs.size();

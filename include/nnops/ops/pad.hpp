@@ -38,8 +38,7 @@ struct PadAttributes {
     float constant_value = 0.0f;
 };
 
-Status pad_output_desc(const PadAttributes& attrs, std::span<const TensorDesc> inputs,
-                       TensorDesc& out);
+Status pad_output_desc(const PadAttributes& attrs, const TensorDesc& input, TensorDesc& out);
 Status pad(const PadAttributes& attrs, TensorView& out, TensorView input,
            const ComputeContext& ctx = {});
 

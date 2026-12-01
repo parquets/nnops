@@ -20,13 +20,13 @@ struct WhereAttributes {
 };
 
 /// Output descriptor: the broadcast of cond, x and y (x's dtype).
-Status where_output_desc(const WhereAttributes& attrs, std::span<const TensorDesc> inputs,
-                         TensorDesc& out);
+Status where_output_desc(const WhereAttributes& attrs, const TensorDesc& cond,
+                         const TensorDesc& x, const TensorDesc& y, TensorDesc& out);
 Status where(const WhereAttributes& attrs, TensorView& out, TensorView cond, TensorView x,
              TensorView y, const ComputeContext& ctx = {});
 
 /// In-place contract: the CPU kernels read before they store.
-bool where_supports_inplace(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) noexcept;
+bool where_supports_inplace(const TensorDesc& cond, const TensorDesc& x, const TensorDesc& y,
+                            const TensorDesc& out) noexcept;
 
 }  // namespace nnops

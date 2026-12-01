@@ -67,23 +67,29 @@ constexpr size_t kSlots = 8;
 
 } // anonymous namespace
 
-Status gru_output_desc(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
+Status gru_output_desc(const GruAttributes& attrs, const RecurrentInputsDesc& in,
                        TensorDesc& y, TensorDesc& y_h)
 {
-    if (inputs.size() < 3) {
+    if (in.x.rank < 3 || in.r.rank < 3) {
         return Status::invalid_argument;
     }
+    // Position 2 is R; W's slot is not read for the shape.
+    const TensorDesc rec_in[] = {in.x, TensorDesc{}, in.r};
     const std::vector<TensorDesc> shape =
         recurrent_output_shape(attrs.hidden_size, rnn_num_directions(attrs.direction),
-                               /*with_cell=*/false, inputs);
+                               /*with_cell=*/false, rec_in);
     y = shape[0];
     y_h = shape[1];
     return Status::ok;
 }
 
-Status gru_validate(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs)
+Status gru_validate(const GruAttributes& attrs, const RecurrentInputsDesc& in,
+                   const TensorDesc& y, const TensorDesc& y_h)
 {
+    TensorDesc slots[8];
+    const std::span<const TensorDesc> inputs(slots, detail::recurrent_flatten(in, slots));
+    const TensorDesc out_arr[] = {y, y_h};
+    const std::span<const TensorDesc> outputs(out_arr, 2);
     if (attrs.layout != 0) {
         return Status::unsupported;
     }
@@ -98,18 +104,12 @@ Status gru(const GruAttributes& attrs, TensorView& y, TensorView& y_h,
     TensorView outs[] = {y, y_h};
 
     NNOPS_TRY(detail::recurrent_bf16_gate(ctx.backend, outs, in));
-    detail::SmallVector<TensorDesc, kSlots> in_d;
-    for (const auto& v : in) {
-        in_d.push_back(v.desc());
-    }
-    const TensorDesc out_d[2] = {y.desc(), y_h.desc()};
-    NNOPS_TRY(gru_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                           std::span<const TensorDesc>(out_d, 2)));
+    NNOPS_TRY(gru_validate(attrs, recurrent_descs(inputs), y.desc(), y_h.desc()));
     return detail::recurrent_run(ctx.backend, gru_spec(attrs), resolve_gru_kernel(ctx.backend),
                                  outs, in, ctx);
 }
 
-Status gru_prepack_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
+Status gru_prepack_weight_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
                         const ComputeContext& ctx, TensorDesc& out)
 {
     TensorView slots[kSlots];
@@ -117,7 +117,7 @@ Status gru_prepack_desc(const GruAttributes& attrs, const RecurrentInputs& input
     return detail::recurrent_prepack_query(ctx.backend, gru_spec(attrs), in, ctx, out);
 }
 
-Status gru_prepack(const GruAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
+Status gru_prepack_weight(const GruAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
                    const ComputeContext& ctx)
 {
     TensorView slots[kSlots];

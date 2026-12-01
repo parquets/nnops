@@ -266,7 +266,7 @@ double run_conv_i8(const ConvBenchCase& c, const char* label, bool packed = fals
     TensorView av = view(ashape, adt, a.data(), alay, qa);
     TensorView wv = view(wshape, DataType::s8, w.data(), wlay, qw);
     const TensorDesc descs[] = {av.desc(), wv.desc()};
-    const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
+    const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv2d_output_desc(at, d, o); }, descs).front();
     const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
     int64_t on = 1;
     for (auto d : odims) { on *= d; }
@@ -287,14 +287,14 @@ double run_conv_i8(const ConvBenchCase& c, const char* label, bool packed = fals
     TensorView bv;
     if (packed) {
         TensorDesc qd;
-        if (!is_ok(conv2d_prepack_desc(attrs, dwv, std::nullopt, cuda_context(), qd)) ||
+        if (!is_ok(conv2d_prepack_weight_desc(attrs, dwv, std::nullopt, cuda_context(), qd)) ||
             qd.rank != 2) {
             throw std::runtime_error("conv2d int8: the packed filter query is empty");
         }
         dblob = CudaBuffer(static_cast<size_t>(qd.numel()));
         bshape = {qd.dims[0], qd.dims[1]};
         bv = view(bshape, DataType::s8, dblob.data(), qd.layout, qw);
-        if (!is_ok(conv2d_prepack(attrs, dwv, bv, cuda_context()))) {
+        if (!is_ok(conv2d_prepack_weight(attrs, dwv, bv, cuda_context()))) {
             throw std::runtime_error("conv2d int8: the pack failed");
         }
         NNOPS_CUDA_CHECK(cudaDeviceSynchronize());

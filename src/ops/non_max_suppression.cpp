@@ -24,16 +24,16 @@ Status nms_cuda(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
 #endif
 
 Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& attrs,
-                                       std::span<const TensorDesc> inputs,
+                                       const NonMaxSuppressionInputsDesc& in,
                                        TensorDesc& indices, TensorDesc& num_selected)
 {
     // Suggested capacity: every (batch, class) can select at most its candidate
     // count, and top_k caps that. The count output says what was used.
     int64_t cap = 0;
-    if (inputs.size() >= 2 && inputs[0].rank == 3 && inputs[1].rank == 3) {
-        const int64_t B = inputs[0].dims[0];
-        const int64_t N = inputs[0].dims[1];
-        const int64_t C = inputs[1].dims[1];
+    if (in.boxes.rank == 3 && in.scores.rank == 3) {
+        const int64_t B = in.boxes.dims[0];
+        const int64_t N = in.boxes.dims[1];
+        const int64_t C = in.scores.dims[1];
         const int64_t per_class = attrs.top_k > 0 ? std::min(attrs.top_k, N) : N;
         cap = B * C * per_class;
     }
@@ -74,9 +74,17 @@ bool scalar_slot_ok(const TensorDesc& d, bool integral)
 } // anonymous namespace
 
 Status non_max_suppression_validate(const NonMaxSuppressionAttributes& attrs,
-                                    std::span<const TensorDesc> inputs,
-                                    std::span<const TensorDesc> outputs)
+                                    const NonMaxSuppressionInputsDesc& in,
+                                    const TensorDesc& indices, const TensorDesc& num_selected)
 {
+    const TensorDesc slots[] = {in.boxes, in.scores, in.max_output_boxes_per_class,
+                               in.iou_threshold, in.score_threshold};
+    size_t n_in = 5;
+    while (n_in > 2 && slots[n_in - 1].rank == 0) { --n_in; }
+    const std::span<const TensorDesc> inputs(slots, n_in);
+    const TensorDesc out_arr[] = {indices, num_selected};
+    const std::span<const TensorDesc> outputs(out_arr, 2);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 5, 2));
     if (attrs.center_point_box != 0 && attrs.center_point_box != 1) {
         return Status::invalid_argument;
@@ -145,12 +153,8 @@ Status non_max_suppression(const NonMaxSuppressionAttributes& attrs, TensorView&
             return Status::unsupported;
         }
     }
-    TensorDesc in_d[5];
-    for (size_t i = 0; i < n; ++i) {
-        in_d[i] = ins[i].desc();
-    }
-    const TensorDesc out_d[] = {indices.desc(), num_selected.desc()};
-    NNOPS_TRY(non_max_suppression_validate(attrs, std::span<const TensorDesc>(in_d, n), out_d));
+    NNOPS_TRY(non_max_suppression_validate(attrs, non_max_suppression_descs(in),
+                                           indices.desc(), num_selected.desc()));
 
     const std::span<const TensorView> view_in(ins, n);
     switch (ctx.backend) {

@@ -313,7 +313,7 @@ struct Conv1DPair {
 
         // The control arm: the operator's own lift, handed straight to Conv2D.
         TensorView in4 = cpu::lift_wide(in);
-        TensorView w4  = cpu::lift_filter_wide(w);
+        TensorView w4  = cpu::lift_weight_wide(w);
         out4 = cpu::lift_wide(out);
 
         Conv2DAttributes a2{};
@@ -423,7 +423,7 @@ struct I8Conv1DPair {
         ins1d = {in, w, b};
 
         TensorView in4 = cpu::lift_wide(in);
-        TensorView w4  = cpu::lift_filter_wide(w);
+        TensorView w4  = cpu::lift_weight_wide(w);
         out4 = cpu::lift_wide(out);
 
         Conv2DAttributes a2{};

@@ -62,18 +62,30 @@ struct NonMaxSuppressionAttributes {
 
 /// The five positional slots, named. The three scalars may be empty views; a
 /// missing slot takes ONNX's default of 0.
-struct NonMaxSuppressionInputs {
-    TensorView boxes;                     ///< [B, N, 4]
-    TensorView scores;                    ///< [B, C, N]
-    TensorView max_output_boxes_per_class;  ///< [1] s32 | s64, optional
-    TensorView iou_threshold;               ///< [1] f32, optional
-    TensorView score_threshold;             ///< [1] f32, optional
+template <class T>
+struct NonMaxSuppressionInputsT {
+    T boxes;                     ///< [B, N, 4]
+    T scores;                    ///< [B, C, N]
+    T max_output_boxes_per_class;  ///< [1] s32 | s64, optional
+    T iou_threshold;               ///< [1] f32, optional
+    T score_threshold;             ///< [1] f32, optional
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using NonMaxSuppressionInputs = NonMaxSuppressionInputsT<TensorView>;
+using NonMaxSuppressionInputsDesc = NonMaxSuppressionInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline NonMaxSuppressionInputsDesc non_max_suppression_descs(const NonMaxSuppressionInputs& in)
+{
+    return {in.boxes.desc(), in.scores.desc(), in.max_output_boxes_per_class.desc(), in.iou_threshold.desc(), in.score_threshold.desc()};
+}
 
 /// Both output descriptors in one query: indices are [cap, 3] s64 (cap is the
 /// suggested upper bound B*C*min(N, top_k)) and num_selected is [1] s64.
 Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& attrs,
-                                       std::span<const TensorDesc> inputs,
+                                       const NonMaxSuppressionInputsDesc& inputs,
                                        TensorDesc& indices, TensorDesc& num_selected);
 
 /// Execute; the caller sizes `indices` and reads `num_selected[0]` back.

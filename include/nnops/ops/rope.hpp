@@ -128,19 +128,32 @@ struct RoPEAttributes {
 ///   cos, sin      [S, rotary_dim/2]  a precomputed table pair, both or
 ///                 neither
 ///   position_ids  int64 [B]  the absolute position of each batch's first row
-struct RoPEInputs {
-    TensorView input;
-    TensorView scale;
-    TensorView bias;
-    TensorView cos;
-    TensorView sin;
-    TensorView position_ids;
+template <class T>
+struct RoPEInputsT {
+    T input;
+    T scale;
+    T bias;
+    T cos;
+    T sin;
+    T position_ids;
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using RoPEInputs = RoPEInputsT<TensorView>;
+using RoPEInputsDesc = RoPEInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline RoPEInputsDesc rope_descs(const RoPEInputs& in)
+{
+    return {in.input.desc(), in.scale.desc(), in.bias.desc(), in.cos.desc(), in.sin.desc(), in.position_ids.desc()};
+}
 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor: the input's shape.
-Status rope_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out);
+Status rope_output_desc(const RoPEAttributes& attrs, const RoPEInputsDesc& inputs,
+                        TensorDesc& out);
 
 /// Execute.
 Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inputs,
@@ -149,8 +162,7 @@ Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inpu
 /// In-place contract: outputs[0] may take the storage of an input with the same
 /// element geometry. The CPU kernel reads every element before storing it; the
 /// CUDA kernel marks its operands `__restrict__`, so the answer is no there.
-bool rope_supports_inplace(std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs,
+bool rope_supports_inplace(const RoPEInputsDesc& inputs, const TensorDesc& out,
                            Backend backend = Backend::CPU) noexcept;
 
 }  // namespace nnops

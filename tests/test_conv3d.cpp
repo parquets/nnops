@@ -107,14 +107,14 @@ static TensorView prepack_filter(const Conv3DAttributes& attrs, const TensorView
 {
     ComputeContext ctx;
     TensorDesc q;
-    NNOPS_EXPECT_EQ(conv3d_prepack_desc(attrs, weight, ctx, q), Status::ok);
+    NNOPS_EXPECT_EQ(conv3d_prepack_weight_desc(attrs, weight, ctx, q), Status::ok);
     NNOPS_EXPECT_TRUE(q.rank > 0);
     const int64_t pitch = q.row_stride_elems * static_cast<int64_t>(data_type_stride_unit(q.dtype));
     const TensorView shape_view(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, nullptr, pitch, q.layout,
                                 weight.quant_params());
     blob.assign(shape_view.storage_bytes(), 0);
     TensorView pv(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, blob.data(), pitch, q.layout, weight.quant_params());
-    NNOPS_EXPECT_EQ(conv3d_prepack(attrs, weight, pv, ctx), Status::ok);
+    NNOPS_EXPECT_EQ(conv3d_prepack_weight(attrs, weight, pv, ctx), Status::ok);
     return pv;
 }
 
@@ -478,7 +478,7 @@ NNOPS_TEST(conv3d_prepacked_filter) {
                       TensorLayout::DHWIO);
         ComputeContext ctx;
         TensorDesc q;
-        NNOPS_EXPECT_EQ(conv3d_prepack_desc(depthwise, wt, ctx, q), Status::unsupported);
+        NNOPS_EXPECT_EQ(conv3d_prepack_weight_desc(depthwise, wt, ctx, q), Status::unsupported);
     }
 
     test_vs_ref({1, 8, 3, 4, 5}, {3, 3, 3, 8, 8}, k3, /*has_bias=*/true,

@@ -11,9 +11,10 @@ namespace nnops {
 NNOPS_DECLARE_CPU(PadAttributes, pad_cpu)
 NNOPS_DECLARE_CUDA(PadAttributes, pad_cuda)
 
-Status pad_output_desc(const PadAttributes& attrs, std::span<const TensorDesc> inputs,
-                       TensorDesc& out)
+Status pad_output_desc(const PadAttributes& attrs, const TensorDesc& input, TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -29,9 +30,16 @@ Status pad_output_desc(const PadAttributes& attrs, std::span<const TensorDesc> i
     return Status::ok;
 }
 
-Status pad_validate(const PadAttributes& attrs, std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs)
+Status pad_validate(const PadAttributes& attrs, const TensorDesc& input,
+                    const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const auto& in = inputs[0];
     if (!is_layout_supported(in.layout, LayoutSupport::Any)) {
@@ -82,7 +90,7 @@ Status pad(const PadAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return pad_validate(attrs, i, o);
+            return pad_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

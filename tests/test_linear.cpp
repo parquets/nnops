@@ -15,7 +15,7 @@
 /// with the output's QuantParams) follows `output_dtype`, not the operand dtype,
 /// and takes an int32 [N] bias.
 ///
-/// The prepack pair is linear_prepack_desc / linear_prepack: the query answers
+/// The prepack pair is linear_prepack_weight_desc / linear_prepack_weight: the query answers
 /// with layout PackedB (rank 2, N leading; unsupported for a dtype with no
 /// packed form, a u8 weight among them) and a numel the caller sizes the buffer
 /// from. The float blob is the GEMM's nr-wide panels over the whole K, so
@@ -73,7 +73,7 @@ namespace {
 /// The prepack pair as one query-then-fill: an empty outputs[0] receives the
 /// descriptor view (no data), a populated one receives the packed data. A
 /// weight with no packed form leaves the query answer untouched, which is what
-/// a caller tests with linear_prepack_desc's status.
+/// a caller tests with linear_prepack_weight_desc's status.
 void prepack_weight_into(const LinearAttributes& attrs, std::span<const TensorView> in,
                          std::span<TensorView> out, const ComputeContext& ctx = {})
 {
@@ -82,7 +82,7 @@ void prepack_weight_into(const LinearAttributes& attrs, std::span<const TensorVi
     }
     if (out[0].is_empty()) {
         TensorDesc d;
-        if (!is_ok(linear_prepack_desc(attrs, in[0], ctx, d))) {
+        if (!is_ok(linear_prepack_weight_desc(attrs, in[0], ctx, d))) {
             return;
         }
         const std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
@@ -91,7 +91,7 @@ void prepack_weight_into(const LinearAttributes& attrs, std::span<const TensorVi
                             in[0].quant_params());
         return;
     }
-    NNOPS_EXPECT_TRUE(is_ok(linear_prepack(attrs, in[0], out[0], ctx)));
+    NNOPS_EXPECT_TRUE(is_ok(linear_prepack_weight(attrs, in[0], out[0], ctx)));
 }
 
 }  // namespace
@@ -749,7 +749,7 @@ NNOPS_TEST(linear_int8_output_matches_ref) {
     }
 }
 
-// ---- The prepacked weight — linear_prepack_desc / linear_prepack ----
+// ---- The prepacked weight — linear_prepack_weight_desc / linear_prepack_weight ----
 
 namespace {
 
@@ -1037,7 +1037,7 @@ NNOPS_TEST(linear_prepacked_weight_quantized_has_no_blob) {
 
     TensorDesc q;
     NNOPS_EXPECT_TRUE(
-        !is_ok(linear_prepack_desc(LinearAttributes{}, weight, {}, q)));
+        !is_ok(linear_prepack_weight_desc(LinearAttributes{}, weight, {}, q)));
     NNOPS_EXPECT_EQ(q.rank, int64_t(0));
 }
 
@@ -1319,6 +1319,6 @@ NNOPS_TEST(linear_q4_1_has_no_packed_blob) {
 
     TensorDesc q;
     NNOPS_EXPECT_TRUE(
-        !is_ok(linear_prepack_desc(LinearAttributes{}, wv, {}, q)));
+        !is_ok(linear_prepack_weight_desc(LinearAttributes{}, wv, {}, q)));
     NNOPS_EXPECT_EQ(q.rank, int64_t(0));
 }

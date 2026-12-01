@@ -1,9 +1,9 @@
 /// @file conv1d.cpp
 /// @brief Conv1D operator dispatch — descriptor checks and the kernel table.
 ///
-/// The filter order pairs with the activation exactly as it does on Conv2D: an
+/// The weight order pairs with the activation exactly as it does on Conv2D: an
 /// NHWC activation takes HWIO [K, IC/G, OC]. Only the raw order is accepted — a
-/// prepacked blob has no 1D form, since the filter already is the [OC][IC/G·K]
+/// prepacked blob has no 1D form, since the weight already is the [OC][IC/G·K]
 /// matrix the GEMM wants.
 ///
 /// Everything else — the depthwise hand-off, the int8 route, the L-axis chunk
@@ -20,9 +20,14 @@ NNOPS_DECLARE_CUDA(Conv1DAttributes, conv1d_cuda)
 
 // ---- shape inference and validation ----------------------------------------
 
-Status conv1d_output_desc(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out)
+Status conv1d_output_desc(const Conv1DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -47,9 +52,17 @@ Status conv1d_output_desc(const Conv1DAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status conv1d_validate(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status conv1d_validate(const Conv1DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     // Rank 3 exactly: the lift reads shape(2) as the signal and fabricates the
@@ -58,11 +71,11 @@ Status conv1d_validate(const Conv1DAttributes& attrs, std::span<const TensorDesc
     NNOPS_TRY(detail::check_rank(outputs[0].rank, 3, 3));
     NNOPS_TRY(detail::check_rank(inputs[1].rank, 3, 3));
 
-    // A raw HWIO filter only: the packed and Winograd forms describe a 2D kernel.
+    // A raw HWIO weight only: the packed and Winograd forms describe a 2D kernel.
     NNOPS_TRY(detail::require(is_channel_last(inputs[0].layout) &&
                               is_channel_last_weight(inputs[1].layout)));
 
-    // Same rule as Conv2D: a quantized filter's floating-point activation and
+    // Same rule as Conv2D: a quantized weight's floating-point activation and
     // output are one type, since the route quantizes the activation per call
     // and requantizes into that same float.
     if (is_quantized_conv1d(inputs[1].dtype) && !outputs.empty()) {
@@ -89,13 +102,7 @@ Status conv1d(const Conv1DAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(conv1d_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                              std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(conv1d_validate(attrs, input.desc(), weight.desc(), bias.desc(), out.desc()));
 
     const std::span<const TensorView> view_in(ins, n);
     if (ctx.backend == Backend::CPU) {

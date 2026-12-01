@@ -37,7 +37,7 @@ inline constexpr bool is_quantized_transpose_conv2d(DataType weight_dtype) noexc
 /// to it.
 enum class TransposeConv2DAlgorithm : uint8_t {
     ColGemm = 0,  ///< Pixel/col-GEMM kernel (any geometry)
-    Depthwise,    ///< groups == IC == OC, raw [C][1][KH][KW] filter
+    Depthwise,    ///< groups == IC == OC, raw [C][1][KH][KW] weight
 };
 
 /// Attributes describing a 2D transposed convolution.
@@ -70,7 +70,7 @@ struct TransposeConv2DAttributes {
 
     /// Route. The caller picks it; `ColGemm` is the universal route and is the
     /// default. `Depthwise` requires groups == IC == OC and the raw
-    /// [C][1][KH][KW] filter. A weight that does not belong to the named route
+    /// [C][1][KH][KW] weight. A weight that does not belong to the named route
     /// is refused at validate(), never silently rerouted.
     TransposeConv2DAlgorithm algorithm = TransposeConv2DAlgorithm::ColGemm;
 
@@ -105,7 +105,7 @@ struct TransposeConv2DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-/// Recommendation, not a validity gate: true when the filter geometry is the
+/// Recommendation, not a validity gate: true when the weight geometry is the
 /// depthwise one (groups == IC == OC and the [C][1][KH][KW] order).
 bool depthwise_applicable(const TransposeConv2DAttributes& attrs, const TensorDesc& weight);
 
@@ -122,7 +122,8 @@ inline TransposeConv2DAlgorithm transpose_conv2d_recommend(
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
 Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out);
+                                    const TensorDesc& input, const TensorDesc& weight,
+                                    const TensorDesc& bias, TensorDesc& out);
 
 /// Execute: every buffer is the caller's; bias may be an empty view.
 Status transpose_conv2d(const TransposeConv2DAttributes& attrs, TensorView& out,

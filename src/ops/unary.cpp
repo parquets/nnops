@@ -14,9 +14,11 @@ NNOPS_DECLARE_CUDA(UnaryAttributes, unary_cuda)
 NNOPS_DECLARE_VULKAN(UnaryAttributes, unary_vulkan)
 NNOPS_DECLARE_METAL(UnaryAttributes, unary_metal)
 
-Status unary_output_desc(const UnaryAttributes&, std::span<const TensorDesc> inputs,
+Status unary_output_desc(const UnaryAttributes& attrs, const TensorDesc& input,
                          TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -24,9 +26,16 @@ Status unary_output_desc(const UnaryAttributes&, std::span<const TensorDesc> inp
     return Status::ok;
 }
 
-Status unary_validate(const UnaryAttributes&, std::span<const TensorDesc> inputs,
-                      std::span<const TensorDesc> outputs)
+Status unary_validate(const UnaryAttributes& attrs, const TensorDesc& input,
+                      const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const DataType d = inputs[0].dtype;
     // Float, or the int8 pair the fused quantized path carries (it needs the
@@ -49,7 +58,7 @@ Status unary(const UnaryAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return unary_validate(attrs, i, o);
+            return unary_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -72,6 +81,9 @@ Status unary(const UnaryAttributes& attrs, TensorView& out, TensorView input,
     }
 }
 
-NNOPS_INPLACE_ELEMENTWISE_FN(unary)
+bool unary_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept
+{
+    return detail::may_alias_any(out, input);
+}
 
 } // namespace nnops

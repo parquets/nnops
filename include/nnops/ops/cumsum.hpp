@@ -24,13 +24,12 @@ struct CumSumAttributes {
 
 /// ---- functional API -------------------------------------------------------
 
-Status cumsum_output_desc(const CumSumAttributes& attrs, std::span<const TensorDesc> inputs,
+Status cumsum_output_desc(const CumSumAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out);
 Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
               const ComputeContext& ctx = {});
 
 /// In-place contract: the CPU kernels read before they store.
-bool cumsum_supports_inplace(std::span<const TensorDesc> inputs,
-                             std::span<const TensorDesc> outputs) noexcept;
+bool cumsum_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

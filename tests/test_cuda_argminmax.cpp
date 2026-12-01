@@ -111,7 +111,7 @@ void run_host(const HostTensor& act, const ArgCase& c, const char* what)
     attrs.keepdims = c.keepdims;
 
     const std::vector<TensorDesc> descs = {act.view.desc()};
-    const std::vector<TensorDesc> outs = desc_one(attrs, argminmax_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return argminmax_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_EQ(od.dtype, DataType::s64);
@@ -357,8 +357,9 @@ NNOPS_TEST(cuda_argmax_nan) {
                               const ComputeContext& ctx) {
         return argmax(attrs, o, i[0], ctx);
     };
-    const std::vector<TensorDesc> descs = {act.view.desc()};
-    const TensorDesc od = op->getOutputTensorDesc(descs).front();
+    const TensorDesc in_desc = act.view.desc();
+    TensorDesc od;
+    NNOPS_EXPECT_TRUE(is_ok(argminmax_output_desc(attrs, {&in_desc, 1}, od)));
     HostTensor out = make_output(od);
     std::vector<TensorView> ins = {act.view};
     cpu_run_fn(call, out.view, ins);

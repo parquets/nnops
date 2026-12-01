@@ -51,8 +51,8 @@ struct GridSampleAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor: the input's shape with the grid's spatial axes.
-Status grid_sample_output_desc(const GridSampleAttributes& attrs,
-                               std::span<const TensorDesc> inputs, TensorDesc& out);
+Status grid_sample_output_desc(const GridSampleAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& grid, TensorDesc& out);
 
 /// Execute; inputs are {image, grid}.
 Status grid_sample(const GridSampleAttributes& attrs, TensorView& out, TensorView input,

@@ -97,8 +97,8 @@ Every operator family follows the same three-part shape:
 | Function | Purpose |
 |---|---|
 | `<op>(attrs, out, ins..., ctx)` | Execute. Returns a `Status`; writes nothing on failure. |
-| `<op>_output_desc(attrs, in_descs, out)` | Shape inference from descriptors only — no data, no allocation. |
-| `<op>_prepack_desc(...)` / `<op>_prepack(...)` | Optional weight prepack, two-step: what to allocate, then fill it. |
+| `<op>_output_desc(attrs, <inputs as TensorDesc>, out)` | Shape inference from descriptors only — no data, no allocation. The inputs are the operator's own parameters, one descriptor each. |
+| `<op>_prepack_weight_desc(...)` / `<op>_prepack_weight(...)` | Optional weight prepack, two-step: what to allocate, then fill it. |
 
 Two patterns worth knowing:
 
@@ -158,7 +158,7 @@ backend has a kernel. There is no separate check for a caller to invoke and no
 call that can succeed half-validated — a malformed call returns a `Status` and
 writes nothing.
 
-Planning without data is `<op>_output_desc(attrs, in_descs, out)`: it reads
+Planning without data is `<op>_output_desc(attrs, <input descs>, out)`: it reads
 descriptors only, so a graph engine can size every buffer before any tensor
 exists.
 
@@ -173,7 +173,7 @@ build.
 ```
 include/nnops/core/     DataType, TensorView, Backend, ComputeContext, Epilogue, Status
 include/nnops/ops/      Operator headers (one per op): attributes + free functions
-src/ops/                Per-operator entry — contract check, prepack, backend switch
+src/ops/                Per-operator entry — contract check, weight prepack, backend switch
 src/backend/cpu/        SIMD kernels, reference kernels, tiled GEMM/Conv/Attention
   ├── x86_64/           AVX2/FMA/F16C/VNNI micro-kernels (pack, transpose, MMA)
   ├── aarch64/          NEON micro-kernels

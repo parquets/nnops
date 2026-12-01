@@ -58,7 +58,7 @@ struct UnaryAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; descriptor-only, no allocation, no data read.
-Status unary_output_desc(const UnaryAttributes& attrs, std::span<const TensorDesc> inputs,
+Status unary_output_desc(const UnaryAttributes& attrs, const TensorDesc& input,
                          TensorDesc& out);
 
 /// Execute; the backend is ctx.backend.
@@ -67,7 +67,6 @@ Status unary(const UnaryAttributes& attrs, TensorView& out, TensorView input,
 
 /// In-place contract: the CPU kernels read before they store, so `out` may take
 /// the storage of an input with the same element geometry.
-bool unary_supports_inplace(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) noexcept;
+bool unary_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

@@ -37,7 +37,7 @@ struct SplitAttributes {
 
 /// Fill every entry of `outs` (whose size must equal attrs.output_count()) with
 /// one slice descriptor. Descriptor-only; no allocation, no data read.
-Status split_output_desc(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
+Status split_output_desc(const SplitAttributes& attrs, const TensorDesc& input,
                          std::span<TensorDesc> outs);
 /// Execute into the caller's N output views.
 Status split(const SplitAttributes& attrs, std::span<TensorView> outputs, TensorView input,

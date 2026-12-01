@@ -21,7 +21,7 @@ struct PermuteAttributes {
     detail::SmallVector<int64_t, TensorDesc::kMaxRank> perm;
 };
 
-Status permute_output_desc(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
+Status permute_output_desc(const PermuteAttributes& attrs, const TensorDesc& input,
                            TensorDesc& out);
 Status permute(const PermuteAttributes& attrs, TensorView& out, TensorView input,
                const ComputeContext& ctx = {});

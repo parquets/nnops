@@ -20,7 +20,7 @@
 /// Three more comparisons ride the same instrument:
 ///  - Winograd vs implicit GEMM on the same NHWC activation, with U
 ///    prepacked outside every timer; only k3s1 routes to Winograd.
-///  - Raw filter vs conv2d_prepack, which packs the filter once outside
+///  - Raw filter vs conv2d_prepack_weight, which packs the filter once outside
 ///    every timer. The packed arm must never lose — the caller already paid.
 ///  - MobileNetV2's convs in graph order, every call timed alone, so a row is
 ///    the cold cost its neighbours leave it.
@@ -85,7 +85,7 @@ void bprepack_into(const Conv2DAttributes& attrs, std::span<const TensorView> in
             act = in[1].desc();
         }
         TensorDesc d;
-        if (!is_ok(conv2d_prepack_desc(attrs, in[0], act, ctx, d))) {
+        if (!is_ok(conv2d_prepack_weight_desc(attrs, in[0], act, ctx, d))) {
             return;
         }
         std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
@@ -94,7 +94,7 @@ void bprepack_into(const Conv2DAttributes& attrs, std::span<const TensorView> in
                             in[0].quant_params());
         return;
     }
-    conv2d_prepack(attrs, in[0], out[0], ctx);
+    conv2d_prepack_weight(attrs, in[0], out[0], ctx);
 }
 
 // ============================================================

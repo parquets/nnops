@@ -20,10 +20,10 @@
 /// vectors — one weight vector then serves four pixels. Outside the window a
 /// single pixel goes through the general path.
 ///
-/// That reuse only survives while the filter does: a large filter is re-read
-/// from DRAM on every tile, and a stride-1 filter has many taps per output
+/// That reuse only survives while the weight does: a large weight is re-read
+/// from DRAM on every tile, and a stride-1 weight has many taps per output
 /// pixel, so both go through the col matrix instead — one GEMM per (n, group),
-/// with the image as [npix][IC/G] and the filter repacked to
+/// with the image as [npix][IC/G] and the weight repacked to
 /// [IC/G][KH·KW·OC/G], followed by a stride-residue scatter that adds whole oc
 /// vectors. Depthwise (one channel per group) has its own route: group g's
 /// input channel *is* output channel g, so the vector axis is the channel and
@@ -57,9 +57,9 @@ namespace {
 
 /// NHWC through a col matrix — onnxruntime's NHWC structure,
 /// and what MNN's NC4HW4 deconvolution does: one GEMM per (batch, group) does
-/// the channel reduction for the whole input plane, so the filter is walked
+/// the channel reduction for the whole input plane, so the weight is walked
 /// once per group instead of once per pixel tile, and a stride-residue scatter
-/// then adds whole oc vectors out of the col. That pass over the filter is the
+/// then adds whole oc vectors out of the col. That pass over the weight is the
 /// entire point on a layer where the pixel kernel's re-read goes to DRAM.
 /// The chunk skeleton is transpose_conv_common.h's; only the walk is 2-D.
 /// Returns false when the operands cannot be read as flat matrices.
@@ -82,12 +82,12 @@ bool tconv2d_gemm(const ConvChannels& gm, TensorView& output,
         return false;
     }
 
-    // Two col orientations. Ordered [tap][oc] the GEMM needs the filter
+    // Two col orientations. Ordered [tap][oc] the GEMM needs the weight
     // permuted to [IC/G][KH·KW·OC/G], but the col feeds the scatter as it is.
-    // Ordered [oc][tap] the raw filter slice *is* B — oc runs faster than tap
+    // Ordered [oc][tap] the raw weight slice *is* B — oc runs faster than tap
     // in the [IC][OC/G][taps] weight already — and the col pays a transpose instead, per
     // batch item. One of the two is walked twice either way, so walk the
-    // smaller: the filter once, or the col per batch item.
+    // smaller: the weight once, or the col per batch item.
     const bool direct_w = npix * gm.N < gm.IC_per_G;
 
     const Tconv2dColGeom cg = gm.col_geom();
@@ -154,10 +154,10 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
     const int64_t OC_span = OC_per_G;
 
     // Route. The pixel kernel's one trick is reusing a weight vector across
-    // four pixels, which pays only when the filter stays resident between
+    // four pixels, which pays only when the weight stays resident between
     // tiles and few taps land on each output pixel; past that it re-reads the
-    // filter from DRAM. Both other cases go through a col matrix, which walks
-    // the filter once per (n, group) whatever the geometry.
+    // weight from DRAM. Both other cases go through a col matrix, which walks
+    // the weight once per (n, group) whatever the geometry.
     //
     // A depthwise geometry is the caller's Depthwise route, which reaches the
     // depthwise entry directly (src/ops/transpose_conv2d.cpp) and never lands
@@ -408,7 +408,7 @@ Status transpose_conv2d_cpu(const TransposeConv2DAttributes& attrs, TensorView& 
     ConvChannels gm{};
     fill_conv_axes<2>(gm, attrs, input, output);
     gm.N = input.shape(0);
-    // Channel-last [N, IH, IW, IC]; the filter is [IC, OC/G, KH, KW].
+    // Channel-last [N, IH, IW, IC]; the weight is [IC, OC/G, KH, KW].
     gm.IC = weight.shape(0);
     gm.OC_per_G = weight.shape(1);
     gm.G = attrs.groups;

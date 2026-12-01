@@ -136,10 +136,13 @@ private:
     size_t bytes_ = 0;
 };
 
-/// ComputeContext on the default stream; the tests synchronise themselves.
+/// ComputeContext on the default stream, routed at the CUDA backend; the tests
+/// synchronise themselves. `backend` is what the operator functions dispatch
+/// on, so a device call must say so here.
 inline ComputeContext cuda_context()
 {
     ComputeContext ctx;
+    ctx.backend = Backend::CUDA;
     ctx.cuda_stream = nullptr;
     return ctx;
 }
@@ -226,8 +229,8 @@ BackendOp free_op(const Attrs& attrs, DescFn desc, Call call)
             },
             [attrs, call](Backend be, std::span<TensorView> o,
                           std::span<const TensorView> i) {
-                return call(attrs, o, i,
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return call(attrs, o, i, ctx);
             }};
 }
 
@@ -240,8 +243,8 @@ BackendOp free_op_variadic(const Attrs& attrs, DescFn desc, Call call)
     return {[attrs, desc](std::span<const TensorDesc> d, Backend) { return desc(attrs, d); },
             [attrs, call](Backend be, std::span<TensorView> o,
                           std::span<const TensorView> i) {
-                return call(attrs, o, i,
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return call(attrs, o, i, ctx);
             }};
 }
 
@@ -610,8 +613,10 @@ inline void run_op_both_impl(const BackendOp& op, std::span<const HostTensor> in
     for (HostTensor& t : ref) { rv.push_back(t.view); }
     for (HostTensor& t : got) { gv.push_back(t.view); }
 
-    if (op.compute(Backend::CPU, rv, views) != Status::ok) {
-        throw std::runtime_error(std::string(what) + ": cpu compute failed");
+    const Status cpu_st = op.compute(Backend::CPU, rv, views);
+    if (cpu_st != Status::ok) {
+        throw std::runtime_error(std::string(what) + ": cpu compute returned " +
+                                 to_string(cpu_st));
     }
 
     std::vector<DeviceTensor> dins;
@@ -802,11 +807,8 @@ inline bool same_shape(const TensorDesc& d, const TensorDesc& in)
 /// operator sees the same indices on both sides. Every input keeps the pitch it
 /// was built with; a same-shape output takes that pitch and any other output is
 /// dense.
-/// A backend-parameterized operator call: output inference and the call itself.
-struct Bf16Op {
-    std::function<std::vector<TensorDesc>(std::span<const TensorDesc>, Backend)> out_desc;
-    std::function<Status(Backend, std::span<TensorView>, std::span<const TensorView>)> compute;
-};
+/// The bf16 runner takes the same descriptor/call pair as BackendOp.
+using Bf16Op = BackendOp;
 
 void run_op_bf16(const Bf16Op& op, std::span<const HostTensor> ins, float tol_abs,
                  float tol_rel, const char* what)
@@ -1061,8 +1063,8 @@ inline BackendOp rope_op(const RoPEAttributes& attrs)
             },
             [attrs](Backend be, std::span<TensorView> o,
                     std::span<const TensorView> i) {
-                return rope(attrs, o[0], rope_slots(i),
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return rope(attrs, o[0], rope_slots(i), ctx);
             }};
 }
 
@@ -1077,8 +1079,8 @@ inline BackendOp recurrent_op(const RnnAttributes& attrs)
             },
             [attrs](Backend be, std::span<TensorView> o,
                     std::span<const TensorView> i) {
-                return rnn(attrs, o[0], o[1], recurrent_slots(i),
-                           be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return rnn(attrs, o[0], o[1], recurrent_slots(i), ctx);
             }};
 }
 
@@ -1092,8 +1094,8 @@ inline BackendOp recurrent_op(const GruAttributes& attrs)
             },
             [attrs](Backend be, std::span<TensorView> o,
                     std::span<const TensorView> i) {
-                return gru(attrs, o[0], o[1], recurrent_slots(i),
-                           be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return gru(attrs, o[0], o[1], recurrent_slots(i), ctx);
             }};
 }
 
@@ -1109,8 +1111,8 @@ inline BackendOp recurrent_op(const LstmAttributes& attrs)
                     std::span<const TensorView> i) {
                 TensorView no_out{};
                 TensorView& yc = o.size() > 2 ? o[2] : no_out;
-                return lstm(attrs, o[0], o[1], yc, recurrent_slots(i),
-                            be == Backend::CUDA ? cuda_context() : cpu_context());
+                ComputeContext ctx = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return lstm(attrs, o[0], o[1], yc, recurrent_slots(i), ctx);
             }};
 }
 

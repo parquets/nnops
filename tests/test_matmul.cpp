@@ -31,7 +31,7 @@
 /// is not monotonic in mc). Threading must be bit-identical to serial: blocks
 /// write disjoint C tiles and no reduction is reordered.
 ///
-/// The prepacked-B contract (matmul_prepack_desc / matmul_prepack): the query
+/// The prepacked-B contract (matmul_prepack_weight_desc / matmul_prepack_weight): the query
 /// answers a rank-2 PackedB carrying no storage; a packed B must
 /// agree bit-for-bit with a raw B that also takes the tiled GEMM — same panels,
 /// same k-blocks, same accumulation order, only when the pack runs moves — and
@@ -3019,7 +3019,7 @@ NNOPS_TEST(matmul_gemv_route_layouts) {
 }
 
 // ============================================================
-// The prepacked B — matmul_prepack_desc / matmul_prepack
+// The prepacked B — matmul_prepack_weight_desc / matmul_prepack_weight
 // ============================================================
 
 namespace {
@@ -3034,7 +3034,7 @@ TensorView prepack_b(const MatMulAttributes& attrs, TensorView b,
     // The query answers the blob's descriptor; a B with no packed form carries
     // none, and rank 2 is what separates the two.
     TensorDesc q;
-    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack_desc(attrs, b, {}, q)));
+    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack_weight_desc(attrs, b, {}, q)));
     NNOPS_EXPECT_EQ(q.rank, int64_t(2));
     NNOPS_EXPECT_TRUE(q.layout == TensorLayout::PackedB ||
                       q.layout == TensorLayout::PackedBSme);
@@ -3045,7 +3045,7 @@ TensorView prepack_b(const MatMulAttributes& attrs, TensorView b,
     const int64_t unit = static_cast<int64_t>(data_type_size(q.dtype));
     TensorView packed(shape, q.dtype, blob.data(), q.row_stride_elems * unit,
                       q.layout, b.quant_params());
-    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack(attrs, b, packed, {})));
+    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack_weight(attrs, b, packed, {})));
     return packed;
 }
 

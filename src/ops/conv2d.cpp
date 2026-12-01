@@ -2,16 +2,16 @@
 /// @brief Conv2D operator dispatch — descriptor checks, kernel selection, and
 ///        the two prepacked weight products.
 ///
-/// validate() makes the filter order pair with the activation: an NHWC
+/// validate() makes the weight order pair with the activation: an NHWC
 /// activation takes HWIO, PackedHWIO, PackedHWIOSme or PackedWinoWeightLast.
 /// The named route then decides: ImplicitGemm accepts a raw or panel-packed
-/// filter, Winograd requires the U blob, Depthwise requires the raw
-/// [KH][KW][1][OC] filter. A weight that does not belong to the named route is
+/// weight, Winograd requires the U blob, Depthwise requires the raw
+/// [KH][KW][1][OC] weight. A weight that does not belong to the named route is
 /// refused rather than rerouted.
 ///
 /// One grouped geometry is not a GEMM at all: a group of one input and one
 /// output channel is a depthwise convolution, and the Depthwise route hands it
-/// to the depthwise kernels. The filter is already in the order they read —
+/// to the depthwise kernels. The weight is already in the order they read —
 /// [KH, KW, 1, OC=G] — and indexes as tap·C + c, so nothing is converted, and
 /// the prepack query answers the same geometry with no packed form.
 ///
@@ -50,10 +50,10 @@ bool is_fp(DataType dtype) noexcept
     return dtype == DataType::f32 || dtype == DataType::f16 || dtype == DataType::bf16;
 }
 
-/// The depthwise kernels walk the filter as a dense [KH][KW][C] run, so a padded
+/// The depthwise kernels walk the weight as a dense [KH][KW][C] run, so a padded
 /// row is the one thing the hand-over cannot carry — it would read the pad as
-/// channels. A pitched filter is refused by validate() rather than rerouted.
-bool dense_filter_run(const TensorDesc& w) noexcept
+/// channels. A pitched weight is refused by validate() rather than rerouted.
+bool dense_weight_run(const TensorDesc& w) noexcept
 {
     if (w.row_stride_elems == 0) {
         return true;  // unknown pitch means compact
@@ -77,10 +77,10 @@ void wino_pack_weight_hwio(const TensorView& weight, TensorView& u_out,
     T* u = u_out.ptr<T>();
     // Strides come from the dims, not the pitch: a weight is a load-time constant.
     const int64_t OC = OCG * G;
-    const int64_t tap = ICG * OC; // one filter position ([kh][kw]) of all groups
+    const int64_t tap = ICG * OC; // one weight position ([kh][kw]) of all groups
     const bool f23 = ug.order == backend::cpu::WinoOrder::F23;
     // The group and the in-group channel flatten to one index, so the task axis
-    // is the filter's whole output-channel extent.
+    // is the weight's whole output-channel extent.
     ctx.cpu.run(0, OC, [&](int64_t o) {
         const int64_t gg = o / OCG;
         const int64_t n = o % OCG;
@@ -149,9 +149,14 @@ ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& 
 
 // ---- shape inference and validation ----------------------------------------
 
-Status conv2d_output_desc(const Conv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out)
+Status conv2d_output_desc(const Conv2DAttributes& attrs, const TensorDesc& input,
+                          const TensorDesc& weight, const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -176,13 +181,21 @@ Status conv2d_output_desc(const Conv2DAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status conv2d_validate(const Conv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& weight, const TensorDesc& bias,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     NNOPS_TRY(detail::require(is_channel_last(inputs[0].layout)));
-    // The filter order must pair with the activation: HWIO, its prepacked form,
+    // The weight order must pair with the activation: HWIO, its prepacked form,
     // or the Winograd U.
     const TensorLayout wl = inputs[1].layout;
     NNOPS_TRY(detail::require(is_channel_last_weight(wl) ||
@@ -192,7 +205,7 @@ Status conv2d_validate(const Conv2DAttributes& attrs, std::span<const TensorDesc
                               wl == TensorLayout::PackedHWIOSme));
 
     // The named route must match the weight it is handed. There is no fallback:
-    // a U blob under ImplicitGemm, or a raw filter under Winograd, is a caller
+    // a U blob under ImplicitGemm, or a raw weight under Winograd, is a caller
     // error rather than a silent reroute.
     const bool u = wl == TensorLayout::PackedWinoWeightLast;
     switch (attrs.algorithm) {
@@ -207,7 +220,7 @@ Status conv2d_validate(const Conv2DAttributes& attrs, std::span<const TensorDesc
     case ConvAlgorithm::Depthwise:
         NNOPS_TRY(detail::require(!u && is_channel_last_weight(wl)));
         NNOPS_TRY(detail::require(depthwise_applicable(attrs, inputs[1])));
-        NNOPS_TRY(detail::require(dense_filter_run(inputs[1])));
+        NNOPS_TRY(detail::require(dense_weight_run(inputs[1])));
         NNOPS_TRY(detail::require(is_fp(inputs[0].dtype) && is_fp(inputs[1].dtype),
                                   Status::unsupported));
         break;
@@ -216,7 +229,7 @@ Status conv2d_validate(const Conv2DAttributes& attrs, std::span<const TensorDesc
         break;
     }
 
-    // A quantized filter quantizes its activation per call and requantizes into
+    // A quantized weight quantizes its activation per call and requantizes into
     // the same float, so a floating-point activation and output are one type:
     // there is no f16-in/f32-out (or f32-in/f16-out) route to fall back on.
     // conv2d_output_desc already reports the activation's dtype for such a
@@ -253,13 +266,7 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(conv2d_validate(attrs_in, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                              std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(conv2d_validate(attrs_in, input.desc(), weight.desc(), bias.desc(), out.desc()));
 
     // auto_pad lives in the descriptor; kernels only see explicit leading
     // padding. A channel-last activation is [N, H, W, C]: H is axis 1, W axis 2.
@@ -327,7 +334,7 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
 
 // ---- prepack ---------------------------------------------------------------
 
-Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weight,
+Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorView& weight,
                            std::optional<TensorDesc> activation, const ComputeContext& ctx,
                            TensorDesc& out)
 {
@@ -335,9 +342,9 @@ Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weig
         return Status::invalid_argument;
     }
 
-    // The fp CUDA kernels read the raw filter in place (implicit GEMM only), so
+    // The fp CUDA kernels read the raw weight in place (implicit GEMM only), so
     // the query stays empty for them. The quantized CUDA route does have one:
-    // its fill would otherwise gather the HWIO filter per block per k tile.
+    // its fill would otherwise gather the HWIO weight per block per k tile.
     if (ctx.backend != Backend::CPU) {
 #if defined(NNOPS_HAS_CUDA)
         if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8 &&
@@ -355,7 +362,7 @@ Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weig
 
     switch (attrs.algorithm) {
     case ConvAlgorithm::Depthwise:
-        // The raw filter is the depthwise form; a blob would steer compute()
+        // The raw weight is the depthwise form; a blob would steer compute()
         // back to the grouped GEMM and cost a pack the call cannot use.
         return Status::unsupported;
 
@@ -404,9 +411,9 @@ Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weig
     }
 
     case ConvAlgorithm::ImplicitGemm: {
-        // The tiny filter — a square 3x3/5x5/7x7 over at most four channels —
+        // The tiny weight — a square 3x3/5x5/7x7 over at most four channels —
         // is a route of its own. On NEON the direct plane kernel convolves the
-        // raw filter in place, so a blob would only steer compute() off it; on
+        // raw weight in place, so a blob would only steer compute() off it; on
         // an SME machine the same geometry runs the GEMM and still packs. The
         // int8 twin answers the same way.
         const int64_t ks = attrs.kernel_size[0];
@@ -435,7 +442,7 @@ Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weig
     return Status::unsupported;
 }
 
-Status conv2d_prepack(const Conv2DAttributes& attrs, const TensorView& weight, TensorView& dst,
+Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& weight, TensorView& dst,
                       const ComputeContext& ctx)
 {
     if (weight.rank() != 4 || !is_channel_last_weight(weight.layout()) || dst.is_empty()) {

@@ -38,32 +38,12 @@ inline bool same_element_geometry(const TensorDesc& a, const TensorDesc& b) noex
            a.row_stride_elems == b.row_stride_elems;
 }
 
-/// The shared body of the `<op>_supports_inplace()` functions: true when the single
+/// The shared body of the `<op>_supports_inplace()` functions: true when the
 /// output may take the storage of an input that describes the same geometry.
-inline bool may_alias_any_input(std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs) noexcept
+template <class... Ins>
+inline bool may_alias_any(const TensorDesc& out, const Ins&... ins) noexcept
 {
-    if (outputs.empty()) {
-        return false;
-    }
-    for (const TensorDesc& in : inputs) {
-        if (same_element_geometry(in, outputs[0])) {
-            return true;
-        }
-    }
-    return false;
+    return (same_element_geometry(ins, out) || ...);
 }
 
 } // namespace nnops::detail
-
-/// Defines `<op>_supports_inplace` for an operator whose CPU kernels are
-/// element-wise (or row-wise): read every element before storing it, so any
-/// input that describes the output's element geometry may share its storage.
-/// The answer is the CPU contract; a backend that reorders reads is free to
-/// say no, and the caller plans in-place only for the backend it will run on.
-#define NNOPS_INPLACE_ELEMENTWISE_FN(Op)                                  \
-    bool Op##_supports_inplace(std::span<const TensorDesc> inputs,        \
-                               std::span<const TensorDesc> outputs) noexcept \
-    {                                                                     \
-        return ::nnops::detail::may_alias_any_input(inputs, outputs);     \
-    }

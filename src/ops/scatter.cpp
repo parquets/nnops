@@ -42,9 +42,15 @@ Status check_scatter_layouts(const TensorDesc& data, const TensorDesc& indices,
 // ScatterElements
 // ============================================================
 
-Status scatter_elements_output_desc(const ScatterElementsAttributes&,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out)
+Status scatter_elements_output_desc(const ScatterElementsAttributes& attrs,
+                                    const TensorDesc& data, const TensorDesc& indices,
+                                    const TensorDesc& updates, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data, indices, updates};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -53,9 +59,16 @@ Status scatter_elements_output_desc(const ScatterElementsAttributes&,
 }
 
 Status scatter_elements_validate(const ScatterElementsAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs)
+                                 const TensorDesc& data_desc, const TensorDesc& indices_desc,
+                                 const TensorDesc& updates_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc, updates_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -94,7 +107,7 @@ Status scatter_elements(const ScatterElementsAttributes& attrs, TensorView& out,
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 3, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return scatter_elements_validate(attrs, i, o);
+            return scatter_elements_validate(attrs, i[0], i[1], i[2], o[0]);
         }));
 
     switch (ctx.backend) {
@@ -113,9 +126,15 @@ Status scatter_elements(const ScatterElementsAttributes& attrs, TensorView& out,
 // ScatterND
 // ============================================================
 
-Status scatter_nd_output_desc(const ScatterNDAttributes&, std::span<const TensorDesc> inputs,
+Status scatter_nd_output_desc(const ScatterNDAttributes& attrs, const TensorDesc& data,
+                              const TensorDesc& indices, const TensorDesc& updates,
                               TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data, indices, updates};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -123,9 +142,17 @@ Status scatter_nd_output_desc(const ScatterNDAttributes&, std::span<const Tensor
     return Status::ok;
 }
 
-Status scatter_nd_validate(const ScatterNDAttributes&, std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs)
+Status scatter_nd_validate(const ScatterNDAttributes& attrs, const TensorDesc& data_desc,
+                           const TensorDesc& indices_desc, const TensorDesc& updates_desc,
+                           const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {data_desc, indices_desc, updates_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -169,7 +196,7 @@ Status scatter_nd(const ScatterNDAttributes& attrs, TensorView& out, TensorView 
     NNOPS_TRY(detail::validate_views<4>(
         ctx.backend, outs, ins, 3, 3, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return scatter_nd_validate(attrs, i, o);
+            return scatter_nd_validate(attrs, i[0], i[1], i[2], o[0]);
         }));
 
     switch (ctx.backend) {

@@ -12,7 +12,7 @@
 /// Three routes, chosen per call:
 ///   - the depthwise pixel kernel (one channel per group), which needs neither a
 ///     col matrix nor a weight repack;
-///   - the col-matrix GEMM (one per (group, oc chunk, batch)), the dense filter's
+///   - the col-matrix GEMM (one per (group, oc chunk, batch)), the dense weight's
 ///     route;
 ///   - the plain scalar gather, correct for any shape, which takes whatever the
 ///     two above decline.
@@ -471,7 +471,7 @@ bool tconv2d_int8_depthwise(const ConvChannels& gm, TensorView& output,
 
 /// Quantized route: one int8 GEMM per (group, oc chunk, batch)
 /// gives [pixel] × [tap·oc], and the fp route's stride-residue scatter adds the
-/// int32 columns before the merge. The filter is always permuted here, unlike
+/// int32 columns before the merge. The weight is always permuted here, unlike
 /// the fp route's in-place orientation: its columns carry the per-channel
 /// parameters, which the raw [oc][tap] order does not line up with.
 template <typename TOut>
@@ -555,7 +555,7 @@ bool tconv2d_int8(const ConvChannels& gm, TensorView& output,
                 }
             }
 
-            // B: the group's filter slice as [IC/G] × [KH·KW·nc], a blocked
+            // B: the group's weight slice as [IC/G] × [KH·KW·nc], a blocked
             // transpose of the [IC/G][OC/G][KH·KW] rows.
             for (int64_t ic = 0; ic < icg; ++ic) {
                 const int8_t* src = w_ptr + ((g * icg + ic) * ocg + oc0) * karea;

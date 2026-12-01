@@ -300,7 +300,7 @@ void run_one_i8(const Case& c, int nt, int rounds)
 }
 
 /// The prepacked filter against the raw one on the same values — what
-/// conv3d_prepack buys, since the raw route re-packs B inside MatMul on
+/// conv3d_prepack_weight buys, since the raw route re-packs B inside MatMul on
 /// every call.
 void run_one_prepack(const Case& c, int nt, int rounds)
 {
@@ -324,7 +324,7 @@ void run_one_prepack(const Case& c, int nt, int rounds)
     {
         ComputeContext qctx = nnops::test::bench_context();
         TensorDesc q;
-        if (!is_ok(conv3d_prepack_desc(c.attrs, w, qctx, q)) || q.rank == 0) {
+        if (!is_ok(conv3d_prepack_weight_desc(c.attrs, w, qctx, q)) || q.rank == 0) {
             std::printf("    %-36s | no packed form\n", c.name);
             return;
         }
@@ -334,7 +334,7 @@ void run_one_prepack(const Case& c, int nt, int rounds)
         blob.assign(qv.storage_bytes(), 0);
         wpacked = TensorView(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, blob.data(), pitch, q.layout,
                              w.quant_params());
-        if (!is_ok(conv3d_prepack(c.attrs, w, wpacked, qctx))) {
+        if (!is_ok(conv3d_prepack_weight(c.attrs, w, wpacked, qctx))) {
             std::printf("    %-36s | pack failed\n", c.name);
             return;
         }
@@ -377,7 +377,7 @@ void run_one_prepack(const Case& c, int nt, int rounds)
 
 }  // namespace
 
-NNOPS_BENCH(conv3d_prepack) {
+NNOPS_BENCH(conv3d_prepack_weight) {
     const auto cases = make_cases();
     int nth = 1;
     if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {

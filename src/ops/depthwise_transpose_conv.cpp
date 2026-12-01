@@ -2,10 +2,10 @@
 /// @brief DepthwiseTransposeConv2D operator dispatch — descriptor checks and
 ///        backend binding.
 ///
-/// One filter per channel, read raw: the HWCM [KH][KW][C] form, whose every tap
+/// One weight per channel, read raw: the HWCM [KH][KW][C] form, whose every tap
 /// is a contiguous run of C channels. There is no prepack — the storage order is
 /// already the access pattern the kernel wants. A caller may also hand the
-/// [C, 1, KH, KW] filter, because that is what a grouped TransposeConv2D passes
+/// [C, 1, KH, KW] weight, because that is what a grouped TransposeConv2D passes
 /// over when its group count meets its channel count; the entry repacks it to
 /// the per-tap order.
 
@@ -23,10 +23,16 @@ NNOPS_DECLARE_CUDA(DepthwiseTransposeConv2DAttributes, depthwise_transpose_conv_
 
 // ---- shape inference and validation ----------------------------------------
 
-Status depthwise_transpose_conv2d_output_desc(
-    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-    TensorDesc& out)
+Status depthwise_transpose_conv2d_output_desc(const DepthwiseTransposeConv2DAttributes& attrs,
+                                              const TensorDesc& input,
+                                              const TensorDesc& weight_desc,
+                                              const TensorDesc& bias_desc, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight_desc, bias_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
@@ -50,10 +56,17 @@ Status depthwise_transpose_conv2d_output_desc(
     return Status::ok;
 }
 
-Status depthwise_transpose_conv2d_validate(
-    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
-    std::span<const TensorDesc> outputs)
+Status depthwise_transpose_conv2d_validate(const DepthwiseTransposeConv2DAttributes& attrs,
+                                           const TensorDesc& input, const TensorDesc& weight_desc,
+                                           const TensorDesc& bias_desc, const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight_desc, bias_desc};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     const auto& in = inputs[0];
@@ -96,10 +109,10 @@ Status depthwise_transpose_conv2d_validate(
         return Status::unsupported;
     }
     // The channel lane loads a tap's channels as one vector. The per-tap
-    // [KH][KW][C] filter gives it that directly; the transpose-conv
+    // [KH][KW][C] weight gives it that directly; the transpose-conv
     // [C, 1, KH, KW] the routed grouped call carries has the channel axis
     // outermost, and the entry repacks it — the fp kernels only, since the
-    // int8 route reads the per-channel scales off that filter in place.
+    // int8 route reads the per-channel scales off that weight in place.
     if (weight.layout == TensorLayout::HWCM && weight.rank == 3) {
         return detail::require(weight.dims[2] == in.dims[in.rank - 1]);
     }
@@ -121,14 +134,8 @@ Status depthwise_transpose_conv2d(const DepthwiseTransposeConv2DAttributes& attr
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(depthwise_transpose_conv2d_validate(
-        attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-        std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(depthwise_transpose_conv2d_validate(attrs, input.desc(), weight.desc(),
+                                                  bias.desc(), out.desc()));
 
     const std::span<const TensorView> view_in(ins, n);
     if (ctx.backend == Backend::CPU) {

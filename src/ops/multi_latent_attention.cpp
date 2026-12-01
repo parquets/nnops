@@ -36,10 +36,11 @@ constexpr size_t kSlots = 10;
 
 /// The named inputs back to the positional list the kernel reads, trailing
 /// empty slots dropped.
+template <class T>
 Status flatten(const MultiLatentAttentionAttributes& attrs,
-               const MultiLatentAttentionInputs& in, TensorView* slots, size_t& n)
+               const MultiLatentAttentionInputsT<T>& in, T* slots, size_t& n)
 {
-    if (attrs.absorbed && (!in.value.is_empty() || !in.past_value.is_empty())) {
+    if (attrs.absorbed && (!detail::absent(in.value) || !detail::absent(in.past_value))) {
         // The absorbed form has no V tensor: the value is the latent prefix.
         return Status::invalid_argument;
     }
@@ -58,7 +59,7 @@ Status flatten(const MultiLatentAttentionAttributes& attrs,
     slots[n++] = in.position_ids;
     slots[n++] = in.cu_seqlens_q;
     slots[n++] = in.cu_seqlens_k;
-    while (n > 0 && slots[n - 1].is_empty()) {
+    while (n > 0 && detail::absent(slots[n - 1])) {
         --n;
     }
     return Status::ok;
@@ -81,13 +82,14 @@ Status multi_latent_attention_cuda(const MultiLatentAttentionAttributes& attrs,
 #endif
 
 Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& attrs,
-                                          std::span<const TensorDesc> inputs, TensorDesc& out)
+                                          const MultiLatentAttentionInputsDesc& in,
+                                          TensorDesc& out)
 {
-    if (inputs.empty() || inputs[0].rank < 3) {
+    if (in.query.rank < 3) {
         return Status::invalid_argument;
     }
     // Q's shape with the last dim swapped from H*Dkv to H*v_head_dim.
-    out = inputs[0];
+    out = in.query;
     const int64_t vd = value_dim_of(attrs);
     if (out.rank == 3) {
         out.dims[2] = attrs.num_heads * vd;
@@ -98,9 +100,16 @@ Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& 
 }
 
 Status multi_latent_attention_validate(const MultiLatentAttentionAttributes& attrs,
-                                       std::span<const TensorDesc> inputs,
-                                       std::span<const TensorDesc> outputs)
+                                       const MultiLatentAttentionInputsDesc& in,
+                                       const TensorDesc& out_desc)
 {
+    TensorDesc slots[kSlots];
+    size_t n = 0;
+    NNOPS_TRY(flatten(attrs, in, slots, n));
+    const std::span<const TensorDesc> inputs(slots, n);
+    const TensorDesc out_arr[] = {out_desc};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     // Absorbed: Q, KV [, mask [, past KV [, seqlens_k [, position_ids
     // [, cu_q, cu_k]]]]]. Non-absorbed takes attention()'s slots: Q, K, V
     // [, mask [, past K, past V [, seqlens_k [, position_ids [, cu_q,
@@ -367,14 +376,8 @@ Status multi_latent_attention(const MultiLatentAttentionAttributes& attrs, Tenso
         }
     }
 
-    detail::SmallVector<TensorDesc, kSlots> in_d;
-    for (const auto& v : in) {
-        in_d.push_back(v.desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(multi_latent_attention_validate(
-        attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
-        std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(multi_latent_attention_validate(attrs, multi_latent_attention_descs(inputs),
+                                              out.desc()));
 
     switch (ctx.backend) {
     case Backend::CPU:

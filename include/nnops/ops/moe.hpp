@@ -155,24 +155,36 @@ struct MoEAttributes {
 /// (an empty TensorView) — the same "omit by leaving it empty" the positional
 /// form had, answered by name instead of by index. The first four fields plus
 /// fc2_experts_weights are required; the rest are optional.
-struct MoEInputs {
-    TensorView input;
-    TensorView router_probs;
-    TensorView fc1_experts_weights;
-    TensorView fc1_experts_bias;      ///< optional
-    TensorView fc2_experts_weights;
-    TensorView fc2_experts_bias;      ///< optional
-    TensorView fc3_experts_weights;   ///< optional; gated Separate value half
-    TensorView fc3_experts_bias;      ///< optional
-    TensorView router_weights;        ///< optional; separate mixing weights
+template <class T>
+struct MoEInputsT {
+    T input;
+    T router_probs;
+    T fc1_experts_weights;
+    T fc1_experts_bias;      ///< optional
+    T fc2_experts_weights;
+    T fc2_experts_bias;      ///< optional
+    T fc3_experts_weights;   ///< optional; gated Separate value half
+    T fc3_experts_bias;      ///< optional
+    T router_weights;        ///< optional; separate mixing weights
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using MoEInputs = MoEInputsT<TensorView>;
+using MoEInputsDesc = MoEInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline MoEInputsDesc moe_descs(const MoEInputs& in)
+{
+    return {in.input.desc(), in.router_probs.desc(), in.fc1_experts_weights.desc(), in.fc1_experts_bias.desc(), in.fc2_experts_weights.desc(), in.fc2_experts_bias.desc(), in.fc3_experts_weights.desc(), in.fc3_experts_bias.desc(), in.router_weights.desc()};
+}
 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; reads inputs[0] only, so a partial descriptor span is
 /// fine. Descriptor-only, no allocation, no data read.
-Status moe_output_desc(const MoEAttributes& attrs,
-                       std::span<const TensorDesc> inputs, TensorDesc& out);
+Status moe_output_desc(const MoEAttributes& attrs, const MoEInputsDesc& inputs,
+                       TensorDesc& out);
 
 /// Execute; the output is the caller's, the nine slots come by name.
 Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,

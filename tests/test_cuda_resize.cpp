@@ -70,7 +70,7 @@ void run_case(const RszCase& c, const char* what)
                                       layout);
 
     std::vector<TensorDesc> descs = {act.view.desc()};
-    const std::vector<TensorDesc> outs = desc_one(attrs, resize_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return resize_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 

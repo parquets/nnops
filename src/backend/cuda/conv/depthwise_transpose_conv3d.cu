@@ -10,10 +10,10 @@
 /// What the geometry wants instead is the channel in the vector lane. NDHWC
 /// keeps a channel run contiguous, so a thread owns 16 B of channels of one
 /// output voxel and a tap is one vector load of the activation against one of
-/// the filter. The operator's filter order [C][1][KD][KH][KW] puts the tap axes
+/// the weight. The operator's weight order [C][1][KD][KH][KW] puts the tap axes
 /// under the channel, so a tap's channel run is a stride; one transposed copy
 /// into the workspace — [tap][C], the shape a 16 B load wants — is made per call,
-/// the same way transpose_conv3d.cu packs its own filter (and for the same
+/// the same way transpose_conv3d.cu packs its own weight (and for the same
 /// reason: eight strided scalar loads against one vector load).
 ///
 /// The stride is what makes the tap *search* the cost rather than the MACs.
@@ -31,7 +31,7 @@
 /// lane can already do.
 
 #include "conv3d_common.cuh"
-#include "../matmul/gemm_common.cuh" // the workspace the packed filter lives in
+#include "../matmul/gemm_common.cuh" // the workspace the packed weight lives in
 
 #include <algorithm>
 #include <climits>
@@ -153,7 +153,7 @@ __global__ void dw3_kernel(C3Params p, int ow_blocks)
                 if (dv == kD3None || unsigned(iw) >= unsigned(p.iw)) {
                     continue;
                 }
-                // One activation vector against one filter vector. The tap's
+                // One activation vector against one weight vector. The tap's
                 // channel run is contiguous on both sides.
                 using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
                 const V x = *reinterpret_cast<const V*>(xp + iw * in_w);
@@ -251,7 +251,7 @@ __global__ void dw3_scalar_kernel(C3Params p, int64_t total)
 }
 
 /// [C][1][KD][KH][KW] → [tap][C], so a tap's channel run is one 16 B load. The
-/// source's channel step is the filter's IC stride, which is the tap list.
+/// source's channel step is the weight's IC stride, which is the tap list.
 template <class Elem, int THREADS>
 __global__ void dw3_pack_kernel(const Elem* src, Elem* dst, C3Params p)
 {
@@ -329,7 +329,7 @@ bool dw3_run(const C3Params& p, int64_t batch, cudaStream_t stream)
                   int64_t(ow_blocks) * chunk_groups <= 65535;
     }
 
-    // The filter once a call, into the GEMM workspace: the operator's own order
+    // The weight once a call, into the GEMM workspace: the operator's own order
     // makes a tap's channel run a stride.
     detail::GemmWorkspace ws;
     if (grid_ok) {
@@ -359,7 +359,7 @@ bool dw3_run(const C3Params& p, int64_t batch, cudaStream_t stream)
 bool transpose_conv3d_depthwise_cuda(const C3Params& p, int64_t batch, bool fp32,
                                      cudaStream_t stream)
 {
-    // One input and one output channel a group, on both sides: the filter's IC
+    // One input and one output channel a group, on both sides: the weight's IC
     // stride is then the tap list and its OC/G axis is a singleton.
     if (p.groups != p.ic || p.ocg != 1 || p.icg != 1 || p.ic != p.oc || p.oc <= 0 ||
         batch <= 0) {

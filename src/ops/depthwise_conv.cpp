@@ -1,7 +1,7 @@
 /// @file depthwise_conv.cpp
 /// @brief DepthwiseConv operator dispatch — descriptor checks and backend binding.
 ///
-/// The filter is the HWCM [KH][KW][C] form (3D: [KD][KH][KW][C]) with a [C]
+/// The weight is the HWCM [KH][KW][C] form (3D: [KD][KH][KW][C]) with a [C]
 /// bias, whose every tap is a contiguous run of C channels — the pattern the
 /// channel-lane kernel already reads a vector at a time, so there is no
 /// prepack. The channel lane also covers the quantized s8/u8 pairs. Spatial
@@ -25,8 +25,14 @@ NNOPS_DECLARE_CUDA(DepthwiseConvAttributes, depthwise_conv_cuda)
 // ---- shape inference and validation ----------------------------------------
 
 Status depthwise_conv_output_desc(const DepthwiseConvAttributes& attrs,
-                                  std::span<const TensorDesc> inputs, TensorDesc& out)
+                                  const TensorDesc& input, const TensorDesc& weight,
+                                  const TensorDesc& bias, TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -40,15 +46,22 @@ Status depthwise_conv_output_desc(const DepthwiseConvAttributes& attrs,
     return Status::ok;
 }
 
-Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs,
-                               std::span<const TensorDesc> inputs,
-                               std::span<const TensorDesc> outputs)
+Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& weight, const TensorDesc& bias,
+                               const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input, weight, bias};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     (void)attrs;
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     const auto& in = inputs[0];
-    // The channel lane loads a tap's channels as one vector, so the filter must
+    // The channel lane loads a tap's channels as one vector, so the weight must
     // be the per-tap HWCM order.
     if (!is_channel_last(in.layout) || inputs[1].layout != TensorLayout::HWCM) {
         return Status::unsupported;
@@ -75,14 +88,8 @@ Status depthwise_conv(const DepthwiseConvAttributes& attrs, TensorView& out,
     NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
                                   std::span<const TensorView>(ins, n), 2, 3, 1));
 
-    detail::SmallVector<TensorDesc, 3> in_d;
-    for (size_t i = 0; i < n; ++i) {
-        in_d.push_back(ins[i].desc());
-    }
-    const TensorDesc out_d = out.desc();
-    NNOPS_TRY(depthwise_conv_validate(attrs,
-                                      std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                                      std::span<const TensorDesc>(&out_d, 1)));
+    NNOPS_TRY(depthwise_conv_validate(attrs, input.desc(), weight.desc(), bias.desc(),
+                                      out.desc()));
 
     // The CPU kernel folds the residual before the epilogue; the CUDA kernel
     // adds it after, so the pre-activation order is refused rather than applied

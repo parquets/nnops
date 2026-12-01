@@ -87,7 +87,7 @@ Outputs run_case(const ConvCase& c, const char* what)
     std::vector<TensorDesc> descs = {act.view.desc(), wgt.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    const std::vector<TensorDesc> outs = desc_one(attrs, conv2d_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv2d_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -416,7 +416,7 @@ NNOPS_TEST(cuda_conv2d_i8) {
             descs.push_back(biasv.desc());
         }
 
-        const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv2d_output_desc(at, d, o); }, descs).front();
         const auto call = [&](TensorView& o, std::span<const TensorView> i,
                               const ComputeContext& cctx) {
             const TensorView b = i.size() > 2 ? i[2] : TensorView{};
@@ -601,7 +601,7 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         TensorView av = view(ashape, DataType::u8, nullptr, TensorLayout::NHWC, qa);
         TensorView wv = view(wshape, DataType::s8, nullptr, TensorLayout::HWIO, qw);
         const std::vector<TensorDesc> descs = {av.desc(), wv.desc()};
-        const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
+        const TensorDesc od = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv2d_output_desc(at, d, o); }, descs).front();
         const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
         int64_t on = 1;
         for (auto d : odims) { on *= d; }
@@ -619,7 +619,7 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         conv2d(attrs, drawv, dav, dwv, {}, cuda_context());
 
         TensorDesc qd;
-        NNOPS_EXPECT_EQ(conv2d_prepack_desc(attrs, dwv, std::nullopt, cuda_context(), qd),
+        NNOPS_EXPECT_EQ(conv2d_prepack_weight_desc(attrs, dwv, std::nullopt, cuda_context(), qd),
                         Status::ok);
         NNOPS_EXPECT_TRUE(qd.rank == 2);
         NNOPS_EXPECT_TRUE(qd.layout == TensorLayout::PackedHWIOCuda);
@@ -627,7 +627,7 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         CudaBuffer dblob(static_cast<size_t>(qd.numel()));
         const std::vector<int64_t> bshape = {qd.dims[0], qd.dims[1]};
         TensorView bv = view(bshape, DataType::s8, dblob.data(), qd.layout, qw);
-        NNOPS_EXPECT_EQ(conv2d_prepack(attrs, dwv, bv, cuda_context()), Status::ok);
+        NNOPS_EXPECT_EQ(conv2d_prepack_weight(attrs, dwv, bv, cuda_context()), Status::ok);
         NNOPS_CUDA_CHECK(cudaDeviceSynchronize());
 
         CudaBuffer dpacked(static_cast<size_t>(on));

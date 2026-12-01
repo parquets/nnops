@@ -23,8 +23,8 @@ struct GatherAttributes {
     int64_t axis = 0;  ///< negative values wrap
 };
 
-Status gather_output_desc(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
-                          TensorDesc& out);
+Status gather_output_desc(const GatherAttributes& attrs, const TensorDesc& data,
+                          const TensorDesc& indices, TensorDesc& out);
 Status gather(const GatherAttributes& attrs, TensorView& out, TensorView data,
               TensorView indices, const ComputeContext& ctx = {});
 
@@ -35,7 +35,8 @@ struct GatherElementsAttributes {
 };
 
 Status gather_elements_output_desc(const GatherElementsAttributes& attrs,
-                                   std::span<const TensorDesc> inputs, TensorDesc& out);
+                                   const TensorDesc& data, const TensorDesc& indices,
+                                   TensorDesc& out);
 Status gather_elements(const GatherElementsAttributes& attrs, TensorView& out, TensorView data,
                        TensorView indices, const ComputeContext& ctx = {});
 
@@ -45,8 +46,8 @@ struct GatherNDAttributes {
     int64_t batch_dims = 0;
 };
 
-Status gather_nd_output_desc(const GatherNDAttributes& attrs, std::span<const TensorDesc> inputs,
-                             TensorDesc& out);
+Status gather_nd_output_desc(const GatherNDAttributes& attrs, const TensorDesc& data,
+                             const TensorDesc& indices, TensorDesc& out);
 Status gather_nd(const GatherNDAttributes& attrs, TensorView& out, TensorView data,
                  TensorView indices, const ComputeContext& ctx = {});
 

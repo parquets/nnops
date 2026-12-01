@@ -12,7 +12,7 @@
 /// Output tiles are disjoint, so the route is bit-identical to serial execution.
 ///
 /// This file is the float route: f32/f16/bf16 tiles, the plan both families
-/// share, the driver, and the float filter prepack. The quantized route (s8
+/// share, the driver, and the float weight prepack. The quantized route (s8
 /// weight against an s8/u8/f32/f16 activation, fp or requantized output) and
 /// the s8 panels' prepack are conv2d_implicit_gemm_i8.cpp; the two family leaves
 /// meet in conv2d_implicit_gemm_internal.h.
@@ -30,7 +30,7 @@
 ///    block only (partial sums accumulate unclamped). Measured 11% of the conv2d
 ///    row at one thread, bit-identical checkpoints. add_to adds the residual
 ///    *after* the activation, so it keeps the separate epilogue pass.
-///  * The prepacked filter's geometry comes from conv_packed_weight, and
+///  * The prepacked weight's geometry comes from conv_packed_weight, and
 ///    the plan ADOPTS its icn_block/ocn_block from there instead of choosing
 ///    again: prepackWeights built the panels against that function, with no
 ///    activation to resolve a plan from. A plan that picked its own block would
@@ -38,7 +38,7 @@
 ///  * An fp activation is quantized into a compact plane once per call, never
 ///    inside the gather: the gather repeats once per oc block, and only the
 ///    materialized plane lets a 1x1 conv take the pointwise route.
-///  * On AArch64 SME a raw f32/f16/s8 filter with a wide oc block (four
+///  * On AArch64 SME a raw f32/f16/s8 weight with a wide oc block (four
 ///    64-column ZA tiles) takes the MOPA kernels: B is packed once per call into
 ///    the ZA layout, per (group, task oc start, ic block) — the task starts need
 ///    not be 64-aligned — and each pixel tile's A is packed into [m/16][k][16].
@@ -46,7 +46,7 @@
 ///    lose to the NEON panels, so the route stays there. A caller's PackedHWIO
 ///    blob is the NEON layout and stays there too; its SME form
 ///    (PackedHWIOSme) is produced by prepackWeights for the same wide-OC fp
-///    filters, so the packed path needs no per-call B pack either.
+///    weights, so the packed path needs no per-call B pack either.
 ///
 /// Plan heuristics, measured at one thread unless stated (this host, 6P+8E):
 ///
@@ -54,10 +54,10 @@
 ///    past it the A tile the block multiplies costs more than the passes it
 ///    saves. Every ic block pays a full read-modify-write of its output tile and
 ///    restarts the gather. A 3x3 at the 8 rung (kdim 72) is 2.5–4.4% behind the
-///    16 rung; the wider filters move much less.
+///    16 rung; the wider weights move much less.
 ///  * oc-chunks use the nearest whole number to nt/plane_tasks, not the ceiling:
 ///    a 9-block plane at 20 threads wants 2 chunks, ceil picks 3 and the barrier
-///    waits on a 7-task second wave (152 vs 226 GFLOPS, 17x17). The filter axis
+///    waits on a 7-task second wave (152 vs 226 GFLOPS, 17x17). The weight axis
 ///    splits on fp and quantized alike, with the accumulator per pass.
 ///  * a rows-per-pass cap (ph_block, 128 KiB of accumulator): a 56x56 full-tile
 ///    set is 800 KB and every pass went to DRAM. Pixel tiles flatten across row
@@ -76,7 +76,7 @@
 #endif
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"  // epilogue pass
 #include "backend/cpu/simd_kernel/simd_im2col.hpp"    // tiled im2col gathers
-#include "backend/cpu/simd_kernel/simd_stem_conv.hpp" // the tiny filter's direct 3x3
+#include "backend/cpu/simd_kernel/simd_stem_conv.hpp" // the tiny weight's direct 3x3
 #include "backend/cpu/common/scratch.hpp"         // context-bound scratch
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/detail/half.hpp"
@@ -170,7 +170,7 @@ void tile_save(T* NNOPS_RESTRICT dst, const T* NNOPS_RESTRICT src, int ld, int M
 //
 // HWIO hands the packer its own order: the output channel is contiguous, so one
 // k row of a panel is one OC-length run — no transposing packer, no staging, and
-// a 1x1 filter packs in one call. With karea > 1 the k slice is karea rectangles,
+// a 1x1 weight packs in one call. With karea > 1 the k slice is karea rectangles,
 // so one panel's rows are restaged tap-major first; the MMA still makes one call
 // over the whole kdim. Staging is per *panel* (nr_max × kdim, L1-sized).
 template <class T>
@@ -199,7 +199,7 @@ void pack_block(T* dst, int64_t panel_slot, T* stage, const T* w, int64_t w_ic_s
     }
 }
 
-// ---- the tiny filter ------------------------------------------------------
+// ---- the tiny weight ------------------------------------------------------
 //
 // The kernels live in simd_kernel/simd_stem_conv.hpp; this is the task grid over
 // them, one task per output row: a row is ~27 multiply-adds per output element,
@@ -227,7 +227,7 @@ void stem_conv_plane(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T*
 // forty locals — is what made this kernel one function of six hundred lines.
 
 /// The once-per-call SME B prepack: one ZA-layout copy per (group, task oc
-/// start, ic block), so a task reads its filter in place. `start_prefix` maps
+/// start, ic block), so a task reads its weight in place. `start_prefix` maps
 /// an oc chunk to its first start; blocks inside a region are `slot_max`
 /// elements apart.
 template <class T> struct SmeFpShared {
@@ -339,11 +339,11 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
     return f;
 }
 
-/// The tiny filter: at most four input channels under a square 3x3/5x5/7x7
+/// The tiny weight: at most four input channels under a square 3x3/5x5/7x7
 /// takes the direct plane kernel — no gather, no panel, no plan. It is a NEON
 /// answer: the kernel is already at the NEON FMA ceiling, and the same shape on
 /// the SME GEMM runs 3-5x faster (a 3-channel 7x7 stem measured 240 against
-/// 100 GFLOPS at one thread), so an SME machine keeps the GEMM. A raw filter
+/// 100 GFLOPS at one thread), so an SME machine keeps the GEMM. A raw weight
 /// arrives here only when the machine has no SME; otherwise prepackWeights has
 /// already handed compute() the ZA panels. Returns true when the call was
 /// handled.
@@ -403,11 +403,11 @@ template <class T> bool try_stem(const FpConvCtx<T>& c)
     return false;
 }
 
-/// The shared SME filter prepack (once per call). Blocks inside a region are
+/// The shared SME weight prepack (once per call). Blocks inside a region are
 /// `slot_max` apart, and the start list is the tasks' own oc tiling —
 /// `ocn_block` need not be a 64-column multiple, so a per-chunk layout could
 /// not be addressed.
-template <class T> void pack_sme_filter_shared(FpConvCtx<T>& c, SmeFpShared<T>& s)
+template <class T> void pack_sme_weight_shared(FpConvCtx<T>& c, SmeFpShared<T>& s)
 {
 #if defined(NNOPS_ARCH_SME)
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
@@ -557,7 +557,7 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
     c.ib_step = c.IH * c.in_row_stride;
     c.ob_step = c.OH * c.out_row_stride;
 
-    // HWIO (TensorFlow's filter): [KH][KW][IC/G][OC]. The output channel is the
+    // HWIO (TensorFlow's weight): [KH][KW][IC/G][OC]. The output channel is the
     // contiguous axis, so one (tap, input channel) is an OC-length run and the B
     // panel is a plain strided copy — no transpose. Dims, not pitch.
     c.w_ic_stride = c.prepacked ? 0 : weight.shape(3);
@@ -635,11 +635,11 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
                     static_cast<size_t>(c.OC) * sizeof(T));
     }
 
-    pack_sme_filter_shared(c, c.sme);
+    pack_sme_weight_shared(c, c.sme);
     return true;
 }
 
-/// The B panel a task reads: in place from a blob or a 1x1 filter, or packed
+/// The B panel a task reads: in place from a blob or a 1x1 weight, or packed
 /// into its slot. The SME form carries a block stride instead of an ld.
 template <class T> struct FpBPanel {
     const T* ptr = nullptr;
@@ -688,7 +688,7 @@ FpBPanel<T> fp_pick_b(const FpConvCtx<T>& c, int64_t g, int64_t icn, int64_t icn
         // The blob's own walk: this oc block's k block, in place.
         b.ptr = c.panels + c.pg.offset(g, icn / c.icn_block, ocn);
     } else if (c.karea == 1) {
-        // A 1x1 filter is [ic][oc] with oc contiguous — a panel's k rows
+        // A 1x1 weight is [ic][oc] with oc contiguous — a panel's k rows
         // already, `w_ic_stride` apart — so read it in place.
         b.ptr = w_g + ocn + icn * c.w_ic_stride;
         b.ld = static_cast<int>(c.w_ic_stride);
@@ -824,7 +824,7 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
     const int64_t ng = t / chunks_per_ng;
     const int64_t rem = t % chunks_per_ng;
     // The oc-chunk varies fastest: neighbours in task order then cover
-    // different filter rows, so their weight streams differ.
+    // different weight rows, so their weight streams differ.
     const int64_t chunk = rem / c.oc_chunks;
     const int64_t oc_chunk = rem % c.oc_chunks;
     const int64_t n = ng / c.G;
@@ -859,7 +859,7 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
     // [p·nr, (p+1)·nr) of its k column, so a task starts where a panel does.
     const int64_t r0 = chunk * c.OH / c.oh_chunks;
     const int64_t r1 = (chunk + 1) * c.OH / c.oh_chunks;
-    // An SME blob keeps the whole group on the filter axis (its plan sets
+    // An SME blob keeps the whole group on the weight axis (its plan sets
     // oc_chunks 1): starts and the 64-column blocks then agree.
     const int64_t oc_lo =
         c.sme_blob ? 0 : oc_chunk * c.pg.panels_oc / c.oc_chunks * c.pg.nr;
@@ -1040,10 +1040,10 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     constexpr bool sme_route = false;
 #endif
 
-    // The block sizes are the prepacked filter's geometry: conv_packed_weight
-    // resolves them from the attributes and the filter's dims alone, and a plan
+    // The block sizes are the prepacked weight's geometry: conv_packed_weight
+    // resolves them from the attributes and the weight's dims alone, and a plan
     // choosing again would size panels the blob does not hold. The geometry
-    // follows the engine that will run it: an fp filter the ZA route takes gets
+    // follows the engine that will run it: an fp weight the ZA route takes gets
     // the ZA blocking whether it arrives as the blob or raw (the raw path packs
     // its own B into the same layout), and everything else keeps the NEON
     // panels.
@@ -1076,7 +1076,7 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     const int64_t nt = std::max<int64_t>(num_threads, 1);
     const int64_t esz = quant ? 1 : static_cast<int64_t>(data_type_size(dt));
 
-    // Rows first (the axis every task shares), then the filter axis when the
+    // Rows first (the axis every task shares), then the weight axis when the
     // rows cannot fill the pool.
     //
     // A row chunk must still be worth a micro-kernel tile: split a 7x7 plane to
@@ -1090,17 +1090,17 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
                                                     std::max<int64_t>(OH, 1));
     plan.oh_chunks = std::min(rows_wanted, max_row_chunks);
     const int64_t plane_tasks = NG * plan.oh_chunks;
-    // The ZA routes keep one whole group on the filter axis: their task tile is
+    // The ZA routes keep one whole group on the weight axis: their task tile is
     // the group's whole oc width, so a chunk would start mid-tile and re-gather
     // the same pixels for a slice of it.
     //
-    // A thread with no task costs far more than the gather a filter split
+    // A thread with no task costs far more than the gather a weight split
     // duplicates, so the split starts as soon as the plane axis alone leaves the
     // pool short — not at 2x oversubscription, which left a 14x14 plane's row
     // chunks on four threads (14x14 512->512 sat at 2.3x on 4T against the 4x
     // the kernel itself scales by; it reads 3.9x once the split fires).
     if (!sme_blob && !sme_route && plane_tasks < nt) {
-        // The filter split divides N, so its granularity is a panel (`nr`): two
+        // The weight split divides N, so its granularity is a panel (`nr`): two
         // panels per chunk is the smallest split that fills a micro-kernel tile.
         // Splitting 96 oc seven ways leaves 14 live lanes of a 16-wide panel.
         const int64_t max_chunks = std::max<int64_t>(1, oc_per_group / (2 * nr_for_split));
@@ -1148,7 +1148,7 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
 
     // The panels: the caller's blob, or one store per call written by this
     // route's own prepack in the identical layout — so a raw and a prepacked
-    // call address them the same way, and the filter-axis split needs no
+    // call address them the same way, and the weight-axis split needs no
     // special case. Past the cap, one panel set per slot, packed per task.
     const bool shared = !prepacked && pg.total * esz <= kPrepackCap;
 
@@ -1172,9 +1172,9 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
                                             plan.m_block * (quant ? ((kdim_max + 3) & ~int64_t{3}) :
                                                                     kdim_max + kABSlack));
     // In HWIO a panel's k row is one OC-length run, nothing transposed. A 1x1
-    // filter is read in place and needs only the tail's panel; a multi-tap one
+    // weight is read in place and needs only the tail's panel; a multi-tap one
     // restages a whole panel. Either way, only when a task does pack — which
-    // neither a prepacked filter nor a shared per-call one does.
+    // neither a prepacked weight nor a shared per-call one does.
     plan.stage_size = plan.pack_size > 0 ? nr_max * kdim_max : 0;
     const int64_t pass_tiles = plan.ph_block * OW;
     plan.orig_size = keep_orig ? pass_tiles * plan.ocn_block : 0;
@@ -1251,8 +1251,8 @@ TensorView wide_window(const TensorView& v, int64_t col0, int64_t len)
                       v.layout(), v.quant_params());
 }
 
-/// A one-row output has no oh axis to split, so the plan is left with the filter
-/// — and a filter chunk still needs every activation: it duplicates the im2col
+/// A one-row output has no oh axis to split, so the plan is left with the weight
+/// — and a weight chunk still needs every activation: it duplicates the im2col
 /// gather once per chunk where a column chunk divides it. MLAS picks between M
 /// and N for the same reason (the larger one), and for a one-row image N = the
 /// row is normally the larger. Returns the column-chunk count, 1 for whole.
@@ -1269,8 +1269,8 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
         return 1;
     }
 
-    // A chunk pays the filter's halo again, so eight effective kernels of output
-    // amortize it. The quantized route also repacks the whole filter into the
+    // A chunk pays the weight's halo again, so eight effective kernels of output
+    // amortize it. The quantized route also repacks the whole weight into the
     // MMA's A panels per task — compute, not traffic, invisible to the bound
     // below — so its chunks stay longer.
     const int64_t k_eff = attrs.dilation[1] * (attrs.kernel_size[1] - 1) + 1;
@@ -1280,13 +1280,13 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
         return 1;
     }
 
-    // 1 + 8·io/filter: past that the chunks bury the compute in filter streams.
-    const int64_t filter_bytes =
+    // 1 + 8·io/weight: past that the chunks bury the compute in weight streams.
+    const int64_t weight_bytes =
         weight.numel() * static_cast<int64_t>(data_type_size(weight.data_type()));
     const int64_t io_bytes =
         input.numel() * static_cast<int64_t>(data_type_size(input.data_type())) +
         output.numel() * static_cast<int64_t>(data_type_size(output.data_type()));
-    const int64_t by_traffic = 1 + (8 * io_bytes) / std::max<int64_t>(filter_bytes, 1);
+    const int64_t by_traffic = 1 + (8 * io_bytes) / std::max<int64_t>(weight_bytes, 1);
 
     // Batch, group and oh divide the gather; only oc_chunks buys width by
     // duplicating it.
@@ -1296,7 +1296,7 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
 
     // Take the column axis only when it is at least as wide as the plan's own
     // grid, and only where that grid is thin: once batch and group fill the
-    // pool the split adds no parallelism, only the halo and the filter re-read
+    // pool the split adds no parallelism, only the halo and the weight re-read
     // (a batch-8 layer at 4T read 0.79x with it).
     return (chunks < std::min(workers, tasks) || plane_items >= workers) ? 1 : chunks;
 }
@@ -1358,7 +1358,7 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
         return Status::out_of_memory;
     }
 
-    // The weight's dtype is the family, whatever the activation is: an s8 filter
+    // The weight's dtype is the family, whatever the activation is: an s8 weight
     // selects the quantized kernels, and a pre-quantized activation does not.
     return is_quantized_conv2d(inputs[1].data_type()) ?
                impl::conv2d_quant_impl(attrs, output, inputs, ctx, plan, scratch.get()) :
@@ -1368,13 +1368,13 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 // =========================================================================
-//  The prepacked filter (conv2d_prepack, im2col route)
+//  The prepacked weight (conv2d_prepack_weight, im2col route)
 // =========================================================================
 //
-// The pack compute() otherwise does is a function of the filter alone, so it is
+// The pack compute() otherwise does is a function of the weight alone, so it is
 // a load-time artifact: query a descriptor, allocate, fill once — the same
 // two-step contract as the Winograd U. It is safe because the geometry comes from
-// the attributes plus the filter's own dims, never the activation (hence these
+// the attributes plus the weight's own dims, never the activation (hence these
 // take channel counts, not a plan), and the plan adopts icn_block/ocn_block from
 // conv_packed_weight rather than choosing again — so "the panels
 // prepackWeights built" and "the panels the plan sized for" are one decision.
@@ -1396,12 +1396,12 @@ ConvPackedWeight conv_packed_weight(const Conv2DAttributes& attrs, int64_t ic_pe
     const int64_t esz = quant ? 1 : static_cast<int64_t>(data_type_size(weight_dtype));
 
     // Block sizes factorised here so the plan has one place to read them from and
-    // prepackWeights can resolve them without an activation. A 1x1 filter at unit
+    // prepackWeights can resolve them without an activation. A 1x1 weight at unit
     // stride runs K over the whole channel count in one pass; padding is not
     // consulted (no input shape), and a padded 1x1 gathers with the same wide K.
     const bool unit_1x1 = karea == 1 && attrs.stride[0] == 1 && attrs.stride[1] == 1;
     g.nr = quant ? NR_MAX_I8 : nr_max_dt(weight_dtype);
-    // At least 32 input channels per k block: with a raw filter this geometry
+    // At least 32 input channels per k block: with a raw weight this geometry
     // is also the plan the ZA route packs its per-call B slab against, and a
     // shorter block (16 channels of a 3x3 is 144) leaves the tile's K loop too
     // short to amortise the per-call store and setup — 1050 GFLOPS at 144
@@ -1476,7 +1476,7 @@ ConvPackedWeight conv_packed_weight_sme(const Conv2DAttributes& attrs, int64_t i
     g.nr = q8 ? kSmeBlockN_i8 : kSmeBlockN_f32;
     // One k block: the group's whole K. Every further block is another gather,
     // another A pack and another read-modify-write of the whole accumulator
-    // tile set, and on the ZA engine the packed filter already streams the
+    // tile set, and on the ZA engine the packed weight already streams the
     // whole k column per panel, so a split buys nothing. Measured on an M4
     // (interleaved A/B, 1T/4T, against the 32-channel ladder block this used
     // to take): 28x28 k3s2 C512->512 1.98x/1.23x, 14x14 k3s2 C256->512
@@ -1530,7 +1530,7 @@ TensorDesc packed_weight_desc(int64_t oc_per_group, int64_t groups, int64_t elem
 
 TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight)
 {
-    // The filter's own dims give the channel counts: HWIO is [KH][KW][IC/G][OC].
+    // The weight's own dims give the channel counts: HWIO is [KH][KW][IC/G][OC].
     if (weight.rank != 4 || !is_channel_last_weight(weight.layout)) {
         return TensorDesc{};
     }
@@ -1602,7 +1602,7 @@ void pack_weight(const TensorView& weight, TensorView& packed, const ConvPackedW
                    // HWIO: one input channel's tap is one OC-length run; the group's output
                    // channels start at gg·oc_per_group.
                    const int64_t w_ic = weight.shape(3);      // between input channels
-                   const int64_t w_tap = ic_per_group * w_ic; // between filter taps
+                   const int64_t w_tap = ic_per_group * w_ic; // between weight taps
                    for (int64_t ocn = oc0; ocn < oc1; ocn += g.nr) {
                        const int64_t ocnc = std::min(g.nr, oc_per_group - ocn);
                        impl::pack_block<T>(blob + g.offset(gg, ib, ocn), slot, stage,
@@ -1678,8 +1678,8 @@ void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& we
     const int64_t OCG = OC / G;
     const DataType dtype = weight.data_type();
 
-    // The blob's layout picks the geometry, and the filter's dtype the family's
-    // packer; an s8 filter's blob also carries the R_b table.
+    // The blob's layout picks the geometry, and the weight's dtype the family's
+    // packer; an s8 weight's blob also carries the R_b table.
     const bool sme_blob = packed.layout() == TensorLayout::PackedHWIOSme;
     const ConvPackedWeight g = sme_blob ?
                                    conv_packed_weight_sme(attrs, ICG, OCG, dtype) :
@@ -1697,7 +1697,7 @@ void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& we
         } else if (dtype == DataType::f16) {
             pack_weight_sme<half>(weight, packed, g, ICG, OCG, G, ctx);
         } else {
-            NNOPS_ASSERT(!"conv_packed_weight_pack: unsupported SME filter dtype");
+            NNOPS_ASSERT(!"conv_packed_weight_pack: unsupported SME weight dtype");
         }
         return;
 #else
@@ -1721,7 +1721,7 @@ void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& we
         break;
 #endif
     default:
-        NNOPS_ASSERT(!"conv_packed_weight_pack: unsupported filter dtype");
+        NNOPS_ASSERT(!"conv_packed_weight_pack: unsupported weight dtype");
         return;
     }
 }

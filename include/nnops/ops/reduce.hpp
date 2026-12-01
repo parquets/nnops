@@ -39,8 +39,8 @@ struct ReduceAttributes {
 
 /// Output descriptor; the reduced axes are dropped, or kept as size 1 when
 /// `keepdims`, through the ONNX opset-18 noop rule.
-Status reduce_output_desc(const ReduceAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out);
+Status reduce_output_desc(const ReduceAttributes& attrs, const TensorDesc& input,
+                          TensorDesc& out);
 
 /// Execute.
 Status reduce(const ReduceAttributes& attrs, TensorView& out, TensorView input,

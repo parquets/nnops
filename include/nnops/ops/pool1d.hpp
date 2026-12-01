@@ -66,8 +66,8 @@ struct Pool1DAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor; [N, IL, C] -> [N, OL, C], global -> [N, 1, C].
-Status pool1d_output_desc(const Pool1DAttributes& attrs,
-                          std::span<const TensorDesc> inputs, TensorDesc& out);
+Status pool1d_output_desc(const Pool1DAttributes& attrs, const TensorDesc& input,
+                          TensorDesc& out);
 
 /// Execute. The rank-3 call lifts to the 2D pooling kernel with a 1-wide
 /// second spatial axis.

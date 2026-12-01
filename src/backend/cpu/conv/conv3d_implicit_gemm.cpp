@@ -5,11 +5,11 @@
 ///        conv3d_implicit_gemm_internal.h.
 ///
 /// Forward convolution is the easy direction for a col matrix: the gathered
-/// activation is the GEMM's A and the filter, read per group as
+/// activation is the GEMM's A and the weight, read per group as
 /// [tap·ic + ic][oc], is B,
 ///
 ///   A = the activation, [pixels][IC/G·KD·KH·KW], tap-major,
-///   B = the filter, [IC/G·KD·KH·KW][OC/G],
+///   B = the weight, [IC/G·KD·KH·KW][OC/G],
 ///   C = [pixels × OC/G],
 ///
 /// and what is left is the epilogue pass that writes the tile out. A tap of a
@@ -41,9 +41,9 @@
 /// Anything the flat operand views cannot describe falls back to the plain
 /// output-driven gather, which is correct for every shape.
 ///
-/// The filter is DHWIO, [KD, KH, KW, IC/G, OC] — TensorFlow's conv3d order.
+/// The weight is DHWIO, [KD, KH, KW, IC/G, OC] — TensorFlow's conv3d order.
 /// That is the GEMM's B already: one tap is one contiguous OC run per input
-/// channel, and two taps are one IC/G·OC step apart, so the raw filter is read
+/// channel, and two taps are one IC/G·OC step apart, so the raw weight is read
 /// in place (a group is a pitched column slice) and the prepacked blob is only
 /// the pack MatMul would otherwise repeat per call. Both the input and the
 /// output are channel-last NDHWC ([N, D, H, W, C] as both the logical dims and
@@ -85,8 +85,8 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
     if (kdim <= 0 || npix <= 0 || gm.OC_per_G <= 0) {
         return Status::unsupported;
     }
-    // The filter must read as one dense [IC/G·KD·KH·KW][OC/G] matrix per group.
-    if (!conv3d_filter_is_matrix(weight, gm)) {
+    // The weight must read as one dense [IC/G·KD·KH·KW][OC/G] matrix per group.
+    if (!conv3d_weight_is_matrix(weight, gm)) {
         return Status::unsupported;
     }
 
@@ -245,7 +245,7 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
         return Status::out_of_memory;
     }
 
-    // The group's B is read-only, so every task shares it; the raw filter is
+    // The group's B is read-only, so every task shares it; the raw weight is
     // addressed in place and a prepacked blob is fixed at load time.
     const ComputeContext serial_ctx{};
     ctx.cpu.run(0, tasks, [&](int64_t t) {
@@ -283,7 +283,7 @@ void conv3d_gather(const ConvChannels& gm, TensorView& output, std::span<const T
     const int64_t out_d_stride = output.stride_elems(1);
     const int64_t out_row_stride = output.row_stride_elems();
 
-    // DHWIO [KD][KH][KW][IC/G][OC]: the filter is walked by its own strides
+    // DHWIO [KD][KH][KW][IC/G][OC]: the weight is walked by its own strides
     // rather than as one k block, so a pitched one is still readable.
     const int64_t w_oc_stride = weight.stride_elems(4);
     const int64_t w_ic_stride = weight.stride_elems(3);
@@ -346,9 +346,9 @@ void conv3d_gather(const ConvChannels& gm, TensorView& output, std::span<const T
     });
 }
 
-/// True when a blob was handed in place of the raw filter — the filter is then
+/// True when a blob was handed in place of the raw weight — the weight is then
 /// addressable only through the blob, and there is nothing to gather.
-inline bool prepacked_filter(std::span<const TensorView> inputs) noexcept
+inline bool prepacked_weight(std::span<const TensorView> inputs) noexcept
 {
     return inputs.size() > 1 && is_packed_conv3d_weight(inputs[1].layout());
 }
@@ -364,11 +364,11 @@ Status conv3d_impl(const ConvChannels& gm, TensorView& output, std::span<const T
     if (is_ok(st)) {
         return Status::ok;
     }
-    // A prepacked filter is a B matrix and nothing else, so there is no raw
+    // A prepacked weight is a B matrix and nothing else, so there is no raw
     // matrix left for the gather; anything else gets the scalar route, which is
     // correct for every geometry (an unreadable pitch and an allocation
     // failure alike).
-    if (prepacked_filter(inputs)) {
+    if (prepacked_weight(inputs)) {
         return st;
     }
     conv3d_gather<T>(gm, output, inputs, ctx);
@@ -378,17 +378,17 @@ Status conv3d_impl(const ConvChannels& gm, TensorView& output, std::span<const T
 } // anonymous namespace
 
 // =========================================================================
-//  The prepacked filter (conv3d_prepack)
+//  The prepacked weight (conv3d_prepack_weight)
 // =========================================================================
 //
-// DHWIO already stores each group's filter in the GEMM's k-major order, so the
+// DHWIO already stores each group's weight in the GEMM's k-major order, so the
 // blob is not a transpose — it is the pack MatMul would otherwise rebuild on
-// every call: the whole-K B panels for an fp filter, the group's compact
+// every call: the whole-K B panels for an fp weight, the group's compact
 // matrix for an s8 one, and on an SME machine the ZA kernels' whole-K block
 // layout instead of either. MatMul reads a ZA blob in place and its tile plan
 // takes both GEMMs to the engine; without one the same GEMM packs B per call
 // and, on a MatMul blob, the ZA route is out of reach. The geometry is a
-// function of the attributes and the filter's own dims, never the activation,
+// function of the attributes and the weight's own dims, never the activation,
 // so prepackWeights can answer the query without one.
 
 Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group,
@@ -444,11 +444,11 @@ TensorDesc conv3d_packed_weight_desc(const Conv3DAttributes& attrs, const Tensor
     if (G <= 0 || OC % G != 0 || ICG <= 0) {
         return TensorDesc{};
     }
-    // A depthwise filter (one channel per group, one output per group) has no
+    // A depthwise weight (one channel per group, one output per group) has no
     // GEMM blob worth having: the grouped route would run one 1-wide GEMM per
-    // channel, and compute() reads the raw filter far faster through the
+    // channel, and compute() reads the raw weight far faster through the
     // channel-lane depthwise kernel. Declining here leaves the caller the raw
-    // filter, which is the route it wants.
+    // weight, which is the route it wants.
     if (ICG == 1 && OC == G) {
         return TensorDesc{};
     }
@@ -491,7 +491,7 @@ void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& 
     const int64_t kdim = ICG * karea;
     NNOPS_ASSERT(weight.stride_elems(4) == 1 && weight.stride_elems(3) == OC &&
                  weight.stride_elems(2) == ICG * OC &&
-                 "conv3d_packed_weight_pack: the filter has no matrix reading");
+                 "conv3d_packed_weight_pack: the weight has no matrix reading");
 
     if (weight.data_type() == DataType::s8) {
         conv3d_packed_weight_pack_i8(attrs, weight, packed, ctx);
@@ -505,7 +505,7 @@ void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& 
     NNOPS_ASSERT(g.total > 0 && packed.numel() >= g.total &&
                  "conv3d_packed_weight_pack: the buffer does not match the geometry");
 
-    // Row k = tap·IC/G + ic of a group's B is the filter's (tap, ic) row, of
+    // Row k = tap·IC/G + ic of a group's B is the weight's (tap, ic) row, of
     // which this group owns one OC/G run. matmul's pack splits its panels over
     // the pool, so the groups go one after another rather than nested inside a
     // group-parallel run.

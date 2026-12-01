@@ -19,7 +19,7 @@ struct FlattenAttributes {
     // Reserved for future options (e.g. flatten_to_1d, target_dtype).
 };
 
-Status flatten_output_desc(const FlattenAttributes& attrs, std::span<const TensorDesc> inputs,
+Status flatten_output_desc(const FlattenAttributes& attrs, const TensorDesc& input,
                            TensorDesc& out);
 Status flatten(const FlattenAttributes& attrs, TensorView& out, TensorView input,
                const ComputeContext& ctx = {});

@@ -63,7 +63,7 @@ void run_case(const C1Case& c, const char* what)
     if (c.use_bias) {
         descs.push_back(bias.view.desc());
     }
-    const std::vector<TensorDesc> outs = desc_one(attrs, conv1d_output_desc, descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return conv1d_output_desc(at, d, o); }, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 

@@ -39,7 +39,8 @@ namespace {
 
 constexpr size_t kSlots = 6;
 
-size_t flatten(const LinearAttentionInputs& in, TensorView* slots)
+template <class T>
+size_t flatten(const LinearAttentionInputsT<T>& in, T* slots)
 {
     slots[0] = in.query;
     slots[1] = in.key;
@@ -48,7 +49,7 @@ size_t flatten(const LinearAttentionInputs& in, TensorView* slots)
     slots[4] = in.conv_weight;
     slots[5] = in.beta;
     size_t n = kSlots;
-    while (n > 0 && slots[n - 1].is_empty()) {
+    while (n > 0 && detail::absent(slots[n - 1])) {
         --n;
     }
     return n;
@@ -57,22 +58,22 @@ size_t flatten(const LinearAttentionInputs& in, TensorView* slots)
 } // anonymous namespace
 
 Status linear_attention_output_desc(const LinearAttentionAttributes& attrs,
-                                    std::span<const TensorDesc> inputs, TensorDesc& out,
+                                    const LinearAttentionInputsDesc& in, TensorDesc& out,
                                     TensorDesc& state)
 {
-    if (inputs.size() < 4 || inputs[0].rank != 4) {
+    if (in.query.rank != 4) {
         return Status::invalid_argument;
     }
-    const auto& q = inputs[0];
+    const auto& q = in.query;
     const int64_t b = q.dims[0];
     const int64_t dk = q.dims[3];
 
     // V owns the value head count and width — the state's columns. Fall back to
     // the attribute-derived geometry when V's descriptor is unavailable.
-    const bool has_v = inputs.size() > 2 && inputs[2].rank == 4;
-    const int64_t hv = has_v ? inputs[2].dims[1]
+    const bool has_v = in.value.rank == 4;
+    const int64_t hv = has_v ? in.value.dims[1]
                              : (attrs.num_kv_heads > 0 ? attrs.num_kv_heads : attrs.num_heads);
-    const int64_t dv = has_v ? inputs[2].dims[3] : attrs.head_dim;
+    const int64_t dv = has_v ? in.value.dims[3] : attrs.head_dim;
 
     // The output keeps Q's batch, heads and sequence, at the value width.
     out = q;
@@ -85,9 +86,14 @@ Status linear_attention_output_desc(const LinearAttentionAttributes& attrs,
 }
 
 Status linear_attention_validate(const LinearAttentionAttributes& attrs,
-                                 std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs)
+                                 const LinearAttentionInputsDesc& in,
+                                 const TensorDesc& out, const TensorDesc& state)
 {
+    TensorDesc slots[kSlots];
+    const std::span<const TensorDesc> inputs(slots, flatten(in, slots));
+    const TensorDesc out_arr[] = {out, state};
+    const std::span<const TensorDesc> outputs(out_arr, 2);
+
     // Q, K, V, Gate [, conv_weights [, beta]]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 4, 6, 2));
 
@@ -203,14 +209,8 @@ Status linear_attention(const LinearAttentionAttributes& attrs, TensorView& out,
         }
     }
 
-    detail::SmallVector<TensorDesc, kSlots> in_d;
-    for (const auto& v : in) {
-        in_d.push_back(v.desc());
-    }
-    TensorDesc out_d[2] = {out.desc(), state.desc()};
-    NNOPS_TRY(linear_attention_validate(attrs,
-                                        std::span<const TensorDesc>(in_d.data(), in_d.size()),
-                                        std::span<const TensorDesc>(out_d, 2)));
+    NNOPS_TRY(linear_attention_validate(attrs, linear_attention_descs(inputs), out.desc(),
+                                        state.desc()));
 
     switch (ctx.backend) {
     case Backend::CPU:

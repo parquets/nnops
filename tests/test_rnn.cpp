@@ -33,6 +33,7 @@
 #include "common/test_helpers.hpp"
 
 #include "nnops/core/openmp_backend.hpp"
+#include "nnops/detail/validate.hpp"
 #include "ops/validate_api.hpp"
 
 #include <algorithm>
@@ -111,11 +112,11 @@ struct Rnn {
     }
     static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
                                const ComputeContext& ctx, TensorDesc& out) {
-        return rnn_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+        return rnn_prepack_weight_desc(a, recurrent_inputs(ins), ctx, out);
     }
     static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
                           const ComputeContext& ctx) {
-        return rnn_prepack(a, recurrent_inputs(ins), dst, ctx);
+        return rnn_prepack_weight(a, recurrent_inputs(ins), dst, ctx);
     }
 };
 
@@ -127,11 +128,11 @@ struct Gru {
     }
     static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
                                const ComputeContext& ctx, TensorDesc& out) {
-        return gru_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+        return gru_prepack_weight_desc(a, recurrent_inputs(ins), ctx, out);
     }
     static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
                           const ComputeContext& ctx) {
-        return gru_prepack(a, recurrent_inputs(ins), dst, ctx);
+        return gru_prepack_weight(a, recurrent_inputs(ins), dst, ctx);
     }
 };
 
@@ -143,11 +144,11 @@ struct Lstm {
     }
     static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
                                const ComputeContext& ctx, TensorDesc& out) {
-        return lstm_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+        return lstm_prepack_weight_desc(a, recurrent_inputs(ins), ctx, out);
     }
     static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
                           const ComputeContext& ctx) {
-        return lstm_prepack(a, recurrent_inputs(ins), dst, ctx);
+        return lstm_prepack_weight(a, recurrent_inputs(ins), dst, ctx);
     }
 };
 
@@ -1213,7 +1214,7 @@ NNOPS_TEST(q8_rejects_asymmetric_quantisation) {
         std::vector<TensorView> ins = f.ins;
         ins[1] = wv;
         TensorDesc q{};
-        NNOPS_EXPECT_EQ(lstm_prepack_desc(a, recurrent_inputs(ins), {}, q), Status::unsupported);
+        NNOPS_EXPECT_EQ(lstm_prepack_weight_desc(a, recurrent_inputs(ins), {}, q), Status::unsupported);
         NNOPS_EXPECT_EQ(q.rank, 0);
     }
 }
@@ -1529,13 +1530,13 @@ NNOPS_TEST(prepacked_weights_reject_foreign_blobs) {
     fw.build(RecurrentMode::Lstm, gw);
 
     TensorDesc q{};
-    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack_desc(wide, recurrent_inputs(fw.ins), {}, q)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack_weight_desc(wide, recurrent_inputs(fw.ins), {}, q)));
     NNOPS_EXPECT_TRUE(q.numel() > 0);
     std::vector<float> blob(static_cast<size_t>(q.numel()), 0.0f);
     const int64_t bs[1] = {q.numel()};
     TensorView packed(std::span<const int64_t>(bs, 1), DataType::f32, blob.data(),
                       TensorLayout::PackedRecurrent);
-    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack(wide, recurrent_inputs(fw.ins), packed, {})));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack_weight(wide, recurrent_inputs(fw.ins), packed, {})));
     // The geometry it was packed for still runs.
     fw.ins[1] = packed;
     NNOPS_EXPECT_TRUE(is_ok(lstm_run(wide, fw.outs, fw.ins, ComputeContext{})));
@@ -1687,18 +1688,19 @@ NNOPS_TEST(unsupported_backend_and_dtype) {
     other.backend = Backend::Vulkan;
     NNOPS_EXPECT_EQ(lstm_run(a, f.outs, f.ins, other), Status::unsupported);
 
-    // bf16 is a compute dtype where the CPU kernel has one and is refused up
-    // front everywhere else — the descriptor check, not a failed call.
+    // bf16 is a compute dtype wherever some backend in this build carries it —
+    // the descriptor check is backend-free — and the per-backend refusal (an
+    // x86-64 CPU has no bf16 kernel) is the compute entry's.
+    const bool bf16_build =
+        nnops::detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8>(
+            DataType::bf16);
     std::vector<TensorDesc> in(3);
     in[0].rank = 3; in[0].dims = {2, 2, 3}; in[0].dtype = DataType::bf16;
     in[1].rank = 3; in[1].dims = {1, 16, 3}; in[1].dtype = DataType::bf16;
     in[2].rank = 3; in[2].dims = {1, 16, 4}; in[2].dtype = DataType::bf16;
     std::vector<TensorDesc> out(2);
-#if defined(NNOPS_ARCH_AARCH64)
-    NNOPS_EXPECT_EQ(lstm_validate(a, in, out), Status::ok);
-#else
-    NNOPS_EXPECT_EQ(lstm_validate(a, in, out), Status::unsupported);
-#endif
+    NNOPS_EXPECT_EQ(lstm_validate(a, in, out),
+                    bf16_build ? Status::ok : Status::unsupported);
 }
 
 }  // namespace

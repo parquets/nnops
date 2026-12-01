@@ -125,25 +125,37 @@ struct MultiLatentAttentionAttributes {
 ///   non-absorbed  query, key, value, [attention_bias], [past_key],
 ///                 [past_value], [seqlens_k], [position_ids],
 ///                 [cu_seqlens_q], [cu_seqlens_k]
-struct MultiLatentAttentionInputs {
-    TensorView query;
-    TensorView key;            ///< the packed latent KV row (absorbed) or K
-    TensorView value;          ///< non-absorbed only
-    TensorView attention_bias;
-    TensorView past_key;
-    TensorView past_value;     ///< non-absorbed only
-    TensorView seqlens_k;
-    TensorView position_ids;
-    TensorView cu_seqlens_q;
-    TensorView cu_seqlens_k;
+template <class T>
+struct MultiLatentAttentionInputsT {
+    T query;
+    T key;            ///< the packed latent KV row (absorbed) or K
+    T value;          ///< non-absorbed only
+    T attention_bias;
+    T past_key;
+    T past_value;     ///< non-absorbed only
+    T seqlens_k;
+    T position_ids;
+    T cu_seqlens_q;
+    T cu_seqlens_k;
 };
+
+/// The views the operator reads, and the descriptors its shape query reads:
+/// one definition, so the two cannot drift apart.
+using MultiLatentAttentionInputs = MultiLatentAttentionInputsT<TensorView>;
+using MultiLatentAttentionInputsDesc = MultiLatentAttentionInputsT<TensorDesc>;
+
+/// The same slots as descriptors, for the shape queries.
+inline MultiLatentAttentionInputsDesc multi_latent_attention_descs(const MultiLatentAttentionInputs& in)
+{
+    return {in.query.desc(), in.key.desc(), in.value.desc(), in.attention_bias.desc(), in.past_key.desc(), in.past_value.desc(), in.seqlens_k.desc(), in.position_ids.desc(), in.cu_seqlens_q.desc(), in.cu_seqlens_k.desc()};
+}
 
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptor: Q's shape with the last dim swapped from H·Dkv to
 /// H·v_head_dim (rank 3) or v_head_dim (rank 4).
 Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& attrs,
-                                          std::span<const TensorDesc> inputs,
+                                          const MultiLatentAttentionInputsDesc& inputs,
                                           TensorDesc& out);
 
 /// Execute.

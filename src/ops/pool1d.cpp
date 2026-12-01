@@ -17,9 +17,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(Pool1DAttributes, pool1d_cpu)
 NNOPS_DECLARE_CUDA(Pool1DAttributes, pool1d_cuda)
 
-Status pool1d_output_desc(const Pool1DAttributes& attrs, std::span<const TensorDesc> inputs,
+Status pool1d_output_desc(const Pool1DAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty() || inputs[0].rank != 3) {
         return Status::invalid_argument;
     }
@@ -40,9 +42,16 @@ Status pool1d_output_desc(const Pool1DAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status pool1d_validate(const Pool1DAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status pool1d_validate(const Pool1DAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     NNOPS_TRY(detail::check_rank(inputs[0].rank, 3, 3));
     NNOPS_TRY(detail::check_rank(outputs[0].rank, 3, 3));
@@ -69,7 +78,7 @@ Status pool1d(const Pool1DAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<2>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return pool1d_validate(attrs, i, o);
+            return pool1d_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

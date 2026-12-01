@@ -73,7 +73,7 @@ struct RnnAttributes {
 /// ---- functional API -------------------------------------------------------
 
 /// Output descriptors: Y [T, D, B, H] and Y_h [D, B, H].
-Status rnn_output_desc(const RnnAttributes& attrs, std::span<const TensorDesc> inputs,
+Status rnn_output_desc(const RnnAttributes& attrs, const RecurrentInputsDesc& inputs,
                        TensorDesc& y, TensorDesc& y_h);
 
 /// Execute; Y and Y_h are the caller's buffers.
@@ -86,9 +86,9 @@ Status rnn(const RnnAttributes& attrs, TensorView& y, TensorView& y_h,
 /// one. The blob is then the whole weight — a prepacked call adds the bias it
 /// was packed with, not the one in its own inputs. Weights a kernel cannot
 /// pack leave the query unsupported.
-Status rnn_prepack_desc(const RnnAttributes& attrs, const RecurrentInputs& inputs,
-                        const ComputeContext& ctx, TensorDesc& out);
-Status rnn_prepack(const RnnAttributes& attrs, const RecurrentInputs& inputs,
-                   TensorView& dst, const ComputeContext& ctx);
+Status rnn_prepack_weight_desc(const RnnAttributes& attrs, const RecurrentInputs& inputs,
+                               const ComputeContext& ctx, TensorDesc& out);
+Status rnn_prepack_weight(const RnnAttributes& attrs, const RecurrentInputs& inputs,
+                          TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

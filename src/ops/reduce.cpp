@@ -11,9 +11,11 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ReduceAttributes, reduce_cpu)
 NNOPS_DECLARE_CUDA(ReduceAttributes, reduce_cuda)
 
-Status reduce_output_desc(const ReduceAttributes& attrs, std::span<const TensorDesc> inputs,
+Status reduce_output_desc(const ReduceAttributes& attrs, const TensorDesc& input,
                           TensorDesc& out)
 {
+    const std::span<const TensorDesc> inputs(&input, 1);
+
     if (inputs.empty()) {
         return Status::invalid_argument;
     }
@@ -22,9 +24,16 @@ Status reduce_output_desc(const ReduceAttributes& attrs, std::span<const TensorD
     return Status::ok;
 }
 
-Status reduce_validate(const ReduceAttributes& attrs, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status reduce_validate(const ReduceAttributes& attrs, const TensorDesc& input,
+                       const TensorDesc& out)
 {
+    const TensorDesc in_desc[] = {input};
+    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
+    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
+    const std::span<const TensorDesc> inputs(in_desc, n_desc);
+    const TensorDesc out_arr[] = {out};
+    const std::span<const TensorDesc> outputs(out_arr, 1);
+
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
@@ -45,7 +54,7 @@ Status reduce_validate(const ReduceAttributes& attrs, std::span<const TensorDesc
     }
 
     TensorDesc expected;
-    NNOPS_TRY(reduce_output_desc(attrs, inputs, expected));
+    NNOPS_TRY(reduce_output_desc(attrs, input, expected));
     const TensorDesc& got = outputs[0];
     if (expected.rank != got.rank || expected.dtype != got.dtype) {
         return Status::invalid_argument;
@@ -66,7 +75,7 @@ Status reduce(const ReduceAttributes& attrs, TensorView& out, TensorView input,
     NNOPS_TRY(detail::validate_views<2>(
         ctx.backend, outs, ins, 1, 1, 1,
         [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
-            return reduce_validate(attrs, i, o);
+            return reduce_validate(attrs, i[0], o[0]);
         }));
 
     switch (ctx.backend) {

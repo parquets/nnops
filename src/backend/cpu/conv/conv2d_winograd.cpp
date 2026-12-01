@@ -61,7 +61,7 @@ WinoOrder wino_pick_order(DataType dt, int64_t ic_per_group, int64_t oc_per_grou
     // does catch is the 7-10x7-10 corner, where the padded last tile wastes
     // part of the plane and there are too few tiles to amortize the transform —
     // and those planes are under the floor below anyway. (A 20-worker datum once
-    // put F(4,3) 1.38x behind at 28x28 on that filter; it does not reproduce at
+    // put F(4,3) 1.38x behind at 28x28 on that weight; it does not reproduce at
     // ten workers, and if it ever does the fence to move is the floor's team
     // term, not a blob-size cap.)
     (void)dt;
@@ -71,7 +71,7 @@ WinoOrder wino_pick_order(DataType dt, int64_t ic_per_group, int64_t oc_per_grou
     // The windows are read out of the packed panel in place, so the dearer
     // transform is the only cost the order adds: 0.61-0.92x of F(2,3) at 1
     // thread over every plane from 28x28 up, 0.60-0.86x at 20 threads except the
-    // two narrowest filters (32 and 64 channels on a 28x28 plane, 1.27x and
+    // two narrowest weights (32 and 64 channels on a 28x28 plane, 1.27x and
     // 1.28x, against 21 and 55 us of work). A 14x14 plane is 16 F(4,3) tiles
     // and one whole-plane block: 1.23x F(2,3) at 1 thread (0.655 vs 0.804 ms on
     // 256->256). Past four workers that block no longer fills the pool and the
@@ -550,7 +550,7 @@ Conv2DWinogradPlan get_conv2d_winograd_plan(const Conv2DAttributes& attrs,
 Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
-    // Never fall back to the reference conv2d here: U is not an HWIO filter.
+    // Never fall back to the reference conv2d here: U is not an HWIO weight.
     NNOPS_ASSERT(inputs.size() >= 2);
     const DataType dt = inputs[0].data_type();
     const bool dtypes_ok = (dt == DataType::f32 || dt == DataType::f16) &&
