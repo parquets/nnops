@@ -800,17 +800,41 @@ NNOPS_TEST(matmul_int8_plan_shrinks_tiles_with_threads) {
     const auto p1  = i8_plan(256, 256, 256, 1);
     const auto p10 = i8_plan(256, 256, 256, 10);
     NNOPS_EXPECT_TRUE(!p10.split_n);                     // M >= N → split on M
-    NNOPS_EXPECT_EQ(p1.mc, int64_t{144});                // 2 blocks of 128 → 24-grid
-    NNOPS_EXPECT_EQ(cpu::split_block_count(256, p1.mc), int64_t{2});
-    NNOPS_EXPECT_EQ(p10.mc, int64_t{48});                // the 2 * 24 floor
-    NNOPS_EXPECT_EQ(cpu::split_block_count(256, p10.mc), int64_t{6});
 
-    // At one thread the block target alone splits M in two; the pool widens it.
+    // mc follows the residency budget, which the host's L2 sets — and a phone
+    // can report no geometry at all, leaving only the 256 KiB floor. Pin the
+    // rule on an L2 the test chooses, as the kc checks below do, so the same
+    // assertions hold on a desktop and on a device.
+    const auto tile_mc = [](int64_t M, int64_t N, int64_t K, int nt, int64_t l2) {
+        int64_t mc = 0, nc = 0, kc = 0;
+        cpu::choose_matmul_tile(M, N, K, cpu::MR_MAX_I8, cpu::NR_MAX_I8, 1, nt,
+                                /*split_n=*/false, cpu::KC_CAP_I8,
+                                /*l1=*/65536, static_cast<size_t>(l2), mc, nc, kc);
+        return mc;
+    };
+    // 16 MiB: the block target alone splits 256 rows in two (144 = 24-grid),
+    // and the pool widens it to the 2 * MC_ALIGN floor.
+    NNOPS_EXPECT_EQ(tile_mc(256, 256, 256, 1, int64_t{16} << 20), int64_t{144});
+    NNOPS_EXPECT_EQ(cpu::split_block_count(256, tile_mc(256, 256, 256, 1, int64_t{16} << 20)),
+                    int64_t{2});
+    NNOPS_EXPECT_EQ(tile_mc(256, 256, 256, 10, int64_t{16} << 20), int64_t{48});
+    NNOPS_EXPECT_EQ(cpu::split_block_count(256, tile_mc(256, 256, 256, 10, int64_t{16} << 20)),
+                    int64_t{6});
+    // At one thread the block target alone splits 1024 rows in two (the even
+    // share, snapped up to the 24-grid); the same rule at the 256 KiB floor
+    // has to make do with four.
+    NNOPS_EXPECT_EQ(tile_mc(1024, 512, 1024, 1, int64_t{16} << 20), int64_t{528});
+    NNOPS_EXPECT_EQ(tile_mc(1024, 512, 1024, 1, int64_t{256} << 10), int64_t{264});
+    NNOPS_EXPECT_EQ(tile_mc(1024, 512, 1024, 10, int64_t{16} << 20), int64_t{72});
+    NNOPS_EXPECT_EQ(cpu::split_block_count(1024, tile_mc(1024, 512, 1024, 10, int64_t{16} << 20)),
+                    int64_t{15});
+
+    // The real plan stays inside the rule's bounds whatever cache the host
+    // reports, and more workers only shrink the tile.
     const auto b1  = i8_plan(1024, 512, 1024, 1);
     const auto b10 = i8_plan(1024, 512, 1024, 10);
-    NNOPS_EXPECT_EQ(cpu::split_block_count(1024, b1.mc), int64_t{2});   // mc = 512
-    NNOPS_EXPECT_EQ(b10.mc, int64_t{72});                // ceil24(1024 / 20)
-    NNOPS_EXPECT_EQ(cpu::split_block_count(1024, b10.mc), int64_t{15});
+    NNOPS_EXPECT_TRUE(b1.mc >= 2 * cpu::MC_ALIGN && b1.mc <= cpu::MC_MAX);
+    NNOPS_EXPECT_TRUE(b10.mc >= 2 * cpu::MC_ALIGN && b10.mc <= b1.mc);
 
     // int8 has no direct-A route, so A is packed however narrow its row stride.
     NNOPS_EXPECT_TRUE(b10.pack_a);
