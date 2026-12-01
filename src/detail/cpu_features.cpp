@@ -5,14 +5,16 @@
 /// family gated on the OS-enabled XCR0 state, and leaf 4's deterministic-cache
 /// walk for the L1D and L2 figures the GEMM tile solver derives kc (L1) and
 /// mc/nc (L2) from. On AArch64 the ISA comes from getauxval (HWCAP/HWCAP2) or
-/// IsProcessorFeaturePresent, and the cache sizes from sysfs, sysctl or
+/// IsProcessorFeaturePresent, and the cache sizes from sysconf, sysfs, sysctl or
 /// GetLogicalProcessorInformation.
 ///
 /// Every detector leaves the caller's default in place when it finds nothing, so
 /// the header's 32 KiB L1D / 256 KiB L2 stand in on a platform that reports no
-/// geometry. detect_fast_cores() returns the fast-class core count on a hybrid
-/// part and 0 when the platform reports a single class, where an equal split is
-/// already even.
+/// geometry. AArch64/Linux raises the L1D floor to 48 KiB: Android kernels can
+/// drop the cacheinfo `size` attributes entirely, and no core this targets has
+/// an L1D that small. detect_fast_cores() returns the fast-class core count on a
+/// hybrid part and 0 when the platform reports a single class, where an equal
+/// split is already even.
 
 #include "nnops/detail/simd/cpu_features.hpp"
 #include "detail/bench_knobs.hpp"
@@ -124,14 +126,13 @@ inline void cpuid_cache_sizes(size_t& l1_data_bytes, size_t& l2_bytes)
 #endif
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <unistd.h>
 
 namespace {
 
-// Read a Linux sysfs cache size file ("48K" etc.); 0 if absent or unparseable,
-// leaving the caller's default. cpu0 rather than a sum: every core this targets
-// has the same L1 and L2. index1 is the data cache, index2 the unified one
-// (index0 is L1I).
-size_t read_sysfs_cache_size(const char* path)
+/// Parse a sysfs cache `size` file ("48K", "1M"); 0 when absent or unparseable.
+size_t read_size_file(const char* path)
 {
     std::FILE* fp = std::fopen(path, "r");
     if (!fp) {
@@ -155,6 +156,55 @@ size_t read_sysfs_cache_size(const char* path)
     }
     std::fclose(fp);
     return out;
+}
+
+/// Read a one-line sysfs attribute, trimming the newline; false when absent.
+bool read_attr_file(const char* path, char* out, size_t size)
+{
+    std::FILE* fp = std::fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+    const bool ok = std::fgets(out, static_cast<int>(size), fp) != nullptr;
+    std::fclose(fp);
+    if (!ok) {
+        return false;
+    }
+    size_t len = std::strlen(out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) {
+        out[--len] = '\0';
+    }
+    return len > 0;
+}
+
+/// Size of the first cpu0 cache at `level` with `type` ("Data", "Unified", or
+/// nullptr for any), or 0. The index numbering is kernel-dependent — this
+/// device puts the L1 data cache at index0 and the instruction cache at index1
+/// — so each entry is identified by its own level/type attributes rather than
+/// by a fixed index. cpu0 rather than a sum: every core this targets has the
+/// same hierarchy.
+size_t read_sysfs_cache_size(int level, const char* type)
+{
+    char path[128];
+    char attr[32];
+    for (unsigned idx = 0; idx < 8; ++idx) {
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu0/cache/index%u/level", idx);
+        if (!read_attr_file(path, attr, sizeof(attr)) || std::atoi(attr) != level) {
+            continue;
+        }
+        if (type != nullptr) {
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu0/cache/index%u/type", idx);
+            if (!read_attr_file(path, attr, sizeof(attr)) || std::strcmp(attr, type) != 0) {
+                continue;
+            }
+        }
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu0/cache/index%u/size", idx);
+        return read_size_file(path);
+    }
+    return 0;
 }
 
 } // anonymous namespace
@@ -381,31 +431,63 @@ void CpuFeatures::detect()
 
     // The macOS L1D is read in its own sysctl block below.
 #if defined(__linux__)
+    bool have_l1 = false;
+    bool have_l2 = false;
     {
-        // sysfs only: there is no getauxval(AT_L1D_CACHESIZE), and HWCAP does
-        // not describe cache geometry at all.
-        const size_t l1 = read_sysfs_cache_size("/sys/devices/system/cpu/cpu0/cache/index1/size");
-        if (l1 > 0) {
-            l1_cache_size_ = l1;
+        // An auxv entry where the kernel publishes one, then sysconf where the
+        // C library implements it (glibc x86; glibc aarch64 and bionic answer
+        // 0), then sysfs cacheinfo, which is the cross-arch source.
+#ifdef AT_L1D_CACHESIZE
+        const long aux_l1 = getauxval(AT_L1D_CACHESIZE);
+        if (aux_l1 > 0) {
+            l1_cache_size_ = static_cast<size_t>(aux_l1);
+            have_l1 = true;
+        }
+#endif
+#ifdef _SC_LEVEL1_DCACHE_SIZE
+        if (!have_l1) {
+            const long sc = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+            if (sc > 0) {
+                l1_cache_size_ = static_cast<size_t>(sc);
+                have_l1 = true;
+            }
+        }
+#endif
+        if (!have_l1) {
+            const size_t l1 = read_sysfs_cache_size(1, "Data");
+            if (l1 > 0) {
+                l1_cache_size_ = l1;
+                have_l1 = true;
+            }
         }
     }
 #endif
 
 #if defined(__linux__)
     {
-// getauxval(AT_L2_CACHESIZE) exists since Linux 6.6; the header may not
-// define the macro yet.
-#ifndef AT_L2_CACHESIZE
-#define AT_L2_CACHESIZE 43
-#endif
-        long aux_l2 = getauxval(AT_L2_CACHESIZE);
+        // An L2 auxv entry exists on kernels that publish one, then the same
+        // sysconf/sysfs sources as L1.
+#ifdef AT_L2_CACHESIZE
+        const long aux_l2 = getauxval(AT_L2_CACHESIZE);
         if (aux_l2 > 0) {
             l2_cache_size_ = static_cast<size_t>(aux_l2);
-        } else {
-            const size_t l2 =
-                read_sysfs_cache_size("/sys/devices/system/cpu/cpu0/cache/index2/size");
+            have_l2 = true;
+        }
+#endif
+#ifdef _SC_LEVEL2_CACHE_SIZE
+        if (!have_l2) {
+            const long sc = sysconf(_SC_LEVEL2_CACHE_SIZE);
+            if (sc > 0) {
+                l2_cache_size_ = static_cast<size_t>(sc);
+                have_l2 = true;
+            }
+        }
+#endif
+        if (!have_l2) {
+            const size_t l2 = read_sysfs_cache_size(2, nullptr);
             if (l2 > 0) {
                 l2_cache_size_ = l2;
+                have_l2 = true;
             }
         }
     }
@@ -462,6 +544,17 @@ void CpuFeatures::detect()
             l2_perf > 0) {
             l2_shared_cache_size_ = static_cast<size_t>(l2_perf);
         }
+    }
+#endif
+
+#if defined(__linux__)
+    // Some Android kernels hide the hierarchy completely: cacheinfo carries
+    // level/type/shared_cpu_list but no `size`, sysconf answers 0, and there
+    // are no cache auxv entries. Such a device has no L1D figure to read, and
+    // the 32 KiB header default is below every core this targets, so use the
+    // AArch64 floor of 48 KiB. L2 keeps the 256 KiB default.
+    if (!have_l1) {
+        l1_cache_size_ = 48u << 10;
     }
 #endif
 

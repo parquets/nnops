@@ -15,6 +15,11 @@
 /// hw.perflevel0): the workers that run a task at the same speed. Past it the
 /// slower cores make a static split end on the slowest finisher, so 0
 /// (homogeneous or unknown) is the case that needs no over-subscription.
+///
+/// When a platform publishes no cache geometry at all (some Android kernels
+/// omit the sysfs `size` files and answer 0 from sysconf), the AArch64/Linux
+/// path keeps a 48 KiB L1D rather than the 32 KiB default — no core it targets
+/// is that small — and leaves L2 at 256 KiB unless the platform reports it.
 
 #include <cstddef>
 #include <cstdint>
