@@ -201,7 +201,7 @@ ConvPackedWeight conv_packed_weight_sme(const Conv2DAttributes& attrs, int64_t i
                                         int64_t oc_per_group, DataType weight_dtype);
 
 /// The blob @p weight prepacks into — the query half of the two-step prepack,
-/// what Conv2D::prepackWeights returns. Shape [OC, ⌈elems / OC⌉] with an
+/// what conv2d_prepack returns. Shape [OC, ⌈elems / OC⌉] with an
 /// explicit pitch, so numel() is exactly the buffer the pack writes; rank 0 for
 /// a filter with no prepacked form.
 TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight);
@@ -274,7 +274,6 @@ Conv2DGemmPlan get_conv2d_implicit_gemm_plan(const Conv2DAttributes& attrs,
 /// @p ctx; @p workspace is vestigial. Every unsupported combination
 /// returns Status::unsupported, which the op turns into the reference kernel.
 Status conv2d_implicit_gemm_kernel(const Conv2DAttributes& attrs, TensorView& output,
-                                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                                   void* workspace);
+                                   std::span<const TensorView> inputs, const ComputeContext& ctx);
 
 } // namespace nnops::backend::cpu

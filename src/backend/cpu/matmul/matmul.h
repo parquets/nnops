@@ -24,6 +24,6 @@ namespace nnops::backend::cpu {
 /// s8×s8 has its own fused int8 path; every other dtype with no fused path
 /// falls back to the reference kernel.
 Status matmul_cpu(const MatMulAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace);
+                  std::span<const TensorView> inputs, const ComputeContext& ctx);
 
 } // namespace nnops::backend::cpu

@@ -77,8 +77,7 @@ void concat_impl_ref(const ConcatAttributes& attrs,
 void concat_ref(const ConcatAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& /*ctx*/,
-                void* /*workspace*/)
+                const ComputeContext& /*ctx*/)
 {
     const auto dtype = inputs[0].data_type();
     switch (dtype) {

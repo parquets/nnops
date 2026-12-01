@@ -303,8 +303,7 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
 }
 
 Status quantize_linear_cpu(const QuantLinearAttributes& attrs, TensorView& output,
-                           std::span<const TensorView> inputs, const ComputeContext& ctx,
-                           void* /*workspace*/)
+                           std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "quantize_linear_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;
@@ -316,8 +315,7 @@ Status quantize_linear_cpu(const QuantLinearAttributes& attrs, TensorView& outpu
 }
 
 Status dequantize_linear_cpu(const QuantLinearAttributes& attrs, TensorView& output,
-                             std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             void* /*workspace*/)
+                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(output.data_type(), "dequantize_linear_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

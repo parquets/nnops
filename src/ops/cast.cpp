@@ -12,38 +12,40 @@ namespace nnops {
 NNOPS_DECLARE_CPU(CastAttributes, cast_cpu)
 NNOPS_DECLARE_CUDA(CastAttributes, cast_cuda)
 
-NNOPS_OP_BOILERPLATE(Cast, CastAttributes, backend::cpu::cast_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::cast_cuda), nullptr)
-
 namespace {
 
-/// Every dtype the CPU cast kernels cover. bf16 rides the f16 slot through
-/// detail::dtype_in's per-backend gate.
-constexpr Status cast_dtype_ok(Backend be, DataType d)
+/// Every dtype the CPU cast kernels cover. bf16 rides the f16 slot; the
+/// per-backend half of that gate is check_views()'s at compute time.
+constexpr Status cast_dtype_ok(DataType d)
 {
-    return detail::dtype_in<DataType::f32, DataType::f16, DataType::s32, DataType::s64,
-                            DataType::s8, DataType::u8>(be, d) ?
+    return detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s32, DataType::s64,
+                                  DataType::s8, DataType::u8>(d) ?
                Status::ok :
                Status::unsupported;
 }
 
 } // anonymous namespace
 
-std::vector<TensorDesc> Cast::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status cast_output_desc(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& out)
 {
-    auto out = identity_output_shape(inputs);
-    out[0].dtype = attrs_.to;
-    return out;
-}
-
-Status Cast::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
-{
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
-    if (outputs[0].dtype != attrs_.to) {
+    if (inputs.empty()) {
         return Status::invalid_argument;
     }
-    NNOPS_TRY(cast_dtype_ok(backend_, inputs[0].dtype));
-    NNOPS_TRY(cast_dtype_ok(backend_, attrs_.to));
+    out = identity_output_shape(inputs)[0];
+    out.dtype = attrs.to;
+    return Status::ok;
+}
+
+Status cast_validate(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
+                     std::span<const TensorDesc> outputs)
+{
+    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
+    if (outputs[0].dtype != attrs.to) {
+        return Status::invalid_argument;
+    }
+    NNOPS_TRY(cast_dtype_ok(inputs[0].dtype));
+    NNOPS_TRY(cast_dtype_ok(attrs.to));
 
     // Shape is preserved element for element; a differing numel is the caller's
     // mistake, not something to truncate.
@@ -53,25 +55,34 @@ Status Cast::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
     return Status::ok;
 }
 
-Status Cast::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                     const ComputeContext& ctx, void* workspace)
+Status cast(const CastAttributes& attrs, TensorView& out, TensorView input,
+            const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (outputs[0].data_type() != attrs_.to) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return cast_validate(attrs, i, o);
+        }));
+    if (out.data_type() != attrs.to) {
         return Status::invalid_argument;
     }
-    NNOPS_TRY(cast_dtype_ok(backend_, inputs[0].data_type()));
-    NNOPS_TRY(cast_dtype_ok(backend_, outputs[0].data_type()));
-    if (inputs[0].numel() != outputs[0].numel()) {
-        return Status::invalid_argument;
-    }
-    if (!impl_->kernel_fn) {
+    NNOPS_TRY(cast_dtype_ok(input.data_type()));
+    NNOPS_TRY(cast_dtype_ok(out.data_type()));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::cast_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::cast_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Cast)
+NNOPS_INPLACE_ELEMENTWISE_FN(cast)
 
 } // namespace nnops

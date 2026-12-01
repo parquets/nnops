@@ -40,6 +40,46 @@ using namespace nnops::test;
 
 namespace {
 
+/// TopK writes two outputs, so it does not fit free_op()'s one-descriptor shape.
+BackendOp topk_op(const TopKAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc values, indices;
+                return is_ok(topk_output_desc(attrs, d, values, indices))
+                           ? std::vector<TensorDesc>{values, indices}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
+                return topk(attrs, o[0], o[1], i[0],
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+/// NonMaxSuppression: five named slots, two outputs.
+BackendOp nms_op(const NonMaxSuppressionAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc indices, count;
+                return is_ok(non_max_suppression_output_desc(attrs, d, indices, count))
+                           ? std::vector<TensorDesc>{indices, count}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
+                const auto at = [&](size_t k) {
+                    return k < i.size() ? i[k] : TensorView{};
+                };
+                NonMaxSuppressionInputs in;
+                in.boxes = at(0);
+                in.scores = at(1);
+                in.max_output_boxes_per_class = at(2);
+                in.iou_threshold = at(3);
+                in.score_threshold = at(4);
+                return non_max_suppression(attrs, o[0], o[1], in,
+                                           be == Backend::CUDA ? cuda_context()
+                                                              : cpu_context());
+            }};
+}
+
 /// A dense host tensor of an integer dtype (make_host_random fills floats).
 HostTensor make_host_int(std::span<const int64_t> shape, DataType dt, uint64_t seed,
                          int64_t lo, int64_t hi)
@@ -163,6 +203,8 @@ void expect_close_any(const HostTensor& got, const HostTensor& want, double tol,
 /// its attributes and the input list.
 template <class Factory>
 void check(Factory make, std::initializer_list<const HostTensor*> ins, double tol,
+           const char* what);
+void check(const BackendOp& op, std::initializer_list<const HostTensor*> ins, double tol,
            const char* what)
 {
     std::vector<TensorDesc> descs;
@@ -172,8 +214,7 @@ void check(Factory make, std::initializer_list<const HostTensor*> ins, double to
         views.push_back(t != nullptr ? t->view : TensorView{});
     }
 
-    auto op_cpu = make(Backend::CPU);
-    const std::vector<TensorDesc> odescs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> odescs = op.out_desc(descs, Backend::CPU);
     if (odescs.empty()) {
         throw std::runtime_error(std::string(what) + ": no output desc");
     }
@@ -191,7 +232,7 @@ void check(Factory make, std::initializer_list<const HostTensor*> ins, double to
     for (HostTensor& t : got) {
         gv.push_back(t.view);
     }
-    const Status cpu_st = op_cpu->compute(rv, views, cpu_context(), nullptr);
+    const Status cpu_st = op.compute(Backend::CPU, rv, views);
     if (cpu_st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute returned " +
                                  to_string(cpu_st));
@@ -219,8 +260,7 @@ void check(Factory make, std::initializer_list<const HostTensor*> ins, double to
         do_views.push_back(d.view);
     }
 
-    auto op_dev = make(Backend::CUDA);
-    const Status st = op_dev->compute(do_views, dv, cuda_context(), nullptr);
+    const Status st = op.compute(Backend::CUDA, do_views, dv);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(st));
@@ -287,7 +327,10 @@ NNOPS_TEST(cuda_reduce_axes) {
                                   static_cast<long long>(shape.size()),
                                   static_cast<long long>(axis), static_cast<int>(type),
                                   keepdims ? 1 : 0);
-                    check([attrs](Backend b) { return Reduce::create(attrs, b); }, {&a}, 4e-6,
+                    check(free_op(attrs, reduce_output_desc,
+                                      [](auto& a, auto o, auto i, auto& c) {
+                                          return reduce(a, o[0], i[0], c);
+                                      }), {&a}, 4e-6,
                           what);
                 }
             }
@@ -301,7 +344,10 @@ NNOPS_TEST(cuda_reduce_axes) {
         ReduceAttributes attrs;
         attrs.type = type;
         attrs.axes.push_back(-1);
-        check([attrs](Backend b) { return Reduce::create(attrs, b); }, {&h}, 2e-3, "reduce f16");
+        check(free_op(attrs, reduce_output_desc,
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return reduce(a, o[0], i[0], c);
+                          }), {&h}, 2e-3, "reduce f16");
     }
 }
 
@@ -316,7 +362,10 @@ NNOPS_TEST(cuda_softmax_axes) {
             SoftmaxAttributes attrs;
             attrs.axis = axis;
             attrs.log_softmax = log_softmax;
-            check([attrs](Backend b) { return Softmax::create(attrs, b); }, {&a}, 2e-6,
+            check(free_op(attrs, softmax_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return softmax(a, o[0], i[0], c);
+                              }), {&a}, 2e-6,
                   "softmax mid-axis");
         }
     }
@@ -324,7 +373,10 @@ NNOPS_TEST(cuda_softmax_axes) {
                                     -4.0f, 4.0f, TensorLayout::NHWC);
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    check([attrs](Backend b) { return Softmax::create(attrs, b); }, {&h}, 2e-3,
+    check(free_op(attrs, softmax_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return softmax(a, o[0], i[0], c);
+                      }), {&h}, 2e-3,
           "softmax f16 mid-axis");
 }
 
@@ -338,14 +390,14 @@ NNOPS_TEST(cuda_topk_selection) {
             attrs.type = type;
             // Values and the s64 indices must match exactly: the values are on a
             // grid the two backends share and distinct, so the order is fixed.
-            check([attrs](Backend b) { return TopK::create(attrs, b); }, {&a}, 0.0, "topk");
+            check(topk_op(attrs), {&a}, 0.0, "topk");
         }
     }
     // A wide row with k above the register-list size, and one with many rows.
     HostTensor wide = distinct_by_axis({2, 2048}, 1, DataType::f32);
     TopKAttributes attrs;
     attrs.k = 17;
-    check([attrs](Backend b) { return TopK::create(attrs, b); }, {&wide}, 0.0, "topk wide");
+    check(topk_op(attrs), {&wide}, 0.0, "topk wide");
 }
 
 NNOPS_TEST(cuda_cumsum_modes) {
@@ -358,7 +410,8 @@ NNOPS_TEST(cuda_cumsum_modes) {
                 attrs.axis = axis;
                 attrs.reverse = reverse;
                 attrs.exclusive = exclusive;
-                check([attrs](Backend b) { return CumSum::create(attrs, b); }, {&a}, 4e-5,
+                check(free_op(attrs, cumsum_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, 4e-5,
                       "cumsum");
             }
         }
@@ -381,41 +434,49 @@ NNOPS_TEST(cuda_cast_numeric_pairs) {
     }
     CastAttributes to_s32;
     to_s32.to = DataType::s32;
-    check([&](Backend b) { return Cast::create(to_s32, b); }, {&x}, 0.0, "cast f32->s32");
+    check(free_op(to_s32, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->s32");
 
     CastAttributes to_u8;
     to_u8.to = DataType::u8;
-    check([&](Backend b) { return Cast::create(to_u8, b); }, {&x}, 0.0, "cast f32->u8");
+    check(free_op(to_u8, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->u8");
 
     CastAttributes to_f16;
     to_f16.to = DataType::f16;
     HostTensor small = make_host_random(shape, DataType::f32, false, 13, -1000.0f, 1000.0f);
-    check([&](Backend b) { return Cast::create(to_f16, b); }, {&small}, 0.0, "cast f32->f16");
+    check(free_op(to_f16, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&small}, 0.0, "cast f32->f16");
 
     CastAttributes to_f32;
     to_f32.to = DataType::f32;
     HostTensor h16 = make_host_random(shape, DataType::f16, false, 17, -1000.0f, 1000.0f);
-    check([&](Backend b) { return Cast::create(to_f32, b); }, {&h16}, 0.0, "cast f16->f32");
+    check(free_op(to_f32, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&h16}, 0.0, "cast f16->f32");
 
     HostTensor i32 = make_host_int(shape, DataType::s32, 19, -100000, 100000);
     CastAttributes to_s8;
     to_s8.to = DataType::s8;
-    check([&](Backend b) { return Cast::create(to_s8, b); }, {&i32}, 0.0, "cast s32->s8");
+    check(free_op(to_s8, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->s8");
 
     CastAttributes to_f32b;
     to_f32b.to = DataType::f32;
-    check([&](Backend b) { return Cast::create(to_f32b, b); }, {&i32}, 0.0, "cast s32->f32");
+    check(free_op(to_f32b, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->f32");
 
     HostTensor i64 = make_host_int(shape, DataType::s64, 23, -(int64_t{1} << 40),
                                    int64_t{1} << 40);
     CastAttributes to_s32b;
     to_s32b.to = DataType::s32;
-    check([&](Backend b) { return Cast::create(to_s32b, b); }, {&i64}, 0.0, "cast s64->s32");
+    check(free_op(to_s32b, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i64}, 0.0, "cast s64->s32");
 
     CastAttributes to_s64;
     to_s64.to = DataType::s64;
     HostTensor i8 = make_host_int(shape, DataType::s8, 29, -128, 127);
-    check([&](Backend b) { return Cast::create(to_s64, b); }, {&i8}, 0.0, "cast s8->s64");
+    check(free_op(to_s64, cast_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i8}, 0.0, "cast s8->s64");
 }
 
 // =========================================================================
@@ -428,15 +489,18 @@ NNOPS_TEST(cuda_clamp_and_residual) {
     ClampAttributes a;
     a.min_val = -0.5f;
     a.max_val = 0.75f;
-    check([&](Backend b) { return Clamp::create(a, b); }, {&x}, 0.0, "clamp f32");
+    check(free_op(a, clamp_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 0.0, "clamp f32");
 
     // add_to reads the destination; the test starts both sides from zero, so
     // the check is the clamped sum against the CPU's same order.
     a.add_to = true;
-    check([&](Backend b) { return Clamp::create(a, b); }, {&x}, 1e-7, "clamp f32 add_to");
+    check(free_op(a, clamp_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 1e-7, "clamp f32 add_to");
 
     HostTensor h = make_host_random(shape, DataType::f16, false, 37, -2.0f, 2.0f);
-    check([&](Backend b) { return Clamp::create(a, b); }, {&h}, 0.0, "clamp f16 add_to");
+    check(free_op(a, clamp_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&h}, 0.0, "clamp f16 add_to");
 }
 
 // =========================================================================
@@ -454,14 +518,16 @@ NNOPS_TEST(cuda_compare_broadcast) {
                           CompareType::GreaterOrEqual, CompareType::LessOrEqual}) {
         CompareAttributes attrs;
         attrs.type = t;
-        check([&](Backend be) { return Compare::create(attrs, be); }, {&a, &b}, 0.0,
+        check(free_op(attrs, compare_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
               "compare f32");
     }
 
     HostTensor ia = make_host_int(a_shape, DataType::s32, 47, -5, 5);
     HostTensor ib = make_host_int(b_shape, DataType::s32, 53, -5, 5);
     CompareAttributes eq;
-    check([&](Backend be) { return Compare::create(eq, be); }, {&ia, &ib}, 0.0,
+    check(free_op(eq, compare_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
           "compare s32");
 }
 
@@ -473,17 +539,20 @@ NNOPS_TEST(cuda_logical_broadcast) {
     for (LogicalType t : {LogicalType::And, LogicalType::Or, LogicalType::Xor}) {
         LogicalAttributes attrs;
         attrs.type = t;
-        check([&](Backend be) { return Logical::create(attrs, be); }, {&a, &b}, 0.0,
+        check(free_op(attrs, logical_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
               "logical u8");
     }
     LogicalAttributes not_a;
     not_a.type = LogicalType::Not;
-    check([&](Backend be) { return Logical::create(not_a, be); }, {&a}, 0.0, "logical not");
+    check(free_op(not_a, logical_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&a}, 0.0, "logical not");
 
     HostTensor ia = make_host_int(a_shape, DataType::s32, 67, -2, 2);
     HostTensor ib = make_host_int(b_shape, DataType::s32, 71, -2, 2);
     LogicalAttributes attrs;
-    check([&](Backend be) { return Logical::create(attrs, be); }, {&ia, &ib}, 0.0,
+    check(free_op(attrs, logical_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
           "logical s32");
 }
 
@@ -496,12 +565,14 @@ NNOPS_TEST(cuda_where_broadcast) {
     HostTensor cond = int_t({2, 1, 4}, DataType::u8, 73, 0, 1);
     HostTensor x = make_host_random(out_shape, DataType::f32, false, 79, -1.0f, 1.0f);
     HostTensor y = rand_t({3, 4}, DataType::f32, false, 83, -1.0f, 1.0f);
-    check([&](Backend b) { return Where::create(WhereAttributes{}, b); }, {&cond, &x, &y}, 0.0,
+    check(free_op(WhereAttributes{}, where_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &x, &y}, 0.0,
           "where f32 broadcast");
 
     HostTensor ix = make_host_int(out_shape, DataType::s32, 89, -9, 9);
     HostTensor iy = int_t({3, 4}, DataType::s32, 97, -9, 9);
-    check([&](Backend b) { return Where::create(WhereAttributes{}, b); }, {&cond, &ix, &iy}, 0.0,
+    check(free_op(WhereAttributes{}, where_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &ix, &iy}, 0.0,
           "where s32 broadcast");
 }
 
@@ -511,13 +582,16 @@ NNOPS_TEST(cuda_where_broadcast) {
 
 NNOPS_TEST(cuda_flatten_pitched_and_dtypes) {
     HostTensor a = rand_t({2, 3, 5, 4}, DataType::f32, true, 101);
-    check([&](Backend b) { return Flatten::create(FlattenAttributes{}, b); }, {&a}, 0.0,
+    check(free_op(FlattenAttributes{}, flatten_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&a}, 0.0,
           "flatten f32 pitched");
     HostTensor h = rand_t({4, 9}, DataType::f16, false, 103);
-    check([&](Backend b) { return Flatten::create(FlattenAttributes{}, b); }, {&h}, 0.0,
+    check(free_op(FlattenAttributes{}, flatten_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&h}, 0.0,
           "flatten f16");
     HostTensor i = int_t({3, 7}, DataType::s32, 107, -100, 100);
-    check([&](Backend b) { return Flatten::create(FlattenAttributes{}, b); }, {&i}, 0.0,
+    check(free_op(FlattenAttributes{}, flatten_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&i}, 0.0,
           "flatten s32");
 }
 
@@ -525,39 +599,46 @@ NNOPS_TEST(cuda_pixel_shuffle_pair) {
     SpaceToDepthAttributes sd;
     sd.block_size = 2;
     HostTensor a = as_nhwc(rand_t({2, 4, 6, 3}, DataType::f32, false, 109));
-    check([&](Backend b) { return SpaceToDepth::create(sd, b); }, {&a}, 0.0,
+    check(free_op(sd, space_to_depth_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a}, 0.0,
           "space_to_depth f32 b2");
 
     SpaceToDepthAttributes sd3;
     sd3.block_size = 3;
     HostTensor a3 = as_nhwc(rand_t({1, 6, 6, 5}, DataType::f16, false, 113));
-    check([&](Backend b) { return SpaceToDepth::create(sd3, b); }, {&a3}, 0.0,
+    check(free_op(sd3, space_to_depth_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a3}, 0.0,
           "space_to_depth f16 b3");
 
     HostTensor ai = as_nhwc(int_t({1, 4, 4, 3}, DataType::s8, 127, -128, 127));
-    check([&](Backend b) { return SpaceToDepth::create(sd, b); }, {&ai}, 0.0,
+    check(free_op(sd, space_to_depth_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&ai}, 0.0,
           "space_to_depth s8 b2");
 
     PixelShuffleAttributes ps;
     ps.block_size = 2;
     ps.mode = PixelShuffleMode::Dcr;
     HostTensor c = as_nhwc(rand_t({2, 3, 4, 8}, DataType::f32, false, 131));
-    check([&](Backend b) { return PixelShuffle::create(ps, b); }, {&c}, 0.0,
+    check(free_op(ps, pixel_shuffle_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
           "pixel_shuffle dcr f32");
 
     ps.mode = PixelShuffleMode::Crd;
-    check([&](Backend b) { return PixelShuffle::create(ps, b); }, {&c}, 0.0,
+    check(free_op(ps, pixel_shuffle_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
           "pixel_shuffle crd f32");
 
     ps.block_size = 3;
     ps.mode = PixelShuffleMode::Dcr;
     HostTensor c3 = as_nhwc(rand_t({1, 2, 3, 18}, DataType::f16, false, 137));
-    check([&](Backend b) { return PixelShuffle::create(ps, b); }, {&c3}, 0.0,
+    check(free_op(ps, pixel_shuffle_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c3}, 0.0,
           "pixel_shuffle f16 b3");
 
     ps.block_size = 2;
     HostTensor ci = as_nhwc(int_t({1, 3, 3, 4}, DataType::s8, 139, -128, 127));
-    check([&](Backend b) { return PixelShuffle::create(ps, b); }, {&ci}, 0.0,
+    check(free_op(ps, pixel_shuffle_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&ci}, 0.0,
           "pixel_shuffle s8");
 }
 
@@ -568,12 +649,14 @@ NNOPS_TEST(cuda_pixel_shuffle_pair) {
 NNOPS_TEST(cuda_embed_fp_and_indices) {
     HostTensor w = rand_t({16, 8}, DataType::f32, false, 149, -1.0f, 1.0f);
     HostTensor idx = int_t({2, 3}, DataType::s64, 151, -2, 20); // clamped
-    check([&](Backend b) { return Embed::create(EmbedAttributes{}, b); }, {&w, &idx}, 0.0,
+    check(free_op(EmbedAttributes{}, embed_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&w, &idx}, 0.0,
           "embed f32 s64");
 
     HostTensor hw = rand_t({11, 5}, DataType::f16, false, 157, -1.0f, 1.0f);
     HostTensor i32 = int_t({7}, DataType::s32, 163, 0, 10);
-    check([&](Backend b) { return Embed::create(EmbedAttributes{}, b); }, {&hw, &i32}, 0.0,
+    check(free_op(EmbedAttributes{}, embed_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&hw, &i32}, 0.0,
           "embed f16 s32");
 }
 
@@ -603,17 +686,19 @@ NNOPS_TEST(cuda_embed_int8_per_row) {
     const int64_t os[3] = {2, 4, D};
     HostTensor out = make_host_zeroed(std::span<const int64_t>(os, 3), DataType::f32, false);
 
-    auto op_cpu = Embed::create(EmbedAttributes{}, Backend::CPU);
     std::vector<TensorDesc> descs = {wv.desc(), idx.view.desc()};
-    const std::vector<TensorDesc> odescs = op_cpu->getOutputTensorDesc(descs);
+    TensorDesc embed_out_d;
+    if (!is_ok(embed_output_desc(EmbedAttributes{}, descs, embed_out_d))) {
+        throw std::runtime_error("embed int8: no output desc");
+    }
+    const std::vector<TensorDesc> odescs = {embed_out_d};
     std::vector<HostTensor> ref;
     std::vector<HostTensor> got;
     ref.push_back(make_host_zeroed(odescs[0].dims, odescs[0].dtype, false));
     got.push_back(make_host_zeroed(odescs[0].dims, odescs[0].dtype, false));
     std::vector<TensorView> rv = {ref[0].view};
     std::vector<TensorView> gv = {got[0].view};
-    const std::vector<TensorView> ins = {wv, idx.view};
-    if (op_cpu->compute(rv, ins, cpu_context(), nullptr) != Status::ok) {
+    if (embed(EmbedAttributes{}, rv[0], wv, idx.view, cpu_context()) != Status::ok) {
         throw std::runtime_error("embed int8: cpu compute failed");
     }
 
@@ -624,8 +709,7 @@ NNOPS_TEST(cuda_embed_int8_per_row) {
     DeviceTensor dout = alloc_like(gv[0], got[0]);
     std::vector<TensorView> dv = {dw.view, di.view};
     std::vector<TensorView> do_views = {dout.view};
-    auto op_dev = Embed::create(EmbedAttributes{}, Backend::CUDA);
-    const Status st = op_dev->compute(do_views, dv, cuda_context(), nullptr);
+    const Status st = embed(EmbedAttributes{}, do_views[0], dv[0], dv[1], cuda_context());
     if (st != Status::ok) {
         throw std::runtime_error(std::string("embed int8: cuda compute returned ") +
                                  to_string(st));
@@ -651,7 +735,8 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         HostTensor zp = int_t({1}, DataType::s8, 193, -5, 5);
         QuantLinearAttributes a;
         a.output_dtype = DataType::s8;
-        check([&](Backend b) { return QuantizeLinear::create(a, b); }, {&x, &scale, &zp}, 0.0,
+        check(free_op(a, quantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-tensor");
     }
     // Per-token: one scale per row, u8 zero point and output.
@@ -661,7 +746,8 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::u8;
-        check([&](Backend b) { return QuantizeLinear::create(a, b); }, {&x, &scale, &zp}, 0.0,
+        check(free_op(a, quantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-token");
     }
     // Per-channel along axis 1.
@@ -671,7 +757,8 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = 1;
         a.output_dtype = DataType::s8;
-        check([&](Backend b) { return QuantizeLinear::create(a, b); }, {&x, &scale, &zp}, 0.0,
+        check(free_op(a, quantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
               "quantize per-channel");
     }
     // f16 activation, per-token.
@@ -682,7 +769,8 @@ NNOPS_TEST(cuda_quantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::s8;
-        check([&](Backend b) { return QuantizeLinear::create(a, b); }, {&hx, &scale, &zp}, 0.0,
+        check(free_op(a, quantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&hx, &scale, &zp}, 0.0,
               "quantize f16 per-token");
     }
 }
@@ -696,7 +784,8 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = -1;
         a.output_dtype = DataType::f32;
-        check([&](Backend b) { return DequantizeLinear::create(a, b); }, {&x8, &scale, &zp},
+        check(free_op(a, dequantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
               1e-6, "dequantize per-token f32");
     }
     {
@@ -706,7 +795,8 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         QuantLinearAttributes a;
         a.axis = 1;
         a.output_dtype = DataType::f16;
-        check([&](Backend b) { return DequantizeLinear::create(a, b); }, {&xu, &scale, &zp},
+        check(free_op(a, dequantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&xu, &scale, &zp},
               0.0, "dequantize per-channel f16");
     }
     {
@@ -714,7 +804,8 @@ NNOPS_TEST(cuda_dequantize_linear_granularities) {
         HostTensor zp = int_t({1}, DataType::s8, 277, -5, 5);
         QuantLinearAttributes a;
         a.output_dtype = DataType::f32;
-        check([&](Backend b) { return DequantizeLinear::create(a, b); }, {&x8, &scale, &zp},
+        check(free_op(a, dequantize_linear_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
               1e-6, "dequantize per-tensor");
     }
 }
@@ -736,7 +827,10 @@ NNOPS_TEST(cuda_grid_sample_2d) {
                 a.mode = mode;
                 a.padding_mode = pad;
                 a.align_corners = align;
-                check([&](Backend b) { return GridSample::create(a, b); }, {&x, &grid}, 1e-6,
+                check(free_op(a, grid_sample_output_desc,
+                                  [](auto& a, auto o, auto i, auto& c) {
+                                      return grid_sample(a, o[0], i[0], i[1], c);
+                                  }), {&x, &grid}, 1e-6,
                       "grid_sample 2d f32");
             }
         }
@@ -745,7 +839,10 @@ NNOPS_TEST(cuda_grid_sample_2d) {
     HostTensor hx = as_nhwc(rand_t({1, 4, 5, 3}, DataType::f16, false, 311, -1.0f, 1.0f));
     GridSampleAttributes a;
     a.add_to = true;
-    check([&](Backend b) { return GridSample::create(a, b); }, {&hx, &grid}, 2e-3,
+    check(free_op(a, grid_sample_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return grid_sample(a, o[0], i[0], i[1], c);
+                      }), {&hx, &grid}, 2e-3,
           "grid_sample 2d f16 add_to");
 }
 
@@ -755,13 +852,19 @@ NNOPS_TEST(cuda_grid_sample_3d) {
     for (GridSampleMode mode : {GridSampleMode::Bilinear, GridSampleMode::Nearest}) {
         GridSampleAttributes a;
         a.mode = mode;
-        check([&](Backend b) { return GridSample::create(a, b); }, {&x, &grid}, 1e-6,
+        check(free_op(a, grid_sample_output_desc,
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return grid_sample(a, o[0], i[0], i[1], c);
+                          }), {&x, &grid}, 1e-6,
               "grid_sample 3d f32");
     }
     GridSampleAttributes a;
     a.padding_mode = GridSamplePaddingMode::Reflection;
     a.align_corners = true;
-    check([&](Backend b) { return GridSample::create(a, b); }, {&x, &grid}, 1e-6,
+    check(free_op(a, grid_sample_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return grid_sample(a, o[0], i[0], i[1], c);
+                      }), {&x, &grid}, 1e-6,
           "grid_sample 3d reflection");
 }
 
@@ -778,13 +881,19 @@ NNOPS_TEST(cuda_roi_align) {
     a.output_height = 2;
     a.output_width = 3;
     a.sampling_ratio = 0;
-    check([&](Backend b) { return RoiAlign::create(a, b); }, {&x, &rois, &batch}, 1e-6,
+    check(free_op(a, roi_align_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&x, &rois, &batch}, 1e-6,
           "roi_align avg adaptive");
 
     a.sampling_ratio = 2;
     a.mode = RoiAlignMode::Max;
     a.coordinate_mode = RoiAlignCoordinateMode::OutputHalfPixel;
-    check([&](Backend b) { return RoiAlign::create(a, b); }, {&x, &rois}, 1e-6,
+    check(free_op(a, roi_align_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&x, &rois}, 1e-6,
           "roi_align max");
 
     HostTensor hx = as_nhwc(rand_t({1, 6, 7, 4}, DataType::f16, false, 349, -1.0f, 1.0f));
@@ -793,7 +902,10 @@ NNOPS_TEST(cuda_roi_align) {
     h.output_width = 2;
     h.sampling_ratio = 1;
     h.add_to = true;
-    check([&](Backend b) { return RoiAlign::create(h, b); }, {&hx, &rois}, 0.0,
+    check(free_op(h, roi_align_output_desc,
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&hx, &rois}, 0.0,
           "roi_align f16 add_to");
 }
 
@@ -814,17 +926,26 @@ NNOPS_TEST(cuda_pool1d_modes) {
             a.stride = 2;
             a.padding = 1;
             a.exclude_pad = !max_mode;
-            check([&](Backend b) { return Pool1D::create(a, b); }, {&x}, tol,
+            check(free_op(a, pool1d_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
                   "pool1d window");
 
             a.global = true;
-            check([&](Backend b) { return Pool1D::create(a, b); }, {&x}, tol,
+            check(free_op(a, pool1d_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
                   "pool1d global");
 
             a.global = false;
             a.output_size = 4;
             a.padding = 0;
-            check([&](Backend b) { return Pool1D::create(a, b); }, {&x}, tol,
+            check(free_op(a, pool1d_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
                   "pool1d adaptive");
 
             // 9 -> 5 is not K 3 / S 2's four windows, and its spans are uneven:
@@ -833,7 +954,10 @@ NNOPS_TEST(cuda_pool1d_modes) {
             a.kernel_shape = 0;
             a.stride = 0;
             a.output_size = 5;
-            check([&](Backend b) { return Pool1D::create(a, b); }, {&x}, tol,
+            check(free_op(a, pool1d_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
                   "pool1d adaptive uneven");
 
             Pool1DAttributes same;
@@ -842,7 +966,10 @@ NNOPS_TEST(cuda_pool1d_modes) {
             same.stride = 2;
             same.auto_pad = Pool1DAttributes::AutoPad::SAME_UPPER;
             same.exclude_pad = !max_mode;
-            check([&](Backend b) { return Pool1D::create(same, b); }, {&x}, tol,
+            check(free_op(same, pool1d_output_desc,
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
                   "pool1d same_upper");
         }
     }
@@ -860,31 +987,30 @@ NNOPS_TEST(cuda_rope_modes) {
         RoPEAttributes a;
         a.interleaved = interleaved;
         a.position_offset = 3;
-        check([&](Backend b) { return RoPE::create(a, b); }, {&x}, 1e-6, "rope base");
+        check(test::rope_op(a), {&x}, 1e-6, "rope base");
 
         a.rotary_dim = 4;
-        check([&](Backend b) { return RoPE::create(a, b); }, {&x}, 1e-6, "rope partial");
+        check(test::rope_op(a), {&x}, 1e-6, "rope partial");
 
         // Fused RMSNorm before the rotation.
         HostTensor g = rand_t({8}, DataType::f32, false, 367, -1.0f, 1.0f);
         HostTensor be = rand_t({8}, DataType::f32, false, 373, -1.0f, 1.0f);
         RoPEAttributes n = a;
         n.rotary_dim = 8;
-        check([&](Backend b) { return RoPE::create(n, b); }, {&x, &g, &be}, 1e-6,
-              "rope fused norm");
+        check(test::rope_op(n), {&x, &g, &be}, 1e-6, "rope fused norm");
 
         // A caller's cos/sin pair replaces the angle schedule.
         HostTensor cs = rand_t({4, 4}, DataType::f32, false, 379, -1.0f, 1.0f);
         HostTensor sn = rand_t({4, 4}, DataType::f32, false, 383, -1.0f, 1.0f);
         RoPEAttributes t = a;
         t.rotary_dim = 8;
-        check([&](Backend b) { return RoPE::create(t, b); },
-              {&x, nullptr, nullptr, &cs, &sn}, 1e-6, "rope supplied table");
+        check(test::rope_op(t), {&x, nullptr, nullptr, &cs, &sn}, 1e-6,
+              "rope supplied table");
 
         // per-batch first positions.
         HostTensor ids = int_t({1}, DataType::s64, 389, 5, 5);
-        check([&](Backend b) { return RoPE::create(t, b); },
-              {&x, nullptr, nullptr, nullptr, nullptr, &ids}, 1e-6, "rope position_ids");
+        check(test::rope_op(t), {&x, nullptr, nullptr, nullptr, nullptr, &ids}, 1e-6,
+              "rope position_ids");
     }
 
     // Long-context scaling modes.
@@ -895,12 +1021,12 @@ NNOPS_TEST(cuda_rope_modes) {
          {RoPEScalingType::Linear, RoPEScalingType::Dynamic, RoPEScalingType::YaRN,
           RoPEScalingType::Llama3}) {
         s.scaling_type = type;
-        check([&](Backend b) { return RoPE::create(s, b); }, {&x}, 1e-6, "rope scaling");
+        check(test::rope_op(s), {&x}, 1e-6, "rope scaling");
     }
 
     HostTensor hx = rand_t({1, 2, 4, 8}, DataType::f16, false, 397, -1.0f, 1.0f);
     RoPEAttributes h;
-        check([&](Backend b) { return RoPE::create(h, b); }, {&hx}, 0.0, "rope f16");
+        check(test::rope_op(h), {&hx}, 0.0, "rope f16");
 }
 
 // =========================================================================
@@ -926,7 +1052,7 @@ NNOPS_TEST(cuda_nms_selection) {
             NonMaxSuppressionAttributes a;
             a.top_k = top_k;
             a.center_point_box = center;
-            check([&](Backend b) { return NonMaxSuppression::create(a, b); },
+            check(nms_op(a),
                   {&boxes, &scores, &max_out, &iou, &score_thr}, 0.0, "nms f32");
         }
     }
@@ -935,7 +1061,7 @@ NNOPS_TEST(cuda_nms_selection) {
     HostTensor hs = rand_t({2, 3, 6}, DataType::f16, false, 439, -0.5f, 0.5f);
     NonMaxSuppressionAttributes a;
     a.top_k = 4;
-    check([&](Backend b) { return NonMaxSuppression::create(a, b); },
+    check(nms_op(a),
           {&hb, &hs, &max_out, &iou}, 0.0, "nms f16 no score threshold");
 }
 

@@ -1,14 +1,20 @@
 /// @file conv3d.cpp
-/// @brief Conv3D operator dispatch — connects class API to backend implementations.
+/// @brief Conv3D operator dispatch — descriptor checks, kernel selection and the
+///        packed filter.
 ///
 /// The weight is DHWIO [KD][KH][KW][IC/G][OC] — TensorFlow's conv3d filter — or
-/// the blob prepackWeights() packed it into (PackedDHWIO, PackedDHWIOSme on an
-/// SME machine). compute() takes either; a packed blob is addressed as the
-/// GEMM's B and nothing else, so it is refused by every shape it was not
-/// packed for.
+/// the blob conv3d_prepack() packed it into (PackedDHWIO, PackedDHWIOSme on an
+/// SME machine). A packed blob is addressed as the GEMM's B and nothing else, so
+/// it is refused by every shape it was not packed for.
+///
+/// Routes are explicit. ImplicitGemm is the grouped im2col + GEMM path and
+/// handles any geometry, with a raw or packed filter. Depthwise is the
+/// groups == OC == IC/G case: the channel-lane kernel reads the raw filter as
+/// [KD][KH][KW][C] — the DHWIO order with the singleton axis dropped — so the
+/// hand-over converts nothing. A weight that does not belong to the named route
+/// is refused by conv3d_validate(), never silently rerouted.
 
 #include "nnops/ops/conv3d.hpp"
-#include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
@@ -21,69 +27,75 @@ namespace nnops {
 
 namespace {
 
-/// One input channel a group on both sides: the grouped GEMM degenerates there —
-/// a single-row product re-dispatched per group — while the depthwise kernels
-/// accumulate whole voxels a lane. The filter DHWIO [KD][KH][KW][1][C] is the
-/// depthwise [KD][KH][KW][C] order with the singleton axis dropped, so the hand
-/// over converts nothing.
-bool is_depthwise_geometry(const Conv3DAttributes& attrs, const TensorView& weight)
+bool is_fp(DataType dtype) noexcept
 {
-    if (attrs.groups <= 1 || !is_channel_last_weight_3d(weight.layout()) || weight.rank() != 5) {
-        return false;
-    }
-    return weight.shape(3) == 1 && weight.shape(4) == attrs.groups;
-}
-
-bool is_fp_depthwise(DataType dtype) noexcept
-{
-    return dtype == DataType::f32 || dtype == DataType::f16;
+    return dtype == DataType::f32 || dtype == DataType::f16 || dtype == DataType::bf16;
 }
 
 /// The depthwise kernels walk the filter as a dense [KD][KH][KW][C] run, so a
 /// padded row is the one thing the hand-over cannot carry: it would read the pad
 /// as channels. A pitched filter stays on the grouped route.
-bool is_dense_run(const TensorView& w) noexcept
+bool dense_filter_run(const TensorDesc& w) noexcept
 {
-    const int64_t cols = w.shape(w.rank() - 1);
-    return w.pitch() == static_cast<int64_t>(data_type_row_bytes(w.data_type(), cols));
+    if (w.row_stride_elems == 0) {
+        return true;  // unknown pitch means compact
+    }
+    const int64_t cols = w.dims[static_cast<size_t>(w.rank - 1)];
+    const int64_t unit = static_cast<int64_t>(data_type_stride_unit(w.dtype));
+    return w.row_stride_elems * unit == static_cast<int64_t>(data_type_row_bytes(w.dtype, cols));
 }
 
 } // anonymous namespace
 
 NNOPS_DECLARE_CPU(Conv3DAttributes, conv3d_cpu)
 NNOPS_DECLARE_CUDA(Conv3DAttributes, conv3d_cuda)
-// The depthwise hand-off a groups == channels geometry takes.
+// The depthwise hand-off the Depthwise route takes.
 NNOPS_DECLARE_CPU(DepthwiseConvAttributes, depthwise_conv_cpu)
 NNOPS_DECLARE_CUDA(DepthwiseConvAttributes, depthwise_conv_cuda)
 
-NNOPS_OP_BOILERPLATE(Conv3D, Conv3DAttributes, backend::cpu::conv3d_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::conv3d_cuda), nullptr)
+// ---- policy queries --------------------------------------------------------
 
-std::vector<TensorDesc> Conv3D::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+bool depthwise_applicable(const Conv3DAttributes& attrs, const TensorDesc& weight)
 {
+    if (attrs.groups <= 1 || !is_channel_last_weight_3d(weight.layout) || weight.rank != 5) {
+        return false;
+    }
+    return weight.dims[3] == 1 && weight.dims[4] == attrs.groups;
+}
+
+// ---- shape inference and validation ----------------------------------------
+
+Status conv3d_output_desc(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
+{
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
     // A raw filter is DHWIO, so OC is its last axis; a packed blob leads with
     // OC. Anything else is malformed and is caught by validate().
-    const bool raw = inputs.size() > 1 && inputs[1].rank == 5 &&
-                     is_channel_last_weight_3d(inputs[1].layout);
+    const bool raw = inputs[1].rank == 5 && is_channel_last_weight_3d(inputs[1].layout);
     std::vector<TensorDesc> outs =
-        conv3d_output_shape(attrs_.kernel_size, attrs_.stride, attrs_.dilation, attrs_.padding,
-                            static_cast<int>(attrs_.auto_pad), attrs_.groups, inputs, raw);
-
+        conv3d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, attrs.padding,
+                            static_cast<int>(attrs.auto_pad), attrs.groups, inputs, raw);
+    if (outs.empty()) {
+        return Status::invalid_argument;
+    }
     // The quantized route writes s8/u8 when output_dtype says so, else the fp
     // activation's dtype (output_dtype for a pre-quantized one); an unsupported
     // request passes through for the kernel to refuse.
-    if (inputs.size() > 1 && is_quantized_conv3d(inputs[1].dtype)) {
+    if (is_quantized_conv3d(inputs[1].dtype)) {
         const DataType act = inputs[0].dtype;
         const bool fp_act = (act == DataType::f32 || act == DataType::f16);
-        const DataType odt = attrs_.output_dtype;
+        const DataType odt = attrs.output_dtype;
         const bool int_out = odt == DataType::s8 || odt == DataType::u8;
         outs[0].dtype = (int_out || !fp_act) ? odt : act;
     }
-    return outs;
+    out = outs[0];
+    return Status::ok;
 }
 
-Status Conv3D::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status conv3d_validate(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
@@ -91,25 +103,41 @@ Status Conv3D::validate(std::span<const TensorDesc> inputs,
         detail::require(is_layout_supported(inputs[0].layout, LayoutSupport::ChannelLastOnly)));
     NNOPS_TRY(detail::require(inputs[0].rank == 5));
 
-    // The filter order must pair with the activation: a DHWIO filter (then its
-    // channel counts must split into the attribute's groups) or the packed
-    // form prepackWeights produced.
     const auto& wt = inputs[1];
-    if (is_channel_last_weight_3d(wt.layout)) {
-        NNOPS_TRY(detail::require(wt.rank == 5));
-        NNOPS_TRY(detail::require(attrs_.groups > 0));
-        NNOPS_TRY(detail::require(wt.dims[3] * attrs_.groups == inputs[0].dims[4]));
-        NNOPS_TRY(detail::require(wt.dims[4] % attrs_.groups == 0));
-    } else {
-        NNOPS_TRY(detail::require(is_packed_conv3d_weight(wt.layout) && wt.rank == 2));
+    switch (attrs.algorithm) {
+    case Conv3DAlgorithm::Depthwise:
+        // The channel-lane kernel reads the raw DHWIO filter in place; a packed
+        // blob has no depthwise reading and is refused.
+        NNOPS_TRY(detail::require(is_channel_last_weight_3d(wt.layout) && wt.rank == 5));
+        NNOPS_TRY(detail::require(depthwise_applicable(attrs, wt)));
+        NNOPS_TRY(detail::require(wt.dims[3] * attrs.groups == inputs[0].dims[4]));
+        NNOPS_TRY(detail::require(dense_filter_run(wt)));
+        NNOPS_TRY(detail::require(is_fp(inputs[0].dtype) && is_fp(wt.dtype) &&
+                                  is_fp(outputs[0].dtype)));
+        NNOPS_TRY(detail::require(wt.dtype == inputs[0].dtype &&
+                                  outputs[0].dtype == inputs[0].dtype));
+        break;
+
+    case Conv3DAlgorithm::ImplicitGemm:
+        // A DHWIO filter (its channel counts must split into the attribute's
+        // groups) or the packed form prepack produced.
+        if (is_channel_last_weight_3d(wt.layout)) {
+            NNOPS_TRY(detail::require(wt.rank == 5));
+            NNOPS_TRY(detail::require(attrs.groups > 0));
+            NNOPS_TRY(detail::require(wt.dims[3] * attrs.groups == inputs[0].dims[4]));
+            NNOPS_TRY(detail::require(wt.dims[4] % attrs.groups == 0));
+        } else {
+            NNOPS_TRY(detail::require(is_packed_conv3d_weight(wt.layout) && wt.rank == 2));
+        }
+        break;
     }
 
     // A quantized filter quantizes its activation per call and requantizes into
     // the same float, so a floating-point activation and output are one type:
-    // getOutputTensorDesc reports the activation's dtype for such a call, and
+    // conv3d_output_desc reports the activation's dtype for such a call, and
     // this refuses the view that asks for the other one instead of converting
     // it silently.
-    if (inputs.size() > 1 && is_quantized_conv3d(inputs[1].dtype) && !outputs.empty()) {
+    if (is_quantized_conv3d(inputs[1].dtype) && !outputs.empty()) {
         const DataType act = inputs[0].dtype;
         const DataType odt = outputs[0].dtype;
         const bool fp_act = act == DataType::f32 || act == DataType::f16;
@@ -121,37 +149,41 @@ Status Conv3D::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Conv3D::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    auto& output = outputs[0];
+// ---- execution -------------------------------------------------------------
 
-    // auto_pad lives in the descriptor; kernels only see explicit leading padding.
-    Conv3DAttributes attrs = attrs_;
+Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx)
+{
+    const TensorView ins[] = {input, weight, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
+                                  std::span<const TensorView>(ins, n), 2, 3, 1));
+
+    detail::SmallVector<TensorDesc, 3> in_d;
+    for (size_t i = 0; i < n; ++i) {
+        in_d.push_back(ins[i].desc());
+    }
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(conv3d_validate(attrs_in, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                              std::span<const TensorDesc>(&out_d, 1)));
+
+    // auto_pad lives in the descriptor; kernels only see explicit leading
+    // padding.
+    Conv3DAttributes attrs = attrs_in;
     if (attrs.auto_pad != Conv3DAttributes::AutoPad::NOTSET) {
         const int ap = static_cast<int>(attrs.auto_pad);
         for (int i = 0; i < 3; ++i) {
             attrs.padding[static_cast<size_t>(i)] = resolve_leading_padding(
-                inputs[0].shape(1 + i), attrs.kernel_size[static_cast<size_t>(i)],
+                input.shape(1 + i), attrs.kernel_size[static_cast<size_t>(i)],
                 attrs.stride[static_cast<size_t>(i)], attrs.dilation[static_cast<size_t>(i)],
                 attrs.padding[static_cast<size_t>(i)], ap);
         }
         attrs.auto_pad = Conv3DAttributes::AutoPad::NOTSET;
     }
 
-    // A depthwise geometry reads the filter Conv3D was handed, so it costs no
-    // conversion in either layout: one channel a group on both sides makes the
-    // DHWIO filter the depthwise [KD][KH][KW][C] one axis shorter. The hand-over
-    // is worth roughly an order of magnitude — a depthwise row measured 18
-    // GFLOPS on the device, where every group is its own block on a tile that
-    // can only fill one of its 64 columns.
-    if ((backend_ == Backend::CPU || backend_ == Backend::CUDA) && inputs.size() >= 2 &&
-        is_fp_depthwise(inputs[0].data_type()) &&
-        inputs[1].data_type() == inputs[0].data_type() && output.data_type() == inputs[0].data_type() &&
-        is_depthwise_geometry(attrs, inputs[1]) && is_dense_run(inputs[1])) {
-        const auto& wgt = inputs[1];
+    switch (attrs.algorithm) {
+    case Conv3DAlgorithm::Depthwise: {
         DepthwiseConvAttributes dw;
         dw.kernel_size = attrs.kernel_size;
         dw.stride = attrs.stride;
@@ -159,66 +191,88 @@ Status Conv3D::compute(std::span<TensorView> outputs, std::span<const TensorView
         dw.padding = attrs.padding;
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
-        // The filter as [KD][KH][KW][C]: the innermost row is the channel run in
-        // both orders, so the pitch and the layout are all that change.
-        const int64_t wsh[4] = {wgt.shape(0), wgt.shape(1), wgt.shape(2), wgt.shape(4)};
-        const TensorView w_view(std::span<const int64_t>(wsh, 4), wgt.data_type(),
-                                const_cast<void*>(wgt.ptr<void>()), wgt.pitch(),
+        // The filter as [KD][KH][KW][C]: the innermost row is the channel run
+        // in both orders, so the pitch and the layout are all that change.
+        const int64_t wsh[4] = {weight.shape(0), weight.shape(1), weight.shape(2),
+                                weight.shape(4)};
+        const TensorView w_view(std::span<const int64_t>(wsh, 4), weight.data_type(),
+                                const_cast<void*>(weight.ptr<void>()), weight.pitch(),
                                 TensorLayout::HWCM);
-        TensorView operands[3] = {inputs[0], w_view, TensorView{}};
-        const size_t n_in = inputs.size();
-        if (n_in > 2) {
-            operands[2] = inputs[2];
-        }
-        const std::span<const TensorView> ins(operands, n_in);
-        if (backend_ == Backend::CPU) {
-            return backend::cpu::depthwise_conv_cpu(dw, output, ins, ctx, workspace);
+        TensorView operands[3] = {input, w_view, bias};
+        const std::span<const TensorView> view_in(operands, n);
+        if (ctx.backend == Backend::CPU) {
+            return backend::cpu::depthwise_conv_cpu(dw, out, view_in, ctx);
         }
 #if defined(NNOPS_HAS_CUDA)
-        return backend::cuda::depthwise_conv_cuda(dw, output, ins, ctx, workspace);
-#else
-        return Status::unsupported;
+        if (ctx.backend == Backend::CUDA) {
+            return backend::cuda::depthwise_conv_cuda(dw, out, view_in, ctx);
+        }
 #endif
-    }
-
-    if (!impl_->kernel_fn) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs, output, inputs, ctx, workspace);
+    case Conv3DAlgorithm::ImplicitGemm: {
+        const std::span<const TensorView> view_in(ins, n);
+        if (ctx.backend == Backend::CPU) {
+            return backend::cpu::conv3d_cpu(attrs, out, view_in, ctx);
+        }
+#if defined(NNOPS_HAS_CUDA)
+        if (ctx.backend == Backend::CUDA) {
+            return backend::cuda::conv3d_cuda(attrs, out, view_in, ctx);
+        }
+#endif
+        return Status::unsupported;
+    }
+    }
+    return Status::unsupported;
 }
 
-void Conv3D::prepackWeights(std::span<const TensorView> inputs, std::span<TensorView> outputs,
-                            const ComputeContext& ctx)
+// ---- prepack ---------------------------------------------------------------
+
+Status conv3d_prepack_desc(const Conv3DAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out)
 {
-    // Only the CPU im2col route has a packed filter; anything else answers "no
-    // packed form" with an empty view, as MatMul does for a dtype it cannot
-    // pack.
-    if (backend_ != Backend::CPU || inputs.empty() || outputs.empty()) {
-        return;
+    if (weight.rank() != 5 || !is_channel_last_weight_3d(weight.layout())) {
+        return Status::invalid_argument;
     }
-    const auto& weight = inputs[0];
-    NNOPS_ASSERT(weight.rank() == 5 && is_channel_last_weight_3d(weight.layout()) &&
-                 "Conv3D::prepackWeights: the filter must be a DHWIO [KD][KH][KW][IC/G][OC] "
-                 "tensor");
-
-    const TensorDesc d = backend::cpu::conv3d_packed_weight_desc(attrs_, weight.desc());
+    // Depthwise reads the raw filter in place; a GEMM blob would be useless and
+    // slower.
+    if (attrs.algorithm == Conv3DAlgorithm::Depthwise) {
+        return Status::unsupported;
+    }
+    // Only the CPU im2col route has a packed filter.
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
+    const TensorDesc d = backend::cpu::conv3d_packed_weight_desc(attrs, weight.desc());
     if (d.rank == 0) {
-        return;
+        return Status::unsupported;
     }
-    std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
-    const int64_t esz = static_cast<int64_t>(data_type_size(d.dtype));
-    if (outputs[0].is_empty()) {
-        // The pitch is the row length in bytes: a packed blob's rows are not
-        // the default alignment, so the default would not describe it.
-        outputs[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * esz, d.layout,
-                                weight.quant_params());
-        return;
-    }
+    out = d;
+    return Status::ok;
+}
 
-    NNOPS_ASSERT(outputs[0].layout() == d.layout && outputs[0].rank() == d.rank &&
-                 outputs[0].shape(0) == shape[0] && outputs[0].shape(1) == shape[1] &&
-                 "Conv3D::prepackWeights: the packed buffer does not match the geometry");
-    backend::cpu::conv3d_packed_weight_pack(attrs_, weight, outputs[0], ctx);
+Status conv3d_prepack(const Conv3DAttributes& attrs, const TensorView& weight, TensorView& dst,
+                      const ComputeContext& ctx)
+{
+    if (weight.rank() != 5 || !is_channel_last_weight_3d(weight.layout()) || dst.is_empty()) {
+        return Status::invalid_argument;
+    }
+    if (attrs.algorithm == Conv3DAlgorithm::Depthwise) {
+        return Status::unsupported;
+    }
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
+    const TensorDesc d = backend::cpu::conv3d_packed_weight_desc(attrs, weight.desc());
+    if (d.rank == 0) {
+        return Status::unsupported;
+    }
+    if (dst.layout() != d.layout || dst.rank() != d.rank || dst.shape(0) != d.dims[0] ||
+        dst.shape(1) != d.dims[1]) {
+        return Status::invalid_argument;
+    }
+    backend::cpu::conv3d_packed_weight_pack(attrs, weight, dst, ctx);
+    return Status::ok;
 }
 
 } // namespace nnops

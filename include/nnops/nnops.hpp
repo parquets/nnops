@@ -9,10 +9,8 @@
 #include "nnops/core/quant_params.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/status.hpp"
-#include "nnops/core/op_type.hpp"
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/core/compute_context.hpp"
-#include "nnops/core/op_base.hpp"
 #include "nnops/core/epilogue.hpp"
 
 // Operators
@@ -33,7 +31,7 @@
 #include "nnops/ops/gather.hpp"
 #include "nnops/ops/grid_sample.hpp"
 #include "nnops/ops/gru.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/linear.hpp"
 #include "nnops/ops/linear_attention.hpp"
 #include "nnops/ops/lstm.hpp"

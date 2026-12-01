@@ -87,8 +87,7 @@ Outputs run_case(const ConvCase& c, const char* what)
     std::vector<TensorDesc> descs = {act.view.desc(), wgt.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    auto op_cpu = Conv2D::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, conv2d_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -107,9 +106,13 @@ Outputs run_case(const ConvCase& c, const char* what)
 
     std::vector<TensorView> cpu_ins = {act.view, wgt.view};
     if (c.use_bias) { cpu_ins.push_back(bias.view); }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        const TensorView b = i.size() > 2 ? i[2] : TensorView{};
+        return conv2d(attrs, o, i[0], i[1], b, cctx);
+    };
+    cpu_run_fn(call, out_ref.view, cpu_ins);
 
-    auto op_dev = Conv2D::create(attrs, Backend::CUDA);
     DeviceTensor dact = to_device(act);
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dbias;
@@ -119,7 +122,7 @@ Outputs run_case(const ConvCase& c, const char* what)
         dev_ins.push_back(dbias.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(call, dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol : 1e-3f;
@@ -413,8 +416,12 @@ NNOPS_TEST(cuda_conv2d_i8) {
             descs.push_back(biasv.desc());
         }
 
-        auto op_cpu = Conv2D::create(attrs, Backend::CPU);
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
+        const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                              const ComputeContext& cctx) {
+            const TensorView b = i.size() > 2 ? i[2] : TensorView{};
+            return conv2d(attrs, o, i[0], i[1], b, cctx);
+        };
         const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
         int64_t on = 1;
         for (auto d : odims) { on *= d; }
@@ -423,7 +430,7 @@ NNOPS_TEST(cuda_conv2d_i8) {
         std::vector<uint8_t> out_cpu(obytes, 0);
         std::vector<uint8_t> out_dev(obytes, 0);
         TensorView cv = view(odims, od.dtype, out_cpu.data(), od.layout, qc);
-        cpu_run(*op_cpu, cv, ins);
+        cpu_run_fn(call, cv, ins);
 
         CudaBuffer da(static_cast<size_t>(an)), dw(static_cast<size_t>(wn));
         da.upload(a.data(), a.size());
@@ -439,14 +446,13 @@ NNOPS_TEST(cuda_conv2d_i8) {
         }
         CudaBuffer dout(obytes);
         TensorView dcv = view(odims, od.dtype, dout.data(), od.layout, qc);
-        auto op_dev = Conv2D::create(attrs, Backend::CUDA);
         // Twice: the automatic split-K rule, then a forced cut. The forced arm is
         // the one compared with the CPU below, and the two must agree with each
         // other on every shape -- not just the ones the heuristic picks.
         auto run_arm = [&](int forced) {
             nnops::detail::cuda_splitk.store(forced, std::memory_order_relaxed);
             dout.zero();
-            cuda_run(*op_dev, dcv, dins);
+            cuda_run_fn(call, dcv, dins);
             dout.download(out_dev.data(), obytes);
         };
         run_arm(-1);
@@ -527,9 +533,7 @@ NNOPS_TEST(cuda_conv2d_i8) {
         attrs.kernel_size = {3, 3};
         attrs.padding = {1, 1};
         attrs.output_dtype = DataType::s32;
-        auto op = Conv2D::create(attrs, Backend::CUDA);
-        const TensorView ins[] = {av, wv};
-        NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+        NNOPS_EXPECT_EQ(conv2d(attrs, cv, av, wv, {}, cuda_context()),
                         Status::unsupported);
     }
 }
@@ -597,8 +601,7 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         TensorView av = view(ashape, DataType::u8, nullptr, TensorLayout::NHWC, qa);
         TensorView wv = view(wshape, DataType::s8, nullptr, TensorLayout::HWIO, qw);
         const std::vector<TensorDesc> descs = {av.desc(), wv.desc()};
-        const TensorDesc od =
-            Conv2D::create(attrs, Backend::CPU)->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
         const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
         int64_t on = 1;
         for (auto d : odims) { on *= d; }
@@ -608,34 +611,29 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         dw.upload(w.data(), w.size());
         TensorView dav = view(ashape, DataType::u8, da.data(), TensorLayout::NHWC, qa);
         TensorView dwv = view(wshape, DataType::s8, dw.data(), TensorLayout::HWIO, qw);
-        auto op = Conv2D::create(attrs, Backend::CUDA);
 
         // The raw arm, then the two-step pack and the same call over the blob.
         CudaBuffer draw(static_cast<size_t>(on));
         draw.zero();
         TensorView drawv = view(odims, DataType::s8, draw.data(), od.layout, qc);
-        const TensorView raw_ins[] = {dav, dwv};
-        cuda_run(*op, drawv, raw_ins);
+        conv2d(attrs, drawv, dav, dwv, {}, cuda_context());
 
-        std::vector<TensorView> qin = {dwv};
-        std::vector<TensorView> qout = {TensorView{}};
-        op->prepackWeights(qin, qout, cuda_context());
-        NNOPS_EXPECT_TRUE(qout[0].rank() == 2);
-        NNOPS_EXPECT_TRUE(qout[0].layout() == TensorLayout::PackedHWIOCuda);
-        NNOPS_EXPECT_EQ(qout[0].shape(0), c.oc);
-        CudaBuffer dblob(static_cast<size_t>(qout[0].numel()));
-        const std::vector<int64_t> bshape = {qout[0].shape(0), qout[0].shape(1)};
-        TensorView bv = view(bshape, DataType::s8, dblob.data(), qout[0].layout(), qw);
-        std::vector<TensorView> pin = {dwv};
-        std::vector<TensorView> pout = {bv};
-        op->prepackWeights(pin, pout, cuda_context());
+        TensorDesc qd;
+        NNOPS_EXPECT_EQ(conv2d_prepack_desc(attrs, dwv, std::nullopt, cuda_context(), qd),
+                        Status::ok);
+        NNOPS_EXPECT_TRUE(qd.rank == 2);
+        NNOPS_EXPECT_TRUE(qd.layout == TensorLayout::PackedHWIOCuda);
+        NNOPS_EXPECT_EQ(qd.dims[0], c.oc);
+        CudaBuffer dblob(static_cast<size_t>(qd.numel()));
+        const std::vector<int64_t> bshape = {qd.dims[0], qd.dims[1]};
+        TensorView bv = view(bshape, DataType::s8, dblob.data(), qd.layout, qw);
+        NNOPS_EXPECT_EQ(conv2d_prepack(attrs, dwv, bv, cuda_context()), Status::ok);
         NNOPS_CUDA_CHECK(cudaDeviceSynchronize());
 
         CudaBuffer dpacked(static_cast<size_t>(on));
         dpacked.zero();
         TensorView dpackedv = view(odims, DataType::s8, dpacked.data(), od.layout, qc);
-        const TensorView packed_ins[] = {dav, bv};
-        cuda_run(*op, dpackedv, packed_ins);
+        conv2d(attrs, dpackedv, dav, bv, {}, cuda_context());
 
         std::vector<int8_t> raw(static_cast<size_t>(on)), packed(static_cast<size_t>(on));
         draw.download(raw.data(), raw.size());

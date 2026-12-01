@@ -8,21 +8,20 @@
 /// Grouped and dilated. The activation and the filter order must pair (see
 /// validate()).
 ///
-/// compute() takes the raw filter, or the blob prepackWeights() built for it
+/// conv3d() takes the raw filter, or the blob conv3d_prepack() built for it
 /// (PackedDHWIO, or PackedDHWIOSme on an AArch64 SME machine). The prepack is
 /// the caller's decision because it allocates the buffer; it is what lets a
 /// repeated call skip the per-call B pack — and, for the SME blob, what puts
 /// each group's GEMM on the ZA tiles — and a prepacked filter is refused by
 /// every input it was not packed for.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -32,6 +31,14 @@ namespace nnops {
 inline constexpr bool is_quantized_conv3d(DataType weight_dtype) noexcept {
     return weight_dtype == DataType::s8;
 }
+
+/// Convolution route the caller asks for. There is no inference from the weight
+/// shape: the caller names the route, and validate() refuses a weight that does
+/// not belong to it.
+enum class Conv3DAlgorithm : uint8_t {
+    ImplicitGemm = 0,  ///< Grouped im2col + GEMM (any geometry, raw or packed filter)
+    Depthwise,         ///< groups == OC == IC/G == 1, raw [KD][KH][KW][C] filter
+};
 
 /// Attributes describing a 3D convolution.
 struct Conv3DAttributes {
@@ -53,6 +60,13 @@ struct Conv3DAttributes {
 
     /// Accumulate into the existing output instead of overwriting.
     bool add_to = false;
+
+    /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
+    /// the default. `Depthwise` requires groups == OC == IC/G == 1 and the raw
+    /// DHWIO filter, which the channel-lane kernel reads as [KD][KH][KW][C]. A
+    /// weight that does not belong to the named route is refused at validate(),
+    /// never silently rerouted.
+    Conv3DAlgorithm algorithm = Conv3DAlgorithm::ImplicitGemm;
 
     // ---- quantized route (is_quantized_conv3d(weight): s8 weights) ----------
     // Same contract as Conv2D's: same field names, same meaning, ignored on the
@@ -80,62 +94,37 @@ struct Conv3DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-class Conv3D : public OpBase {
-public:
-    static std::unique_ptr<Conv3D> create(const Conv3DAttributes& attrs,
-                                          Backend backend = Backend::CPU);
+/// Recommendation, not a validity gate: true when the filter geometry is the
+/// depthwise one (groups == OC and IC/G == 1, channel-last).
+bool depthwise_applicable(const Conv3DAttributes& attrs, const TensorDesc& weight);
 
-    static std::unique_ptr<Conv3D> create(Backend backend = Backend::CPU) {
-        return create(Conv3DAttributes{}, backend);
-    }
+/// The route the library would recommend: Depthwise for the depthwise geometry,
+/// else ImplicitGemm. Assigning the result keeps the decision in the caller's
+/// code while the policy stays in one place.
+inline Conv3DAlgorithm conv3d_recommend(const Conv3DAttributes& attrs,
+                                        const TensorDesc& weight)
+{
+    return depthwise_applicable(attrs, weight) ? Conv3DAlgorithm::Depthwise
+                                               : Conv3DAlgorithm::ImplicitGemm;
+}
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// ---- functional API -------------------------------------------------------
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status conv3d_output_desc(const Conv3DAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
 
-    /// inputs: [0] input, [1] weight (raw DHWIO filter, or the blob
-    /// prepackWeights() produced), [2] optional bias [OC].
-    using OpBase::compute;
+/// Execute: every buffer is the caller's; bias may be an empty view.
+Status conv3d(const Conv3DAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
+/// Prepack query: the blob to allocate for this route, or unsupported when the
+/// route has no packed form (Depthwise). Reads metadata only.
+Status conv3d_prepack_desc(const Conv3DAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out);
 
-    /// Pack the filter into the GEMM's B once, for compute() to read in place
-    /// (layout PackedDHWIO, or PackedDHWIOSme where the ZA kernels are
-    /// available): an empty outputs[0] queries the descriptor, a
-    /// populated one receives the pack. inputs[0] is the raw filter; the query
-    /// needs no activation, since the geometry follows from the attributes and
-    /// the filter's own dims. f32/f16 and s8 filters only — any other dtype
-    /// queries an empty view. A depthwise filter (groups == channels, multiplier
-    /// 1) also queries an empty view: compute() runs it through the
-    /// channel-lane depthwise kernel, which reads the raw filter as stored, and
-    /// a GEMM blob would be both useless and slower.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::Conv3D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const Conv3DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in conv3d.cpp (Pimpl pattern)
-    ~Conv3D();
-
-private:
-    Conv3D(const Conv3DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    Conv3DAttributes attrs_;
-    Backend backend_;
-};
+/// Fill the caller's buffer from the raw filter.
+Status conv3d_prepack(const Conv3DAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

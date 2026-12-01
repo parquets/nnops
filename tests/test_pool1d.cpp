@@ -14,6 +14,7 @@
 #include "nnops/ops/pooling.hpp"   // the reference's attribute type
 #include "nnops/core/compute_context.hpp"
 #include "nnops/detail/half.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -29,12 +30,39 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index.
+std::vector<TensorDesc> pool1d_desc(const Pool1DAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(pool1d_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status pool1d_run(const Pool1DAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pool1d(attrs, out, inputs[0], ctx);
+}
+
+Status pool1d_run(const Pool1DAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pool1d(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
 using nnops::backend::cpu::half;
 
 namespace nnops::backend::cpu::reference {
 void pooling_ref(const PoolingAttributes& attrs, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx,
-                 void* workspace);
+                 std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
 namespace {
@@ -120,9 +148,8 @@ void run_case(const Pool1DAttributes& attrs, std::initializer_list<int64_t> shap
     TensorView cl_in(std::span<const int64_t>(cl_shape, 3), DataType::f32, cl_vec.data(),
                      TensorLayout::NHWC);
 
-    auto op = Pool1D::create(attrs);
     const TensorDesc cl_ds[] = {cl_in.desc()};
-    auto cl_out_d = op->getOutputTensorDesc(cl_ds);
+    auto cl_out_d = pool1d_desc(attrs, cl_ds);
     NNOPS_EXPECT_TRUE(cl_out_d[0].layout == TensorLayout::NHWC);
     const int64_t OL = cl_out_d[0].dims[1];   // [N, OL, C]
 
@@ -134,7 +161,7 @@ void run_case(const Pool1DAttributes& attrs, std::initializer_list<int64_t> shap
     TensorView cl_out = test::make_channel_first(cl_out_d[0], cl_buf.data());
     {
         const TensorView ins[] = {cl_in};
-        NNOPS_EXPECT_TRUE(is_ok(op->compute(cl_out, ins)));
+        NNOPS_EXPECT_TRUE(is_ok(pool1d_run(attrs, cl_out, ins)));
     }
 
     const auto back = test::to_channel_first<float>(cl_buf, N, C, OL);
@@ -177,13 +204,12 @@ void run_int8(const Pool1DAttributes& attrs, std::initializer_list<int64_t> shap
     TensorView cf_in(std::span<const int64_t>(cf_shape, 3), dt, cf_vec.data(),
                      TensorLayout::Dense, qp);
 
-    auto op = Pool1D::create(attrs);
     // Shape inference speaks channel-last whatever the storage.
     TensorDesc cf_cl = cf_in.desc();
     cf_cl.dims = std::span<const int64_t>(cl_shape8, 3);
     cf_cl.layout = TensorLayout::NHWC;
     const TensorDesc cf_ds[] = {cf_cl};
-    auto out_d = op->getOutputTensorDesc(cf_ds);
+    auto out_d = pool1d_desc(attrs, cf_ds);
     const int64_t OL = out_d[0].dims[1];   // [N, OL, C]
     // The reference reads dense [N, C, OL].
     const int64_t ref_dims[] = {N, C, OL};
@@ -195,14 +221,14 @@ void run_int8(const Pool1DAttributes& attrs, std::initializer_list<int64_t> shap
         ComputeContext ctx;
         TensorView ref4 = wide_act(ref);
         const TensorView ins[] = {wide_act(cf_in)};
-        backend::cpu::reference::pooling_ref(to_2d(attrs), ref4, ins, ctx, nullptr);
+        backend::cpu::reference::pooling_ref(to_2d(attrs), ref4, ins, ctx);
     }
 
     auto cl_vec = test::to_channel_last<T>(cf_vec, N, C, L);
     TensorView cl_in(std::span<const int64_t>(cl_shape8, 3), dt, cl_vec.data(),
                      TensorLayout::NHWC, qp);
     const TensorDesc cl_ds[] = {cl_in.desc()};
-    auto cl_out_d = op->getOutputTensorDesc(cl_ds);
+    auto cl_out_d = pool1d_desc(attrs, cl_ds);
     NNOPS_EXPECT_TRUE(cl_out_d[0].layout == TensorLayout::NHWC);
 
     std::vector<T> out_buf(static_cast<size_t>(cl_out_d[0].numel()));
@@ -210,7 +236,7 @@ void run_int8(const Pool1DAttributes& attrs, std::initializer_list<int64_t> shap
                    out_buf.data(), TensorLayout::NHWC, qp);
     {
         const TensorView ins[] = {cl_in};
-        NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+        NNOPS_EXPECT_TRUE(is_ok(pool1d_run(attrs, out, ins)));
     }
 
     const auto back = test::to_channel_first<T>(out_buf, N, C, OL);
@@ -258,7 +284,6 @@ NNOPS_TEST(pool1d_int8) {
 }
 
 NNOPS_TEST(pool1d_validate_rejects_bad_rank) {
-    auto op = Pool1D::create(Pool1DAttributes{});
     TensorDesc in;
     in.rank = 4;
     in.dtype = DataType::f32;
@@ -271,7 +296,7 @@ NNOPS_TEST(pool1d_validate_rejects_bad_rank) {
     out.dims = {1, 2, 1};
     const TensorDesc ins[] = {in};
     const TensorDesc outs[] = {out};
-    NNOPS_EXPECT_TRUE(!is_ok(op->validate(ins, outs)));
+    NNOPS_EXPECT_TRUE(!is_ok(pool1d_validate(Pool1DAttributes{}, ins, outs)));
 
     // Channel-first has no route.
     in.rank = 3;
@@ -279,5 +304,5 @@ NNOPS_TEST(pool1d_validate_rejects_bad_rank) {
     in.dtype = DataType::s8;
     in.layout = TensorLayout::Dense;
     const TensorDesc ins_q[] = {in};
-    NNOPS_EXPECT_TRUE(!is_ok(op->validate(ins_q, outs)));
+    NNOPS_EXPECT_TRUE(!is_ok(pool1d_validate(Pool1DAttributes{}, ins_q, outs)));
 }

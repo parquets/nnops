@@ -23,6 +23,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 
@@ -219,14 +220,14 @@ struct Problem {
         attrs.num_heads = c.H;
         attrs.num_kv_heads = c.Hkv;
         attrs.conv_kernel_size = c.Ck;
-        op = LinearAttention::create(attrs, Backend::CPU);
+        op = test::LinearAttentionOp::create(attrs, Backend::CPU);
     }
 
     LinearAttentionAttributes attrs;
     Shape s;
     std::vector<T> qb, kb, vb, gb, sb, ob, cwb, bb;
     TensorView qv, kv, vv, gv, stv, ov, cwv, bv;
-    std::unique_ptr<OpBase> op;
+    std::unique_ptr<test::BenchOp> op;
 };
 
 template <class T>
@@ -257,9 +258,9 @@ void run_shape(const Shape& c, const std::vector<int>& threads) {
         std::vector<double> chunk, token;
         for (int round = 0; round < 3; ++round) {
             set_route("chunk");
-            chunk.push_back(time_ms([&] { p.op->compute(outs, ins, use_ctx, nullptr); }, iters));
+            chunk.push_back(time_ms([&] { p.op->compute(outs, ins, use_ctx); }, iters));
             set_route("token");
-            token.push_back(time_ms([&] { p.op->compute(outs, ins, use_ctx, nullptr); }, iters));
+            token.push_back(time_ms([&] { p.op->compute(outs, ins, use_ctx); }, iters));
         }
         set_route(nullptr);
         const double tc = median_of(chunk), tt = median_of(token);

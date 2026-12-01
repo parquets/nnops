@@ -37,8 +37,7 @@ namespace nnops::backend::cpu::reference {
     void transpose_conv2d_channel_first_ref(const TransposeConv2DAttributes& attrs,
                                     TensorView& output,
                                     std::span<const TensorView> inputs,
-                                    const ComputeContext& ctx,
-                                    void* workspace);
+                                    const ComputeContext& ctx);
 }
 
 namespace {
@@ -52,6 +51,25 @@ std::vector<int64_t> cl_dims_of(const TensorView& cf)
     for (int64_t i = 2; i < rank; ++i) { d[static_cast<size_t>(i - 1)] = cf.shape(i); }
     d[static_cast<size_t>(rank - 1)] = cf.shape(1);
     return d;
+}
+
+/// Output descriptor as the one-element vector the call sites index.
+std::vector<TensorDesc> tconv_out_descs(const TransposeConv2DAttributes& attrs,
+                                        std::span<const TensorDesc> ds)
+{
+    TensorDesc o;
+    if (!is_ok(transpose_conv2d_output_desc(attrs, ds, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional bias view.
+Status tconv_run(const TransposeConv2DAttributes& attrs, std::span<TensorView> outs,
+                 std::span<const TensorView> ins, const ComputeContext& ctx = {})
+{
+    return transpose_conv2d(attrs, outs[0], ins[0], ins[1],
+                            ins.size() > 2 ? ins[2] : TensorView{}, ctx);
 }
 
 /// Dense [N, C, spatial...] dims for a channel-last view.
@@ -71,14 +89,13 @@ TensorDesc cl_out_desc_of(const TensorView& in_cf, const TensorView& w,
                           const TensorView* b,
                           const TransposeConv2DAttributes& attrs)
 {
-    auto op = TransposeConv2D::create(attrs, Backend::CPU);
     const std::vector<int64_t> cl = cl_dims_of(in_cf);
     TensorDesc in_cl = in_cf.desc();
     in_cl.dims = std::span<const int64_t>(cl.data(), cl.size());
     in_cl.layout = (in_cf.rank() == 5) ? TensorLayout::NDHWC : TensorLayout::NHWC;
     std::vector<TensorDesc> ds = {in_cl, w.desc()};
     if (b != nullptr) { ds.push_back(b->desc()); }
-    return op->getOutputTensorDesc(ds)[0];
+    return tconv_out_descs(attrs, ds)[0];
 }
 
 /// Dense [N, C, OH, OW] desc built from a channel-last one.
@@ -100,7 +117,7 @@ TensorDesc dense_desc_of(const TensorDesc& cl)
 
 }  // namespace
 
-/// Roundtrip: convert input to NHWC -> TransposeConv2D::compute -> convert back
+/// Roundtrip: convert input to NHWC -> Transposeconv2d() -> convert back
 /// -> compare with the scalar golden.
 static void test_vs_ref(
     const std::vector<int64_t>& in_shape,
@@ -135,11 +152,11 @@ static void test_vs_ref(
         if (has_bias) {
             const TensorView ref_arr[] = {in_channel_first, w_channel_first, b_channel_first};
             backend::cpu::reference::transpose_conv2d_channel_first_ref(
-                attrs, out_ref, ref_arr, ctx, nullptr);
+                attrs, out_ref, ref_arr, ctx);
         } else {
             const TensorView ref_arr[] = {in_channel_first, w_channel_first};
             backend::cpu::reference::transpose_conv2d_channel_first_ref(
-                attrs, out_ref, ref_arr, ctx, nullptr);
+                attrs, out_ref, ref_arr, ctx);
         }
     }
 
@@ -154,17 +171,16 @@ static void test_vs_ref(
 
     (void)w_vec;  // w_channel_first references it
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     TensorDesc in_cl_desc = in_cl.desc();
     std::vector<TensorDesc> out_descs;
     if (has_bias) {
         const TensorDesc tc_desc_arr[] = {in_cl_desc, w_channel_first.desc(),
                                           b_channel_first.desc()};
-        out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+        out_descs = tconv_out_descs(attrs, tc_desc_arr);
     } else {
         const TensorDesc tc_desc_arr[] = {in_cl_desc, w_channel_first.desc()};
-        out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+        out_descs = tconv_out_descs(attrs, tc_desc_arr);
     }
 
     std::vector<float> cl_out_buf(static_cast<size_t>(out_descs[0].numel()));
@@ -177,11 +193,11 @@ static void test_vs_ref(
         if (has_bias) {
             const TensorView ins[] = {in_cl, w_channel_first, b_channel_first};
             TensorView outs[] = {out_cl};
-            tconv_op->compute(outs, ins, ctx);
+            tconv_run(attrs, outs, ins, ctx);
         } else {
             const TensorView ins[] = {in_cl, w_channel_first};
             TensorView outs[] = {out_cl};
-            tconv_op->compute(outs, ins, ctx);
+            tconv_run(attrs, outs, ins, ctx);
         }
     }
 
@@ -227,12 +243,11 @@ NNOPS_TEST(tconv2d_basic_1x1_kernel) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {0, 0};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     TensorDesc in_cl_desc = in_cl.desc();
     TensorDesc w_desc = w_channel_first.desc();
     const TensorDesc tc_desc_arr[] = {in_cl_desc, w_desc};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     // [N, OH, OW, OC] = [1, 2, 2, 1]
     NNOPS_EXPECT_EQ(out_descs[0].dims[0], 1);
@@ -248,7 +263,7 @@ NNOPS_TEST(tconv2d_basic_1x1_kernel) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -291,12 +306,11 @@ NNOPS_TEST(tconv2d_basic_2x2_kernel) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {0, 0};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     TensorDesc in_cl_desc = in_cl.desc();
     TensorDesc w_desc = w_channel_first.desc();
     const TensorDesc tc_desc_arr[] = {in_cl_desc, w_desc};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     // [N, OH, OW, OC] = [1, 3, 3, 1]
     NNOPS_EXPECT_EQ(out_descs[0].dims[1], 3);
@@ -310,7 +324,7 @@ NNOPS_TEST(tconv2d_basic_2x2_kernel) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -360,10 +374,9 @@ NNOPS_TEST(tconv2d_stride_2) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {0, 0};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[1], 4);
     NNOPS_EXPECT_EQ(out_descs[0].dims[2], 4);
@@ -375,7 +388,7 @@ NNOPS_TEST(tconv2d_stride_2) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -386,7 +399,6 @@ NNOPS_TEST(tconv2d_stride_2) {
     TensorView result(result_dims, DataType::f32, result_buf.data(),
                       TensorLayout::Dense);
 
-    auto tconv_op_ref = TransposeConv2D::create(attrs, Backend::CPU);
     const TensorDesc ref_desc =
         dense_desc_of(cl_out_desc_of(in_channel_first, w_channel_first, nullptr, attrs));
 
@@ -396,7 +408,7 @@ NNOPS_TEST(tconv2d_stride_2) {
         ComputeContext ctx;
         const TensorView ref_arr[] = {in_channel_first, w_channel_first};
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ref_arr, ctx, nullptr);
+            attrs, out_ref, ref_arr, ctx);
     }
 
     NNOPS_EXPECT_TRUE(test::allclose(result, out_ref, 1e-4f, 1e-4f));
@@ -429,10 +441,9 @@ NNOPS_TEST(tconv2d_with_padding) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {1, 1};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[2], 1);
     NNOPS_EXPECT_EQ(out_descs[0].dims[3], 1);
@@ -444,7 +455,7 @@ NNOPS_TEST(tconv2d_with_padding) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -467,7 +478,7 @@ NNOPS_TEST(tconv2d_with_padding) {
         ComputeContext ctx;
         const TensorView ref_arr[] = {in_channel_first, w_channel_first};
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ref_arr, ctx, nullptr);
+            attrs, out_ref, ref_arr, ctx);
     }
     NNOPS_EXPECT_TRUE(test::allclose(result, out_ref, 1e-4f, 1e-4f));
 }
@@ -501,10 +512,9 @@ NNOPS_TEST(tconv2d_with_bias) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {0, 0};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc(), b_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[1], 2);
     NNOPS_EXPECT_EQ(out_descs[0].dims[2], 2);
@@ -516,7 +526,7 @@ NNOPS_TEST(tconv2d_with_bias) {
     {
         const TensorView ins[] = {in_cl, w_channel_first, b_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -562,10 +572,9 @@ NNOPS_TEST(tconv2d_epilogue_relu) {
     attrs.padding     = {0, 0};
     attrs.epilogue.type = EpilogueActivateType::Relu;
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc(), b_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     std::vector<float> cl_out_buf(static_cast<size_t>(out_descs[0].numel()));
     TensorView out_cl(std::span<const int64_t>(out_descs[0].dims.data(),
@@ -574,7 +583,7 @@ NNOPS_TEST(tconv2d_epilogue_relu) {
     {
         const TensorView ins[] = {in_cl, w_channel_first, b_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -616,10 +625,9 @@ NNOPS_TEST(tconv2d_groups) {
     attrs.padding     = {0, 0};
     attrs.groups      = 2;
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[3], 2);  // OC = 2, the last axis
 
@@ -630,7 +638,7 @@ NNOPS_TEST(tconv2d_groups) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -673,10 +681,9 @@ NNOPS_TEST(tconv2d_output_padding) {
     attrs.padding       = {0, 0};
     attrs.output_padding = {1, 1};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[1], 4);
     NNOPS_EXPECT_EQ(out_descs[0].dims[2], 4);
@@ -689,7 +696,7 @@ NNOPS_TEST(tconv2d_output_padding) {
         ComputeContext ctx;
         const TensorView ref_arr[] = {in_channel_first, w_channel_first};
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ref_arr, ctx, nullptr);
+            attrs, out_ref, ref_arr, ctx);
     }
 
     std::vector<float> cl_out_buf(static_cast<size_t>(out_descs[0].numel()));
@@ -699,7 +706,7 @@ NNOPS_TEST(tconv2d_output_padding) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -740,10 +747,9 @@ NNOPS_TEST(tconv2d_dilation) {
     attrs.dilation    = {2, 2};
     attrs.padding     = {0, 0};
 
-    auto tconv_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc tc_desc_arr[] = {in_cl.desc(), w_channel_first.desc()};
-    auto out_descs = tconv_op->getOutputTensorDesc(tc_desc_arr);
+    auto out_descs = tconv_out_descs(attrs, tc_desc_arr);
 
     NNOPS_EXPECT_EQ(out_descs[0].dims[1], 5);
     NNOPS_EXPECT_EQ(out_descs[0].dims[2], 5);
@@ -755,7 +761,7 @@ NNOPS_TEST(tconv2d_dilation) {
     {
         const TensorView ins[] = {in_cl, w_channel_first};
         TensorView outs[] = {out_cl};
-        tconv_op->compute(outs, ins);
+        tconv_run(attrs, outs, ins);
     }
 
     std::vector<float> result_buf = test::to_channel_first(
@@ -774,7 +780,7 @@ NNOPS_TEST(tconv2d_dilation) {
         ComputeContext ctx;
         const TensorView ref_arr[] = {in_channel_first, w_channel_first};
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ref_arr, ctx, nullptr);
+            attrs, out_ref, ref_arr, ctx);
     }
 
     NNOPS_EXPECT_TRUE(test::allclose(result, out_ref, 1e-4f, 1e-4f));
@@ -878,7 +884,6 @@ static void test_residual_vs_ref(
         b_cf  = p.second;
     }
 
-    auto op = TransposeConv2D::create(attrs, Backend::CPU);
     // Channel-last query: [N, OH, OW, OC]; the reference reads dense order.
     const TensorDesc cl_out = cl_out_desc_of(in_cf, w_cf,
                                              has_bias ? &b_cf : nullptr, attrs);
@@ -899,11 +904,11 @@ static void test_residual_vs_ref(
         if (has_bias) {
             const TensorView ins[] = {in_cf, w_cf, b_cf};
             backend::cpu::reference::transpose_conv2d_channel_first_ref(
-                attrs, out_ref, ins, ctx, nullptr);
+                attrs, out_ref, ins, ctx);
         } else {
             const TensorView ins[] = {in_cf, w_cf};
             backend::cpu::reference::transpose_conv2d_channel_first_ref(
-                attrs, out_ref, ins, ctx, nullptr);
+                attrs, out_ref, ins, ctx);
         }
     }
 
@@ -921,10 +926,10 @@ static void test_residual_vs_ref(
         ComputeContext ctx;
         if (has_bias) {
             const TensorView ins[] = {in_view, w_cf, b_cf};
-            op->compute(outs, ins, ctx);
+            tconv_run(attrs, outs, ins, ctx);
         } else {
             const TensorView ins[] = {in_view, w_cf};
-            op->compute(outs, ins, ctx);
+            tconv_run(attrs, outs, ins, ctx);
         }
     }
 
@@ -962,7 +967,6 @@ static void test_f16_vs_ref(const std::vector<int64_t>& in_shape,
     auto in_r = test::f16_to_f32(in16);
     auto w_r  = test::f16_to_f32(w16);
 
-    auto op = TransposeConv2D::create(attrs, Backend::CPU);
     // Channel-last query; the reference reads dense [N, OC, OH, OW].
     const TensorDesc cl_desc =
         cl_out_desc_of(in_f32_view, w_f32_view, nullptr, attrs);
@@ -979,7 +983,7 @@ static void test_f16_vs_ref(const std::vector<int64_t>& in_shape,
         const TensorView ins[] = {in_ref, w_ref};
         ComputeContext ctx;
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ins, ctx, nullptr);
+            attrs, out_ref, ins, ctx);
     }
 
     TensorView w16_view(w_shape, DataType::f16,
@@ -997,7 +1001,7 @@ static void test_f16_vs_ref(const std::vector<int64_t>& in_shape,
     TensorView outs[] = {out16_view};
     const TensorView ins[] = {in16_view, w16_view};
     ComputeContext ctx;
-    op->compute(outs, ins, ctx);
+    tconv_run(attrs, outs, ins, ctx);
 
     auto got = test::f16_to_f32(test::channel_last_to_channel_first<half>(
         std::span<const half>(out16.data(), out16.size()), N, OC, OH, OW));
@@ -1046,6 +1050,7 @@ NNOPS_TEST(tconv2d_depthwise) {
     attrs.dilation    = {1, 1};
     attrs.padding     = {1, 1};
     attrs.groups      = 16;
+    attrs.algorithm   = TransposeConv2DAlgorithm::Depthwise;
 
     test_vs_ref({1, 16, 9, 9}, {16, 1, 3, 3}, attrs, /*has_bias=*/true);
 }
@@ -1059,6 +1064,7 @@ NNOPS_TEST(tconv2d_depthwise_stride1) {
     attrs.groups      = 12;
     attrs.epilogue    = {EpilogueActivateType::LeakyRelu};
     attrs.epilogue.alpha = 0.05f;
+    attrs.algorithm   = TransposeConv2DAlgorithm::Depthwise;
 
     test_vs_ref({1, 12, 10, 10}, {12, 1, 3, 3}, attrs);
 }
@@ -1119,7 +1125,6 @@ NNOPS_TEST(tconv2d_add_to) {
     auto [in_vec, in_channel_first] = test::make_random_tensor({1, 16, 8, 8});
     auto [w_vec,  w_channel_first]  = test::make_random_tensor({16, 32, 4, 4});
 
-    auto op = TransposeConv2D::create(attrs, Backend::CPU);
     const TensorDesc cl_out = cl_out_desc_of(in_channel_first, w_channel_first, nullptr, attrs);
     const TensorDesc dense_out = dense_desc_of(cl_out);
     const int64_t ON = cl_out.dims[0];
@@ -1137,7 +1142,7 @@ NNOPS_TEST(tconv2d_add_to) {
         const TensorView ins[] = {in_channel_first, w_channel_first};
         ComputeContext ctx;
         backend::cpu::reference::transpose_conv2d_channel_first_ref(
-            attrs, out_ref, ins, ctx, nullptr);
+            attrs, out_ref, ins, ctx);
     }
 
     auto in_cl = test::channel_first_to_channel_last<float>(
@@ -1153,7 +1158,7 @@ NNOPS_TEST(tconv2d_add_to) {
         TensorView outs[] = {out_view};
         const TensorView ins[] = {in_view, w_channel_first};
         ComputeContext ctx;
-        op->compute(outs, ins, ctx);
+        tconv_run(attrs, outs, ins, ctx);
     }
 
     auto got = test::channel_last_to_channel_first<float>(
@@ -1227,6 +1232,7 @@ NNOPS_TEST(tconv2d_depthwise_pre_act) {
     attrs.epilogue.alpha = 0.05f;
     attrs.add_to      = true;
     attrs.residual_pre_activation = true;
+    attrs.algorithm   = TransposeConv2DAlgorithm::Depthwise;
 
     test_residual_vs_ref({1, 16, 9, 9}, {16, 1, 3, 3}, attrs, true);
 }
@@ -1291,7 +1297,6 @@ NNOPS_TEST(tconv2d_threaded_matches_serial) {
     attrs.groups      = 1;
     attrs.epilogue    = {EpilogueActivateType::Relu6};
 
-    auto cl_op = TransposeConv2D::create(attrs, Backend::CPU);
 
     std::vector<float> cl_in_buf = test::to_channel_last(
         std::span<const float>(in_cf.ptr<float>(), static_cast<size_t>(in_cf.numel())),
@@ -1304,7 +1309,7 @@ NNOPS_TEST(tconv2d_threaded_matches_serial) {
     const TensorDesc cl_in_desc = in_cl.desc();
     const TensorDesc w_desc = w_cf.desc();
     const TensorDesc cl_d[] = {cl_in_desc, w_desc};
-    const auto cl_out_descs = cl_op->getOutputTensorDesc(cl_d);
+    const auto cl_out_descs = tconv_out_descs(attrs, cl_d);
     const auto cl_bytes = static_cast<size_t>(cl_out_descs[0].storage_bytes());
 
     std::vector<float> cl_ref_buf(cl_bytes);
@@ -1312,7 +1317,7 @@ NNOPS_TEST(tconv2d_threaded_matches_serial) {
         TensorView out = test::make_packed(cl_out_descs[0], cl_ref_buf.data());
         TensorView outs[] = {out};
         const TensorView ins[] = {in_cl, w_cf};
-        NNOPS_EXPECT_EQ(cl_op->compute(outs, ins, ComputeContext{}), Status::ok);
+        NNOPS_EXPECT_EQ(tconv_run(attrs, outs, ins, ComputeContext{}), Status::ok);
     }
 
     for (int nt : {2, 4, 20}) {
@@ -1323,7 +1328,7 @@ NNOPS_TEST(tconv2d_threaded_matches_serial) {
         ctx.cpu = pool.cpu;
         TensorView outs[] = {out};
         const TensorView ins[] = {in_cl, w_cf};
-        NNOPS_EXPECT_EQ(cl_op->compute(outs, ins, ctx), Status::ok);
+        NNOPS_EXPECT_EQ(tconv_run(attrs, outs, ins, ctx), Status::ok);
         for (size_t i = 0; i < cl_ref_buf.size(); ++i) {
             NNOPS_EXPECT_NEAR(out_buf[i], cl_ref_buf[i], 1e-5f);
         }

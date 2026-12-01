@@ -143,7 +143,7 @@ Status tile_entry(TensorView& output, const TensorView& input, cudaStream_t stre
 } // anonymous namespace
 
 Status tile_cuda(const TileAttributes& /*attrs*/, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
@@ -167,8 +167,7 @@ Status tile_cuda(const TileAttributes& /*attrs*/, TensorView& output,
 }
 
 Status expand_cuda(const ExpandAttributes& /*attrs*/, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {

@@ -16,6 +16,8 @@
 /// Gate order per mode is ONNX's: RNN has the one activation gate; GRU is
 /// z, r, h; LSTM is i, o, f, c.
 
+#include "nnops/core/tensor_view.hpp"
+
 #include <cstdint>
 
 namespace nnops {
@@ -59,5 +61,19 @@ enum class RecurrentMode : uint8_t {
 inline constexpr int64_t recurrent_gates(RecurrentMode mode) noexcept {
     return mode == RecurrentMode::Rnn ? 1 : (mode == RecurrentMode::Gru ? 3 : 4);
 }
+
+/// The ONNX input list, named — the three operators share it. The optional
+/// slots are empty views, so a caller may leave every trailing one default.
+/// rnn()/gru()/lstm() flatten these back to positions 0..7 in this order.
+struct RecurrentInputs {
+    TensorView x;              ///< [T, B, I]
+    TensorView w;              ///< [D, G·H, I], or the prepacked blob
+    TensorView r;              ///< [D, G·H, H]
+    TensorView b;              ///< [D, 2·G·H], the W half then the R half
+    TensorView sequence_lens;  ///< [B] int32
+    TensorView initial_h;      ///< [D, B, H]
+    TensorView initial_c;      ///< [D, B, H], LSTM only
+    TensorView p;              ///< peepholes, LSTM only and not implemented
+};
 
 }  // namespace nnops

@@ -79,8 +79,7 @@ Status concat_entry(const ConcatAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status concat_cuda(const ConcatAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_move_dtype(inputs[0].data_type(), [&](auto tag) {

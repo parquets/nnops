@@ -25,8 +25,7 @@ namespace nnops::backend::cpu::reference {
     void flatten_ref(const FlattenAttributes& attrs,
                      TensorView& output,
                      std::span<const TensorView> inputs,
-                     const ComputeContext& ctx,
-                     void* workspace);
+                     const ComputeContext& ctx);
 }
 
 namespace {
@@ -58,24 +57,24 @@ NNOPS_TEST(flatten_channel_first_identity) {
     const int64_t shape[] = {1, 3, 4, 4};
     auto [in_vec, input] = test::make_random_tensor({1, 3, 4, 4}, -1.0f, 1.0f, 42);
 
-    auto op = Flatten::create(Backend::CPU);
     auto d_in = input.desc();
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    flatten_output_desc(FlattenAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 4);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[3], 4);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    std::vector<float> out_buf(descs[0].numel());
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(desc0.numel());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    flatten(FlattenAttributes{}, output, ins[0]);
 
     NNOPS_EXPECT_TRUE(test::allclose(output, input, 1e-7f, 1e-7f));
 }
@@ -87,19 +86,19 @@ NNOPS_TEST(flatten_nhwc_to_dense) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first, TensorLayout::NHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    NNOPS_EXPECT_EQ(flat_descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(flat_descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(flat_descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(flat_desc.rank, 4);
+    NNOPS_EXPECT_EQ(flat_desc.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(flat_desc.dtype, DataType::f32);
 
-    std::vector<float> flat_buf(flat_descs[0].numel());
-    TensorView out_channel_first = test::make_channel_first(flat_descs[0], flat_buf.data());
+    std::vector<float> flat_buf(flat_desc.numel());
+    TensorView out_channel_first = test::make_channel_first(flat_desc, flat_buf.data());
     const TensorView flat_ins[] = {in_cl};
-    flatten_op->compute(out_channel_first, flat_ins);
+    flatten(FlattenAttributes{}, out_channel_first, flat_ins[0]);
 
     // Flatten preserves the channel-last logical order, so the dense output
     // matches the packed channel-last buffer.
@@ -114,15 +113,15 @@ NNOPS_TEST(flatten_full_c) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first, TensorLayout::NHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    std::vector<float> flat_buf(flat_descs[0].numel());
-    TensorView out_channel_first = test::make_channel_first(flat_descs[0], flat_buf.data());
+    std::vector<float> flat_buf(flat_desc.numel());
+    TensorView out_channel_first = test::make_channel_first(flat_desc, flat_buf.data());
     const TensorView flat_ins[] = {in_cl};
-    flatten_op->compute(out_channel_first, flat_ins);
+    flatten(FlattenAttributes{}, out_channel_first, flat_ins[0]);
 
     // Flatten preserves the channel-last logical order, so the dense output
     // matches the packed channel-last buffer.
@@ -137,15 +136,15 @@ NNOPS_TEST(flatten_single_channel) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first, TensorLayout::NHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    std::vector<float> flat_buf(flat_descs[0].numel());
-    TensorView out_channel_first = test::make_channel_first(flat_descs[0], flat_buf.data());
+    std::vector<float> flat_buf(flat_desc.numel());
+    TensorView out_channel_first = test::make_channel_first(flat_desc, flat_buf.data());
     const TensorView flat_ins[] = {in_cl};
-    flatten_op->compute(out_channel_first, flat_ins);
+    flatten(FlattenAttributes{}, out_channel_first, flat_ins[0]);
 
     // Flatten preserves the channel-last logical order, so the dense output
     // matches the packed channel-last buffer.
@@ -163,18 +162,18 @@ NNOPS_TEST(flatten_ndhwc_to_ncdhw) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first, TensorLayout::NDHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    NNOPS_EXPECT_EQ(flat_descs[0].rank, 5);
-    NNOPS_EXPECT_EQ(flat_descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(flat_desc.rank, 5);
+    NNOPS_EXPECT_EQ(flat_desc.layout, TensorLayout::Dense);
 
-    std::vector<float> flat_buf(flat_descs[0].numel());
-    TensorView out_channel_first = test::make_channel_first(flat_descs[0], flat_buf.data());
+    std::vector<float> flat_buf(flat_desc.numel());
+    TensorView out_channel_first = test::make_channel_first(flat_desc, flat_buf.data());
     const TensorView flat_ins[] = {in_cl};
-    flatten_op->compute(out_channel_first, flat_ins);
+    flatten(FlattenAttributes{}, out_channel_first, flat_ins[0]);
 
     // Flatten preserves the channel-last logical order, so the dense output
     // matches the packed channel-last buffer.
@@ -189,15 +188,15 @@ NNOPS_TEST(flatten_multibatch) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first, TensorLayout::NHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    std::vector<float> flat_buf(flat_descs[0].numel());
-    TensorView out_channel_first = test::make_channel_first(flat_descs[0], flat_buf.data());
+    std::vector<float> flat_buf(flat_desc.numel());
+    TensorView out_channel_first = test::make_channel_first(flat_desc, flat_buf.data());
     const TensorView flat_ins[] = {in_cl};
-    flatten_op->compute(out_channel_first, flat_ins);
+    flatten(FlattenAttributes{}, out_channel_first, flat_ins[0]);
 
     // Flatten preserves the channel-last logical order, so the dense output
     // matches the packed channel-last buffer.
@@ -215,27 +214,22 @@ NNOPS_TEST(flatten_simd_vs_ref) {
     std::vector<float> cl_buf;
     TensorView in_cl = to_channel_last(in_channel_first_tv, TensorLayout::NHWC, cl_buf);
 
-    auto flatten_op = Flatten::create(Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc flat_in[] = {pd};
-    auto flat_descs = flatten_op->getOutputTensorDesc(flat_in);
+    TensorDesc flat_desc;
+    flatten_output_desc(FlattenAttributes{}, flat_in, flat_desc);
 
-    std::vector<float> simd_buf(flat_descs[0].numel());
-    TensorView simd_out = test::make_channel_first(flat_descs[0], simd_buf.data());
+    std::vector<float> simd_buf(flat_desc.numel());
+    TensorView simd_out = test::make_channel_first(flat_desc, simd_buf.data());
     const TensorView simd_ins[] = {in_cl};
-    flatten_op->compute(simd_out, simd_ins);
+    flatten(FlattenAttributes{}, simd_out, simd_ins[0]);
 
-    std::vector<float> ref_buf(flat_descs[0].numel());
-    TensorView ref_out = test::make_channel_first(flat_descs[0], ref_buf.data());
+    std::vector<float> ref_buf(flat_desc.numel());
+    TensorView ref_out = test::make_channel_first(flat_desc, ref_buf.data());
     {
         ComputeContext ctx;
-        backend::cpu::reference::flatten_ref(FlattenAttributes{}, ref_out, simd_ins, ctx, nullptr);
+        backend::cpu::reference::flatten_ref(FlattenAttributes{}, ref_out, simd_ins, ctx);
     }
 
     NNOPS_EXPECT_TRUE(test::allclose(simd_out, ref_out, 1e-5f, 1e-5f));
-}
-
-NNOPS_TEST(flatten_op_type) {
-    auto op = Flatten::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::Flatten));
 }

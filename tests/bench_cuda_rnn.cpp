@@ -33,6 +33,19 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity call in the shape cuda_launch_fn / cpu_run_fn take.
+auto matmul_call(const MatMulAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return matmul(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -59,7 +72,7 @@ std::string geometry_text(RecurrentMode mode, const Geometry& g)
 
 /// One timed run. The attributes are the caller's, so a row means exactly what
 /// its label says (an LSTM with input_forget, a GRU with linear_before_reset).
-template <class OpT, class AttrT>
+template <class AttrT>
 double run_row(RecurrentMode mode, const AttrT& attrs, const Geometry& g, const char* tag,
                bool print = true)
 {
@@ -95,7 +108,7 @@ double run_row(RecurrentMode mode, const AttrT& attrs, const Geometry& g, const 
         dyc = to_device(hyc);
     }
 
-    auto op = OpT::create(attrs, Backend::CUDA);
+    const test::BackendOp op = test::recurrent_op(attrs);
     std::vector<TensorView> ins = {dx.view, dw.view, dr.view, db.view};
     std::vector<TensorView> outs;
     outs.push_back(dy.view);
@@ -105,7 +118,7 @@ double run_row(RecurrentMode mode, const AttrT& attrs, const Geometry& g, const 
     }
 
     auto launch = [&] {
-        const Status st = op->compute(outs, ins, cuda_context(), nullptr);
+        const Status st = op.compute(Backend::CUDA, outs, ins);
         if (st != Status::ok) {
             throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
         }
@@ -162,7 +175,7 @@ NNOPS_BENCH(cuda_rnn_lstm) {
             g.I = 1024;
             g.H = 1024;
             g.dt = dt;
-            run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
+            run_row(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
         }
     }
 
@@ -176,7 +189,7 @@ NNOPS_BENCH(cuda_rnn_lstm) {
             g.I = 1024;
             g.H = 1024;
             g.dt = dt;
-            run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
+            run_row(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
         }
     }
 
@@ -188,7 +201,7 @@ NNOPS_BENCH(cuda_rnn_lstm) {
         g.I = 256;
         g.H = 256;
         g.dt = dt;
-        run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
+        run_row(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
     }
 }
 
@@ -203,7 +216,7 @@ NNOPS_BENCH(cuda_rnn_gru) {
             g.I = 1024;
             g.H = 1024;
             g.dt = dt;
-            run_row<Gru, GruAttributes>(RecurrentMode::Gru, gru_attrs(g.H, lbr), g,
+            run_row(RecurrentMode::Gru, gru_attrs(g.H, lbr), g,
                                         lbr ? "gru lbr=1" : "gru lbr=0");
         }
     }
@@ -215,7 +228,7 @@ NNOPS_BENCH(cuda_rnn_gru) {
         g.H = 512;
         g.dt = dt;
         for (bool lbr : {false, true}) {
-            run_row<Gru, GruAttributes>(RecurrentMode::Gru, gru_attrs(g.H, lbr), g,
+            run_row(RecurrentMode::Gru, gru_attrs(g.H, lbr), g,
                                         lbr ? "gru lbr=1" : "gru lbr=0");
         }
     }
@@ -234,9 +247,9 @@ NNOPS_BENCH(cuda_rnn_family) {
         g.I = 512;
         g.H = 512;
         g.dt = dt;
-        run_row<Rnn, RnnAttributes>(RecurrentMode::Rnn, rnn_attrs(g.H), g, "rnn");
-        run_row<Gru, GruAttributes>(RecurrentMode::Gru, gru_attrs(g.H, true), g, "gru lbr=1");
-        run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
+        run_row(RecurrentMode::Rnn, rnn_attrs(g.H), g, "rnn");
+        run_row(RecurrentMode::Gru, gru_attrs(g.H, true), g, "gru lbr=1");
+        run_row(RecurrentMode::Lstm, lstm_attrs(g.H), g, "lstm");
     }
 
     // Bidirectional doubles the directions and the steps, but each direction
@@ -251,10 +264,9 @@ NNOPS_BENCH(cuda_rnn_family) {
         g.dt = dt;
         LstmAttributes a = lstm_attrs(g.H);
         a.direction = RnnDirection::Bidirectional;
-        run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, a, g, "lstm bidir");
+        run_row(RecurrentMode::Lstm, a, g, "lstm bidir");
     }
 }
-
 
 /// The recurrent product is a short-M GEMM whose only reused operand is R, so
 /// its rate is set by how cheaply the engine can stream R. The operator's own
@@ -290,14 +302,12 @@ NNOPS_BENCH(cuda_rnn_step_probe) {
             tb.transpose_b = true;
             MatMulAttributes tk;
             tk.transpose_b = false;
-            auto op_tb = MatMul::create(tb, Backend::CUDA);
-            auto op_tk = MatMul::create(tk, Backend::CUDA);
             std::vector<TensorView> ins_tb = {da.view, dbt.view};
             std::vector<TensorView> ins_tk = {da.view, dbk.view};
             TensorView out = dc.view;
 
-            const double ms_tb = cuda_median_ms([&] { cuda_launch(*op_tb, out, ins_tb); });
-            const double ms_tk = cuda_median_ms([&] { cuda_launch(*op_tk, out, ins_tk); });
+            const double ms_tb = cuda_median_ms([&] { cuda_launch_fn(matmul_call(tb), out, ins_tb); });
+            const double ms_tk = cuda_median_ms([&] { cuda_launch_fn(matmul_call(tk), out, ins_tk); });
             const double bytes = double(sh.n) * double(sh.k) * data_type_size(dt);
 
             char geo[128];
@@ -311,7 +321,6 @@ NNOPS_BENCH(cuda_rnn_step_probe) {
         }
     }
 }
-
 
 /// The step product sits at the boundary of the engine's regimes: a handful of
 /// rows, a gate row for N, and a K that is often too short for the narrow-m
@@ -333,10 +342,9 @@ NNOPS_BENCH(cuda_rnn_step_knobs) {
         DeviceTensor dc = to_device(hc);
         MatMulAttributes attrs;
         attrs.transpose_b = true;
-        auto op = MatMul::create(attrs, Backend::CUDA);
         std::vector<TensorView> ins = {da.view, db.view};
         TensorView out = dc.view;
-        return cuda_median_ms([&] { cuda_launch(*op, out, ins); });
+        return cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); });
     };
 
     auto& splitk = nnops::detail::cuda_splitk;
@@ -411,12 +419,11 @@ NNOPS_BENCH(cuda_rnn_step_floor) {
             DeviceTensor dc = to_device(hc);
             MatMulAttributes attrs;
             attrs.transpose_b = true;
-            auto op = MatMul::create(attrs, Backend::CUDA);
             std::vector<TensorView> ins = {da.view, db.view};
             TensorView out = dc.view;
-            const double gms = cuda_median_ms([&] { cuda_launch(*op, out, ins); });
+            const double gms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); });
             const double gms20 =
-                cuda_median_ms([&] { cuda_launch(*op, out, ins); }, 2, 5, 20);
+                cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); }, 2, 5, 20);
             std::printf("  LSTM B=%2lld I=%lld H=%lld %-3s  bare product single %7.4f ms"
                         "  back-to-back x20 %7.4f ms (%6.2f us)\n",
                         static_cast<long long>(gm.b), static_cast<long long>(gm.i),
@@ -450,11 +457,11 @@ NNOPS_BENCH(cuda_rnn_step_floor) {
             DeviceTensor dyc = to_device(hyc);
             LstmAttributes a;
             a.hidden_size = gm.h;
-            auto op = Lstm::create(a, Backend::CUDA);
+            const test::BackendOp op = test::recurrent_op(a);
             std::vector<TensorView> ins = {dx.view, dw.view, dr.view, db2.view};
             std::vector<TensorView> outs = {dy.view, dyh.view, dyc.view};
             auto launch = [&] {
-                const Status st = op->compute(outs, ins, cuda_context(), nullptr);
+                const Status st = op.compute(Backend::CUDA, outs, ins);
                 if (st != Status::ok) {
                     throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
                 }
@@ -469,7 +476,6 @@ NNOPS_BENCH(cuda_rnn_step_floor) {
         }
     }
 }
-
 
 /// A bidirectional layer has two independent timelines, and the two ways to run
 /// them — one stream in sequence, or one each — are not a matter of theory on
@@ -495,9 +501,9 @@ NNOPS_BENCH(cuda_rnn_bidir_overlap) {
         double par_ms = 0.0;
         for (int r = 0; r < kRounds; ++r) {
             serial.store(1, std::memory_order_relaxed);
-            seq_ms += run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, a, g, "serial", false);
+            seq_ms += run_row(RecurrentMode::Lstm, a, g, "serial", false);
             serial.store(0, std::memory_order_relaxed);
-            par_ms += run_row<Lstm, LstmAttributes>(RecurrentMode::Lstm, a, g, "concurrent",
+            par_ms += run_row(RecurrentMode::Lstm, a, g, "concurrent",
                                                     false);
         }
         serial.store(0, std::memory_order_relaxed);

@@ -301,13 +301,14 @@ struct Conv1DPair {
         a1.dilation    = c.D;
         a1.padding     = c.P;
         a1.groups      = c.G;
-        op1d = Conv1D::create(a1, Backend::CPU);
+        a1d = a1;
 
         const TensorDesc d1[] = {in.desc(), w.desc(), b.desc()};
-        const auto od = op1d->getOutputTensorDesc(d1);
-        OL = od[0].dims[1];
-        out_buf.assign(static_cast<size_t>(od[0].numel()), T{});
-        out = TensorView(od[0].dims, dt, out_buf.data(), TensorLayout::NHWC);
+        TensorDesc od;
+        nnops::test::check_ok(conv1d_output_desc(a1d, d1, od), "descriptor");
+        OL = od.dims[1];
+        out_buf.assign(static_cast<size_t>(od.numel()), T{});
+        out = TensorView(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), dt, out_buf.data(), TensorLayout::NHWC);
         ins1d = {in, w, b};
 
         // The control arm: the operator's own lift, handed straight to Conv2D.
@@ -323,15 +324,23 @@ struct Conv1DPair {
         a2.groups      = c.G;
         // As Conv1D does: a square Winograd tile has no 1-wide analogue.
         a2.algorithm   = ConvAlgorithm::ImplicitGemm;
-        op2d = Conv2D::create(a2, Backend::CPU);
+        a2d = a2;
         ins2d = {in4, w4, b};
 
         work = 2.0 * static_cast<double>(c.N) * c.OC * OL *
                static_cast<double>(icg) * c.K;
     }
 
-    Status run_1d(const ComputeContext& ctx) { return op1d->compute(out, ins1d, ctx, nullptr); }
-    Status run_2d(const ComputeContext& ctx) { return op2d->compute(out4, ins2d, ctx, nullptr); }
+    Status run_1d(const ComputeContext& ctx)
+    {
+        const TensorView bias = ins1d.size() > 2 ? ins1d[2] : TensorView{};
+        return conv1d(a1d, out, ins1d[0], ins1d[1], bias, ctx);
+    }
+    Status run_2d(const ComputeContext& ctx)
+    {
+        const TensorView bias = ins2d.size() > 2 ? ins2d[2] : TensorView{};
+        return conv2d(a2d, out4, ins2d[0], ins2d[1], bias, ctx);
+    }
 
     ConvShape s;
     TensorLayout in_layout = TensorLayout::NHWC;
@@ -340,8 +349,8 @@ struct Conv1DPair {
     std::vector<T> in_buf, w_buf, b_buf, out_buf;
     TensorView in, w, b, out, out4;
     std::vector<TensorView> ins1d, ins2d;
-    std::unique_ptr<Conv1D> op1d;
-    std::unique_ptr<Conv2D> op2d;
+    Conv1DAttributes a1d{};
+    Conv2DAttributes a2d{};
     int64_t OL = 0;
     double work = 0.0;
 };
@@ -402,13 +411,14 @@ struct I8Conv1DPair {
         a1.padding      = c.P;
         a1.groups       = c.G;
         a1.output_dtype = DataType::f32;
-        op1d = Conv1D::create(a1, Backend::CPU);
+        a1d = a1;
 
         const TensorDesc d1[] = {in.desc(), w.desc(), b.desc()};
-        const auto od = op1d->getOutputTensorDesc(d1);
-        OL = od[0].dims[1];
-        out_buf.assign(static_cast<size_t>(od[0].numel()), 0.0f);
-        out = TensorView(od[0].dims, DataType::f32, out_buf.data(),
+        TensorDesc od;
+        nnops::test::check_ok(conv1d_output_desc(a1d, d1, od), "descriptor");
+        OL = od.dims[1];
+        out_buf.assign(static_cast<size_t>(od.numel()), 0.0f);
+        out = TensorView(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), DataType::f32, out_buf.data(),
                          TensorLayout::NHWC);
         ins1d = {in, w, b};
 
@@ -423,15 +433,23 @@ struct I8Conv1DPair {
         a2.padding     = {0, c.P};
         a2.groups      = c.G;
         a2.algorithm   = ConvAlgorithm::ImplicitGemm;
-        op2d = Conv2D::create(a2, Backend::CPU);
+        a2d = a2;
         ins2d = {in4, w4, b};
 
         work = 2.0 * static_cast<double>(c.N) * c.OC * OL *
                static_cast<double>(icg) * c.K;
     }
 
-    Status run_1d(const ComputeContext& ctx) { return op1d->compute(out, ins1d, ctx, nullptr); }
-    Status run_2d(const ComputeContext& ctx) { return op2d->compute(out4, ins2d, ctx, nullptr); }
+    Status run_1d(const ComputeContext& ctx)
+    {
+        const TensorView bias = ins1d.size() > 2 ? ins1d[2] : TensorView{};
+        return conv1d(a1d, out, ins1d[0], ins1d[1], bias, ctx);
+    }
+    Status run_2d(const ComputeContext& ctx)
+    {
+        const TensorView bias = ins2d.size() > 2 ? ins2d[2] : TensorView{};
+        return conv2d(a2d, out4, ins2d[0], ins2d[1], bias, ctx);
+    }
 
     ConvShape s;
     TensorLayout w_layout = TensorLayout::HWIO;
@@ -442,8 +460,8 @@ struct I8Conv1DPair {
     std::vector<int32_t> w_zp;
     TensorView in, w, b, out, out4;
     std::vector<TensorView> ins1d, ins2d;
-    std::unique_ptr<Conv1D> op1d;
-    std::unique_ptr<Conv2D> op2d;
+    Conv1DAttributes a1d{};
+    Conv2DAttributes a2d{};
     int64_t OL = 0;
     double work = 0.0;
 };

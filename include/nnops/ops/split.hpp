@@ -7,12 +7,11 @@
 /// their lengths sum to it. Each output is a plain copy of a contiguous axis
 /// region. Logical order.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -34,42 +33,14 @@ struct SplitAttributes {
     }
 };
 
-class Split : public OpBase {
-public:
-    static std::unique_ptr<Split> create(const SplitAttributes& attrs,
-                                         Backend backend = Backend::CPU);
-    static std::unique_ptr<Split> create(Backend backend = Backend::CPU) {
-        return create(SplitAttributes{}, backend);
-    }
+/// ---- functional API -------------------------------------------------------
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Split; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Split();
-
-private:
-    Split(const SplitAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    SplitAttributes attrs_;
-    Backend backend_;
-};
+/// Fill every entry of `outs` (whose size must equal attrs.output_count()) with
+/// one slice descriptor. Descriptor-only; no allocation, no data read.
+Status split_output_desc(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
+                         std::span<TensorDesc> outs);
+/// Execute into the caller's N output views.
+Status split(const SplitAttributes& attrs, std::span<TensorView> outputs, TensorView input,
+             const ComputeContext& ctx = {});
 
 }  // namespace nnops

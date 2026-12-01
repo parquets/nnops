@@ -294,8 +294,7 @@ void scatter_nd_impl(const ScatterNDAttributes& attrs, TensorView& output, const
 } // anonymous namespace
 
 Status scatter_elements_cpu(const ScatterElementsAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* /*workspace*/)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -325,8 +324,7 @@ Status scatter_elements_cpu(const ScatterElementsAttributes& attrs, TensorView& 
 }
 
 Status scatter_nd_cpu(const ScatterNDAttributes& attrs, TensorView& output,
-                      std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      void* /*workspace*/)
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& data = inputs[0];
     const auto& indices = inputs[1];

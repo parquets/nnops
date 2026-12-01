@@ -30,6 +30,15 @@
 
 using namespace nnops;
 
+namespace {
+TensorDesc unary_desc(const UnaryAttributes& attrs, const TensorDesc& d)
+{
+    TensorDesc out;
+    (void)unary_output_desc(attrs, std::span<const TensorDesc>(&d, 1), out);
+    return out;
+}
+} // namespace
+
 NNOPS_TEST(unary_exp) {
     const int64_t shape[] = {3};
     float in_data[]  = {0.0f, 1.0f, 2.0f};
@@ -40,19 +49,17 @@ NNOPS_TEST(unary_exp) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], std::exp(0.0f), 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], std::exp(1.0f), 1e-5f);
@@ -69,19 +76,17 @@ NNOPS_TEST(unary_log) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Log;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], std::log(1.0f), 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], std::log(2.0f), 1e-5f);
@@ -98,19 +103,17 @@ NNOPS_TEST(unary_sin) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Sin;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 1.0f, 1e-5f);
@@ -127,19 +130,17 @@ NNOPS_TEST(unary_cos) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Cos;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-5f);
@@ -156,19 +157,17 @@ NNOPS_TEST(unary_tanh) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Tanh;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], std::tanh(0.0f), 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], std::tanh(1.0f), 1e-5f);
@@ -185,19 +184,17 @@ NNOPS_TEST(unary_abs) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Abs;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 3.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-6f);
@@ -215,19 +212,17 @@ NNOPS_TEST(unary_neg) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Neg;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], -1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-6f);
@@ -244,19 +239,17 @@ NNOPS_TEST(unary_sqrt) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Sqrt;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-6f);
@@ -274,19 +267,17 @@ NNOPS_TEST(unary_add_to) {
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
     attrs.add_to = true;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 10.0f + std::exp(1.0f), 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 20.0f + std::exp(2.0f), 1e-5f);
@@ -299,20 +290,18 @@ NNOPS_TEST(unary_random_abs) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Abs;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1000);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1000);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(1000);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     for (int i = 0; i < 1000; ++i) {
         NNOPS_EXPECT_TRUE(out_buf[i] >= 0.0f);
@@ -326,20 +315,18 @@ NNOPS_TEST(unary_random_exp) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 500);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 500);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(500);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     for (int i = 0; i < 500; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], std::exp(in_vec[i]), 1e-4f);
@@ -356,20 +343,18 @@ NNOPS_TEST(unary_2d_sqrt) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Sqrt;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     for (int i = 0; i < 6; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], std::sqrt(in_data[i]), 1e-5f);
@@ -386,18 +371,17 @@ NNOPS_TEST(unary_random_exp_f16) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     auto d = input.desc();
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(400);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     for (int i = 0; i < 400; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -416,18 +400,17 @@ NNOPS_TEST(unary_random_abs_f16) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Abs;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     auto d = input.desc();
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    const TensorDesc desc0 = unary_desc(attrs, d);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(400);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     for (int i = 0; i < 400; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -448,7 +431,6 @@ NNOPS_TEST(unary_quant_per_tensor_s8_to_s8) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Abs;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     int8_t out_buf[4] = {};
     QuantParams out_qp;
@@ -457,7 +439,7 @@ NNOPS_TEST(unary_quant_per_tensor_s8_to_s8) {
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, out_qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     // dequant: [-1, -0.5, 0, 0.5] → abs → [1, 0.5, 0, 0.5] → /0.1 → [10, 5, 0, 5]
     NNOPS_EXPECT_EQ(out_buf[0], 10);
@@ -480,7 +462,6 @@ NNOPS_TEST(unary_quant_per_token_s8_to_s8) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Neg;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     int8_t out_buf[8] = {};
     QuantParams out_qp;
@@ -490,7 +471,7 @@ NNOPS_TEST(unary_quant_per_token_s8_to_s8) {
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, out_qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     // Row0: neg([0.25,-0.5,0.75,-1])/0.25 = [-1,2,-3,4]
     // Row1: neg([1,-2,3,-4])/0.1 = [-10,20,-30,40]
@@ -513,7 +494,6 @@ NNOPS_TEST(unary_quant_per_tensor_u8_to_u8) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Abs;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     uint8_t out_buf[3] = {};
     QuantParams out_qp;
@@ -523,7 +503,7 @@ NNOPS_TEST(unary_quant_per_tensor_u8_to_u8) {
     TensorView output(shape, DataType::u8, out_buf, TensorLayout::Dense, out_qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     // dequant: (128-128)*0.5=0, (0-128)*0.5=-64, (255-128)*0.5=63.5
     // abs: [0, 64, 63.5] → /0.5 + 128 → [128, 256, 255] → clamp → [128, 255, 255]
@@ -544,13 +524,12 @@ NNOPS_TEST(unary_quant_per_tensor_s8_exp) {
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     int8_t out_buf[3] = {};
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    unary(attrs, output, ins[0]);
 
     // exp([0,1,2]) ≈ [1, 2.718, 7.389] → round → [1, 3, 7]
     NNOPS_EXPECT_EQ(out_buf[0], 1);
@@ -574,17 +553,15 @@ static void check_unary_f32(UnaryType type, const std::vector<float>& xs,
 
     UnaryAttributes attrs;
     attrs.type = type;
-    auto op = Unary::create(attrs, Backend::CPU);
-
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].numel(), static_cast<int64_t>(xs.size()));
+    const TensorDesc desc0 = unary_desc(attrs, in_arr[0]);
+    NNOPS_EXPECT_EQ(desc0.numel(), static_cast<int64_t>(xs.size()));
 
     std::vector<float> out_buf(xs.size());
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(output, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(unary(attrs, output, ins[0])));
 
     for (size_t i = 0; i < xs.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], ref(xs[i]), tol);

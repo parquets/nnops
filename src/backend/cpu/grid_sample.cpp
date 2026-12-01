@@ -122,8 +122,7 @@ void grid_sample_impl(const GridSampleAttributes& attrs, TensorView& output,
 }
 
 Status grid_sample_cpu(const GridSampleAttributes& attrs, TensorView& output,
-                       std::span<const TensorView> inputs, const ComputeContext& ctx,
-                       void* /*workspace*/)
+                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "grid_sample_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

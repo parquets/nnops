@@ -204,8 +204,7 @@ Status argminmax_entry(const ArgMinMaxAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status argmax_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32:
@@ -220,11 +219,11 @@ Status argmax_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
 }
 
 Status argmin_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     ArgMinMaxAttributes a = attrs;
     a.type = ArgMinMaxType::Min;
-    return argmax_cuda(a, output, inputs, ctx, workspace);
+    return argmax_cuda(a, output, inputs, ctx);
 }
 
 } // namespace nnops::backend::cuda

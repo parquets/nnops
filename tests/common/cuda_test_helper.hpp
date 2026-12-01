@@ -26,6 +26,13 @@
 #include "nnops/core/quant_params.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/detail/q4.hpp"
+#include "nnops/ops/attention.hpp"
+#include "nnops/ops/gru.hpp"
+#include "nnops/ops/linear_attention.hpp"
+#include "nnops/ops/lstm.hpp"
+#include "nnops/ops/multi_latent_attention.hpp"
+#include "nnops/ops/rnn.hpp"
+#include "nnops/ops/rope.hpp"
 
 #include "random_tensor.hpp"
 #include "test_helpers.hpp"
@@ -36,6 +43,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -146,7 +155,7 @@ inline ComputeContext cpu_context()
 template <class Op>
 void cuda_run(Op& op, TensorView& out, std::span<const TensorView> ins)
 {
-    const Status st = op.compute({&out, 1}, ins, cuda_context(), nullptr);
+    const Status st = op.compute({&out, 1}, ins, cuda_context());
     if (st != Status::ok) {
         throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
     }
@@ -157,12 +166,83 @@ void cuda_run(Op& op, TensorView& out, std::span<const TensorView> ins)
 template <class Op>
 void cpu_run(Op& op, TensorView& out, std::span<const TensorView> ins)
 {
-    const Status st = op.compute({&out, 1}, ins, cpu_context(), nullptr);
+    const Status st = op.compute({&out, 1}, ins, cpu_context());
     if (st != Status::ok) {
         const int code = static_cast<int>(st);
         throw std::runtime_error("cpu compute returned status " +
                                  std::to_string(code));
     }
+}
+
+/// The functional-API twins of cuda_run/cpu_run: `fn(out, ins, ctx)` is the
+/// call, with the context the arm runs on.
+template <class Fn>
+void cuda_run_fn(Fn&& fn, TensorView& out, std::span<const TensorView> ins)
+{
+    const Status st = fn(out, ins, cuda_context());
+    if (st != Status::ok) {
+        throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
+    }
+    CudaBuffer::sync();
+}
+
+template <class Fn>
+void cpu_run_fn(Fn&& fn, TensorView& out, std::span<const TensorView> ins)
+{
+    const Status st = fn(out, ins, cpu_context());
+    if (st != Status::ok) {
+        throw std::runtime_error("cpu compute returned status " +
+                                 std::to_string(static_cast<int>(st)));
+    }
+}
+
+/// One output descriptor as the vector the call sites index.
+template <class Attrs, class DescFn>
+std::vector<TensorDesc> desc_one(const Attrs& attrs, DescFn desc,
+                                 std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// A backend-parameterized operator: output inference and the call.
+struct BackendOp {
+    std::function<std::vector<TensorDesc>(std::span<const TensorDesc>, Backend)> out_desc;
+    std::function<Status(Backend, std::span<TensorView>, std::span<const TensorView>)> compute;
+};
+
+/// A free operator as a BackendOp: `call(attrs, out, ins, ctx)` runs it, and the
+/// caller picks the context's backend.
+template <class Attrs, class DescFn, class Call>
+BackendOp free_op(const Attrs& attrs, DescFn desc, Call call)
+{
+    return {[attrs, desc](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                return is_ok(desc(attrs, d, o)) ? std::vector<TensorDesc>{o}
+                                                : std::vector<TensorDesc>{};
+            },
+            [attrs, call](Backend be, std::span<TensorView> o,
+                          std::span<const TensorView> i) {
+                return call(attrs, o, i,
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+/// A free operator with a caller-supplied descriptor query, for the one
+/// variadic-output case (Split). `desc(attrs, d) -> vector<TensorDesc>` and
+/// `call(attrs, o, i, ctx)`, matching free_op()'s shape.
+template <class Attrs, class DescFn, class Call>
+BackendOp free_op_variadic(const Attrs& attrs, DescFn desc, Call call)
+{
+    return {[attrs, desc](std::span<const TensorDesc> d, Backend) { return desc(attrs, d); },
+            [attrs, call](Backend be, std::span<TensorView> o,
+                          std::span<const TensorView> i) {
+                return call(attrs, o, i,
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
 }
 
 /// Widen a raw buffer of `count` elements to float for comparison.
@@ -497,7 +577,11 @@ inline void expect_same_bytes(const HostTensor& got, const HostTensor& want,
 template <class Factory>
 void run_op_both_impl(Factory make, std::span<const HostTensor> ins,
                       const char* what, bool exact, float tol_abs, float tol_rel,
-                      bool padded_out = false)
+                      bool padded_out = false);
+
+inline void run_op_both_impl(const BackendOp& op, std::span<const HostTensor> ins,
+                             const char* what, bool exact, float tol_abs,
+                             float tol_rel, bool padded_out = false)
 {
     std::vector<TensorDesc> descs;
     std::vector<TensorView> views;
@@ -508,8 +592,7 @@ void run_op_both_impl(Factory make, std::span<const HostTensor> ins,
         views.push_back(t.view);
     }
 
-    auto op_cpu = make(Backend::CPU);
-    const std::vector<TensorDesc> odescs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> odescs = op.out_desc(descs, Backend::CPU);
     if (odescs.empty()) {
         throw std::runtime_error(std::string(what) + ": no output desc");
     }
@@ -527,7 +610,7 @@ void run_op_both_impl(Factory make, std::span<const HostTensor> ins,
     for (HostTensor& t : ref) { rv.push_back(t.view); }
     for (HostTensor& t : got) { gv.push_back(t.view); }
 
-    if (op_cpu->compute(rv, views, cpu_context(), nullptr) != Status::ok) {
+    if (op.compute(Backend::CPU, rv, views) != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute failed");
     }
 
@@ -547,8 +630,7 @@ void run_op_both_impl(Factory make, std::span<const HostTensor> ins,
     dv.reserve(douts.size());
     for (DeviceTensor& d : douts) { dv.push_back(d.view); }
 
-    auto op_dev = make(Backend::CUDA);
-    const Status st = op_dev->compute(dv, dviews, cuda_context(), nullptr);
+    const Status st = op.compute(Backend::CUDA, dv, dviews);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(st));
@@ -565,22 +647,17 @@ void run_op_both_impl(Factory make, std::span<const HostTensor> ins,
     }
 }
 
-/// Run `make(backend)` on both backends over the same bytes and compare every
-/// output byte for byte. The factory keeps a case down to one line — the
-/// operator, its attributes and its input list are the whole test — and the CPU
-/// route is the oracle.
-template <class Factory>
-void run_op_both(Factory make, std::span<const HostTensor> ins, const char* what)
+inline void run_op_both(const BackendOp& op, std::span<const HostTensor> ins,
+                        const char* what)
 {
-    run_op_both_impl(make, ins, what, true, 0.0f, 0.0f);
+    run_op_both_impl(op, ins, what, true, 0.0f, 0.0f);
 }
 
-/// The same run, compared to a per-element budget of `tol_abs + tol_rel·|ref|`.
-template <class Factory>
-void run_op_close(Factory make, std::span<const HostTensor> ins, float tol_abs,
-                  float tol_rel, const char* what, bool padded_out = false)
+inline void run_op_close(const BackendOp& op, std::span<const HostTensor> ins,
+                         float tol_abs, float tol_rel, const char* what,
+                         bool padded_out = false)
 {
-    run_op_both_impl(make, ins, what, false, tol_abs, tol_rel, padded_out);
+    run_op_both_impl(op, ins, what, false, tol_abs, tol_rel, padded_out);
 }
 
 /// The quantized twin of `run_op_both_impl`: the views carry their quantization
@@ -589,17 +666,19 @@ void run_op_close(Factory make, std::span<const HostTensor> ins, float tol_abs,
 /// result is compared to the CPU's within `tol_abs`. One integer step of slack is
 /// the realistic budget — the CPU evaluates the transcendentals with its own SIMD
 /// approximations and dequantizes a row's tail without the vector path's FMA.
-template <class Factory>
-void run_quant_op(Factory make, std::span<const TensorView> in_views,
+void run_quant_op(const BackendOp& op, std::span<const TensorView> in_views,
                   std::span<const HostTensor* const> owners, const QuantParams& out_qp,
-                  float tol_abs, const char* what)
+                  float tol_abs, const char* what);
+
+inline void run_quant_op(const BackendOp& op, std::span<const TensorView> in_views,
+                         std::span<const HostTensor* const> owners,
+                         const QuantParams& out_qp, float tol_abs, const char* what)
 {
     std::vector<TensorDesc> descs;
     descs.reserve(in_views.size());
     for (const TensorView& v : in_views) { descs.push_back(v.desc()); }
 
-    auto op_cpu = make(Backend::CPU);
-    const std::vector<TensorDesc> odescs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> odescs = op.out_desc(descs, Backend::CPU);
     if (odescs.empty()) {
         throw std::runtime_error(std::string(what) + ": no output desc");
     }
@@ -611,7 +690,7 @@ void run_quant_op(Factory make, std::span<const TensorView> in_views,
     TensorView got_view = with_quant_params(got.view, out_qp);
 
     std::vector<TensorView> views(in_views.begin(), in_views.end());
-    if (op_cpu->compute(std::span<TensorView>(&ref_view, 1), views, cpu_context(), nullptr) !=
+    if (op.compute(Backend::CPU, std::span<TensorView>(&ref_view, 1), views) !=
         Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute failed");
     }
@@ -631,9 +710,8 @@ void run_quant_op(Factory make, std::span<const TensorView> in_views,
     DeviceTensor dout = alloc_like(got_view, got);
     dout.view = with_quant_params(dout.view, out_qp);
 
-    auto op_dev = make(Backend::CUDA);
     std::vector<TensorView> dv = {dout.view};
-    const Status st = op_dev->compute(dv, dviews, cuda_context(), nullptr);
+    const Status st = op.compute(Backend::CUDA, dv, dviews);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(st));
@@ -724,8 +802,13 @@ inline bool same_shape(const TensorDesc& d, const TensorDesc& in)
 /// operator sees the same indices on both sides. Every input keeps the pitch it
 /// was built with; a same-shape output takes that pitch and any other output is
 /// dense.
-template <class Factory>
-void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
+/// A backend-parameterized operator call: output inference and the call itself.
+struct Bf16Op {
+    std::function<std::vector<TensorDesc>(std::span<const TensorDesc>, Backend)> out_desc;
+    std::function<Status(Backend, std::span<TensorView>, std::span<const TensorView>)> compute;
+};
+
+void run_op_bf16(const Bf16Op& op, std::span<const HostTensor> ins, float tol_abs,
                  float tol_rel, const char* what)
 {
     std::vector<HostTensor> cpu_src;
@@ -753,8 +836,7 @@ void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
     cpu_views.reserve(cpu_src.size());
     for (HostTensor& t : cpu_src) { cpu_views.push_back(t.view); }
 
-    auto op_cpu = make(Backend::CPU);
-    const std::vector<TensorDesc> odescs = op_cpu->getOutputTensorDesc(cpu_descs);
+    const std::vector<TensorDesc> odescs = op.out_desc(cpu_descs, Backend::CPU);
     if (odescs.empty()) {
         throw std::runtime_error(std::string(what) + ": no output desc");
     }
@@ -772,7 +854,7 @@ void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
     }
     std::vector<TensorView> rv;
     for (HostTensor& t : ref) { rv.push_back(t.view); }
-    if (op_cpu->compute(rv, cpu_views, cpu_context(), nullptr) != Status::ok) {
+    if (op.compute(Backend::CPU, rv, cpu_views) != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute failed");
     }
 
@@ -783,8 +865,7 @@ void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
     dviews.reserve(dins.size());
     for (DeviceTensor& d : dins) { dviews.push_back(d.view); }
 
-    auto op_dev = make(Backend::CUDA);
-    const std::vector<TensorDesc> dodescs = op_dev->getOutputTensorDesc(dev_descs);
+    const std::vector<TensorDesc> dodescs = op.out_desc(dev_descs, Backend::CUDA);
     if (dodescs.size() != odescs.size()) {
         throw std::runtime_error(std::string(what) + ": output count mismatch");
     }
@@ -804,7 +885,7 @@ void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
     dv.reserve(douts.size());
     for (DeviceTensor& d : douts) { dv.push_back(d.view); }
 
-    const Status st = op_dev->compute(dv, dviews, cuda_context(), nullptr);
+    const Status st = op.compute(Backend::CUDA, dv, dviews);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(st));
@@ -823,6 +904,214 @@ void run_op_bf16(Factory make, std::span<const HostTensor> ins, float tol_abs,
             expect_same_bytes(got[i], ref[i], what);
         }
     }
+}
+
+
+// ---- the attention / recurrent free functions over positional slot lists ----
+
+inline AttentionInputs attention_slots(std::span<const TensorView> in)
+{
+    AttentionInputs a;
+    const auto at = [in](size_t i) { return i < in.size() ? in[i] : TensorView{}; };
+    a.query = at(0);
+    a.key = at(1);
+    a.value = at(2);
+    a.attention_bias = at(3);
+    a.key_padding_mask = at(4);
+    a.head_sink = at(5);
+    a.cu_seqlens_q = at(6);
+    a.cu_seqlens_k = at(7);
+    a.output_gate = at(8);
+    return a;
+}
+
+inline CausalAttentionInputs causal_attention_slots(std::span<const TensorView> in)
+{
+    CausalAttentionInputs c;
+    const auto at = [in](size_t i) { return i < in.size() ? in[i] : TensorView{}; };
+    c.query = at(0);
+    c.k_cache = at(1);
+    c.v_cache = at(2);
+    c.kv_seqlens = at(3);
+    c.position_ids = at(4);
+    c.k_scale = at(5);
+    c.v_scale = at(6);
+    c.head_sink = at(7);
+    c.output_gate = at(8);
+    return c;
+}
+
+inline MultiLatentAttentionInputs mla_slots(const MultiLatentAttentionAttributes& attrs,
+                                            std::span<const TensorView> in)
+{
+    MultiLatentAttentionInputs m;
+    size_t i = 0;
+    const auto take = [&](TensorView& dst) {
+        if (i < in.size()) { dst = in[i]; }
+        ++i;
+    };
+    take(m.query);
+    take(m.key);
+    if (!attrs.absorbed) { take(m.value); }
+    take(m.attention_bias);
+    take(m.past_key);
+    if (!attrs.absorbed) { take(m.past_value); }
+    take(m.seqlens_k);
+    take(m.position_ids);
+    take(m.cu_seqlens_q);
+    take(m.cu_seqlens_k);
+    return m;
+}
+
+inline LinearAttentionInputs linear_attention_slots(std::span<const TensorView> in)
+{
+    LinearAttentionInputs l;
+    const auto at = [in](size_t i) { return i < in.size() ? in[i] : TensorView{}; };
+    l.query = at(0);
+    l.key = at(1);
+    l.value = at(2);
+    l.gate = at(3);
+    l.conv_weight = at(4);
+    l.beta = at(5);
+    return l;
+}
+
+inline RecurrentInputs recurrent_slots(std::span<const TensorView> in)
+{
+    RecurrentInputs r;
+    const auto at = [in](size_t i) { return i < in.size() ? in[i] : TensorView{}; };
+    r.x = at(0);
+    r.w = at(1);
+    r.r = at(2);
+    r.b = at(3);
+    r.sequence_lens = at(4);
+    r.initial_h = at(5);
+    r.initial_c = at(6);
+    r.p = at(7);
+    return r;
+}
+
+inline RoPEInputs rope_slots(std::span<const TensorView> in)
+{
+    RoPEInputs r;
+    const auto at = [in](size_t i) { return i < in.size() ? in[i] : TensorView{}; };
+    r.input = at(0);
+    r.scale = at(1);
+    r.bias = at(2);
+    r.cos = at(3);
+    r.sin = at(4);
+    r.position_ids = at(5);
+    return r;
+}
+
+/// attention() and causal_attention(), one BackendOp over both contracts.
+inline BackendOp attention_op(const AttentionAttributes& attrs, bool causal)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                return is_ok(attention_output_desc(d, o)) ? std::vector<TensorDesc>{o}
+                                                          : std::vector<TensorDesc>{};
+            },
+            [attrs, causal](Backend be, std::span<TensorView> o,
+                            std::span<const TensorView> i) {
+                const ComputeContext& c = be == Backend::CUDA ? cuda_context() : cpu_context();
+                return causal ? causal_attention(attrs, o[0], causal_attention_slots(i), c)
+                              : attention(attrs, o[0], attention_slots(i), c);
+            }};
+}
+
+inline BackendOp mla_op(const MultiLatentAttentionAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                return is_ok(multi_latent_attention_output_desc(attrs, d, o))
+                           ? std::vector<TensorDesc>{o}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                return multi_latent_attention(attrs, o[0], mla_slots(attrs, i),
+                                              be == Backend::CUDA ? cuda_context()
+                                                                  : cpu_context());
+            }};
+}
+
+inline BackendOp linear_attention_op(const LinearAttentionAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o, st;
+                return is_ok(linear_attention_output_desc(attrs, d, o, st))
+                           ? std::vector<TensorDesc>{o, st}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                return linear_attention(attrs, o[0], o[1], linear_attention_slots(i),
+                                        be == Backend::CUDA ? cuda_context()
+                                                            : cpu_context());
+            }};
+}
+
+inline BackendOp rope_op(const RoPEAttributes& attrs)
+{
+    return {[](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                return is_ok(rope_output_desc(d, o)) ? std::vector<TensorDesc>{o}
+                                                     : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                return rope(attrs, o[0], rope_slots(i),
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+/// The recurrent family: one BackendOp per attribute type. Y_c may be absent.
+inline BackendOp recurrent_op(const RnnAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc y, yh;
+                return is_ok(rnn_output_desc(attrs, d, y, yh))
+                           ? std::vector<TensorDesc>{y, yh}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                return rnn(attrs, o[0], o[1], recurrent_slots(i),
+                           be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+inline BackendOp recurrent_op(const GruAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc y, yh;
+                return is_ok(gru_output_desc(attrs, d, y, yh))
+                           ? std::vector<TensorDesc>{y, yh}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                return gru(attrs, o[0], o[1], recurrent_slots(i),
+                           be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+inline BackendOp recurrent_op(const LstmAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc y, yh, yc;
+                return is_ok(lstm_output_desc(attrs, d, y, yh, yc))
+                           ? std::vector<TensorDesc>{y, yh, yc}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o,
+                    std::span<const TensorView> i) {
+                TensorView no_out{};
+                TensorView& yc = o.size() > 2 ? o[2] : no_out;
+                return lstm(attrs, o[0], o[1], yc, recurrent_slots(i),
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
 }
 
 }  // namespace nnops::test

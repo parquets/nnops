@@ -35,8 +35,7 @@ namespace nnops::backend::cpu::reference {
     void depthwise_conv_ref(const DepthwiseConvAttributes& attrs,
                             TensorView& output,
                             std::span<const TensorView> inputs,
-                            const ComputeContext& ctx,
-                            void* workspace);
+                            const ComputeContext& ctx);
 }
 
 // ============================================================
@@ -159,14 +158,15 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         b_channel_first = p.second;
     }
 
-    auto op = DepthwiseConv::create(attrs, Backend::CPU);
-
     // ---- Reference, in dense order ----------------------------------------------
     const TensorDesc ref_in[] = {cl_desc_of(in_channel_first.desc(), in_shape),
                                  w_channel_first.desc(), b_channel_first.desc()};
-    auto ref_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2));
-    const TensorDesc ref_desc = dense_from_cl(ref_descs[0], N, C);
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(
+                        attrs, std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2),
+                        ref_cl_desc),
+                    Status::ok);
+    const TensorDesc ref_desc = dense_from_cl(ref_cl_desc, N, C);
     const int64_t outS  = ref_desc.numel() / (N * C);
     const int64_t out_n = N * C * outS;
 
@@ -182,7 +182,7 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         ComputeContext ctx;
         const TensorView r[] = {in_channel_first, w_channel_first, b_channel_first};
         backend::cpu::reference::depthwise_conv_ref(
-            attrs, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx, nullptr);
+            attrs, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx);
     }
 
     // ---- The same values, in NHWC order ----------------------------------
@@ -216,10 +216,12 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     }
 
     const TensorDesc cl_in[] = {in_v.desc(), w_v.desc(), b_v.desc()};
-    auto out_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2));
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == cl);
-    NNOPS_EXPECT_EQ(out_descs[0].numel(), out_n);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(
+                        attrs, std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_TRUE(out_desc.layout == cl);
+    NNOPS_EXPECT_EQ(out_desc.numel(), out_n);
 
     // The destination is pixel-major, so the shortcut has to be permuted the
     // same way the activation is.
@@ -230,13 +232,10 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     std::vector<T> out_buf(attrs.add_to
                                ? test::to_channel_last<T>(res_cf, N, C, outS)
                                : std::vector<T>(static_cast<size_t>(out_n)));
-    TensorView out_v(std::span<const int64_t>(out_descs[0].dims.data(),
-                                              static_cast<size_t>(out_descs[0].rank)),
-                     dt, out_buf.data(), cl);
+    TensorView out_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), dt, out_buf.data(), cl);
 
-    std::vector<TensorView> ins = {in_v, w_v};
-    if (has_bias) { ins.push_back(b_v); }
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(depthwise_conv(attrs, out_v, in_v, w_v,
+                                           has_bias ? b_v : TensorView{})));
 
     // ---- Back to dense order for the comparison ---------------------------------
     const auto got = test::to_channel_first<T>(out_buf, N, C, outS);
@@ -436,14 +435,15 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                             bias_data.data());
     }
 
-    auto op = DepthwiseConv::create(attrs, Backend::CPU);
-
     // ---- Reference, in dense order ----------------------------------------------
     const TensorDesc ref_in[] = {cl_desc_of(in_channel_first.desc(), in_shape),
                                  w_channel_first.desc(), b_channel_first.desc()};
-    auto ref_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2));
-    const TensorDesc ref_dense = dense_from_cl(ref_descs[0], N, C);
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(
+                        attrs, std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2),
+                        ref_cl_desc),
+                    Status::ok);
+    const TensorDesc ref_dense = dense_from_cl(ref_cl_desc, N, C);
     const int64_t outS = ref_dense.numel() / (N * C);
     std::vector<OutT> ref_buf(static_cast<size_t>(N * C * outS));
     // A signed shortcut in the output's domain, so the pre- and post-epilogue
@@ -463,7 +463,7 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
         const TensorView r[] = {in_channel_first, w_channel_first, b_channel_first};
         backend::cpu::reference::depthwise_conv_ref(
             attrs, ref_out, std::span<const TensorView>(r, has_bias ? 3 : 2),
-            ctx, nullptr);
+            ctx);
     }
 
     // ---- The run: NHWC activation, HWCM filter ------------------------------------
@@ -481,17 +481,19 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
     TensorView w_v(std::span<const int64_t>(wsh, 4), in_dt, w_cl.data(),
                    TensorLayout::HWCM, w_qp);
 
-    std::vector<TensorView> ins = {in_v, w_v};
+    TensorView b_v;
     if (has_bias) {
         const int64_t bsh[] = {C};
-        ins.push_back(TensorView(std::span<const int64_t>(bsh, 1), DataType::f32,
-                                 bias_data.data()));
+        b_v = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32,
+                         bias_data.data());
     }
 
     const TensorDesc cl_in[] = {in_v.desc(), w_v.desc(), b_channel_first.desc()};
-    auto out_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2));
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == cl);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(
+                        attrs, std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_TRUE(out_desc.layout == cl);
 
     std::vector<OutT> res_cf(static_cast<size_t>(N * C * outS));
     for (int64_t i = 0; attrs.add_to && i < N * C * outS; ++i) {
@@ -500,10 +502,8 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
     std::vector<OutT> out_buf(attrs.add_to
                                   ? test::to_channel_last<OutT>(res_cf, N, C, outS)
                                   : std::vector<OutT>(static_cast<size_t>(N * C * outS)));
-    TensorView out_v(std::span<const int64_t>(out_descs[0].dims.data(),
-                                              static_cast<size_t>(out_descs[0].rank)),
-                     out_dt, out_buf.data(), cl, out_qp);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    TensorView out_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), out_dt, out_buf.data(), cl, out_qp);
+    NNOPS_EXPECT_TRUE(is_ok(depthwise_conv(attrs, out_v, in_v, w_v, b_v)));
 
     // ---- Compare dequantized, within one output step ----------------------
     const auto got = test::to_channel_first<OutT>(out_buf, N, C, outS);
@@ -607,13 +607,15 @@ static void conv2d_depthwise_vs_ref(const std::vector<int64_t>& in_shape,
     }
 
     // ---- The reference: the depthwise operator's own shape rule and kernel ---
-    auto dw_op = DepthwiseConv::create(dw, Backend::CPU);
     const TensorDesc ref_in[] = {cl_desc_of(in_cf.desc(), in_shape), w_cf.desc(),
                                  b_cf.desc()};
-    auto ref_descs = dw_op->getOutputTensorDesc(
-        std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2));
-    const TensorDesc ref_desc = dense_from_cl(ref_descs[0], N, C);
-    const int64_t out_n = ref_descs[0].numel();
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(
+                        dw, std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2),
+                        ref_cl_desc),
+                    Status::ok);
+    const TensorDesc ref_desc = dense_from_cl(ref_cl_desc, N, C);
+    const int64_t out_n = ref_cl_desc.numel();
 
     const auto residual_at = [](int64_t i) {
         return static_cast<float>(i % 5) * 0.5f - 1.0f;
@@ -627,7 +629,7 @@ static void conv2d_depthwise_vs_ref(const std::vector<int64_t>& in_shape,
         ComputeContext ctx;
         const TensorView r[] = {in_cf, w_cf, b_cf};
         backend::cpu::reference::depthwise_conv_ref(
-            dw, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx, nullptr);
+            dw, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx);
     }
 
     // ---- Conv2D at the same geometry ----------------------------------------
@@ -640,8 +642,7 @@ static void conv2d_depthwise_vs_ref(const std::vector<int64_t>& in_shape,
     attrs.epilogue    = dw.epilogue;
     attrs.add_to      = dw.add_to;
     attrs.residual_pre_activation = dw.residual_pre_activation;
-
-    auto conv = Conv2D::create(attrs, Backend::CPU);
+    attrs.algorithm   = ConvAlgorithm::Depthwise;
 
     std::vector<float> out_buf(static_cast<size_t>(out_n));
     for (int64_t i = 0; dw.add_to && i < out_n; ++i) {
@@ -660,20 +661,17 @@ static void conv2d_depthwise_vs_ref(const std::vector<int64_t>& in_shape,
     TensorView w_v(w_cl_shape, DataType::f32, w_cl.data(), TensorLayout::HWIO);
 
     const TensorDesc cl_in[] = {in_v.desc(), w_v.desc(), b_cf.desc()};
-    auto out_descs = conv->getOutputTensorDesc(
-        std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2));
-    NNOPS_EXPECT_EQ(out_descs[0].numel(), out_n);
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == TensorLayout::NHWC);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(conv2d_output_desc(
+                        attrs, std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_EQ(out_desc.numel(), out_n);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
 
-    auto out = test::make_channel_first(out_descs[0], out_buf.data());
-    const TensorView ins[] = {in_v, w_v, b_cf};
-    NNOPS_EXPECT_TRUE(is_ok(conv->compute(
-        out, std::span<const TensorView>(ins, has_bias ? 3 : 2))));
-    out_buf = test::to_channel_first<float>(
-        out_buf, N, C, out_descs[0].numel() / (N * C));
+    auto out = test::make_channel_first(out_desc, out_buf.data());
+    NNOPS_EXPECT_TRUE(is_ok(conv2d(attrs, out, in_v, w_v, has_bias ? b_cf : TensorView{})));
+    out_buf = test::to_channel_first<float>(out_buf, N, C, out_desc.numel() / (N * C));
 
-    for (int64_t i = 0; i < out_n; ++i) {
-    }
     for (int64_t i = 0; i < out_n; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(i)],
                           ref_buf[static_cast<size_t>(i)], 1e-4f);

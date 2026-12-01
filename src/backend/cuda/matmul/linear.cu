@@ -184,7 +184,7 @@ Status linear_q4_cuda(const LinearAttributes& attrs, TensorView& output,
 } // namespace
 
 Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& x = inputs[0];
     const TensorView& w = inputs[1];

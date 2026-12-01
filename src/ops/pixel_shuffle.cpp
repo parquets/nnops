@@ -12,18 +12,13 @@ NNOPS_DECLARE_CUDA(SpaceToDepthAttributes, space_to_depth_cuda)
 NNOPS_DECLARE_CPU(PixelShuffleAttributes, pixel_shuffle_cpu)
 NNOPS_DECLARE_CUDA(PixelShuffleAttributes, pixel_shuffle_cuda)
 
-NNOPS_OP_BOILERPLATE(SpaceToDepth, SpaceToDepthAttributes, backend::cpu::space_to_depth_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::space_to_depth_cuda), nullptr)
-NNOPS_OP_BOILERPLATE(PixelShuffle, PixelShuffleAttributes, backend::cpu::pixel_shuffle_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::pixel_shuffle_cuda), nullptr)
-
 namespace {
 
 /// The movement dtypes, as everywhere else that only copies elements.
-Status check_permute_dtype(Backend be, const TensorDesc& in)
+Status check_permute_dtype(const TensorDesc& in)
 {
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8, DataType::s32,
-                          DataType::s64>(be, in.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8,
+                                DataType::s32, DataType::s64>(in.dtype)) {
         return Status::unsupported;
     }
     return detail::require(is_layout_supported(in.layout, LayoutSupport::ChannelLastOnly),
@@ -36,33 +31,33 @@ Status check_permute_dtype(Backend be, const TensorDesc& in)
 // SpaceToDepth
 // ============================================================
 
-std::vector<TensorDesc> SpaceToDepth::getOutputTensorDesc(
-    std::span<const TensorDesc> inputs) const
+Status space_to_depth_output_desc(const SpaceToDepthAttributes& attrs,
+                                  std::span<const TensorDesc> inputs, TensorDesc& out)
 {
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
     const TensorDesc& in = inputs[0];
-    TensorDesc out;
-    out.rank = in.rank;
-    out.layout = in.layout;
-    out.dtype = in.dtype;
-    out.dims = in.dims;
-    const int64_t b = attrs_.block_size;
+    out = in;
+    const int64_t b = attrs.block_size;
     if (in.rank == 4 && b > 0) {
         out.dims[1] = in.dims[1] / b;
         out.dims[2] = in.dims[2] / b;
         out.dims[3] = in.dims[3] * b * b;
     }
-    return {out};
+    return Status::ok;
 }
 
-Status SpaceToDepth::validate(std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs) const
+Status space_to_depth_validate(const SpaceToDepthAttributes& attrs,
+                               std::span<const TensorDesc> inputs,
+                               std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const TensorDesc& in = inputs[0];
-    NNOPS_TRY(check_permute_dtype(backend_, in));
+    NNOPS_TRY(check_permute_dtype(in));
     NNOPS_TRY(detail::check_rank(in.rank, 4, 4));
 
-    const int64_t b = attrs_.block_size;
+    const int64_t b = attrs.block_size;
     if (b < 1) {
         return Status::invalid_argument;
     }
@@ -70,7 +65,8 @@ Status SpaceToDepth::validate(std::span<const TensorDesc> inputs,
         return Status::invalid_argument;
     }
 
-    const auto want = getOutputTensorDesc(inputs)[0];
+    TensorDesc want;
+    NNOPS_TRY(space_to_depth_output_desc(attrs, inputs, want));
     const TensorDesc& y = outputs[0];
     if (y.dtype != in.dtype || y.layout != in.layout || y.rank != 4) {
         return Status::invalid_argument;
@@ -83,48 +79,60 @@ Status SpaceToDepth::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status SpaceToDepth::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                             const ComputeContext& ctx, void* workspace)
+Status space_to_depth(const SpaceToDepthAttributes& attrs, TensorView& out, TensorView input,
+                      const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return space_to_depth_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::space_to_depth_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::space_to_depth_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 // ============================================================
 // PixelShuffle
 // ============================================================
 
-std::vector<TensorDesc> PixelShuffle::getOutputTensorDesc(
-    std::span<const TensorDesc> inputs) const
+Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs,
+                                 std::span<const TensorDesc> inputs, TensorDesc& out)
 {
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
     const TensorDesc& in = inputs[0];
-    TensorDesc out;
-    out.rank = in.rank;
-    out.layout = in.layout;
-    out.dtype = in.dtype;
-    out.dims = in.dims;
-    const int64_t b = attrs_.block_size;
+    out = in;
+    const int64_t b = attrs.block_size;
     if (in.rank == 4 && b > 0) {
         out.dims[1] = in.dims[1] * b;
         out.dims[2] = in.dims[2] * b;
         out.dims[3] = in.dims[3] / (b * b);
     }
-    return {out};
+    return Status::ok;
 }
 
-Status PixelShuffle::validate(std::span<const TensorDesc> inputs,
-                              std::span<const TensorDesc> outputs) const
+Status pixel_shuffle_validate(const PixelShuffleAttributes& attrs,
+                              std::span<const TensorDesc> inputs,
+                              std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const TensorDesc& in = inputs[0];
-    NNOPS_TRY(check_permute_dtype(backend_, in));
+    NNOPS_TRY(check_permute_dtype(in));
     NNOPS_TRY(detail::check_rank(in.rank, 4, 4));
 
-    const int64_t b = attrs_.block_size;
+    const int64_t b = attrs.block_size;
     if (b < 1) {
         return Status::invalid_argument;
     }
@@ -132,7 +140,8 @@ Status PixelShuffle::validate(std::span<const TensorDesc> inputs,
         return Status::invalid_argument;
     }
 
-    const auto want = getOutputTensorDesc(inputs)[0];
+    TensorDesc want;
+    NNOPS_TRY(pixel_shuffle_output_desc(attrs, inputs, want));
     const TensorDesc& y = outputs[0];
     if (y.dtype != in.dtype || y.layout != in.layout || y.rank != 4) {
         return Status::invalid_argument;
@@ -145,15 +154,27 @@ Status PixelShuffle::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status PixelShuffle::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                             const ComputeContext& ctx, void* workspace)
+Status pixel_shuffle(const PixelShuffleAttributes& attrs, TensorView& out, TensorView input,
+                     const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return pixel_shuffle_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::pixel_shuffle_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::pixel_shuffle_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

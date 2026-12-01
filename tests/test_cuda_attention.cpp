@@ -18,7 +18,7 @@
 ///
 /// Only compiled under NNOPS_HAS_CUDA.
 
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 #include "backend/cuda/attention/attention_mla_host.hpp"
 #include "common/test_harness.hpp"
@@ -230,18 +230,16 @@ void expect_explicit(const std::vector<int64_t>& qdims, int64_t Sk, int64_t H, i
                      const ExplicitOpt& o, DataType dt, float tol_abs, float tol_rel,
                      const char* what)
 {
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
-    attrs.causal = o.causal;
     attrs.head_layout = o.bshd ? AttentionHeadLayout::BSHD : AttentionHeadLayout::Auto
         ;
     if (o.gate) {
         attrs.output_gate = EpilogueActivateType::Silu;
     }
     auto in = build_explicit(qdims, Sk, H, Hkv, o, dt, 101);
-    auto make = [attrs](Backend be) { return GroupQueryAttention::create(attrs, be); };
-    run_op_close(make, in, tol_abs, tol_rel, what);
+    run_op_close(test::attention_op(attrs, o.causal), in, tol_abs, tol_rel, what);
 }
 
 // ============================================================
@@ -360,10 +358,9 @@ std::vector<HostTensor> build_cache(const std::vector<int64_t>& qdims, int64_t S
 void expect_cache(const std::vector<int64_t>& qdims, int64_t Sk_new, int64_t H, int64_t Hkv,
                   const CacheOpt& o, float tol_abs, float tol_rel, const char* what)
 {
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
-    attrs.causal = true;
     attrs.softcap = o.softcap;
     attrs.local_window_size = o.window;
     attrs.sink_tokens = o.sink;
@@ -374,8 +371,7 @@ void expect_cache(const std::vector<int64_t>& qdims, int64_t Sk_new, int64_t H, 
         attrs.output_gate = EpilogueActivateType::Silu;
     }
     auto in = build_cache(qdims, Sk_new, H, Hkv, o, 201);
-    auto make = [attrs](Backend be) { return GroupQueryAttention::create(attrs, be); };
-    run_op_close(make, in, tol_abs, tol_rel, what);
+    run_op_close(test::attention_op(attrs, o.causal), in, tol_abs, tol_rel, what);
 }
 
 // ============================================================
@@ -436,7 +432,7 @@ void expect_mla(int64_t B, int64_t Sq, int64_t Sk, int64_t H, int64_t Hkv, int64
         in[seq_slot] = i32_tensor(o.seqlens);
     }
 
-    auto make = [attrs](Backend be) { return MultiLatentAttention::create(attrs, be); };
+    const test::BackendOp make = test::mla_op(attrs);
     run_op_close(make, in, tol_abs, tol_rel, what);
 }
 
@@ -649,22 +645,20 @@ NNOPS_TEST(cuda_gqa_tensor_core_bf16_matches_cpu) {
     // bf16 rides the same tile through the bf16 mma; the cache is built in f32
     // storage because run_op_bf16 rounds both sides itself.
     CacheOpt c;
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
-    attrs.causal = true;
     auto in = build_cache({1, 128, 4 * 128}, 128, 4, 2, c, 211);
-    auto make = [attrs](Backend be) { return GroupQueryAttention::create(attrs, be); };
+    const test::BackendOp make = test::attention_op(attrs, /*causal=*/true);
     run_op_bf16(make, in, kF16AccumTol, 5e-2f, "tc bf16 causal");
 }
 
 NNOPS_TEST(cuda_gqa_bf16_matches_cpu) {
     auto in = build_explicit({1, 6, 4 * 8}, 6, 4, 2, {}, DataType::f32, 601);
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
-    attrs.causal = false;
-    auto make = [attrs](Backend be) { return GroupQueryAttention::create(attrs, be); };
+    const test::BackendOp make = test::attention_op(attrs, /*causal=*/false);
     run_op_bf16(make, in, kF16AccumTol, 5e-2f, "gqa bf16");
 }
 
@@ -848,16 +842,15 @@ NNOPS_TEST(cuda_gqa_quantize_matches_cpu) {
 
 NNOPS_TEST(cuda_gqa_varlen_matches_cpu) {
     const float tol = 2e-4f, rel = 2e-3f;
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
-    attrs.causal = false;
 
     const int64_t D = 8, total_q = 6, total_k = 9;
     auto in = build_explicit({1, total_q, 4 * D}, total_k, 4, 2, {}, DataType::f32, 401);
     in[6] = i32_tensor({0, 3, 6});
     in[7] = i32_tensor({0, 5, 9});
-    auto make = [attrs](Backend be) { return GroupQueryAttention::create(attrs, be); };
+    const test::BackendOp make = test::attention_op(attrs, /*causal=*/false);
     run_op_close(make, in, tol, rel, "gqa varlen");
 }
 

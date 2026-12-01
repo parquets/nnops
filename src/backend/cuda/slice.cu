@@ -68,8 +68,7 @@ Status slice_entry(const SliceAttributes& attrs, TensorView& output, const Tenso
 } // anonymous namespace
 
 Status slice_cuda(const SliceAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_move_dtype(inputs[0].data_type(), [&](auto tag) {

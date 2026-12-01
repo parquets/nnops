@@ -63,6 +63,19 @@
     } while (0)
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity call in the shape cuda_launch_fn / cpu_run_fn take.
+auto matmul_call(const MatMulAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return matmul(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -102,12 +115,11 @@ double run_dense(int64_t m, int64_t n, int64_t k, DataType dt, bool ta, bool tb,
         dbias = to_device(hbias);
     }
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     std::vector<TensorView> ins = {da.view, db.view};
     if (bias) { ins.push_back(dbias.view); }
 
     TensorView out = dc.view;
-    auto launch = [&] { cuda_launch(*op, out, ins); };
+    auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
     const double ms = cuda_median_ms(launch);
 
     const double flops = 2.0 * double(m) * double(n) * double(k);
@@ -135,11 +147,10 @@ double run_q4(int64_t m, int64_t n, int64_t k, DataType fmt, bool tb, const char
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     std::vector<TensorView> ins = {da.view, db.view};
 
     TensorView out = dc.view;
-    auto launch = [&] { cuda_launch(*op, out, ins); };
+    auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
     const double ms = cuda_median_ms(launch);
 
     const double flops = 2.0 * double(m) * double(n) * double(k);
@@ -168,10 +179,9 @@ void run_q4_ab(int64_t m, int64_t n, int64_t k, DataType fmt, int rounds,
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const std::vector<TensorView> ins = {da.view, db.view};
     TensorView o = dc.view;
-    auto launch = [&] { cuda_launch(*op, o, ins); };
+    auto launch = [&] { cuda_launch_fn(matmul_call(attrs), o, ins); };
 
     std::vector<double> staged, direct;
     for (int r = 0; r < rounds; ++r) {
@@ -195,7 +205,7 @@ void run_q4_ab(int64_t m, int64_t n, int64_t k, DataType fmt, int rounds,
     HostTensor got[2];
     for (int arm = 0; arm < 2; ++arm) {
         knob->store(arm);
-        cuda_launch(*op, o, ins);
+        cuda_launch_fn(matmul_call(attrs), o, ins);
         CudaBuffer::sync();
         from_device(dc, got[arm]);
     }
@@ -289,7 +299,7 @@ void cublas_i8_nt(cublasHandle_t h, int64_t m, int64_t n, int64_t k,
 struct DenseArms {
     HostTensor ha, hb, hc;      ///< nnops operands (host side, uploads once)
     DeviceTensor da, db, dc;
-    std::unique_ptr<MatMul> op;
+    MatMulAttributes attrs;   ///< the GEMM the nnops arm runs
     TensorView out;
     std::vector<TensorView> ins;
 
@@ -349,7 +359,7 @@ void bench_vs_cublas(int64_t m, int64_t n, int64_t k, DataType dt, bool tb = fal
     a.dc = to_device(a.hc);
     MatMulAttributes attrs;
     attrs.transpose_b = tb;
-    a.op = MatMul::create(attrs, Backend::CUDA);
+    a.attrs = attrs;
     a.ins = {a.da.view, a.db.view};
     a.out = a.dc.view;
 
@@ -361,7 +371,7 @@ void bench_vs_cublas(int64_t m, int64_t n, int64_t k, DataType dt, bool tb = fal
     a.gdc = to_device(a.gc);
     NNOPS_CUBLAS_CHECK(cublasCreate(&a.handle));
 
-    auto ours = [&] { cuda_launch(*a.op, a.out, a.ins); };
+    auto ours = [&] { cuda_launch_fn(matmul_call(a.attrs), a.out, a.ins); };
     auto theirs = [&] {
         if (tb) {
             cublas_dense_nt(a.handle, m, n, k, dt, a.gda.buf.data(),
@@ -446,10 +456,9 @@ double run_batched(int64_t b, int64_t m, int64_t n, int64_t k, DataType dt,
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    auto launch = [&] { cuda_launch(*op, out, ins); };
+    auto launch = [&] { cuda_launch_fn(matmul_call(MatMulAttributes{}), out, ins); };
     const double ms = cuda_median_ms(launch);
 
     const double flops = 2.0 * double(b) * double(m) * double(n) * double(k);
@@ -658,9 +667,8 @@ double run_i8(int64_t m, int64_t n, int64_t k, const char* tag,
                   TensorLayout::Dense, qb);
     TensorView cv(std::span<const int64_t>(cs, 2), DataType::s32, dc.data());
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const TensorView ins[] = {av, bv};
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, cv, ins); });
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), cv, ins); });
 
     const double flops = 2.0 * double(m) * double(n) * double(k);
     print_cuda_row(tag, matmul_geometry(m, n, k, false, tb), ms,
@@ -686,17 +694,15 @@ NNOPS_BENCH(cuda_matmul_f16_nn) {
 
         // The oracle is the CPU route, so the kernel is checked against the
         // operator contract rather than against another device engine.
-        auto op_cpu = MatMul::create(attrs, Backend::CPU);
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
-        cpu_run(*op_cpu, href.view, cpu_ins);
+        cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
 
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {da.view, db.view};
         TensorView o_ptx = dc_man.view;
-        const double ms_man = cuda_median_ms([&] { cuda_launch(*op, o_ptx, ins); });
+        const double ms_man = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), o_ptx, ins); });
 
         from_device(dc_man, hc);
         expect_same(hc, href, kF16AccumTol, 2e-2f, "cuda_matmul_f16_nn");
@@ -735,18 +741,16 @@ NNOPS_BENCH(cuda_matmul_f16_tn) {
         DeviceTensor db = to_device(hb);
         DeviceTensor dc_man = to_device(hc);
 
-        auto op_cpu = MatMul::create(attrs, Backend::CPU);
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
-        cpu_run(*op_cpu, href.view, cpu_ins);
+        cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
 
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {da.view, db.view};
         TensorView o_ptx = dc_man.view;
         const double ms_man =
-            cuda_median_ms([&] { cuda_launch(*op, o_ptx, ins); });
+            cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), o_ptx, ins); });
 
         from_device(dc_man, hc);
         expect_same(hc, href, kF16AccumTol, 2e-2f, "cuda_matmul_f16_tn");
@@ -892,10 +896,9 @@ NNOPS_BENCH(cuda_matmul_one_nn_nt) {
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {da.view, db.view};
         TensorView out = dc.view;
-        cuda_launch(*op, out, ins);
+        cuda_launch_fn(matmul_call(attrs), out, ins);
         CudaBuffer::sync();
     }
 }
@@ -914,10 +917,9 @@ NNOPS_BENCH(cuda_matmul_profile_nn) {
     DeviceTensor da = to_device(ha);
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    cuda_launch(*op, out, ins);
+    cuda_launch_fn(matmul_call(attrs), out, ins);
     CudaBuffer::sync();
 }
 
@@ -937,10 +939,9 @@ NNOPS_BENCH(cuda_matmul_one_f) {
     DeviceTensor da = to_device(ha);
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    cuda_launch(*op, out, ins);
+    cuda_launch_fn(matmul_call(attrs), out, ins);
     CudaBuffer::sync();
 }
 
@@ -994,13 +995,12 @@ NNOPS_BENCH(cuda_matmul_splitk_f) {
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {da.view, db.view};
         const double flops = 2.0 * double(side) * double(side) * double(side);
         for (int splits : {0, 2, 4, 8}) {
             knob.store(splits);
             TensorView out = dc.view;
-            const double ms = cuda_median_ms([&] { cuda_launch(*op, out, ins); });
+            const double ms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); });
             char tag[32];
             std::snprintf(tag, sizeof(tag), "split%d", splits);
             print_cuda_row(tag, matmul_geometry(side, side, side, false, true), ms,
@@ -1034,12 +1034,11 @@ NNOPS_BENCH(cuda_matmul_simt_tiles) {
         DeviceTensor dc = to_device(hc);
         HostTensor href;
         if (side == 1024) {
-            auto op_cpu = MatMul::create(attrs, Backend::CPU);
             const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-            const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+            const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
             href = make_host_zeroed(od.dims, od.dtype, false);
             const TensorView cpu_ins[] = {ha.view, hb.view};
-            cpu_run(*op_cpu, href.view, cpu_ins);
+            cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
         }
 
         const double flops = 2.0 * double(side) * double(side) * double(side);
@@ -1245,10 +1244,9 @@ NNOPS_BENCH(cuda_matmul_h_path_cmp) {
     DeviceTensor dc = to_device(hc);
     const double flops = 2.0 * double(side) * double(side) * double(side);
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    const double ms_op = cuda_median_ms([&] { cuda_launch(*op, out, ins); });
+    const double ms_op = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); });
 
     nnops::backend::cuda::F16Call call;
     call.a = da.view.ptr<void>();
@@ -1309,17 +1307,15 @@ NNOPS_BENCH(cuda_matmul_f32_poses) {
         DeviceTensor db = to_device(hb);
         DeviceTensor dc_simt = to_device(hc);
 
-        auto op_cpu = MatMul::create(attrs, Backend::CPU);
         const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
         HostTensor href = make_host_zeroed(od.dims, od.dtype, false);
         const TensorView cpu_ins[] = {ha.view, hb.view};
-        cpu_run(*op_cpu, href.view, cpu_ins);
+        cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
 
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {da.view, db.view};
         TensorView o_simt = dc_simt.view;
-        const double ms_simt = cuda_median_ms([&] { cuda_launch(*op, o_simt, ins); });
+        const double ms_simt = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), o_simt, ins); });
 
         from_device(dc_simt, hc);
         expect_same(hc, href, 1e-4f, 1e-3f, "cuda_matmul_f32_poses");
@@ -1378,12 +1374,11 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
 
         HostTensor href;
         if (side <= 1024) {
-            auto op_cpu = MatMul::create(attrs, Backend::CPU);
             const std::vector<TensorDesc> descs = {ha.view.desc(), hb.view.desc()};
-            const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+            const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
             href = make_host_zeroed(od.dims, od.dtype, false);
             const TensorView cpu_ins[] = {ha.view, hb.view};
-            cpu_run(*op_cpu, href.view, cpu_ins);
+            cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
         }
 
         const double flops = 2.0 * double(side) * double(side) * double(side);
@@ -1489,10 +1484,9 @@ NNOPS_BENCH(cuda_matmul_decode_split) {
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
-        auto op = MatMul::create(attrs, Backend::CUDA);
         std::vector<TensorView> ins = {da.view, db.view};
         TensorView out = dc.view;
-        auto launch = [&] { cuda_launch(*op, out, ins); };
+        auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
 
         cudaEvent_t begin = nullptr, end = nullptr;
         NNOPS_CUDA_CHECK(cudaEventCreate(&begin));
@@ -1552,10 +1546,9 @@ NNOPS_BENCH(cuda_matmul_decode_route) {
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
-        auto op = MatMul::create(attrs, Backend::CUDA);
         std::vector<TensorView> ins = {da.view, db.view};
         TensorView out = dc.view;
-        auto launch = [&] { cuda_launch(*op, out, ins); };
+        auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
 
         cudaEvent_t begin = nullptr, end = nullptr;
         NNOPS_CUDA_CHECK(cudaEventCreate(&begin));
@@ -1623,10 +1616,9 @@ NNOPS_BENCH(cuda_matmul_small_split) {
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
-        auto op = MatMul::create(attrs, Backend::CUDA);
         std::vector<TensorView> ins = {da.view, db.view};
         TensorView out = dc.view;
-        auto launch = [&] { cuda_launch(*op, out, ins); };
+        auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
 
         cudaEvent_t begin = nullptr, end = nullptr;
         NNOPS_CUDA_CHECK(cudaEventCreate(&begin));
@@ -1777,9 +1769,8 @@ NNOPS_BENCH(cuda_matmul_i8_ptx) {
                           db.data(), TensorLayout::Dense, qb);
             TensorView cv(std::span<const int64_t>(cs, 2), odt, dc.data());
 
-            auto op = MatMul::create(attrs, Backend::CUDA);
             const TensorView ins[] = {av, bv};
-            auto ptx = [&] { cuda_launch(*op, cv, ins); };
+            auto ptx = [&] { cuda_launch_fn(matmul_call(attrs), cv, ins); };
 
             cudaEvent_t begin = nullptr;
             cudaEvent_t end = nullptr;
@@ -1879,7 +1870,6 @@ NNOPS_BENCH(cuda_matmul_i8_cublas) {
                       TensorLayout::Dense, qb);
         TensorView cv(std::span<const int64_t>(cs, 2), DataType::s32, dc.data());
 
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {av, bv};
 
         cublasHandle_t handle = nullptr;
@@ -1903,7 +1893,7 @@ NNOPS_BENCH(cuda_matmul_i8_cublas) {
             CudaBuffer dref(static_cast<size_t>(m * n) * sizeof(int32_t));
             dref.zero();
             const TensorView in0[] = {a0, b0};
-            cuda_launch(*op, c0, in0);
+            cuda_launch_fn(matmul_call(attrs), c0, in0);
             if (tb) {
                 cublas_i8_nt(handle, m, n, k, da.data(), db.data(),
                              dref.data());
@@ -1926,7 +1916,7 @@ NNOPS_BENCH(cuda_matmul_i8_cublas) {
             dc.zero();
         }
 
-        auto ours = [&] { cuda_launch(*op, cv, ins); };
+        auto ours = [&] { cuda_launch_fn(matmul_call(attrs), cv, ins); };
         auto theirs = [&] {
             if (tb) {
                 cublas_i8_nt(handle, m, n, k, da.data(), db.data(), dc.data());
@@ -2020,7 +2010,6 @@ NNOPS_BENCH(cuda_matmul_i8_cublas_tiles) {
         TensorView bv(std::span<const int64_t>(bs, 2), DataType::s8, db.data(),
                       TensorLayout::Dense, qb);
         TensorView cv(std::span<const int64_t>(cs, 2), DataType::s32, dc.data());
-        auto op = MatMul::create(attrs, Backend::CUDA);
         const TensorView ins[] = {av, bv};
         const double flops = 2.0 * double(m) * double(n) * double(k);
         const auto geo = matmul_geometry(m, n, k, false, tb);
@@ -2038,7 +2027,7 @@ NNOPS_BENCH(cuda_matmul_i8_cublas_tiles) {
         print_cuda_row(tb ? "i8 cublas NT" : "i8 cublas NN", geo, cm,
                        cuda_gflops(cm, flops));
 
-        const double ms = cuda_median_ms([&] { cuda_launch(*op, cv, ins); });
+        const double ms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), cv, ins); });
         print_cuda_row(tb ? "i8 auto NT" : "i8 auto NN", geo, ms,
                        cuda_gflops(ms, flops));
         std::printf("    ratio auto/cublas %.3f\n", ms / cm);

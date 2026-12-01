@@ -7,12 +7,11 @@
 /// nonzero; the condition is u8/s8, the branches and the output share one dtype
 /// (f32/f16/s8/u8/s32/s64).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -20,42 +19,14 @@ namespace nnops {
 struct WhereAttributes {
 };
 
-class Where : public OpBase {
-public:
-    static std::unique_ptr<Where> create(const WhereAttributes& attrs,
-                                         Backend backend = Backend::CPU);
-    static std::unique_ptr<Where> create(Backend backend = Backend::CPU) {
-        return create(WhereAttributes{}, backend);
-    }
+/// Output descriptor: the broadcast of cond, x and y (x's dtype).
+Status where_output_desc(const WhereAttributes& attrs, std::span<const TensorDesc> inputs,
+                         TensorDesc& out);
+Status where(const WhereAttributes& attrs, TensorView& out, TensorView cond, TensorView x,
+             TensorView y, const ComputeContext& ctx = {});
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Where; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Where();
-
-private:
-    Where(const WhereAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    WhereAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store.
+bool where_supports_inplace(std::span<const TensorDesc> inputs,
+                            std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

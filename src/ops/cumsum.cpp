@@ -12,20 +12,22 @@ namespace nnops {
 NNOPS_DECLARE_CPU(CumSumAttributes, cumsum_cpu)
 NNOPS_DECLARE_CUDA(CumSumAttributes, cumsum_cuda)
 
-NNOPS_OP_BOILERPLATE(CumSum, CumSumAttributes, backend::cpu::cumsum_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::cumsum_cuda), nullptr)
-
-std::vector<TensorDesc> CumSum::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status cumsum_output_desc(const CumSumAttributes&, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
 {
-    return {identity_output_shape(inputs)};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status CumSum::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status cumsum_validate(const CumSumAttributes&, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     // The running sum is a float recurrence; there is no integer route.
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != inputs[0].dtype) {
@@ -34,17 +36,29 @@ Status CumSum::validate(std::span<const TensorDesc> inputs,
     return detail::require(is_layout_supported(inputs[0].layout, LayoutSupport::Any));
 }
 
-Status CumSum::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
+Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return cumsum_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::cumsum_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::cumsum_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(CumSum)
+NNOPS_INPLACE_ELEMENTWISE_FN(cumsum)
 
 } // namespace nnops

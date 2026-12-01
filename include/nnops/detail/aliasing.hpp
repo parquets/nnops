@@ -1,14 +1,14 @@
 #pragma once
 /// @file aliasing.hpp
-/// @brief The descriptor-level test behind OpBase::supports_inplace().
+/// @brief The descriptor-level test behind the free `<op>_supports_inplace()`.
 ///
-/// supports_inplace() answers a plan-time question: may outputs[0] be the same
-/// storage as an input? The answer is a property of the operator, its backend
-/// and the element geometry — never of the addresses, which a TensorDesc does
-/// not carry. The shared condition is that the input and the output describe the
-/// same elements in the same order, so an element-wise (or row-wise) kernel's
-/// index mapping is the identity and every store lands on an element already
-/// read.
+/// `<op>_supports_inplace(inputs, outputs)` answers a plan-time question: may
+/// outputs[0] be the same storage as an input? The answer is a property of the
+/// operator and the element geometry — never of the addresses, which a
+/// TensorDesc does not carry. The shared condition is that the input and the
+/// output describe the same elements in the same order, so an element-wise (or
+/// row-wise) kernel's index mapping is the identity and every store lands on an
+/// element already read.
 ///
 /// Two obligations stay with the caller because descriptors cannot see them:
 /// both views must be built with the same pitch, and only an input whose
@@ -38,7 +38,7 @@ inline bool same_element_geometry(const TensorDesc& a, const TensorDesc& b) noex
            a.row_stride_elems == b.row_stride_elems;
 }
 
-/// The shared body of the supports_inplace() overrides: true when the single
+/// The shared body of the `<op>_supports_inplace()` functions: true when the single
 /// output may take the storage of an input that describes the same geometry.
 inline bool may_alias_any_input(std::span<const TensorDesc> inputs,
                                 std::span<const TensorDesc> outputs) noexcept
@@ -56,13 +56,14 @@ inline bool may_alias_any_input(std::span<const TensorDesc> inputs,
 
 } // namespace nnops::detail
 
-/// Defines the in-place contract for an operator whose CPU kernels are
+/// Defines `<op>_supports_inplace` for an operator whose CPU kernels are
 /// element-wise (or row-wise): read every element before storing it, so any
 /// input that describes the output's element geometry may share its storage.
-#define NNOPS_INPLACE_ELEMENTWISE(Op)                                     \
-    bool Op::supports_inplace(std::span<const TensorDesc> inputs,         \
-                              std::span<const TensorDesc> outputs) const  \
+/// The answer is the CPU contract; a backend that reorders reads is free to
+/// say no, and the caller plans in-place only for the backend it will run on.
+#define NNOPS_INPLACE_ELEMENTWISE_FN(Op)                                  \
+    bool Op##_supports_inplace(std::span<const TensorDesc> inputs,        \
+                               std::span<const TensorDesc> outputs) noexcept \
     {                                                                     \
-        return backend_ == Backend::CPU &&                                \
-               ::nnops::detail::may_alias_any_input(inputs, outputs);     \
+        return ::nnops::detail::may_alias_any_input(inputs, outputs);     \
     }

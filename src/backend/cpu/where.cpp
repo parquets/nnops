@@ -49,7 +49,7 @@ void where_impl(TensorView& out, std::span<const TensorView> inputs, const Compu
 } // anonymous namespace
 
 Status where_cpu(const WhereAttributes&, TensorView& output, std::span<const TensorView> inputs,
-                 const ComputeContext& ctx, void* /*workspace*/)
+                 const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[1].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;

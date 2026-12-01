@@ -20,8 +20,7 @@ namespace nnops::backend::cpu::reference {
 void matmul_ref(const MatMulAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const auto& a = inputs[0];
     const auto& b = inputs[1];

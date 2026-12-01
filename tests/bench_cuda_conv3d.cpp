@@ -39,6 +39,19 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity call in the shape cuda_launch_fn / cpu_run_fn take.
+auto matmul_call(const MatMulAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return matmul(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -101,10 +114,13 @@ double run_conv3d(const C3Bench& c, bool print = true)
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dout = to_device(out);
 
-    auto op = Conv3D::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view, dwgt.view};
     TensorView o = dout.view;
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, o, ins); }, 3, 11, 8);
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return conv3d(attrs, out, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, cctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, o, ins); }, 3, 11, 8);
     if (print) {
         print_cuda_row("conv3d", c3_geometry(c, "ndhwc"), ms, cuda_gflops(ms, c.flops()));
     }
@@ -137,10 +153,14 @@ double run_tconv3d(const C3Bench& c, bool print = true)
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dout = to_device(out);
 
-    auto op = TransposeConv3D::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view, dwgt.view};
     TensorView o = dout.view;
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, o, ins); }, 3, 11, 8);
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return transpose_conv3d(attrs, out, i[0], i[1], i.size() > 2 ? i[2] : TensorView{},
+                                cctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, o, ins); }, 3, 11, 8);
     const double flops = 2.0 * double(c.n) * double(c.oc) * double(od * oh * ow) *
                          double(c.ic / c.groups) * double(c.kd * c.kh * c.kw);
     if (print) {
@@ -168,10 +188,9 @@ double run_dense_twin(const C3Bench& c, DataType dt)
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
 
-    auto op = MatMul::create(attrs, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, out, ins); }, 3, 11, 8);
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), out, ins); }, 3, 11, 8);
 
     char buf[128];
     std::snprintf(buf, sizeof(buf), "dense twin %lldx%lldx%lld", (long long)m, (long long)n,

@@ -1,7 +1,7 @@
 /// @file test_group_query_attention.cpp
-/// @brief GroupQueryAttention tests — the class API against the CPU reference.
+/// @brief attention() / causal_attention() tests against the CPU reference.
 ///
-/// reference::group_query_attention_ref is f32 only, so f16 is compared against
+/// reference::attention_ref is f32 only, so f16 is compared against
 /// the f32 reference on the same values with the arch-aware kF16AccumTol.
 ///
 /// The operator has two input contracts, selected by `causal`:
@@ -17,7 +17,8 @@
 /// kFlashMinScores = 1 << 16). The threaded cases drive the decode route over a
 /// long run so the plan splits it into KV slices.
 
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
+#include "ops/validate_api.hpp"
 #include "backend/cpu/attention/attention.h"   // AttentionConfig / get_attention_plan
 #include "backend/cpu/attention/attention_internal.h" // int8 column sums
 #include "common/test_harness.hpp"
@@ -37,14 +38,78 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The test's attributes plus the contract flag the single class used to carry:
+/// the two functions take the same struct and the caller names the contract.
+struct TestAttrs : AttentionAttributes {
+    bool causal = true;
+};
+
+AttentionInputs attention_inputs(std::span<const TensorView> in)
+{
+    AttentionInputs a;
+    if (in.size() > 0) { a.query = in[0]; }
+    if (in.size() > 1) { a.key = in[1]; }
+    if (in.size() > 2) { a.value = in[2]; }
+    if (in.size() > 3) { a.attention_bias = in[3]; }
+    if (in.size() > 4) { a.key_padding_mask = in[4]; }
+    if (in.size() > 5) { a.head_sink = in[5]; }
+    if (in.size() > 6) { a.cu_seqlens_q = in[6]; }
+    if (in.size() > 7) { a.cu_seqlens_k = in[7]; }
+    if (in.size() > 8) { a.output_gate = in[8]; }
+    return a;
+}
+
+CausalAttentionInputs causal_attention_inputs(std::span<const TensorView> in)
+{
+    CausalAttentionInputs c;
+    if (in.size() > 0) { c.query = in[0]; }
+    if (in.size() > 1) { c.k_cache = in[1]; }
+    if (in.size() > 2) { c.v_cache = in[2]; }
+    if (in.size() > 3) { c.kv_seqlens = in[3]; }
+    if (in.size() > 4) { c.position_ids = in[4]; }
+    if (in.size() > 5) { c.k_scale = in[5]; }
+    if (in.size() > 6) { c.v_scale = in[6]; }
+    if (in.size() > 7) { c.head_sink = in[7]; }
+    if (in.size() > 8) { c.output_gate = in[8]; }
+    return c;
+}
+
+std::vector<TensorDesc> attention_desc(std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(attention_output_desc(inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status attention_run(bool causal, const AttentionAttributes& attrs, TensorView& out,
+                     std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return causal ? causal_attention(attrs, out, causal_attention_inputs(inputs), ctx)
+                  : attention(attrs, out, attention_inputs(inputs), ctx);
+}
+
+Status attention_contract_validate(bool causal, const AttentionAttributes& attrs,
+                                   std::span<const TensorDesc> inputs,
+                                   std::span<const TensorDesc> outputs)
+{
+    return causal ? causal_attention_validate(attrs, inputs, outputs)
+                  : attention_validate(attrs, inputs, outputs);
+}
+
+}  // namespace
+
 namespace cpu = nnops::backend::cpu;
 
 namespace nnops::backend::cpu::reference {
-void group_query_attention_ref(const GroupQueryAttentionAttributes& attrs,
-                               TensorView& output,
-                               std::span<const TensorView> inputs,
-                               const ComputeContext& ctx,
-                               void* workspace);
+void attention_ref(bool causal, const AttentionAttributes& attrs,
+                   TensorView& output,
+                   std::span<const TensorView> inputs,
+                   const ComputeContext& ctx);
 }
 
 namespace {
@@ -148,7 +213,7 @@ struct SimplePool {
 
 /// Everything one call needs, with the buffers kept alive beside the views.
 struct Built {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     std::vector<std::vector<float>> keep_f32;
     std::vector<std::vector<int8_t>> keep_i8;
     std::vector<int32_t> sl;
@@ -409,8 +474,7 @@ bool fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_out =
         std::printf(" heads %lld kv %lld\n", (long long)c.heads, (long long)c.kv_heads);
         return false;
     }
-    auto op = GroupQueryAttention::create(b.attrs, Backend::CPU);
-    const auto out_descs = op->getOutputTensorDesc(b.descs);
+    const auto out_descs = attention_desc(b.descs);
     if (out_descs.size() != 1) {
         std::printf("        expected one output, got %zu\n", out_descs.size());
         return false;
@@ -460,15 +524,14 @@ bool fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_out =
     auto fast_out = test::make_channel_first(out_descs[0], fast_buf.data());
     ComputeContext fast_ctx;
     if (pool != nullptr) { fast_ctx.cpu = *pool; }
-    if (op->compute(fast_out, b.ins, fast_ctx, nullptr) != Status::ok) {
+    if (attention_run(b.attrs.causal, b.attrs, fast_out, b.ins, fast_ctx) != Status::ok) {
         std::printf("        compute rejected the call\n");
         return false;
     }
 
     std::vector<float> ref_buf(static_cast<size_t>(out_numel));
     auto ref_out = test::make_channel_first(out_descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::group_query_attention_ref(b.attrs, ref_out, b.ins, {},
-                                                              nullptr);
+    nnops::backend::cpu::reference::attention_ref(b.attrs.causal, b.attrs, ref_out, b.ins, {});
 
     float max_diff = 0.0f;
     float max_ref = 0.0f;
@@ -501,18 +564,17 @@ bool fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_out =
 // ============================================================
 
 NNOPS_TEST(gqa_output_shape_follows_q) {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 8;
     attrs.kv_num_heads = 2;
     attrs.causal = false;
 
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     TensorDesc q = td({1, 5, 8 * 16});     // [B, Sq, H*D]
     TensorDesc k = td({1, 9, 2 * 16});     // [B, Sk, H_kv*D]
     TensorDesc v = td({1, 9, 2 * 16});
     const TensorDesc descs[] = {q, k, v};
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = attention_desc(descs);
 
     NNOPS_EXPECT_EQ(outs.size(), size_t(1));
     NNOPS_EXPECT_EQ(outs[0].rank, int64_t(3));
@@ -521,35 +583,33 @@ NNOPS_TEST(gqa_output_shape_follows_q) {
     NNOPS_EXPECT_EQ(outs[0].dims[2], int64_t(8 * 16));
 
     const TensorDesc out_descs[] = {outs[0]};
-    NNOPS_EXPECT_TRUE(op->validate(descs, out_descs) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, descs, out_descs) == Status::ok);
 
     // H % H_kv != 0 is not a legal grouping.
-    GroupQueryAttentionAttributes bad;
+    TestAttrs bad;
     bad.num_heads = 8;
     bad.kv_num_heads = 3;
     bad.causal = false;
-    auto bad_op = GroupQueryAttention::create(bad, Backend::CPU);
-    NNOPS_EXPECT_TRUE(bad_op->validate(descs, out_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(bad.causal, bad, descs, out_descs) == Status::invalid_argument);
 
     // K's kv-head width must match kv_num_heads.
     TensorDesc k_bad = td({1, 9, 8 * 16});
     const TensorDesc bad_descs[] = {q, k_bad, v};
-    NNOPS_EXPECT_TRUE(op->validate(bad_descs, out_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, bad_descs, out_descs) == Status::invalid_argument);
 }
 
 NNOPS_TEST(gqa_rejects_seq_mismatch) {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
     attrs.causal = false;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     TensorDesc q = td({1, 5, 4 * 8});
     TensorDesc k = td({1, 9, 2 * 8});
     TensorDesc v = td({1, 7, 2 * 8});   // shorter value run
     const TensorDesc descs[] = {q, k, v};
     const TensorDesc out_descs[] = {td({1, 5, 4 * 8})};
-    NNOPS_EXPECT_TRUE(op->validate(descs, out_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, descs, out_descs) == Status::invalid_argument);
 }
 
 // ============================================================
@@ -1091,15 +1151,13 @@ NNOPS_TEST(gqa_f16_matches_ref) {
     for (const auto& c : cases) {
         Built b = build(c, 300);
         NNOPS_EXPECT_TRUE(b.ok);
-        auto op = GroupQueryAttention::create(b.attrs, Backend::CPU);
 
-        const auto out_descs = op->getOutputTensorDesc(b.descs);
+        const auto out_descs = attention_desc(b.descs);
         const int64_t n = out_descs[0].numel();
 
         std::vector<float> ref_buf(static_cast<size_t>(n));
         auto ref_out = test::make_channel_first(out_descs[0], ref_buf.data());
-        nnops::backend::cpu::reference::group_query_attention_ref(b.attrs, ref_out, b.ins, {},
-                                                                  nullptr);
+        nnops::backend::cpu::reference::attention_ref(b.attrs.causal, b.attrs, ref_out, b.ins, {});
 
         // Convert every f32 activation and metadata view to f16 by hand: the
         // cache keeps its dtype, the query/output/mask move to half.
@@ -1123,11 +1181,11 @@ NNOPS_TEST(gqa_f16_matches_ref) {
         }
         std::vector<TensorDesc> descs16;
         for (const auto& t : ins16) { descs16.push_back(t.desc()); }
-        const auto out16_desc = op->getOutputTensorDesc(descs16);
+        const auto out16_desc = attention_desc(descs16);
 
         std::vector<cpu::half> got_buf(static_cast<size_t>(n));
         auto got = test::make_channel_first(out16_desc[0], got_buf.data());
-        NNOPS_EXPECT_TRUE(op->compute(got, ins16) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_run(b.attrs.causal, b.attrs, got, ins16) == Status::ok);
 
         const auto got_f32 = test::f16_to_f32(got_buf);
         float worst = 0.0f;
@@ -1179,7 +1237,7 @@ bool varlen_vs_ref(const VarlenCase& c)
     TensorView cu_q_view(nseg, DataType::s32, qo.data());
     TensorView cu_k_view(nseg, DataType::s32, ko.data());
 
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = c.heads;
     attrs.kv_num_heads = c.kv_heads;
     attrs.causal = false;
@@ -1187,7 +1245,6 @@ bool varlen_vs_ref(const VarlenCase& c)
     attrs.local_window_size = c.window > 0 ? c.window : -1;
     attrs.output_gate = c.gate;
 
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     std::vector<TensorView> ins(9, TensorView{});
     ins[0] = q;
@@ -1208,7 +1265,7 @@ bool varlen_vs_ref(const VarlenCase& c)
 
     const TensorDesc out_desc = td({1, total_q, c.heads * c.dim});
     const TensorDesc out_descs[] = {out_desc};
-    if (op->validate(descs, out_descs) != Status::ok) {
+    if (attention_contract_validate(attrs.causal, attrs, descs, out_descs) != Status::ok) {
         std::printf("        varlen validate rejected the call\n");
         return false;
     }
@@ -1242,15 +1299,14 @@ bool varlen_vs_ref(const VarlenCase& c)
     std::vector<float> fast_buf(static_cast<size_t>(n));
     auto fast_out = test::make_channel_first(out_desc, fast_buf.data());
     ComputeContext ctx;
-    if (op->compute(fast_out, ins, ctx) != Status::ok) {
+    if (attention_run(attrs.causal, attrs, fast_out, ins, ctx) != Status::ok) {
         std::printf("        varlen compute failed\n");
         return false;
     }
 
     std::vector<float> ref_buf(static_cast<size_t>(n));
     auto ref_out = test::make_channel_first(out_desc, ref_buf.data());
-    nnops::backend::cpu::reference::group_query_attention_ref(attrs, ref_out, ins, {},
-                                                              nullptr);
+    nnops::backend::cpu::reference::attention_ref(attrs.causal, attrs, ref_out, ins, {});
 
     for (int64_t i = 0; i < n; ++i) {
         const float diff = std::abs(fast_buf[static_cast<size_t>(i)] -
@@ -1290,11 +1346,10 @@ NNOPS_TEST(gqa_varlen_matches_ref) {
 }
 
 NNOPS_TEST(gqa_varlen_validation) {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
     attrs.causal = false;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     const TensorDesc q = td({1, 10, 4 * 8});
     const TensorDesc k = td({1, 15, 2 * 8});
@@ -1311,44 +1366,44 @@ NNOPS_TEST(gqa_varlen_validation) {
         s.put(0, qq).put(1, kk).put(2, vv).put(6, cu).put(7, cu);
         return s.d;
     };
-    NNOPS_EXPECT_TRUE(op->validate(packed(q, k, v), outs) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, packed(q, k, v), outs) == Status::ok);
     {
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, v).put(6, cu);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         TensorDesc cu_k = cu;
         cu_k.dims = {3};
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, v).put(6, cu).put(7, cu_k);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         TensorDesc one = cu;
         one.dims = {1};
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, v).put(6, one).put(7, one);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         TensorDesc wrong_dtype = cu;
         wrong_dtype.dtype = DataType::f32;
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, v).put(6, wrong_dtype).put(7, cu);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // A shared bias does not apply across documents.
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, v).put(3, td({10, 15})).put(6, cu).put(7, cu);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // A packed batch is merged only.
         const TensorDesc q4 = td({1, 4, 10, 8});
         const TensorDesc k4 = td({1, 2, 15, 8});
-        NNOPS_EXPECT_TRUE(op->validate(packed(q4, k4, k4), outs) ==
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, packed(q4, k4, k4), outs) ==
                           Status::invalid_argument);
     }
 }
@@ -1377,17 +1432,15 @@ NNOPS_TEST(gqa_output_gate_hand) {
     Built gate_b = build(gate_case, 200);
     NNOPS_EXPECT_TRUE(gate_b.ok);
 
-    auto op = GroupQueryAttention::create(plain_b.attrs, Backend::CPU);
-    const auto out_descs = op->getOutputTensorDesc(plain_b.descs);
+    const auto out_descs = attention_desc(plain_b.descs);
     const int64_t n = out_descs[0].numel();
     std::vector<float> plain(static_cast<size_t>(n));
     auto plain_out = test::make_channel_first(out_descs[0], plain.data());
-    NNOPS_EXPECT_TRUE(op->compute(plain_out, plain_b.ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_run(plain_b.attrs.causal, plain_b.attrs, plain_out, plain_b.ins) == Status::ok);
 
-    auto gop = GroupQueryAttention::create(gate_b.attrs, Backend::CPU);
     std::vector<float> got(static_cast<size_t>(n));
     auto got_out = test::make_channel_first(out_descs[0], got.data());
-    NNOPS_EXPECT_TRUE(gop->compute(got_out, gate_b.ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_run(gate_b.attrs.causal, gate_b.attrs, got_out, gate_b.ins) == Status::ok);
 
     const float* gate = gate_b.ins[8].ptr<float>();
     for (int64_t i = 0; i < n; ++i) {
@@ -1448,12 +1501,11 @@ NNOPS_TEST(gqa_output_gate_matches_ref) {
 NNOPS_TEST(gqa_output_gate_validation) {
     // The gate is the trailing slot, present exactly when the attribute names
     // an activation, and shaped like Q (the output).
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
     attrs.causal = false;
     attrs.output_gate = EpilogueActivateType::Sigmoid;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     const TensorDesc q = td({1, 5, 4 * 8});
     const TensorDesc k = td({1, 9, 2 * 8});
@@ -1464,32 +1516,30 @@ NNOPS_TEST(gqa_output_gate_validation) {
         s.put(0, q).put(1, k).put(2, k).put(8, g);
         return s.d;
     };
-    NNOPS_EXPECT_TRUE(op->validate(with_gate(q), outs) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, with_gate(q), outs) == Status::ok);
     {
         const TensorDesc ins[] = {q, k, k};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, ins, outs) == Status::invalid_argument);
     }
-    NNOPS_EXPECT_TRUE(op->validate(with_gate(td({1, 5, 4 * 7})), outs) ==
+    NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, with_gate(td({1, 5, 4 * 7})), outs) ==
                       Status::invalid_argument);
     {
         TensorDesc g = q;
         g.dtype = DataType::f16;
-        NNOPS_EXPECT_TRUE(op->validate(with_gate(g), outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, with_gate(g), outs) == Status::invalid_argument);
     }
     {
-        GroupQueryAttentionAttributes plain;
+        TestAttrs plain;
         plain.num_heads = 4;
         plain.kv_num_heads = 2;
         plain.causal = false;
-        auto plain_op = GroupQueryAttention::create(plain, Backend::CPU);
-        NNOPS_EXPECT_TRUE(plain_op->validate(with_gate(q), outs) ==
+        NNOPS_EXPECT_TRUE(attention_contract_validate(plain.causal, plain, with_gate(q), outs) ==
                           Status::invalid_argument);
     }
     {
-        GroupQueryAttentionAttributes bad = attrs;
+        TestAttrs bad = attrs;
         bad.output_gate = EpilogueActivateType::LeakyRelu;
-        auto bad_op = GroupQueryAttention::create(bad, Backend::CPU);
-        NNOPS_EXPECT_TRUE(bad_op->validate(with_gate(q), outs) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(bad.causal, bad, with_gate(q), outs) == Status::unsupported);
     }
 }
 
@@ -1530,11 +1580,10 @@ NNOPS_TEST(gqa_bias_broadcast_matches_ref) {
     // onnxruntime's shape inference declares it.
     const int64_t B = 2, H = 4, Hkv = 2, Sq = 3, Sk = 5, D = 8;
 
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
     attrs.causal = false;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     const std::vector<std::vector<int64_t>> shapes = {
         {1, H, Sq, Sk}, {B, 1, Sq, Sk}, {1, 1, Sq, Sk}, {B, H, Sq, Sk}, {Sq, Sk}};
@@ -1551,16 +1600,15 @@ NNOPS_TEST(gqa_bias_broadcast_matches_ref) {
         ins[3] = m;
         std::vector<TensorDesc> descs;
         for (const auto& t : ins) { descs.push_back(t.desc()); }
-        const auto out_descs = op->getOutputTensorDesc(descs);
+        const auto out_descs = attention_desc(descs);
         std::vector<float> got(static_cast<size_t>(out_descs[0].numel()));
         auto got_out = test::make_channel_first(out_descs[0], got.data());
         ComputeContext ctx;
-        NNOPS_EXPECT_TRUE(op->compute(got_out, ins, ctx) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_run(attrs.causal, attrs, got_out, ins, ctx) == Status::ok);
 
         std::vector<float> want(got.size());
         auto want_out = test::make_channel_first(out_descs[0], want.data());
-        nnops::backend::cpu::reference::group_query_attention_ref(attrs, want_out, ins, {},
-                                                                  nullptr);
+        nnops::backend::cpu::reference::attention_ref(attrs.causal, attrs, want_out, ins, {});
         for (size_t i = 0; i < got.size(); ++i) { NNOPS_EXPECT_NEAR(got[i], want[i], 1e-4f); }
     }
 }
@@ -1570,11 +1618,10 @@ NNOPS_TEST(gqa_key_padding_mask_matches_ref) {
     // rank-1 length vector.
     const int64_t B = 2, H = 4, Hkv = 2, Sq = 3, Sk = 6, D = 8;
 
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
     attrs.causal = false;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     for (int form = 0; form < 3; ++form) {
         auto [qv, q] = test::make_random_tensor({B, Sq, H * D}, -1.0f, 1.0f, 330);
@@ -1616,26 +1663,24 @@ NNOPS_TEST(gqa_key_padding_mask_matches_ref) {
         ins[4] = mv;
         std::vector<TensorDesc> descs;
         for (const auto& t : ins) { descs.push_back(t.desc()); }
-        const auto out_descs = op->getOutputTensorDesc(descs);
+        const auto out_descs = attention_desc(descs);
         std::vector<float> got(static_cast<size_t>(out_descs[0].numel()));
         auto got_out = test::make_channel_first(out_descs[0], got.data());
         ComputeContext ctx;
-        NNOPS_EXPECT_TRUE(op->compute(got_out, ins, ctx) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_run(attrs.causal, attrs, got_out, ins, ctx) == Status::ok);
 
         std::vector<float> want(got.size());
         auto want_out = test::make_channel_first(out_descs[0], want.data());
-        nnops::backend::cpu::reference::group_query_attention_ref(attrs, want_out, ins, {},
-                                                                  nullptr);
+        nnops::backend::cpu::reference::attention_ref(attrs.causal, attrs, want_out, ins, {});
         for (size_t i = 0; i < got.size(); ++i) { NNOPS_EXPECT_NEAR(got[i], want[i], 1e-4f); }
     }
 }
 
 NNOPS_TEST(gqa_slot_contract) {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
     attrs.causal = false;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     const TensorDesc q = td({2, 3, 4 * 8});
     const TensorDesc k = td({2, 5, 2 * 8});
@@ -1644,19 +1689,19 @@ NNOPS_TEST(gqa_slot_contract) {
     {
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, k).put(3, td({3, 3}));   // bias of the wrong shape
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // A second output is not part of the contract any more.
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, k);
         const TensorDesc o2[] = {out, td({2, 2, 5, 8})};
-        NNOPS_EXPECT_TRUE(op->validate(s.d, o2) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, o2) == Status::invalid_argument);
     }
     {
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, k);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
     }
     {
         // A rank-1 key_padding_mask is one length per batch.
@@ -1666,16 +1711,15 @@ NNOPS_TEST(gqa_slot_contract) {
         sl.dtype = DataType::s32;
         SlotDescs s;
         s.put(0, q).put(1, k).put(2, k).put(4, sl);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
 }
 
 NNOPS_TEST(gqa_cache_validation) {
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 4;
     attrs.kv_num_heads = 2;
     attrs.causal = true;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     const TensorDesc q = td({2, 2, 4 * 8});
     const TensorDesc ck = td({2, 2, 6, 8});
@@ -1695,19 +1739,19 @@ NNOPS_TEST(gqa_cache_validation) {
         SlotDescs s;
         base(s);
         s.put(3, sl);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
     }
     {
         // A cache the query cannot fit in.
         SlotDescs s;
         s.put(0, td({2, 7, 4 * 8})).put(1, ck).put(2, ck);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // The caches must be a matching pair of rank-4 BNSH tensors.
         SlotDescs s;
         s.put(0, q).put(1, td({2, 6, 2, 8})).put(2, ck);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // the seqlens vector is int32 [B].
@@ -1716,7 +1760,7 @@ NNOPS_TEST(gqa_cache_validation) {
         SlotDescs s;
         base(s);
         s.put(3, bad);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // An int8 cache without scales is incomplete.
@@ -1724,7 +1768,7 @@ NNOPS_TEST(gqa_cache_validation) {
         c8.dtype = DataType::s8;
         SlotDescs s;
         s.put(0, q).put(1, c8).put(2, c8);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // ... and the scales must be f32, one value or [B, H_kv, Skv].
@@ -1732,22 +1776,22 @@ NNOPS_TEST(gqa_cache_validation) {
         c8.dtype = DataType::s8;
         SlotDescs s;
         s.put(0, q).put(1, c8).put(2, c8).put(5, one).put(6, one);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
         // Per token: [B, H_kv, Skv].
         SlotDescs t;
         t.put(0, q).put(1, c8).put(2, c8).put(5, td({2, 2, 6})).put(6, one);
-        NNOPS_EXPECT_TRUE(op->validate(t.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, t.d, outs) == Status::ok);
         SlotDescs u;
         u.put(0, q).put(1, c8).put(2, c8).put(5, td({2, 2, 5})).put(6, one);
-        NNOPS_EXPECT_TRUE(op->validate(u.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, u.d, outs) == Status::invalid_argument);
         SlotDescs w;
         w.put(0, q).put(1, c8).put(2, c8).put(5, td({3})).put(6, one);
-        NNOPS_EXPECT_TRUE(op->validate(w.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, w.d, outs) == Status::invalid_argument);
         // An fp cache carries no scales.
         SlotDescs v;
         base(v);
         v.put(5, one).put(6, one);
-        NNOPS_EXPECT_TRUE(op->validate(v.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, v.d, outs) == Status::invalid_argument);
     }
     {
         // position_ids is int64 [B].
@@ -1758,33 +1802,33 @@ NNOPS_TEST(gqa_cache_validation) {
         SlotDescs s;
         base(s);
         s.put(4, pos);
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
         TensorDesc bad = pos;
         bad.dtype = DataType::s32;
         SlotDescs t;
         base(t);
         t.put(4, bad);
-        NNOPS_EXPECT_TRUE(op->validate(t.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, t.d, outs) == Status::invalid_argument);
         TensorDesc shortv = pos;
         shortv.dims = {3};
         SlotDescs u;
         base(u);
         u.put(4, shortv);
-        NNOPS_EXPECT_TRUE(op->validate(u.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, u.d, outs) == Status::invalid_argument);
     }
     {
         // The cache form has no mask input.
         SlotDescs s;
         base(s);
         s.put(3, td({2, 8}));
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::invalid_argument);
     }
     {
         // head_sink sits after the scales.
         SlotDescs s;
         base(s);
         s.put(7, td({4}));
-        NNOPS_EXPECT_TRUE(op->validate(s.d, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(attention_contract_validate(attrs.causal, attrs, s.d, outs) == Status::ok);
     }
 }
 
@@ -1798,11 +1842,11 @@ NNOPS_TEST(gqa_degenerate_kv_zero_equals_h) {
     auto [v_vec, v] = test::make_random_tensor({1, 6, 4 * 8}, -1.0f, 1.0f, 202);
 
     // kv_num_heads = 0 means H (the MHA spelling).
-    GroupQueryAttentionAttributes mha_attrs;
+    TestAttrs mha_attrs;
     mha_attrs.num_heads = 4;
     mha_attrs.causal = false;
 
-    GroupQueryAttentionAttributes gqa_attrs;
+    TestAttrs gqa_attrs;
     gqa_attrs.num_heads = 4;
     gqa_attrs.kv_num_heads = 4;
     gqa_attrs.causal = false;
@@ -1810,11 +1854,9 @@ NNOPS_TEST(gqa_degenerate_kv_zero_equals_h) {
     const TensorDesc descs[] = {q.desc(), k.desc(), v.desc()};
     const TensorView ins[] = {q, k, v};
 
-    auto mha = GroupQueryAttention::create(mha_attrs, Backend::CPU);
-    auto gqa = GroupQueryAttention::create(gqa_attrs, Backend::CPU);
 
-    auto mha_desc = mha->getOutputTensorDesc(descs)[0];
-    auto gqa_desc = gqa->getOutputTensorDesc(descs)[0];
+    auto mha_desc = attention_desc(descs)[0];
+    auto gqa_desc = attention_desc(descs)[0];
     NNOPS_EXPECT_EQ(mha_desc.dims[2], gqa_desc.dims[2]);
 
     std::vector<float> a_buf(static_cast<size_t>(mha_desc.numel()));
@@ -1822,8 +1864,8 @@ NNOPS_TEST(gqa_degenerate_kv_zero_equals_h) {
     auto a = test::make_channel_first(mha_desc, a_buf.data());
     auto b = test::make_channel_first(gqa_desc, b_buf.data());
 
-    mha->compute(a, ins);
-    gqa->compute(b, ins);
+    attention_run(mha_attrs.causal, mha_attrs, a, ins);
+    attention_run(gqa_attrs.causal, gqa_attrs, b, ins);
 
     NNOPS_EXPECT_TRUE(test::allclose(a, b, 1e-6f, 1e-6f));
 }
@@ -1952,21 +1994,19 @@ bool gqa_sink_case(const Case& c, uint64_t seed)
     b.descs.clear();
     for (const auto& t : b.ins) { b.descs.push_back(t.desc()); }
 
-    auto op = GroupQueryAttention::create(b.attrs, Backend::CPU);
-    const auto out_descs = op->getOutputTensorDesc(b.descs);
+    const auto out_descs = attention_desc(b.descs);
     const int64_t n = out_descs[0].numel();
     std::vector<float> got(static_cast<size_t>(n));
     auto got_out = test::make_channel_first(out_descs[0], got.data());
     ComputeContext ctx;
-    if (op->compute(got_out, b.ins, ctx) != Status::ok) {
+    if (attention_run(b.attrs.causal, b.attrs, got_out, b.ins, ctx) != Status::ok) {
         std::printf("        sink compute rejected the call\n");
         return false;
     }
 
     std::vector<float> want(static_cast<size_t>(n));
     auto want_out = test::make_channel_first(out_descs[0], want.data());
-    nnops::backend::cpu::reference::group_query_attention_ref(b.attrs, want_out, b.ins, {},
-                                                              nullptr);
+    nnops::backend::cpu::reference::attention_ref(b.attrs.causal, b.attrs, want_out, b.ins, {});
     for (int64_t i = 0; i < n; ++i) {
         if (std::abs(got[static_cast<size_t>(i)] - want[static_cast<size_t>(i)]) > 1e-4f) {
             std::printf("        sink mismatch at %lld: %.6f vs %.6f\n", (long long)i,
@@ -2025,12 +2065,11 @@ NNOPS_TEST(gqa_head_sink_hand) {
     TensorView v(kshape, DataType::f32, vd.data());
     TensorView sink(std::vector<int64_t>{1}, DataType::f32, sd.data());
 
-    GroupQueryAttentionAttributes attrs;
+    TestAttrs attrs;
     attrs.num_heads = 1;
     attrs.kv_num_heads = 1;
     attrs.causal = false;
     attrs.scale = 1.0f;
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
 
     std::vector<TensorView> ins(9, TensorView{});
     ins[0] = q;
@@ -2039,9 +2078,9 @@ NNOPS_TEST(gqa_head_sink_hand) {
     ins[5] = sink;
     std::vector<TensorDesc> descs;
     for (const auto& t : ins) { descs.push_back(t.desc()); }
-    const auto out_descs = op->getOutputTensorDesc(descs);
+    const auto out_descs = attention_desc(descs);
     std::vector<float> out_buf(1);
     auto out = test::make_channel_first(out_descs[0], out_buf.data());
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(attention_run(attrs.causal, attrs, out, ins) == Status::ok);
     NNOPS_EXPECT_NEAR(out_buf[0], 3.0f / (1.0f + std::exp(-1.0f)), 1e-5f);
 }

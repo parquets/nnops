@@ -117,8 +117,7 @@ void dwtconv_ref_impl(const DepthwiseTransposeConv2DAttributes& attrs,
 void depthwise_transpose_conv_ref(const DepthwiseTransposeConv2DAttributes& attrs,
                                   TensorView& output,
                                   std::span<const TensorView> inputs,
-                                  const ComputeContext& ctx,
-                                  void* /*workspace*/)
+                                  const ComputeContext& ctx)
 {
     if (inputs[0].data_type() == DataType::f16) {
         dwtconv_ref_impl<half>(attrs, output, inputs, ctx);

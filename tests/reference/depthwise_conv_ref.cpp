@@ -489,8 +489,7 @@ void dwconv_impl_3d_ref_quant(const DepthwiseConvAttributes& attrs,
 void depthwise_conv_ref(const DepthwiseConvAttributes& attrs,
                          TensorView& output,
                          std::span<const TensorView> inputs,
-                         const ComputeContext& ctx,
-                         void* /*workspace*/)
+                         const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const int64_t rank = input.rank();

@@ -109,7 +109,7 @@ Status where_type(TensorView& output, std::span<const TensorView> inputs, cudaSt
 } // anonymous namespace
 
 Status where_cuda(const WhereAttributes&, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     // The condition is u8/s8; a signed byte is nonzero exactly when its bits

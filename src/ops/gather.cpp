@@ -15,22 +15,15 @@ NNOPS_DECLARE_CUDA(GatherAttributes, gather_cuda)
 NNOPS_DECLARE_CUDA(GatherElementsAttributes, gather_elements_cuda)
 NNOPS_DECLARE_CUDA(GatherNDAttributes, gather_nd_cuda)
 
-NNOPS_OP_BOILERPLATE(Gather, GatherAttributes, backend::cpu::gather_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::gather_cuda), nullptr)
-NNOPS_OP_BOILERPLATE(GatherElements, GatherElementsAttributes, backend::cpu::gather_elements_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::gather_elements_cuda), nullptr)
-NNOPS_OP_BOILERPLATE(GatherND, GatherNDAttributes, backend::cpu::gather_nd_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::gather_nd_cuda), nullptr)
-
 namespace {
 
-Status check_gather_dtypes(Backend be, const TensorDesc& data, const TensorDesc& indices)
+Status check_gather_dtypes(const TensorDesc& data, const TensorDesc& indices)
 {
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8, DataType::s32,
-                          DataType::s64>(be, data.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8,
+                                DataType::s32, DataType::s64>(data.dtype)) {
         return Status::unsupported;
     }
-    return detail::require(detail::dtype_in<DataType::s64, DataType::s32>(be, indices.dtype));
+    return detail::require(detail::dtype_admitted<DataType::s64, DataType::s32>(indices.dtype));
 }
 
 Status check_gather_layouts(const TensorDesc& data, const TensorDesc& indices)
@@ -45,13 +38,20 @@ Status check_gather_layouts(const TensorDesc& data, const TensorDesc& indices)
 // Gather
 // ============================================================
 
-std::vector<TensorDesc> Gather::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status gather_output_desc(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
 {
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
-    const int64_t axis = resolve_axis(attrs_.axis, data.rank);
+    const int64_t axis = resolve_axis(attrs.axis, data.rank);
+    if (data.rank < 1 || axis < 0 || axis >= data.rank) {
+        return Status::invalid_argument;
+    }
 
-    TensorDesc out;
+    out = TensorDesc{};
     out.dtype = data.dtype;
     out.layout = data.layout;
     for (int64_t d = 0; d < axis; ++d) {
@@ -64,62 +64,78 @@ std::vector<TensorDesc> Gather::getOutputTensorDesc(std::span<const TensorDesc> 
         out.dims.push_back(data.dims[static_cast<size_t>(d)]);
     }
     out.rank = static_cast<int64_t>(out.dims.size());
-    return {out};
+    return Status::ok;
 }
 
-Status Gather::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status gather_validate(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
-    NNOPS_TRY(check_gather_dtypes(backend_, inputs[0], inputs[1]));
+    NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
     const auto& data = inputs[0];
     if (data.rank < 1) {
         return Status::invalid_argument;
     }
-    const int64_t axis = resolve_axis(attrs_.axis, data.rank);
+    const int64_t axis = resolve_axis(attrs.axis, data.rank);
     if (axis < 0 || axis >= data.rank) {
         return Status::invalid_argument;
     }
     return detail::require(outputs[0].dtype == data.dtype);
 }
 
-Status Gather::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
+Status gather(const GatherAttributes& attrs, TensorView& out, TensorView data,
+              TensorView indices, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {data, indices};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return gather_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::gather_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::gather_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 // ============================================================
 // GatherElements
 // ============================================================
 
-std::vector<TensorDesc>
-GatherElements::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status gather_elements_output_desc(const GatherElementsAttributes&,
+                                   std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    TensorDesc out = inputs[1];
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
+    out = inputs[1];
     out.dtype = inputs[0].dtype;
     out.layout = inputs[0].layout;
-    return {out};
+    return Status::ok;
 }
 
-Status GatherElements::validate(std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs) const
+Status gather_elements_validate(const GatherElementsAttributes& attrs,
+                                std::span<const TensorDesc> inputs,
+                                std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
-    NNOPS_TRY(check_gather_dtypes(backend_, inputs[0], inputs[1]));
+    NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     if (data.rank < 1 || data.rank != indices.rank) {
         return Status::invalid_argument;
     }
-    const int64_t axis = resolve_axis(attrs_.axis, data.rank);
+    const int64_t axis = resolve_axis(attrs.axis, data.rank);
     if (axis < 0 || axis >= data.rank) {
         return Status::invalid_argument;
     }
@@ -134,30 +150,46 @@ Status GatherElements::validate(std::span<const TensorDesc> inputs,
     return detail::require(outputs[0].dtype == data.dtype);
 }
 
-Status GatherElements::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                               const ComputeContext& ctx, void* workspace)
+Status gather_elements(const GatherElementsAttributes& attrs, TensorView& out, TensorView data,
+                       TensorView indices, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {data, indices};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return gather_elements_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::gather_elements_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::gather_elements_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 // ============================================================
 // GatherND
 // ============================================================
 
-std::vector<TensorDesc> GatherND::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status gather_nd_output_desc(const GatherNDAttributes& attrs,
+                             std::span<const TensorDesc> inputs, TensorDesc& out)
 {
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t qr = indices.rank;
     const int64_t k = (qr >= 1) ? indices.dims[static_cast<size_t>(qr - 1)] : 0;
-    const int64_t b = attrs_.batch_dims;
+    const int64_t b = attrs.batch_dims;
 
-    TensorDesc out;
+    out = TensorDesc{};
     out.dtype = data.dtype;
     out.layout = data.layout;
     for (int64_t d = 0; d + 1 < qr; ++d) {
@@ -167,14 +199,14 @@ std::vector<TensorDesc> GatherND::getOutputTensorDesc(std::span<const TensorDesc
         out.dims.push_back(data.dims[static_cast<size_t>(d)]);
     }
     out.rank = static_cast<int64_t>(out.dims.size());
-    return {out};
+    return Status::ok;
 }
 
-Status GatherND::validate(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const
+Status gather_nd_validate(const GatherNDAttributes& attrs, std::span<const TensorDesc> inputs,
+                          std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
-    NNOPS_TRY(check_gather_dtypes(backend_, inputs[0], inputs[1]));
+    NNOPS_TRY(check_gather_dtypes(inputs[0], inputs[1]));
     NNOPS_TRY(check_gather_layouts(inputs[0], inputs[1]));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -182,7 +214,7 @@ Status GatherND::validate(std::span<const TensorDesc> inputs,
         return Status::invalid_argument;
     }
     const int64_t k = indices.dims[static_cast<size_t>(indices.rank - 1)];
-    const int64_t b = attrs_.batch_dims;
+    const int64_t b = attrs.batch_dims;
     if (b < 0 || b >= data.rank || b >= indices.rank) {
         return Status::invalid_argument;
     }
@@ -198,15 +230,27 @@ Status GatherND::validate(std::span<const TensorDesc> inputs,
     return detail::require(outputs[0].dtype == data.dtype);
 }
 
-Status GatherND::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                         const ComputeContext& ctx, void* workspace)
+Status gather_nd(const GatherNDAttributes& attrs, TensorView& out, TensorView data,
+                 TensorView indices, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {data, indices};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return gather_nd_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::gather_nd_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::gather_nd_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

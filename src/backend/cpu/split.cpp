@@ -124,7 +124,7 @@ void split_impl(const TensorView& input, std::span<TensorView> outputs,
 } // anonymous namespace
 
 Status split_cpu(const SplitAttributes& attrs, std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;

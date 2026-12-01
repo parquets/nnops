@@ -76,17 +76,25 @@ void bench_reference(DataType dt, int64_t n, const char* tag)
     DeviceTensor dout = alloc_like(o.view, o);
 
     // Identity permutation: the movement engine's 16 B copy run, 2N traffic.
-    auto perm = Permute::create(PermuteAttributes{{0}}, Backend::CUDA);
     TensorView pout = dout.view;
     const TensorView pin[] = {da.view};
-    const double pms = cuda_median_ms([&] { cuda_launch(*perm, pout, pin); });
+    const double pms = cuda_median_ms([&] {
+        cuda_launch_fn([&](TensorView& o, std::span<const TensorView> i,
+                           const ComputeContext& c) {
+            return permute(PermuteAttributes{{0}}, o, i[0], c);
+        }, pout, pin);
+    });
     row(tag, std::string("permute-id ") + geom2(dt, n), pms, 2.0 * double(n) * es(dt));
 
     // Eltwise Add: two reads, one write, 3N traffic.
-    auto add = Eltwise::create(EltwiseAttributes{EltwiseType::Add, false}, Backend::CUDA);
     TensorView aout = dout.view;
     const TensorView ain[] = {da.view, db.view};
-    const double ams = cuda_median_ms([&] { cuda_launch(*add, aout, ain); });
+    const double ams = cuda_median_ms([&] {
+        cuda_launch_fn([&](TensorView& o, std::span<const TensorView> i,
+                           const ComputeContext& c) {
+            return eltwise(EltwiseAttributes{EltwiseType::Add, false}, o, i[0], i[1], c);
+        }, aout, ain);
+    });
     row(tag, std::string("eltwise-add ") + geom2(dt, n), ams, 3.0 * double(n) * es(dt));
 }
 
@@ -99,10 +107,14 @@ void bench_activation(DataType dt, int64_t n, ActivationType type, const char* n
 
     ActivationAttributes attrs;
     attrs.type = type;
-    auto op = Activation::create(attrs, Backend::CUDA);
     TensorView out = dout.view;
     const TensorView in[] = {da.view};
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, out, in); });
+    const double ms = cuda_median_ms([&] {
+        cuda_launch_fn([&](TensorView& o, std::span<const TensorView> i,
+                           const ComputeContext& c) {
+            return activation(attrs, o, i[0], {}, c);
+        }, out, in);
+    });
     char geom[128];
     std::snprintf(geom, sizeof(geom), "%s %s", name, geom2(dt, n).c_str());
     row("activation", geom, ms, 2.0 * double(n) * es(dt));
@@ -119,10 +131,13 @@ void bench_softmax(DataType dt, int64_t rows, int64_t v)
     DeviceTensor da = to_device(a);
     DeviceTensor dout = alloc_like(o.view, o);
 
-    auto op = Softmax::create(SoftmaxAttributes{-1, false, 1.0f}, Backend::CUDA);
     TensorView out = dout.view;
     const TensorView in[] = {da.view};
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, out, in); });
+    const auto call = [](TensorView& o, std::span<const TensorView> i,
+                         const ComputeContext& ctx) {
+        return softmax(SoftmaxAttributes{-1, false, 1.0f}, o, i[0], ctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, out, in); });
     char geom[128];
     std::snprintf(geom, sizeof(geom), "%s r%lld v%lld", dn(dt), (long long)rows,
                   (long long)v);
@@ -144,12 +159,19 @@ void bench_norm(DataType dt, NormType type, int64_t rows, int64_t h, const char*
 
     NormAttributes attrs;
     attrs.type = type;
-    auto op = Norm::create(attrs, Backend::CUDA);
     TensorView out = dout.view;
     const bool with_bias = type == NormType::LayerNorm;
     std::vector<TensorView> in = {da.view, ds.view};
     if (with_bias) { in.push_back(db.view); }
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, out, in); });
+    const auto call = [attrs](TensorView& o, std::span<const TensorView> i,
+                              const ComputeContext& ctx) {
+        NormInputs n;
+        n.input = i[0];
+        n.scale = i[1];
+        if (i.size() > 2) { n.bias = i[2]; }
+        return norm(attrs, o, n, ctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, out, in); });
     char geom[128];
     std::snprintf(geom, sizeof(geom), "%s %s r%lld h%lld", dn(dt), name,
                   (long long)rows, (long long)h);

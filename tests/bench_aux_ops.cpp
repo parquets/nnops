@@ -176,10 +176,9 @@ NNOPS_BENCH(concat_split) {
                       TensorLayout::NHWC);
         ConcatAttributes attrs;
         attrs.axis = -1;
-        auto op = Concat::create(attrs, Backend::CPU);
         const TensorView ins[] = {va, vb};
         const Row row{"concat C 2x[1,56,56,256]", 2 * N * H * W * C * 4 * 2, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { concat(attrs, vo, ins, ctx); });
     }
 
     // split on C: [1,56,56,768] -> 3 x [1,56,56,256] (a QKV projection output)
@@ -198,12 +197,11 @@ NNOPS_BENCH(concat_split) {
         SplitAttributes attrs;
         attrs.axis = -1;
         attrs.split = {C / 3, C / 3, C / 3};
-        auto op = Split::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         TensorView outs[] = {v0, v1, v2};
         const Row row{"split C [1,56,56,768] x3", N * H * W * C * 4 * 2, 20};
         row_all_arms(row, threads,
-                     [&](const ComputeContext& ctx) { op->compute(outs, ins, ctx); });
+                     [&](const ComputeContext& ctx) { split(attrs, outs, ins[0], ctx); });
     }
 }
 
@@ -221,10 +219,9 @@ NNOPS_BENCH(tile_expand_pad) {
         const int64_t oshape[] = {B, Hh, S, D};
         TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, o.data());
         ExpandAttributes attrs;
-        auto op = Expand::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"expand kv [1,8,1,128]->x2048", B * Hh * S * D * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { expand(attrs, vo, ins[0], ctx); });
     }
 
     // tile: [1,56,56,64] x2 on H
@@ -238,10 +235,9 @@ NNOPS_BENCH(tile_expand_pad) {
                       TensorLayout::NHWC);
         TileAttributes attrs;
         attrs.repeats = {1, 2, 1, 1};
-        auto op = Tile::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"tile H x2 [1,56,56,64]", 2 * N * H * W * C * 4 * 2, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { tile(attrs, vo, ins[0], ctx); });
     }
 
     // pad: [1,56,56,64] constant 1 on H and W
@@ -257,10 +253,9 @@ NNOPS_BENCH(tile_expand_pad) {
         attrs.pads = {0, 1, 1, 0, 0, 1, 1, 0};
         attrs.mode = PadAttributes::Mode::Constant;
         attrs.constant_value = 0.0f;
-        auto op = Pad::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"pad 1px [1,56,56,64]", N * (H + 2) * (W + 2) * C * 4 * 2, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { pad(attrs, vo, ins[0], ctx); });
     }
 }
 
@@ -285,10 +280,9 @@ NNOPS_BENCH(gather_scatter_flatten) {
         TensorView vo(std::span<const int64_t>(oshape, 2), DataType::f32, o.data());
         GatherAttributes attrs;
         attrs.axis = 0;
-        auto op = Gather::create(attrs, Backend::CPU);
         const TensorView ins[] = {vw, vi};
         const Row row{"gather embed [32000,4096] x128", T * D * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { gather(attrs, vo, ins[0], ins[1], ctx); });
     }
 
     // scatter_nd: 256 rows of a [4096, 1024] table (a kv-cache write)
@@ -309,10 +303,9 @@ NNOPS_BENCH(gather_scatter_flatten) {
         TensorView vu(std::span<const int64_t>(ushape, 2), DataType::f32, upd.data());
         TensorView vo(std::span<const int64_t>(dshape, 2), DataType::f32, o.data());
         ScatterNDAttributes attrs;
-        auto op = ScatterND::create(attrs, Backend::CPU);
         const TensorView ins[] = {vd, vi, vu};
         const Row row{"scatter_nd 256 rows of [4096,1024]", R * D * 4 * 2 + T * D * 4, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { scatter_nd(attrs, vo, ins[0], ins[1], ins[2], ctx); });
     }
 
     // flatten: NHWC [1,56,56,256] read as dense (the same dims, storage order)
@@ -324,10 +317,9 @@ NNOPS_BENCH(gather_scatter_flatten) {
         const int64_t oshape[] = {N, H, W, C};
         TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, o.data());
         FlattenAttributes attrs;
-        auto op = Flatten::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"flatten NHWC->dense [1,56,56,256]", N * H * W * C * 4 * 2, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { flatten(attrs, vo, ins[0], ctx); });
     }
 }
 
@@ -348,10 +340,9 @@ NNOPS_BENCH(broadcast_eltwise) {
         TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, o.data());
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Add;
-        auto op = Eltwise::create(attrs, Backend::CPU);
         const TensorView ins[] = {va, vb};
         const Row row{"add [2048,4096] + [4096]", M * Nn * 4 * 3, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { eltwise(attrs, vo, ins[0], ins[1], ctx); });
     }
 
     // scale a row by a [1,1] scalar tensor
@@ -367,10 +358,9 @@ NNOPS_BENCH(broadcast_eltwise) {
         TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, o.data());
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Mul;
-        auto op = Eltwise::create(attrs, Backend::CPU);
         const TensorView ins[] = {va, vb};
         const Row row{"mul [2048,4096] * scalar", M * Nn * 4 * 3, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { eltwise(attrs, vo, ins[0], ins[1], ctx); });
     }
 
     // where: a [1,1,4096] mask over two [2048,4096] branches
@@ -390,10 +380,9 @@ NNOPS_BENCH(broadcast_eltwise) {
         TensorView vy(std::span<const int64_t>(ashape, 2), DataType::f32, y.data());
         TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, o.data());
         WhereAttributes attrs;
-        auto op = Where::create(attrs, Backend::CPU);
         const TensorView ins[] = {vm, vx, vy};
         const Row row{"where mask[1,1,4096] [2048,4096]", M * Nn * 4 * 4, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { where(attrs, vo, ins[0], ins[1], ins[2], ctx); });
     }
 }
 
@@ -413,10 +402,10 @@ NNOPS_BENCH(resize_norm_batchnorm) {
         ResizeAttributes attrs;
         attrs.mode = ResizeMode::Linear;
         attrs.coord_mode = CoordinateTransformMode::HalfPixel;
-        auto op = Resize::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"resize bilinear x2 [1,64,64,256]", N * 4 * H * W * C * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { resize(attrs, vo, ins[0], ctx); });
     }
 
     // spatial BatchNorm in place: [1,56,56,256]
@@ -436,10 +425,14 @@ NNOPS_BENCH(resize_norm_batchnorm) {
         NormAttributes attrs;
         attrs.type = NormType::BatchNorm;
         attrs.spatial = true;
-        auto op = Norm::create(attrs, Backend::CPU);
-        const TensorView ins[] = {va, vs, vb, vm, vv2};
+        NormInputs in;
+        in.input = va;
+        in.scale = vs;
+        in.bias = vb;
+        in.mean = vm;
+        in.variance = vv2;
         const Row row{"batch_norm spatial [1,56,56,256]", N * H * W * C * 4 * 2, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { norm(attrs, vo, in, ctx); });
     }
 }
 
@@ -463,12 +456,11 @@ NNOPS_BENCH(select_tail) {
         attrs.axis = -1;
         attrs.k = K;
         attrs.sorted = true;
-        auto op = TopK::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
-        TensorView outs[] = {vov, voi};
         const Row row{"topk 5 of 151936", V * 4, 20};
-        row_all_arms(row, threads,
-                     [&](const ComputeContext& ctx) { op->compute(outs, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) {
+            topk(attrs, vov, voi, ins[0], ctx);
+        });
     }
 
     // top-64 over the same row: k large enough that the heap replaces a sort
@@ -487,12 +479,11 @@ NNOPS_BENCH(select_tail) {
         attrs.axis = -1;
         attrs.k = K;
         attrs.sorted = true;
-        auto op = TopK::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
-        TensorView outs[] = {vov, voi};
         const Row row{"topk 64 of 151936", V * 4, 20};
-        row_all_arms(row, threads,
-                     [&](const ComputeContext& ctx) { op->compute(outs, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) {
+            topk(attrs, vov, voi, ins[0], ctx);
+        });
     }
 
     // argmax over a vocabulary row
@@ -507,10 +498,10 @@ NNOPS_BENCH(select_tail) {
         ArgMinMaxAttributes attrs;
         attrs.type = ArgMinMaxType::Max;
         attrs.axis = -1;
-        auto op = ArgMax::create(attrs, Backend::CPU);
         const TensorView ins[] = {va};
         const Row row{"argmax of 151936", V * 4, 20};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(voi, ins, ctx); });
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { argmax(attrs, voi, ins[0], ctx); });
     }
 
     // per-token dequantize of an activation [2048,4096]
@@ -531,10 +522,9 @@ NNOPS_BENCH(select_tail) {
         TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, o.data());
         QuantLinearAttributes attrs;
         attrs.axis = -1;
-        auto op = DequantizeLinear::create(attrs, Backend::CPU);
         const TensorView ins[] = {va, vs, vz};
         const Row row{"dequant per-token [2048,4096]", M * Nn * 5, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { dequantize_linear(attrs, vo, ins[0], ins[1], ins[2], ctx); });
     }
 }
 
@@ -564,16 +554,14 @@ NNOPS_BENCH(elementwise_math) {
     auto bench_unary = [&](const char* name, UnaryType t) {
         UnaryAttributes attrs;
         attrs.type = t;
-        auto op = Unary::create(attrs, Backend::CPU);
         const Row row{name, N * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { unary(attrs, vo, ins[0], ctx); });
     };
     auto bench_act = [&](const char* name, ActivationType t) {
         ActivationAttributes attrs;
         attrs.type = t;
-        auto op = Activation::create(attrs, Backend::CPU);
         const Row row{name, N * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { activation(attrs, vo, ins[0], {}, ctx); });
     };
     bench_unary("exp", UnaryType::Exp);
     {
@@ -584,9 +572,8 @@ NNOPS_BENCH(elementwise_math) {
         const TensorView in2[] = {v2};
         UnaryAttributes ua;
         ua.type = UnaryType::Exp;
-        auto op2 = Unary::create(ua, Backend::CPU);
         const Row row2{"exp (2-D 512x2048)", N * 4 * 2, 10};
-        row_all_arms(row2, threads, [&](const ComputeContext& ctx) { op2->compute(o2, in2, ctx); });
+        row_all_arms(row2, threads, [&](const ComputeContext& ctx) { unary(ua, o2, in2[0], ctx); });
     }
     bench_unary("tanh", UnaryType::Tanh);
     bench_unary("sqrt", UnaryType::Sqrt);
@@ -599,9 +586,8 @@ NNOPS_BENCH(elementwise_math) {
         ClampAttributes attrs;
         attrs.min_val = -0.5f;
         attrs.max_val = 0.5f;
-        auto op = Clamp::create(attrs, Backend::CPU);
         const Row row{"clamp", N * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { clamp(attrs, vo, ins[0], ctx); });
     }
 }
 
@@ -624,23 +610,22 @@ NNOPS_BENCH(reduce_scan_softmax) {
         attrs.axes = {-1};
         attrs.type = t;
         attrs.keepdims = true;
-        auto op = Reduce::create(attrs, Backend::CPU);
         const Row row{t == ReduceType::Sum ? "reduce sum axis -1" : "reduce max axis -1",
                       M * Nn * 4 + M * 4, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vr, ins, ctx); });
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { reduce(attrs, vr, ins[0], ctx); });
     }
     {
         CumSumAttributes attrs;
         attrs.axis = -1;
-        auto op = CumSum::create(attrs, Backend::CPU);
         const Row row{"cumsum axis -1", M * Nn * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { cumsum(attrs, vo, ins[0], ctx); });
     }
     {
         SoftmaxAttributes attrs;
         attrs.axis = -1;
-        auto op = Softmax::create(attrs, Backend::CPU);
         const Row row{"softmax axis -1", M * Nn * 4 * 2, 10};
-        row_all_arms(row, threads, [&](const ComputeContext& ctx) { op->compute(vo, ins, ctx); });
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { softmax(attrs, vo, ins[0], ctx); });
     }
 }

@@ -325,7 +325,7 @@ void dwtconv_fp(const DwtConvGeom& gm, TensorView& output, std::span<const Tenso
 
 Status depthwise_transpose_conv_cpu(const DepthwiseTransposeConv2DAttributes& attrs,
                                     TensorView& output, std::span<const TensorView> inputs,
-                                    const ComputeContext& ctx, void* /*workspace*/)
+                                    const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];

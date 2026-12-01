@@ -93,8 +93,7 @@ void flatten_impl(const FlattenAttributes& /*attrs*/, TensorView& output,
 }
 
 Status flatten_cpu(const FlattenAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;

@@ -27,6 +27,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 
@@ -44,6 +45,56 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// Positional inputs -> NormInputs (the kernel's documented slot order).
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+}  // namespace
 using half = nnops::backend::cpu::half;
 
 namespace {
@@ -184,13 +235,13 @@ void run_table(const char* tag) {
         RoPEAttributes rattrs{};
         rattrs.rotary_dim = c.rotary_dim;
         rattrs.interleaved = c.interleaved;
-        auto rope = RoPE::create(rattrs, Backend::CPU);
+        auto rope = test::RoPEOp::create(rattrs, Backend::CPU);
 
         NormAttributes nattrs{};
         nattrs.type = NormType::RMSNorm;
         nattrs.axis = -1;
         nattrs.epsilon = 1e-5f;
-        auto norm = Norm::create(nattrs, Backend::CPU);
+
 
         const TensorView rope_in[]  = {x};
         const TensorView fused_in[] = {x, scale};
@@ -209,19 +260,19 @@ void run_table(const char* tag) {
             const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
             const auto arm_norm = [&] {
-                norm->compute(norm_out, norm_in, use_ctx, nullptr);
+                norm(nattrs, norm_out[0], norm_inputs(nattrs, norm_in), use_ctx);
             };
             const auto arm_rope = [&] {
-                rope->compute(out_view, rope_in, use_ctx, nullptr);
+                rope->compute(out_view, rope_in, use_ctx);
             };
             // Two-op arm: Norm writes tmp, then RoPE reads tmp.
             const TensorView pair_in[] = {tmp};
             const auto run_pair = [&] {
-                norm->compute(norm_out, norm_in, use_ctx, nullptr);
-                rope->compute(out_view, pair_in, use_ctx, nullptr);
+                norm(nattrs, norm_out[0], norm_inputs(nattrs, norm_in), use_ctx);
+                rope->compute(out_view, pair_in, use_ctx);
             };
             const auto run_fused = [&] {
-                rope->compute(out_view, fused_in, use_ctx, nullptr);
+                rope->compute(out_view, fused_in, use_ctx);
             };
 
             run_fused();  // warm-up / page faults

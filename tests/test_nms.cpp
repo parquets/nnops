@@ -8,6 +8,7 @@
 /// operator an output smaller than the selection.
 
 #include "nnops/ops/non_max_suppression.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
@@ -28,16 +29,21 @@ Case run_nms(const NonMaxSuppressionAttributes& attrs, const TensorView& boxes,
              const TensorView& scores, const TensorView* max_out, const TensorView* iou,
              const TensorView* score_thr, int64_t capacity)
 {
-    auto op = NonMaxSuppression::create(attrs, Backend::CPU);
-
-    std::vector<TensorView> ins = {boxes, scores};
     std::vector<TensorDesc> descs = {boxes.desc(), scores.desc()};
-    if (max_out != nullptr) { ins.push_back(*max_out); descs.push_back(max_out->desc()); }
-    if (iou != nullptr) { ins.push_back(*iou); descs.push_back(iou->desc()); }
-    if (score_thr != nullptr) { ins.push_back(*score_thr); descs.push_back(score_thr->desc()); }
+    if (max_out != nullptr) { descs.push_back(max_out->desc()); }
+    if (iou != nullptr) { descs.push_back(iou->desc()); }
+    if (score_thr != nullptr) { descs.push_back(score_thr->desc()); }
 
     // Exercise the descriptor path too; the capacity here is the caller's.
-    (void)op->getOutputTensorDesc(descs);
+    TensorDesc idx_desc, cnt_desc;
+    (void)non_max_suppression_output_desc(attrs, descs, idx_desc, cnt_desc);
+
+    NonMaxSuppressionInputs ins;
+    ins.boxes = boxes;
+    ins.scores = scores;
+    if (max_out != nullptr) { ins.max_output_boxes_per_class = *max_out; }
+    if (iou != nullptr) { ins.iou_threshold = *iou; }
+    if (score_thr != nullptr) { ins.score_threshold = *score_thr; }
 
     const int64_t idx_shape[] = {capacity, 3};
     std::vector<int64_t> idx(static_cast<size_t>(capacity * 3), -1);
@@ -47,8 +53,7 @@ Case run_nms(const NonMaxSuppressionAttributes& attrs, const TensorView& boxes,
     int64_t cnt = -1;
     TensorView cnt_view(cnt_shape, DataType::s64, &cnt);
 
-    TensorView outs[] = {idx_view, cnt_view};
-    if (op->compute(outs, ins) != Status::ok) {
+    if (non_max_suppression(attrs, idx_view, cnt_view, ins) != Status::ok) {
         return {};
     }
     Case c;
@@ -282,9 +287,8 @@ NNOPS_TEST(nms_validation) {
     {
         NonMaxSuppressionAttributes a;
         a.center_point_box = 2;
-        auto op = NonMaxSuppression::create(a, Backend::CPU);
         const TensorDesc ins[] = {boxes_v.desc(), scores_v.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 2), out_span) ==
+        NNOPS_EXPECT_TRUE(non_max_suppression_validate(a, std::span<const TensorDesc>(ins, 2), out_span) ==
                           Status::invalid_argument);
     }
     {
@@ -292,9 +296,8 @@ NNOPS_TEST(nms_validation) {
         const int64_t bad_ss[] = {1, 1, 3};
         TensorView bad_scores(bad_ss, DataType::f32, scores);
         NonMaxSuppressionAttributes a;
-        auto op = NonMaxSuppression::create(a, Backend::CPU);
         const TensorDesc ins[] = {boxes_v.desc(), bad_scores.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 2), out_span) ==
+        NNOPS_EXPECT_TRUE(non_max_suppression_validate(a, std::span<const TensorDesc>(ins, 2), out_span) ==
                           Status::invalid_argument);
     }
     {
@@ -303,20 +306,18 @@ NNOPS_TEST(nms_validation) {
         float bad_boxes[10] = {};
         TensorView bad_boxes_v(bad_bs, DataType::f32, bad_boxes);
         NonMaxSuppressionAttributes a;
-        auto op = NonMaxSuppression::create(a, Backend::CPU);
         const TensorDesc ins[] = {bad_boxes_v.desc(), scores_v.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 2), out_span) ==
+        NNOPS_EXPECT_TRUE(non_max_suppression_validate(a, std::span<const TensorDesc>(ins, 2), out_span) ==
                           Status::invalid_argument);
     }
     {
         // The count output must be a one-element s64 vector.
         NonMaxSuppressionAttributes a;
-        auto op = NonMaxSuppression::create(a, Backend::CPU);
         TensorDesc bad1 = out1;
         bad1.dtype = DataType::f32;
         const TensorDesc bad_outs[] = {out0, bad1};
         const TensorDesc ins[] = {boxes_v.desc(), scores_v.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 2),
+        NNOPS_EXPECT_TRUE(non_max_suppression_validate(a, std::span<const TensorDesc>(ins, 2),
                                        std::span<const TensorDesc>(bad_outs, 2)) ==
                           Status::invalid_argument);
     }

@@ -11,16 +11,29 @@ namespace nnops {
 NNOPS_DECLARE_CPU(PermuteAttributes, permute_cpu)
 NNOPS_DECLARE_CUDA(PermuteAttributes, permute_cuda)
 
-NNOPS_OP_BOILERPLATE(Permute, PermuteAttributes, backend::cpu::permute_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::permute_cuda), nullptr)
-
-std::vector<TensorDesc> Permute::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status permute_output_desc(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
-    return permute_output_shape(attrs_.perm, inputs);
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    // The helper indexes both perm and the input dims, so the descriptor query
+    // refuses a short or out-of-range permutation instead of reading past it.
+    const int64_t rank = inputs[0].rank;
+    if (static_cast<size_t>(rank) != attrs.perm.size()) {
+        return Status::invalid_argument;
+    }
+    for (int64_t p : attrs.perm) {
+        if (p < 0 || p >= rank) {
+            return Status::invalid_argument;
+        }
+    }
+    out = permute_output_shape(attrs.perm, inputs)[0];
+    return Status::ok;
 }
 
-Status Permute::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status permute_validate(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
 
@@ -28,8 +41,13 @@ Status Permute::validate(std::span<const TensorDesc> inputs,
     const auto& out = outputs[0];
     const int64_t rank = in.rank;
 
-    if (static_cast<size_t>(rank) != attrs_.perm.size()) {
+    if (static_cast<size_t>(rank) != attrs.perm.size()) {
         return Status::invalid_argument;
+    }
+    for (int64_t p : attrs.perm) {
+        if (p < 0 || p >= rank) {
+            return Status::invalid_argument;
+        }
     }
     NNOPS_TRY(detail::check_rank(rank, 1, TensorDesc::kMaxRank));
     if (!detail::is_movement_dtype(in.dtype)) {
@@ -47,22 +65,34 @@ Status Permute::validate(std::span<const TensorDesc> inputs,
     }
     for (int64_t i = 0; i < rank; ++i) {
         if (out.dims[static_cast<size_t>(i)] !=
-            in.dims[static_cast<size_t>(attrs_.perm[static_cast<size_t>(i)])]) {
+            in.dims[static_cast<size_t>(attrs.perm[static_cast<size_t>(i)])]) {
             return Status::invalid_argument;
         }
     }
     return Status::ok;
 }
 
-Status Permute::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status permute(const PermuteAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return permute_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::permute_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::permute_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

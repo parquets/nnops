@@ -12,19 +12,21 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ClampAttributes, clamp_cpu)
 NNOPS_DECLARE_CUDA(ClampAttributes, clamp_cuda)
 
-NNOPS_OP_BOILERPLATE(Clamp, ClampAttributes, backend::cpu::clamp_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::clamp_cuda), nullptr)
-
-std::vector<TensorDesc> Clamp::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status clamp_output_desc(const ClampAttributes&, std::span<const TensorDesc> inputs,
+                         TensorDesc& out)
 {
-    return {identity_output_shape(inputs)};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status Clamp::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+Status clamp_validate(const ClampAttributes&, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     // The kernel visits the output through the input's element type.
@@ -34,17 +36,29 @@ Status Clamp::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Clamp::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status clamp(const ClampAttributes& attrs, TensorView& out, TensorView input,
+             const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return clamp_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::clamp_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::clamp_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Clamp)
+NNOPS_INPLACE_ELEMENTWISE_FN(clamp)
 
 } // namespace nnops

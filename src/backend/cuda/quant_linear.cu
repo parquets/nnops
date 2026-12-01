@@ -210,7 +210,7 @@ Status dequantize_type(const QuantLinearAttributes& attrs, std::span<const Tenso
 } // anonymous namespace
 
 Status quantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     QGeom g;
@@ -230,8 +230,7 @@ Status quantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& outp
 }
 
 Status dequantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
-                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                              void*)
+                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     QGeom g;

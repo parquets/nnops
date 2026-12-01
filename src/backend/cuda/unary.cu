@@ -395,8 +395,7 @@ Status unary_quant_pair(const UnaryAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status unary_cuda(const UnaryAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const DataType dtype = inputs[0].data_type();
     const DataType out_dtype = output.data_type();

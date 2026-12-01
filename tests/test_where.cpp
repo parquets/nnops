@@ -12,6 +12,7 @@
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <vector>
 #include <limits>
@@ -28,16 +29,16 @@ NNOPS_TEST(where_basic) {
     TensorView xv(c_shape, DataType::f32, x);
     TensorView yv(c_shape, DataType::f32, y);
 
-    auto op = Where::create();
     const TensorDesc in_arr[] = {cv.desc(), xv.desc(), yv.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
+    TensorDesc desc0;
+    where_output_desc(WhereAttributes{}, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {cv, xv, yv};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(where(WhereAttributes{}, ov, ins[0], ins[1], ins[2]) == Status::ok);
 
     const float want[4] = {1, 20, 3, 40};
     for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -54,16 +55,16 @@ NNOPS_TEST(where_broadcast_condition) {
     float y[] = {10, 20, 30, 40, 50, 60};
     TensorView yv(d_shape, DataType::f32, y);
 
-    auto op = Where::create();
     const TensorDesc in_arr[] = {cv.desc(), xv.desc(), yv.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    TensorDesc desc0;
+    where_output_desc(WhereAttributes{}, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
     float out[6] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {cv, xv, yv};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(where(WhereAttributes{}, ov, ins[0], ins[1], ins[2]) == Status::ok);
 
     const float want[6] = {1, 2, 3, 40, 50, 60};
     for (int i = 0; i < 6; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -84,15 +85,15 @@ NNOPS_TEST(where_f16_exact) {
     TensorView xv(c_shape, DataType::f16, x);
     TensorView yv(c_shape, DataType::f16, y);
 
-    auto op = Where::create();
     const TensorDesc in_arr[] = {cv.desc(), xv.desc(), yv.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    TensorDesc desc0;
+    where_output_desc(WhereAttributes{}, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     half out[2];
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {cv, xv, yv};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(where(WhereAttributes{}, ov, ins[0], ins[1], ins[2]) == Status::ok);
 
     NNOPS_EXPECT_EQ(half_to_bits(out[0]), half_to_bits(y[0]));
     NNOPS_EXPECT_EQ(half_to_bits(out[1]), half_to_bits(x[1]));
@@ -108,15 +109,14 @@ NNOPS_TEST(where_rejects_bad_operands) {
     half h[2] = {};
     TensorView hv(shape, DataType::f16, h);
 
-    auto op = Where::create();
     const TensorDesc bad_cond[] = {cv.desc(), av.desc(), av.desc()};
     const TensorDesc out_desc[] = {av.desc()};
-    NNOPS_EXPECT_TRUE(op->validate(bad_cond, out_desc) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(where_validate(WhereAttributes{}, bad_cond, out_desc) == Status::unsupported);
 
     uint8_t c8[] = {1, 0};
     TensorView c8v(shape, DataType::u8, c8);
     const TensorDesc bad_branch[] = {c8v.desc(), av.desc(), hv.desc()};
-    NNOPS_EXPECT_TRUE(op->validate(bad_branch, out_desc) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(where_validate(WhereAttributes{}, bad_branch, out_desc) == Status::invalid_argument);
 }
 
 namespace {
@@ -129,12 +129,12 @@ void run_compare(CompareType type, const float* a, const float* b, size_t n,
 
     CompareAttributes attrs;
     attrs.type = type;
-    auto op = Compare::create(attrs);
     const TensorDesc in_arr[] = {av.desc(), bv.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorDesc desc0;
+    compare_output_desc(attrs, in_arr, desc0);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {av, bv};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(compare(attrs, ov, ins[0], ins[1]) == Status::ok);
 }
 
 }  // namespace
@@ -181,15 +181,15 @@ NNOPS_TEST(compare_broadcast_and_f16) {
 
     CompareAttributes attrs;
     attrs.type = CompareType::Greater;
-    auto op = Compare::create(attrs);
     const TensorDesc in_arr[] = {hv.desc(), tv.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
+    TensorDesc desc0;
+    compare_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
 
     uint8_t out[3] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {hv, tv};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(compare(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     const uint8_t want[3] = {0, 1, 1};
     for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_EQ(out[i], want[i]); }
@@ -224,14 +224,14 @@ NNOPS_TEST(logical_gates) {
     auto run = [&](LogicalType type, const uint8_t* want) {
         LogicalAttributes attrs;
         attrs.type = type;
-        auto op = Logical::create(attrs);
         const TensorDesc in_arr[] = {av.desc(), bv.desc()};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        NNOPS_EXPECT_EQ(descs[0].dtype, DataType::u8);
+        TensorDesc desc0;
+        logical_output_desc(attrs, in_arr, desc0);
+        NNOPS_EXPECT_EQ(desc0.dtype, DataType::u8);
         uint8_t out[4] = {};
-        TensorView ov = test::make_channel_first(descs[0], out);
+        TensorView ov = test::make_channel_first(desc0, out);
         const TensorView ins[] = {av, bv};
-        NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(logical(attrs, ov, ins[0], ins[1]) == Status::ok);
         for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_EQ(out[i], want[i]); }
     };
 
@@ -250,15 +250,15 @@ NNOPS_TEST(logical_not_int32) {
 
     LogicalAttributes attrs;
     attrs.type = LogicalType::Not;
-    auto op = Logical::create(attrs);
     const TensorDesc in_arr[] = {av.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
+    TensorDesc desc0;
+    logical_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
 
     uint8_t out[3] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {av};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(logical(attrs, ov, ins[0], {}) == Status::ok);
 
     const uint8_t want[3] = {1, 0, 0};
     for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_EQ(out[i], want[i]); }
@@ -272,14 +272,13 @@ NNOPS_TEST(logical_rejects_float) {
 
     LogicalAttributes attrs;
     attrs.type = LogicalType::Not;
-    auto op = Logical::create(attrs);
     const TensorDesc in_arr[] = {av.desc()};
     const TensorDesc out_desc[] = {av.desc()};
-    NNOPS_EXPECT_TRUE(op->validate(in_arr, out_desc) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(logical_validate(attrs, in_arr, out_desc) == Status::unsupported);
 
     TensorView ov = test::make_channel_first(av.desc(), out);
     const TensorView ins[] = {av};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(logical(attrs, ov, ins[0], {}) == Status::unsupported);
 }
 
 NNOPS_TEST(compare_rejects_mixed_dtypes) {
@@ -290,8 +289,8 @@ NNOPS_TEST(compare_rejects_mixed_dtypes) {
     TensorView av(shape, DataType::f32, a);
     TensorView hv(shape, DataType::f16, h);
 
-    auto op = Compare::create();
     const TensorDesc in_arr[] = {av.desc(), hv.desc()};
     const TensorDesc out_desc[] = {av.desc()};
-    NNOPS_EXPECT_TRUE(op->validate(in_arr, out_desc) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(compare_validate(CompareAttributes{}, in_arr, out_desc) ==
+                      Status::invalid_argument);
 }

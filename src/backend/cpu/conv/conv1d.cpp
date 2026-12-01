@@ -25,7 +25,7 @@
 namespace nnops::backend::cpu {
 
 Status depthwise_conv_cpu(const DepthwiseConvAttributes&, TensorView&, std::span<const TensorView>,
-                          const ComputeContext&, void*);
+                          const ComputeContext&);
 
 namespace {
 
@@ -46,7 +46,7 @@ bool is_depthwise_geometry(const Conv2DAttributes& attrs, const TensorView& w)
 } // anonymous namespace
 
 Status conv1d_cpu(const Conv1DAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
@@ -90,10 +90,10 @@ Status conv1d_cpu(const Conv1DAttributes& attrs, TensorView& output,
         dw.padding = {0, 0, a.padding[1]};
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
-        return depthwise_conv_cpu(dw, out4, ins, ctx, workspace);
+        return depthwise_conv_cpu(dw, out4, ins, ctx);
     }
 
-    return conv2d_implicit_gemm_kernel(a, out4, ins, ctx, workspace);
+    return conv2d_implicit_gemm_kernel(a, out4, ins, ctx);
 }
 
 } // namespace nnops::backend::cpu

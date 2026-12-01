@@ -6,26 +6,53 @@
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 
+#include <vector>
+
 namespace nnops {
 
 NNOPS_DECLARE_CPU(MoEAttributes, moe_cpu)
 
-NNOPS_OP_BOILERPLATE(MoE, MoEAttributes, backend::cpu::moe_cpu, nullptr, nullptr)
+namespace {
 
-std::vector<TensorDesc> MoE::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+constexpr size_t kMoESlots = 9;
+
+/// Flatten the named slots into the kernel's positional span. Trailing absent
+/// optionals are dropped; an interior absent slot stays, since the slots after
+/// it are still addressed by position. Five slots is the floor (the last
+/// required input is fc2_experts_weights).
+size_t flatten(const MoEInputs& in, TensorView (&slots)[kMoESlots])
 {
-    return moe_output_shape(inputs);
+    slots[0] = in.input;
+    slots[1] = in.router_probs;
+    slots[2] = in.fc1_experts_weights;
+    slots[3] = in.fc1_experts_bias;
+    slots[4] = in.fc2_experts_weights;
+    slots[5] = in.fc2_experts_bias;
+    slots[6] = in.fc3_experts_weights;
+    slots[7] = in.fc3_experts_bias;
+    slots[8] = in.router_weights;
+
+    size_t n = kMoESlots;
+    while (n > 5 && slots[n - 1].is_empty()) {
+        --n;
+    }
+    return n;
 }
 
-size_t MoE::getWorkspaceSize(std::span<const TensorDesc> /*inputs*/,
-                             std::span<const TensorDesc> /*outputs*/) const
+} // anonymous namespace
+
+Status moe_output_desc(const MoEAttributes&, std::span<const TensorDesc> inputs,
+                       TensorDesc& out)
 {
-    // Staging (gathered top-K tokens, per-expert activations) comes from the
-    // backend's internal pool, like MatMul/Attention/Conv2D.
-    return 0;
+    if (inputs.empty() || inputs[0].rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = moe_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status MoE::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
+Status moe_validate(const MoEAttributes&, std::span<const TensorDesc> inputs,
+                    std::span<const TensorDesc> outputs)
 {
     // At least 5 inputs (input, router_probs, fc1_w, fc1_b, fc2_w); fc1_b and
     // the tail may be omitted or passed as an empty view, so only the count
@@ -34,42 +61,54 @@ Status MoE::validate(std::span<const TensorDesc> inputs, std::span<const TensorD
     return detail::require(is_layout_supported(inputs[0].layout, LayoutSupport::Any));
 }
 
-Status MoE::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                    const ComputeContext& ctx, void* workspace)
+Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,
+           const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 5, 9, 1));
-    if (outputs[0].is_empty()) {
+    TensorView slots[kMoESlots];
+    const size_t n = flatten(inputs, slots);
+
+    if (out.is_empty()) {
         return Status::invalid_argument;
     }
 
     // Required: input, router_probs, fc1_w, fc2_w. fc1_b sits at index 3 and
     // may be empty.
     for (size_t i : {size_t{0}, size_t{1}, size_t{2}, size_t{4}}) {
-        if (inputs[i].is_empty()) {
+        if (slots[i].is_empty()) {
             return Status::invalid_argument;
         }
     }
-    const DataType dt0 = inputs[0].data_type();
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, dt0)) {
+    const DataType dt0 = slots[0].data_type();
+    if (!detail::dtype_in<DataType::f32, DataType::f16>(ctx.backend, dt0)) {
         return Status::unsupported;
     }
     // The three expert weights (fc1, fc2, fc3) may be block-packed — Q4_1 is
     // what MatMul already takes as a right-hand side — while the activations,
     // the biases and the router stay in the activation dtype.
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (inputs[i].is_empty() || inputs[i].data_type() == dt0) {
+    for (size_t i = 0; i < n; ++i) {
+        if (slots[i].is_empty() || slots[i].data_type() == dt0) {
             continue;
         }
         const bool weight = (i == 2 || i == 4 || i == 6);
-        if (!weight || !is_block_packed_dtype(inputs[i].data_type())) {
+        if (!weight || !is_block_packed_dtype(slots[i].data_type())) {
             return Status::invalid_argument;
         }
     }
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+
+    std::vector<TensorDesc> in_d;
+    in_d.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        in_d.push_back(slots[i].desc());
+    }
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(moe_validate(attrs, in_d, std::span<const TensorDesc>(&out_d, 1)));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::moe_cpu(attrs, out, std::span<const TensorView>(slots, n), ctx);
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

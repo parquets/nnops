@@ -29,16 +29,14 @@
 ///   4 sequence_lens [B] int32  5 initial_h [D,B,H]
 /// Outputs: 0 Y [T,D,B,H]  1 Y_h [D,B,H].
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/ops/recurrent.hpp"
 
 #include <cstdint>
-#include <memory>
 #include <span>
-#include <vector>
 
 namespace nnops {
 
@@ -66,54 +64,25 @@ struct GruAttributes {
     int64_t layout = 0;
 };
 
-class Gru : public OpBase {
-public:
-    static std::unique_ptr<Gru> create(const GruAttributes& attrs,
-                                       Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Gru> create(Backend backend = Backend::CPU) {
-        return create(GruAttributes{}, backend);
-    }
+/// Output descriptors: Y [T, D, B, H] and Y_h [D, B, H].
+Status gru_output_desc(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
+                       TensorDesc& y, TensorDesc& y_h);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute; Y and Y_h are the caller's buffers.
+Status gru(const GruAttributes& attrs, TensorView& y, TensorView& y_h,
+           const RecurrentInputs& inputs, const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    /// The recurrent family's prepacked weights, two-step like Conv2D's and
-    /// MatMul's: an empty outputs[0] queries the blob's descriptor, a
-    /// preallocated one receives W and R interleaved and packed, plus this
-    /// call's bias when inputs[3] is present. The blob is then the whole
-    /// weight — a prepacked compute() adds the bias it was packed with, not
-    /// the one in its own inputs. inputs are this op's own list; weights a
-    /// kernel cannot pack leave the query empty.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::Gru; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const GruAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Gru();
-
-private:
-    Gru(const GruAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    GruAttributes attrs_;
-    Backend backend_;
-};
+/// The recurrent family's prepacked weights, two-step like Conv2D's and
+/// MatMul's: the query answers the blob to allocate, the fill writes it. W and
+/// R are interleaved and packed, plus this call's bias when inputs.b holds
+/// one. The blob is then the whole weight — a prepacked call adds the bias it
+/// was packed with, not the one in its own inputs. Weights a kernel cannot
+/// pack leave the query unsupported.
+Status gru_prepack_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
+                        const ComputeContext& ctx, TensorDesc& out);
+Status gru_prepack(const GruAttributes& attrs, const RecurrentInputs& inputs,
+                   TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

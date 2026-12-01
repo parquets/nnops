@@ -429,8 +429,7 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
 // ============================================================
 
 Status depthwise_conv_cuda(const DepthwiseConvAttributes& attrs, TensorView& output,
-                           std::span<const TensorView> inputs, const ComputeContext& ctx,
-                           void* /*workspace*/)
+                           std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32:

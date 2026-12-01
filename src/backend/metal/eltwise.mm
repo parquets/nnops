@@ -37,8 +37,7 @@ bool same_shape(const TensorView& a, const TensorView& b) {
 }  // namespace
 
 Status eltwise_metal(const EltwiseAttributes& attrs, TensorView& /*output*/,
-                     std::span<const TensorView> inputs, const ComputeContext& ctx,
-                     void* /*workspace*/) {
+                     std::span<const TensorView> inputs, const ComputeContext& ctx) {
     const auto& a = inputs[0];
     const auto& b = inputs[1];
     if (!same_shape(a, b)) { return Status::unsupported; }

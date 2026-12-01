@@ -59,6 +59,225 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+std::vector<TensorDesc> reduce_desc(const ReduceAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(reduce_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status reduce_run(const ReduceAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, out, inputs[0], ctx);
+}
+
+Status reduce_run(const ReduceAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> argmax_desc(const ArgMinMaxAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(argminmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, out, inputs[0], ctx);
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, outs[0], inputs[0], ctx);
+}
+
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+std::vector<TensorDesc> norm_desc(const NormAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(norm_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status norm_run(const NormAttributes& attrs, TensorView& out,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, out, norm_inputs(attrs, inputs), ctx);
+}
+
+Status norm_run(const NormAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, outs[0], norm_inputs(attrs, inputs), ctx);
+}
+
+std::vector<TensorDesc> softmax_desc(const SoftmaxAttributes& attrs,
+                                     std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(softmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, TensorView& out,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, out, inputs[0], ctx);
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, std::span<TensorView> outs,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> resize_desc(const ResizeAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(resize_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status resize_run(const ResizeAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, out, inputs[0], ctx);
+}
+
+Status resize_run(const ResizeAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> grid_sample_desc(const GridSampleAttributes& attrs,
+                                         std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(grid_sample_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, TensorView& out,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, out, inputs[0], inputs[1], ctx);
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, std::span<TensorView> outs,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, outs[0], inputs[0], inputs[1], ctx);
+}
+
+std::vector<TensorDesc> pooling_desc(const PoolingAttributes& attrs,
+                                     std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(pooling_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status pooling_run(const PoolingAttributes& attrs, TensorView& out,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pooling(attrs, out, inputs[0], ctx);
+}
+
+Status pooling_run(const PoolingAttributes& attrs, std::span<TensorView> outs,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pooling(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> topk_desc(const TopKAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc values, indices;
+    if (!is_ok(topk_output_desc(attrs, inputs, values, indices))) {
+        return {};
+    }
+    return {values, indices};
+}
+
+Status topk_run(const TopKAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return topk(attrs, outs[0], outs[1], inputs[0], ctx);
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -370,24 +589,21 @@ NNOPS_TEST(pitched_unary_activation_clamp) {
     {
         UnaryAttributes attrs;
         attrs.type = UnaryType::Exp;
-        auto op = Unary::create(attrs, Backend::CPU);
         expect_pitched_same("unary exp", {in}, {out}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return unary(attrs, o[0], i[0]); });
     }
     {
         ActivationAttributes attrs;
         attrs.type = ActivationType::Gelu;
-        auto op = Activation::create(attrs, Backend::CPU);
         expect_pitched_same("activation gelu", {in}, {out}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return activation(attrs, o[0], i[0], {}); });
     }
     {
         ClampAttributes attrs;
         attrs.min_val = -0.5f;
         attrs.max_val = 0.5f;
-        auto op = Clamp::create(attrs, Backend::CPU);
         expect_pitched_same("clamp", {in}, {out}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return clamp(attrs, o[0], i[0]); });
     }
 }
 
@@ -401,16 +617,14 @@ NNOPS_TEST(pitched_eltwise_broadcast_where_compare) {
     {
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Add;
-        auto op = Eltwise::create(attrs, Backend::CPU);
         expect_pitched_same("eltwise add [3,4,5]+[5]", {a_desc, b_desc}, {out_desc}, {a, b},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return eltwise(attrs, o[0], i[0], i[1]); });
     }
     {
         CompareAttributes attrs;
         attrs.type = CompareType::Greater;
-        auto op = Compare::create(attrs, Backend::CPU);
         expect_pitched_same("compare >", {a_desc, b_desc}, {desc_of({3, 4, 5}, DataType::u8)},
-                            {a, b}, [&](auto i, auto o) { return op->compute(o[0], i); });
+                            {a, b}, [&](auto i, auto o) { return compare(attrs, o[0], i[0], i[1]); });
     }
     {
         // A broadcast mask over a pitched Dense tensor.
@@ -419,9 +633,8 @@ NNOPS_TEST(pitched_eltwise_broadcast_where_compare) {
             mask[i] = static_cast<uint8_t>(i & 1u);
         }
         WhereAttributes attrs;
-        auto op = Where::create(attrs, Backend::CPU);
         expect_pitched_same("where mask[1,1,5]", {desc_of({1, 1, 5}, DataType::u8), a_desc, a_desc},
-                            {out_desc}, {mask, a, a}, [&](auto i, auto o) { return op->compute(o[0], i); });
+                            {out_desc}, {mask, a, a}, [&](auto i, auto o) { return where(attrs, o[0], i[0], i[1], i[2]); });
     }
 }
 
@@ -438,34 +651,30 @@ NNOPS_TEST(pitched_reduce_argmax_cumsum) {
         attrs.axes = {1};
         attrs.type = ReduceType::Sum;
         attrs.keepdims = true;
-        auto op = Reduce::create(attrs, Backend::CPU);
         expect_pitched_same("reduce sum axis1", {in}, {desc_of({3, 1})}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return reduce_run(attrs, o[0], i); });
     }
     {
         ReduceAttributes attrs;
         attrs.axes = {0};
         attrs.type = ReduceType::Max;
         attrs.keepdims = true;
-        auto op = Reduce::create(attrs, Backend::CPU);
         expect_pitched_same("reduce max axis0", {in}, {desc_of({1, 6})}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return reduce_run(attrs, o[0], i); });
     }
     {
         ArgMinMaxAttributes attrs;
         attrs.type = ArgMinMaxType::Max;
         attrs.axis = -1;
         attrs.keepdims = true;
-        auto op = ArgMax::create(attrs, Backend::CPU);
         expect_pitched_same("argmax axis -1", {in}, {desc_of({3, 1}, DataType::s64)}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return argmax_run(attrs, o[0], i); });
     }
     {
         CumSumAttributes attrs;
         attrs.axis = -1;
-        auto op = CumSum::create(attrs, Backend::CPU);
         expect_pitched_same("cumsum axis -1", {in}, {in}, {data},
-                            [&](auto i, auto o) { return op->compute(o[0], i); }, 1e-6);
+                            [&](auto i, auto o) { return cumsum(attrs, o[0], i[0]); }, 1e-6);
     }
 }
 
@@ -482,17 +691,15 @@ NNOPS_TEST(pitched_norm_softmax) {
         NormAttributes attrs;
         attrs.type = NormType::LayerNorm;
         attrs.axis = -1;
-        auto op = Norm::create(attrs, Backend::CPU);
         expect_pitched_same("layer_norm axis -1", {x_desc, param, param}, {x_desc},
-                            {x, scale, bias}, [&](auto i, auto o) { return op->compute(o[0], i); },
+                            {x, scale, bias}, [&](auto i, auto o) { return norm_run(attrs, o[0], i); },
                             1e-5);
     }
     {
         SoftmaxAttributes attrs;
         attrs.axis = -1;
-        auto op = Softmax::create(attrs, Backend::CPU);
         expect_pitched_same("softmax axis -1 (NHWC)", {x_desc}, {x_desc}, {x},
-                            [&](auto i, auto o) { return op->compute(o[0], i); }, 1e-5);
+                            [&](auto i, auto o) { return softmax_run(attrs, o[0], i); }, 1e-5);
     }
     {
         // The same softmax on a Dense view: the contiguous fast path needs a
@@ -501,9 +708,8 @@ NNOPS_TEST(pitched_norm_softmax) {
         const Bytes xb = f32_bytes(ramp(24, -1.0f, 1.0f));
         SoftmaxAttributes attrs;
         attrs.axis = -1;
-        auto op = Softmax::create(attrs, Backend::CPU);
         expect_pitched_same("softmax axis -1 (Dense)", {xd}, {xd}, {xb},
-                            [&](auto i, auto o) { return op->compute(o[0], i); }, 1e-5);
+                            [&](auto i, auto o) { return softmax_run(attrs, o[0], i); }, 1e-5);
     }
 }
 
@@ -517,9 +723,8 @@ NNOPS_TEST(pitched_flatten_slice_permute) {
         const auto in = desc_of({1, 2, 3, 4}, DataType::f32, TensorLayout::NHWC);
         const auto out = desc_of({1, 2, 3, 4});
         FlattenAttributes attrs;
-        auto op = Flatten::create(attrs, Backend::CPU);
         expect_pitched_same("flatten NHWC->dense", {in}, {out}, {f32_bytes(ramp(24, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return flatten(attrs, o[0], i[0]); });
     }
     // Slice on a padded Dense tensor, into a padded output.
     {
@@ -529,9 +734,8 @@ NNOPS_TEST(pitched_flatten_slice_permute) {
         attrs.axes = {1};
         attrs.starts = {2};
         attrs.ends = {5};
-        auto op = Slice::create(attrs, Backend::CPU);
         expect_pitched_same("slice cols 2..4", {in}, {out}, {f32_bytes(ramp(21, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return slice(attrs, o[0], i[0]); });
     }
     // A general permutation (not the last-two swap) with a padded output.
     {
@@ -539,9 +743,8 @@ NNOPS_TEST(pitched_flatten_slice_permute) {
         const auto out = desc_of({3, 2, 4});
         PermuteAttributes attrs;
         attrs.perm = {1, 0, 2};
-        auto op = Permute::create(attrs, Backend::CPU);
         expect_pitched_same("permute [1,0,2]", {in}, {out}, {f32_bytes(ramp(24, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return permute(attrs, o[0], i[0]); });
     }
 }
 
@@ -554,9 +757,8 @@ NNOPS_TEST(pitched_copy_family) {
         const auto out = desc_of({1, 2, 3, 4}, DataType::f32, TensorLayout::NHWC);
         ConcatAttributes attrs;
         attrs.axis = -1;
-        auto op = Concat::create(attrs, Backend::CPU);
         expect_pitched_same("concat axis -1 (NHWC)", {in, in}, {out}, {a, a},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return concat(attrs, o[0], i); });
     }
     // Split along the last axis.
     {
@@ -565,10 +767,9 @@ NNOPS_TEST(pitched_copy_family) {
         SplitAttributes attrs;
         attrs.axis = -1;
         attrs.split = {2, 2};
-        auto op = Split::create(attrs, Backend::CPU);
         expect_pitched_same("split axis -1 (NHWC)", {in}, {out, out},
                             {f32_bytes(ramp(24, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o, i); });
+                            [&](auto i, auto o) { return split(attrs, o, i[0]); });
     }
     // Tile along H.
     {
@@ -576,9 +777,8 @@ NNOPS_TEST(pitched_copy_family) {
         const auto out = desc_of({1, 4, 3, 2}, DataType::f32, TensorLayout::NHWC);
         TileAttributes attrs;
         attrs.repeats = {1, 2, 1, 1};
-        auto op = Tile::create(attrs, Backend::CPU);
         expect_pitched_same("tile H x2 (NHWC)", {in}, {out}, {a},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return tile(attrs, o[0], i[0]); });
     }
     // Pad one pixel on H and W.
     {
@@ -588,9 +788,8 @@ NNOPS_TEST(pitched_copy_family) {
         attrs.pads = {0, 1, 1, 0, 0, 1, 1, 0};
         attrs.mode = PadAttributes::Mode::Constant;
         attrs.constant_value = 0.5f;
-        auto op = Pad::create(attrs, Backend::CPU);
         expect_pitched_same("pad 1px (NHWC)", {in}, {out}, {a},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return pad(attrs, o[0], i[0]); });
     }
 }
 
@@ -603,10 +802,9 @@ NNOPS_TEST(pitched_gather_scatter_embed_pixel_shuffle) {
         const auto out = desc_of({3, 5});
         GatherAttributes attrs;
         attrs.axis = 0;
-        auto op = Gather::create(attrs, Backend::CPU);
         expect_pitched_same("gather axis 0", {table, indices}, {out},
                             {f32_bytes(ramp(30, -1, 1)), s32_bytes(idx)},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return gather(attrs, o[0], i[0], i[1]); });
     }
     // ScatterND over rows of a padded table.
     {
@@ -615,11 +813,10 @@ NNOPS_TEST(pitched_gather_scatter_embed_pixel_shuffle) {
         const auto indices = desc_of({2, 1}, DataType::s64);
         const auto updates = desc_of({2, 5});
         ScatterNDAttributes attrs;
-        auto op = ScatterND::create(attrs, Backend::CPU);
         expect_pitched_same("scatter_nd rows", {data, indices, updates}, {data},
                             {f32_bytes(ramp(25, -1, 1)), s64_bytes(idx),
                              f32_bytes(ramp(10, 5, 9))},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return scatter_nd(attrs, o[0], i[0], i[1], i[2]); });
     }
     // Embedding lookup out of a padded weight table.
     {
@@ -628,10 +825,9 @@ NNOPS_TEST(pitched_gather_scatter_embed_pixel_shuffle) {
         const auto indices = desc_of({2}, DataType::s32);
         const auto out = desc_of({2, 5});
         EmbedAttributes attrs;
-        auto op = Embed::create(attrs, Backend::CPU);
         expect_pitched_same("embed", {weight, indices}, {out},
                             {f32_bytes(ramp(30, -1, 1)), s32_bytes(idx)},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return embed(attrs, o[0], i[0], i[1]); });
     }
     // PixelShuffle b=2 on a padded NHWC view.
     {
@@ -640,9 +836,8 @@ NNOPS_TEST(pitched_gather_scatter_embed_pixel_shuffle) {
         PixelShuffleAttributes attrs;
         attrs.block_size = 2;
         attrs.mode = PixelShuffleMode::Dcr;
-        auto op = PixelShuffle::create(attrs, Backend::CPU);
         expect_pitched_same("pixel_shuffle b2", {in}, {out}, {f32_bytes(ramp(32, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return pixel_shuffle(attrs, o[0], i[0]); });
     }
 }
 
@@ -659,9 +854,8 @@ NNOPS_TEST(pitched_resize_grid_sample_pool) {
         ResizeAttributes attrs;
         attrs.mode = ResizeMode::Linear;
         attrs.coord_mode = CoordinateTransformMode::HalfPixel;
-        auto op = Resize::create(attrs, Backend::CPU);
         expect_pitched_same("resize bilinear x2", {in}, {out}, {x},
-                            [&](auto i, auto o) { return op->compute(o[0], i); }, 1e-6);
+                            [&](auto i, auto o) { return resize_run(attrs, o[0], i); }, 1e-6);
     }
     {
         const auto out = desc_of({1, 3, 4, 6}, DataType::f32, TensorLayout::NHWC);
@@ -672,10 +866,9 @@ NNOPS_TEST(pitched_resize_grid_sample_pool) {
         }
         GridSampleAttributes attrs;
         attrs.mode = GridSampleMode::Bilinear;
-        auto op = GridSample::create(attrs, Backend::CPU);
         expect_pitched_same("grid_sample bilinear", {in, desc_of({1, 3, 4, 2})}, {out},
                             {x, f32_bytes(grid)},
-                            [&](auto i, auto o) { return op->compute(o[0], i); }, 1e-6);
+                            [&](auto i, auto o) { return grid_sample_run(attrs, o[0], i); }, 1e-6);
     }
     {
         const auto out = desc_of({1, 2, 2, 6}, DataType::f32, TensorLayout::NHWC);
@@ -683,9 +876,8 @@ NNOPS_TEST(pitched_resize_grid_sample_pool) {
         attrs.type = PoolingType::Max;
         attrs.kernel_shape = {2, 2, 2};
         attrs.stride = {2, 2, 2};
-        auto op = Pooling::create(attrs, Backend::CPU);
         expect_pitched_same("max_pool 2x2 s2", {in}, {out}, {x},
-                            [&](auto i, auto o) { return op->compute(o[0], i); });
+                            [&](auto i, auto o) { return pooling_run(attrs, o[0], i); });
     }
 }
 
@@ -711,9 +903,8 @@ NNOPS_TEST(pitched_quant_linear_topk) {
         const auto odesc = desc_of({M, N});
         QuantLinearAttributes attrs;
         attrs.axis = -1;
-        auto op = DequantizeLinear::create(attrs, Backend::CPU);
         expect_pitched_same("dequantize per-token", {qdesc, sdesc, zdesc}, {odesc},
-                            {qb, scale, zpb}, [&](auto i, auto o) { return op->compute(o[0], i); });
+                            {qb, scale, zpb}, [&](auto i, auto o) { return dequantize_linear(attrs, o[0], i[0], i[1], i[2]); });
     }
     // TopK over the last axis of a padded Dense tensor.
     {
@@ -725,8 +916,7 @@ NNOPS_TEST(pitched_quant_linear_topk) {
         attrs.axis = -1;
         attrs.k = 3;
         attrs.sorted = true;
-        auto op = TopK::create(attrs, Backend::CPU);
         expect_pitched_same("topk 3 of 6", {in}, {vout, iout}, {f32_bytes(ramp(12, -1, 1))},
-                            [&](auto i, auto o) { return op->compute(o, i); });
+                            [&](auto i, auto o) { return topk_run(attrs, o, i); });
     }
 }

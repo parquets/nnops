@@ -6,12 +6,11 @@
 /// log(sum) instead. A temperature T divides the max-shifted logits by T
 /// (equivalently softmax(x/T)). f32/f16 input only; NHWC/NDHWC.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -28,52 +27,21 @@ struct SoftmaxAttributes {
     float temperature = 1.0f;
 };
 
-/// Softmax over `axis`; input and output share shape.
-class Softmax : public OpBase {
-public:
-    static std::unique_ptr<Softmax> create(const SoftmaxAttributes& attrs = {},
-                                           Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Softmax> create(Backend backend) {
-        return create(SoftmaxAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read. Softmax
+/// preserves the input's shape.
+Status softmax_output_desc(const SoftmaxAttributes& attrs,
+                           std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute. The walk is stride-driven, so Dense and channel-last both work;
+/// the output must carry the input's dtype.
+Status softmax(const SoftmaxAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Softmax; }
-    Backend getBackend() const override { return backend_; }
-
-    /// NHWC/NDHWC only; packed layouts are refused.
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const SoftmaxAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in softmax.cpp
-    ~Softmax();
-
-private:
-    Softmax(const SoftmaxAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    SoftmaxAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernel reads before it stores, so `out` may take
+/// the storage of an input with the same element geometry.
+bool softmax_supports_inplace(std::span<const TensorDesc> inputs,
+                              std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

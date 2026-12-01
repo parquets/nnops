@@ -21,7 +21,7 @@
 /// compensation all index from 0. The bias is fp on an fp destination and
 /// int32 on s8/u8, as on Conv2D.
 ///
-/// The prepacked blob (Conv3D::prepackWeights) holds each group's dense
+/// The prepacked blob (conv3d_prepack) holds each group's dense
 /// k-major matrix, not MatMul's segmented s8 panels: those fold one activation
 /// convention's shift into the blob, and this route accepts u8, s8 and fp
 /// activations alike.
@@ -245,8 +245,7 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
         mm.output_dtype = odt;
         mm.act_quant_dtype = attrs.act_quant_dtype;
         mm.epilogue = attrs.epilogue;
-        matmul_cpu(mm, cm, std::span<const TensorView>(ins, static_cast<size_t>(ni)), ictx,
-                   nullptr);
+        matmul_cpu(mm, cm, std::span<const TensorView>(ins, static_cast<size_t>(ni)), ictx);
 
         if (direct) {
             return;

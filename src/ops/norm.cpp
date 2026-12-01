@@ -7,15 +7,16 @@
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 
+#include "nnops/detail/small_vector.hpp"
+
 namespace nnops {
 
 NNOPS_DECLARE_CPU(NormAttributes, norm_cpu)
 NNOPS_DECLARE_CUDA(NormAttributes, norm_cuda)
 
-NNOPS_OP_BOILERPLATE(Norm, NormAttributes, backend::cpu::norm_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::norm_cuda), nullptr)
-
 namespace {
+
+constexpr size_t kNormSlots = 10;
 
 /// Expected input count range for each norm type, as {min_inputs, max_inputs}.
 /// A pre-add residual occupies one fixed trailing slot, so the count is exact
@@ -58,6 +59,59 @@ std::pair<int, int> norm_input_range(NormType type, bool add_residual, bool gate
     return range;
 }
 
+/// The named slots back to the positional list the kernels take; see the
+/// order documented on NormInputs.
+size_t flatten(const NormAttributes& attrs, const NormInputs& in,
+               TensorView (&slots)[kNormSlots])
+{
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    size_t n = 0;
+    slots[n++] = in.input;
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        slots[n++] = in.scale;
+        slots[n++] = in.bias;
+        slots[n++] = in.mean;
+        slots[n++] = in.variance;
+        break;
+    case NormType::LayerNorm:
+        slots[n++] = in.scale;
+        // The residual keeps a fixed slot, so the bias slot stays in the list
+        // even when AdaLN supplies no affine.
+        if (!in.bias.is_empty() || attrs.add_residual) {
+            slots[n++] = in.bias;
+        }
+        break;
+    case NormType::GroupNorm:
+        slots[n++] = in.scale;
+        if (!in.bias.is_empty()) {
+            slots[n++] = in.bias;
+        }
+        break;
+    case NormType::RMSNorm:
+        slots[n++] = in.scale;
+        break;
+    case NormType::L2Norm:
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        slots[n++] = in.residual;
+    }
+    if (gated) {
+        slots[n++] = in.gate;
+    }
+    if (attrs.modulate) {
+        slots[n++] = in.mod_scale;
+        slots[n++] = in.mod_shift;
+        if (attrs.modulation_gate) {
+            slots[n++] = in.mod_gate;
+        }
+    }
+    return n;
+}
+
 /// NumPy broadcast of one modulation tensor against X over X's leading dims
 /// (the normalized axis is the rank-1 tail, so the last dim is the shared
 /// width). `last_dim` is the width the modulation's own last axis must match.
@@ -86,37 +140,41 @@ bool modulation_shape_ok(const TensorDesc& mod, const TensorDesc& x, int64_t las
 
 } // anonymous namespace
 
-std::vector<TensorDesc> Norm::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status norm_output_desc(const NormAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& out)
 {
-    auto out = identity_output_shape(inputs);
+    if (inputs.empty() || inputs[0].rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
     // Quantized X (s8/u8): the output storage type is chosen by the caller —
     // f32/f16 to read back dequantized values, s8/u8 to requantize.
     if (is_quantized_dtype(inputs[0].dtype)) {
-        out[0].dtype = attrs_.output_dtype;
+        out.dtype = attrs.output_dtype;
     }
-    return out;
+    return Status::ok;
 }
 
-Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
+Status norm_validate(const NormAttributes& attrs, std::span<const TensorDesc> inputs,
+                     std::span<const TensorDesc> outputs)
 {
-    const bool gated = attrs_.gate_activation != EpilogueActivateType::None;
-    const bool modulate = attrs_.modulate;
-    const bool mod_gate = modulate && attrs_.modulation_gate;
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const bool modulate = attrs.modulate;
+    const bool mod_gate = modulate && attrs.modulation_gate;
 
     // The 1-centered weight is a scale transform: LayerNorm and RMSNorm read
     // scale through norm_apply_row, which applies it. BatchNorm folds ns/nb
     // itself, GroupNorm broadcasts one pair per group, and L2Norm has no
     // weight at all.
-    if (attrs_.one_plus_weight && attrs_.type != NormType::LayerNorm &&
-        attrs_.type != NormType::RMSNorm) {
+    if (attrs.one_plus_weight && attrs.type != NormType::LayerNorm &&
+        attrs.type != NormType::RMSNorm) {
         return Status::unsupported;
     }
 
     // RMSNormGated is the gated form's one model (GatedDeltaNet): the gate is a
     // per-element multiplier over the normalized row (`act(g)`, then `add_to`),
     // which only the RMSNorm row kernel has -- the CUDA one included.
-    if (gated &&
-        (attrs_.type != NormType::RMSNorm || !is_gate_activation(attrs_.gate_activation))) {
+    if (gated && (attrs.type != NormType::RMSNorm || !is_gate_activation(attrs.gate_activation))) {
         return Status::unsupported;
     }
 
@@ -124,16 +182,15 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
     // contiguous tail and has no quantized route, its gate is AdaLN-Zero's
     // (a plain multiply, not an activation), and the two trailing-gate forms
     // would compete for the same slot.
-    if (attrs_.modulation_gate && !modulate) {
+    if (attrs.modulation_gate && !modulate) {
         return Status::invalid_argument;
     }
-    if (modulate &&
-        (attrs_.type == NormType::BatchNorm || gated || backend_ != Backend::CPU)) {
+    if (modulate && (attrs.type == NormType::BatchNorm || gated)) {
         return Status::unsupported;
     }
 
     const auto [min_n, max_n] =
-        norm_input_range(attrs_.type, attrs_.add_residual, gated, modulate, mod_gate);
+        norm_input_range(attrs.type, attrs.add_residual, gated, modulate, mod_gate);
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), static_cast<size_t>(min_n),
                                    static_cast<size_t>(max_n), 1));
     if (inputs.empty()) {
@@ -142,14 +199,14 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
     const TensorDesc& x = inputs[0];
     // Spatial BatchNorm and GroupNorm walk the NHWC/NDHWC pixel order; a dense
     // activation has no route.
-    if ((attrs_.type == NormType::BatchNorm && attrs_.spatial) ||
-        attrs_.type == NormType::GroupNorm) {
+    if ((attrs.type == NormType::BatchNorm && attrs.spatial) ||
+        attrs.type == NormType::GroupNorm) {
         if (!is_channel_last(x.layout)) {
             return Status::unsupported;
         }
     }
     const int64_t rank = x.rank;
-    const int64_t axis = attrs_.axis < 0 ? attrs_.axis + rank : attrs_.axis;
+    const int64_t axis = attrs.axis < 0 ? attrs.axis + rank : attrs.axis;
     const bool tail = (axis == rank - 1);
     const auto same_as_x = [&](const TensorDesc& t) {
         if (t.rank != rank || t.numel() != x.numel()) {
@@ -183,8 +240,8 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
     // so the type's own slots keep their indices.
     if (modulate) {
         if (is_quantized_dtype(x.dtype) || !tail ||
-            (attrs_.type != NormType::LayerNorm && attrs_.type != NormType::RMSNorm &&
-             attrs_.type != NormType::GroupNorm && attrs_.type != NormType::L2Norm)) {
+            (attrs.type != NormType::LayerNorm && attrs.type != NormType::RMSNorm &&
+             attrs.type != NormType::GroupNorm && attrs.type != NormType::L2Norm)) {
             return Status::unsupported;
         }
         const size_t mod_first = inputs.size() - (mod_gate ? 3u : 2u);
@@ -197,7 +254,7 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
             return Status::unsupported;
         }
 
-        if (attrs_.type == NormType::GroupNorm) {
+        if (attrs.type == NormType::GroupNorm) {
             // FiLM: per channel, optionally per sample.
             const int64_t C = x.dims[static_cast<size_t>(rank - 1)];
             const auto group_mod_ok = [&](const TensorDesc& m) {
@@ -224,14 +281,14 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
         }
     }
 
-    if (!attrs_.add_residual) {
+    if (!attrs.add_residual) {
         return Status::ok;
     }
 
     // The fused `norm(x + r)` is the contiguous-tail case only, on a floating
     // X: the row kernels read both operands as one run.
-    if (attrs_.type != NormType::LayerNorm && attrs_.type != NormType::RMSNorm &&
-        attrs_.type != NormType::L2Norm) {
+    if (attrs.type != NormType::LayerNorm && attrs.type != NormType::RMSNorm &&
+        attrs.type != NormType::L2Norm) {
         return Status::unsupported;
     }
     const size_t trailing = (gated ? 1u : 0u) + (modulate ? (mod_gate ? 3u : 2u) : 0u);
@@ -248,36 +305,59 @@ Status Norm::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
     return Status::ok;
 }
 
-Status Norm::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                     const ComputeContext& ctx, void* workspace)
+Status norm(const NormAttributes& attrs, TensorView& out, const NormInputs& inputs,
+            const ComputeContext& ctx)
 {
-    if (attrs_.modulate) {
+    TensorView slots[kNormSlots];
+    const size_t n = flatten(attrs, inputs, slots);
+    const std::span<const TensorView> in(slots, n);
+    TensorView outs[] = {out};
+
+    if (attrs.modulate) {
         // AdaLN drops the learned affine: `scale`, `bias` and (without
         // add_residual) `residual` may arrive as empty views, so only the
         // slots that hold data are checked.
-        if (outputs.empty() || outputs[0].is_empty() || inputs.empty() ||
-            inputs[0].is_empty()) {
+        if (out.is_empty() || slots[0].is_empty()) {
             return Status::invalid_argument;
         }
-        const bool bf16_ok = detail::backend_has_bf16(backend_);
-        if (!bf16_ok && outputs[0].data_type() == DataType::bf16) {
+        const bool bf16_ok = detail::backend_has_bf16(ctx.backend);
+        if (!bf16_ok && out.data_type() == DataType::bf16) {
             return Status::unsupported;
         }
-        for (const auto& v : inputs) {
+        for (const auto& v : in) {
             if (!v.is_empty() && !bf16_ok && v.data_type() == DataType::bf16) {
                 return Status::unsupported;
             }
         }
     } else {
-        NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1));
+        NNOPS_TRY(detail::check_views(ctx.backend, outs, in, 1));
     }
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+
+    detail::SmallVector<TensorDesc, kNormSlots> in_d;
+    for (const auto& v : in) {
+        in_d.push_back(v.desc());
+    }
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(norm_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                            std::span<const TensorDesc>(&out_d, 1)));
+
+    // Backend capability: the modulated row kernel is CPU-only.
+    if (attrs.modulate && ctx.backend != Backend::CPU) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::norm_cpu(attrs, out, in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::norm_cuda(attrs, out, in, ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Norm)
+NNOPS_INPLACE_ELEMENTWISE_FN(norm)
 
 } // namespace nnops

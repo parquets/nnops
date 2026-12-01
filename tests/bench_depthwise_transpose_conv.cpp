@@ -153,8 +153,6 @@ void run_case(const DwtCase& c, const std::vector<int>& threads, int iters, int 
     gen_attrs.groups      = c.C;
 
     // ---- the two fp arms: two routes on the same storage ---------------
-    auto dwt_op = DepthwiseTransposeConv2D::create(dwt_attrs, Backend::CPU);
-    auto gen_op = TransposeConv2D::create(gen_attrs, Backend::CPU);
 
     auto in_cl_vec = test::to_channel_last<float>(
         std::span<const float>(in_vec.data(), in_vec.size()), 1, c.C, c.IH * c.IW);
@@ -171,7 +169,8 @@ void run_case(const DwtCase& c, const std::vector<int>& threads, int iters, int 
                     w_vec.data(), TensorLayout::Dense);
     const TensorView cl_ins[] = {in_cl, w_hwcm};
     const TensorDesc cl_desc[] = {in_cl.desc(), w_hwcm.desc()};
-    const auto cl_out_desc = dwt_op->getOutputTensorDesc(cl_desc)[0];
+    TensorDesc cl_out_desc;
+    nnops::test::check_ok(depthwise_transpose_conv2d_output_desc(dwt_attrs, cl_desc, cl_out_desc), "descriptor");
     const int64_t OH = cl_out_desc.dims[1];
     const int64_t OW = cl_out_desc.dims[2];
     const int64_t out_numel = cl_out_desc.numel();
@@ -185,12 +184,10 @@ void run_case(const DwtCase& c, const std::vector<int>& threads, int iters, int 
     auto gen_cl_out = test::make_channel_first(cl_out_desc, gen_cl_buf.data());
 
     const auto dwt_cl = [&](const ComputeContext& ctx) {
-        TensorView outs[] = {dwt_cl_out};
-        dwt_op->compute(outs, cl_ins, ctx);
+        depthwise_transpose_conv2d(dwt_attrs, dwt_cl_out, cl_ins[0], cl_ins[1], {}, ctx);
     };
     const auto gen_cl = [&](const ComputeContext& ctx) {
-        TensorView outs[] = {gen_cl_out};
-        gen_op->compute(outs, gen_cl_ins, ctx);
+        transpose_conv2d(gen_attrs, gen_cl_out, gen_cl_ins[0], gen_cl_ins[1], {}, ctx);
     };
 
     // ---- agreement before timing: both routes must agree ----------------
@@ -255,8 +252,6 @@ void run_quantized_arm(const DwtCase& c, const std::vector<int>& threads, int it
     attrs.stride      = {c.SH, c.SW};
     attrs.padding     = {c.PH, c.PW};
 
-    auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
-
     auto act_cl_vec = test::to_channel_last<int8_t>(
         std::span<const int8_t>(act.data(), act.size()), 1, c.C, c.IH * c.IW);
     auto w_hwcm_vec = test::depthwise_to_hwcm<int8_t>(
@@ -268,11 +263,13 @@ void run_quantized_arm(const DwtCase& c, const std::vector<int>& threads, int it
                       w_hwcm_vec.data(), TensorLayout::HWCM, qw);
     const TensorView cl_ins[] = {in_cl, w_hwcm};
     const TensorDesc cl_descs[] = {in_cl.desc(), w_hwcm.desc()};
-    const auto out_desc = op->getOutputTensorDesc(cl_descs)[0];
+    TensorDesc out_desc;
+    nnops::test::check_ok(depthwise_transpose_conv2d_output_desc(attrs, cl_descs, out_desc), "descriptor");
     std::vector<float> out_buf(static_cast<size_t>(out_desc.numel()));
     auto out = test::make_channel_first(out_desc, out_buf.data());
 
-    const Status st = op->compute(out, cl_ins, nnops::test::bench_context());
+    const Status st = depthwise_transpose_conv2d(attrs, out, cl_ins[0], cl_ins[1], {},
+                                                 nnops::test::bench_context());
     if (st != Status::ok) {
         std::printf("    int8: n/a (compute returned %d)\n", static_cast<int>(st));
         (void)threads;
@@ -290,7 +287,9 @@ void run_quantized_arm(const DwtCase& c, const std::vector<int>& threads, int it
         const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
         std::vector<double> t_cl;
         for (int r = 0; r < 3; ++r) {
-            t_cl.push_back(time_us([&] { op->compute(out, cl_ins, use_ctx); }, iters));
+            t_cl.push_back(time_us(
+                [&] { depthwise_transpose_conv2d(attrs, out, cl_ins[0], cl_ins[1], {}, use_ctx); },
+                iters));
         }
         const double cl_us = median_of(t_cl);
         std::printf("    int8 %2dT  cl %8.1f us (%6.1f GFLOP/s)\n",

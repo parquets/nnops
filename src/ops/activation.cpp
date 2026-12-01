@@ -12,20 +12,22 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ActivationAttributes, activation_cpu)
 NNOPS_DECLARE_CUDA(ActivationAttributes, activation_cuda)
 
-NNOPS_OP_BOILERPLATE(Activation, ActivationAttributes, backend::cpu::activation_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::activation_cuda), nullptr)
-
-std::vector<TensorDesc> Activation::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status activation_output_desc(const ActivationAttributes&, std::span<const TensorDesc> inputs,
+                              TensorDesc& out)
 {
-    return {identity_output_shape(inputs)};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status Activation::validate(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const
+Status activation_validate(const ActivationAttributes& attrs, std::span<const TensorDesc> inputs,
+                           std::span<const TensorDesc> outputs)
 {
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1,
-                                   attrs_.type == ActivationType::PRelu ? 2 : 1, 1));
-    if (attrs_.type != ActivationType::PRelu) {
+    const size_t n_in = attrs.type == ActivationType::PRelu ? 2 : 1;
+    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), n_in, n_in, 1));
+    if (attrs.type != ActivationType::PRelu) {
         return Status::ok;
     }
 
@@ -39,7 +41,7 @@ Status Activation::validate(std::span<const TensorDesc> inputs,
     if (slope.dims[0] != c && slope.dims[0] != 1) {
         return Status::invalid_argument;
     }
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, x.dtype) ||
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(x.dtype) ||
         slope.dtype != x.dtype) {
         return Status::unsupported;
     }
@@ -51,18 +53,35 @@ Status Activation::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Activation::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                           const ComputeContext& ctx, void* workspace)
+Status activation(const ActivationAttributes& attrs, TensorView& out, TensorView input,
+                  TensorView slope, const ComputeContext& ctx)
 {
-    const size_t n_in = attrs_.type == ActivationType::PRelu ? 2 : 1;
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, n_in, n_in, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const bool prelu = attrs.type == ActivationType::PRelu;
+    const TensorView ins[] = {input, slope};
+    TensorView outs[] = {out};
+    // A missing PRelu slope, or a slope handed to a type that takes none, is a
+    // count mismatch — validate() reports it as one.
+    const size_t n_in = (prelu || !slope.is_empty()) ? 2u : 1u;
+    const size_t want = prelu ? 2u : 1u;
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, std::span<const TensorView>(ins, n_in), want, want, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return activation_validate(attrs, i, o);
+        }));
+
+    const std::span<const TensorView> view_in(ins, n_in);
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::activation_cpu(attrs, out, view_in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::activation_cuda(attrs, out, view_in, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Activation)
+NNOPS_INPLACE_ELEMENTWISE_FN(activation)
 
 } // namespace nnops

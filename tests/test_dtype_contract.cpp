@@ -38,6 +38,136 @@ using namespace nnops;
 
 namespace {
 
+std::vector<TensorDesc> reduce_desc(const ReduceAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(reduce_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status reduce_run(const ReduceAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, out, inputs[0], ctx);
+}
+
+Status reduce_run(const ReduceAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> softmax_desc(const SoftmaxAttributes& attrs,
+                                     std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(softmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, TensorView& out,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, out, inputs[0], ctx);
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, std::span<TensorView> outs,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> argmax_desc(const ArgMinMaxAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(argminmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, out, inputs[0], ctx);
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> topk_desc(const TopKAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc values, indices;
+    if (!is_ok(topk_output_desc(attrs, inputs, values, indices))) {
+        return {};
+    }
+    return {values, indices};
+}
+
+Status topk_run(const TopKAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return topk(attrs, outs[0], outs[1], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> resize_desc(const ResizeAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(resize_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status resize_run(const ResizeAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, out, inputs[0], ctx);
+}
+
+Status resize_run(const ResizeAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> grid_sample_desc(const GridSampleAttributes& attrs,
+                                         std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(grid_sample_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, TensorView& out,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, out, inputs[0], inputs[1], ctx);
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, std::span<TensorView> outs,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, outs[0], inputs[0], inputs[1], ctx);
+}
+
+}  // namespace
+
+namespace {
+
 constexpr int32_t kSentinel = -12345;
 
 /// True when every element of the output still holds the sentinel: compute()
@@ -70,26 +200,23 @@ NNOPS_TEST(dtype_contract_elementwise_rejects_int32) {
     {
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Add;
-        auto op = Eltwise::create(attrs, Backend::CPU);
         const TensorView ins[] = {a, b};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(eltwise(attrs, out, ins[0], ins[1]) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out_data));
     }
     {
         ClampAttributes attrs;
         attrs.min_val = -1.0f;
         attrs.max_val = 1.0f;
-        auto op = Clamp::create(attrs, Backend::CPU);
         const TensorView ins[] = {a};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(clamp(attrs, out, ins[0]) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out_data));
     }
     {
         UnaryAttributes attrs;
         attrs.type = UnaryType::Neg;
-        auto op = Unary::create(attrs, Backend::CPU);
         const TensorView ins[] = {a};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(unary(attrs, out, ins[0]) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out_data));
     }
 }
@@ -107,19 +234,17 @@ NNOPS_TEST(dtype_contract_reductions_reject_int32) {
         ReduceAttributes attrs;
         attrs.axes = {1};
         attrs.type = ReduceType::Sum;
-        auto op = Reduce::create(attrs, Backend::CPU);
         TensorView out(std::span<const int64_t>(s1, 2), DataType::s32, out2.data());
         const TensorView ins[] = {in};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(reduce_run(attrs, out, ins) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out2));
     }
     {
         SoftmaxAttributes attrs;
         attrs.axis = -1;
-        auto op = Softmax::create(attrs, Backend::CPU);
         TensorView out(std::span<const int64_t>(shape, 2), DataType::s32, check.data());
         const TensorView ins[] = {in};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(softmax_run(attrs, out, ins) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(check));
     }
     {
@@ -127,11 +252,10 @@ NNOPS_TEST(dtype_contract_reductions_reject_int32) {
         ArgMinMaxAttributes attrs;
         attrs.type = ArgMinMaxType::Max;
         attrs.axis = -1;
-        auto op = ArgMax::create(attrs, Backend::CPU);
         std::vector<int64_t> idx(2, kSentinel);
         TensorView out(std::span<const int64_t>(s0, 1), DataType::s64, idx.data());
         const TensorView ins[] = {in};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(argmax_run(attrs, out, ins) == Status::unsupported);
         NNOPS_EXPECT_EQ(idx[0], int64_t(kSentinel));
         NNOPS_EXPECT_EQ(idx[1], int64_t(kSentinel));
     }
@@ -140,14 +264,13 @@ NNOPS_TEST(dtype_contract_reductions_reject_int32) {
         attrs.type = TopKType::Max;
         attrs.axis = -1;
         attrs.k = 2;
-        auto op = TopK::create(attrs, Backend::CPU);
         std::vector<int32_t> vals(4, kSentinel);
         std::vector<int64_t> idx(4, kSentinel);
         TensorView vo(std::span<const int64_t>(shape, 2), DataType::s32, vals.data());
         TensorView io(std::span<const int64_t>(shape, 2), DataType::s64, idx.data());
         TensorView outs[] = {vo, io};
         const TensorView ins[] = {in};
-        NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(topk_run(attrs, outs, ins) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(vals));
     }
 }
@@ -164,26 +287,23 @@ NNOPS_TEST(dtype_contract_spatial_reject_int32) {
     {
         ResizeAttributes attrs;
         attrs.mode = ResizeMode::Nearest;
-        auto op = Resize::create(attrs, Backend::CPU);
         const TensorView ins[] = {in};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(resize_run(attrs, out, ins) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out_data));
     }
     {
         GridSampleAttributes attrs;
-        auto op = GridSample::create(attrs, Backend::CPU);
         // The grid is f32 whatever the activation dtype is.
         std::vector<float> grid(static_cast<size_t>(4 * 2), 0.0f);
         const int64_t gshape[] = {1, 2, 2, 2};
         TensorView g(std::span<const int64_t>(gshape, 4), DataType::f32, grid.data());
         const TensorView ins[] = {in, g};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(grid_sample_run(attrs, out, ins) == Status::unsupported);
         NNOPS_EXPECT_TRUE(untouched(out_data));
     }
     {
         // A float grid is required: an f16 one would be read as f32 bytes.
         ResizeAttributes attrs;
-        auto op = GridSample::create(GridSampleAttributes{}, Backend::CPU);
         std::vector<nnops::backend::cpu::half> grid(static_cast<size_t>(4),
                                                     nnops::backend::cpu::half{});
         const int64_t gshape[] = {1, 2, 2, 2};
@@ -192,7 +312,7 @@ NNOPS_TEST(dtype_contract_spatial_reject_int32) {
         TensorView fin(std::span<const int64_t>(shape, 4), DataType::f32, fdata.data(),
                        TensorLayout::NHWC);
         const TensorView ins[] = {fin, g};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(grid_sample_run(GridSampleAttributes{}, out, ins) == Status::invalid_argument);
     }
 }
 
@@ -212,9 +332,8 @@ NNOPS_TEST(dtype_contract_concat_carries_int64) {
 
     ConcatAttributes attrs;
     attrs.axis = -1;
-    auto op = Concat::create(attrs, Backend::CPU);
     const TensorView ins[] = {va, vb};
-    NNOPS_EXPECT_TRUE(op->compute(vo, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(concat(attrs, vo, ins) == Status::ok);
     for (int64_t r = 0; r < 2; ++r) {
         for (int64_t c = 0; c < 6; ++c) {
             const int64_t want = (c < 3) ? a[static_cast<size_t>(r * 3 + c)]
@@ -237,9 +356,8 @@ NNOPS_TEST(dtype_contract_slice_permute_flatten_carry_int32) {
         attrs.axes = {1};
         attrs.starts = {1};
         attrs.ends = {3};
-        auto op = Slice::create(attrs, Backend::CPU);
         const TensorView ins[] = {vin};
-        NNOPS_EXPECT_TRUE(op->compute(vout, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(slice(attrs, vout, ins[0]) == Status::ok);
         NNOPS_EXPECT_EQ(y[0], 1);
         NNOPS_EXPECT_EQ(y[1], 2);
         NNOPS_EXPECT_EQ(y[2], 11);
@@ -256,9 +374,8 @@ NNOPS_TEST(dtype_contract_slice_permute_flatten_carry_int32) {
         TensorView vout(std::span<const int64_t>(out_shape, 2), DataType::s32, y.data());
         PermuteAttributes attrs;
         attrs.perm = {1, 0};
-        auto op = Permute::create(attrs, Backend::CPU);
         const TensorView ins[] = {vin};
-        NNOPS_EXPECT_TRUE(op->compute(vout, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(permute(attrs, vout, ins[0]) == Status::ok);
         for (int64_t r = 0; r < 2; ++r) {
             for (int64_t c = 0; c < 4; ++c) {
                 NNOPS_EXPECT_EQ(y[static_cast<size_t>(c * 2 + r)],
@@ -276,9 +393,8 @@ NNOPS_TEST(dtype_contract_slice_permute_flatten_carry_int32) {
                        TensorLayout::NHWC);
         TensorView vout(std::span<const int64_t>(shape, 4), DataType::s32, y.data());
         FlattenAttributes attrs;
-        auto op = Flatten::create(attrs, Backend::CPU);
         const TensorView ins[] = {vin};
-        NNOPS_EXPECT_TRUE(op->compute(vout, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(flatten(attrs, vout, ins[0]) == Status::ok);
         for (size_t i = 0; i < x.size(); ++i) {
             NNOPS_EXPECT_EQ(y[i], x[i]);
         }

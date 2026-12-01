@@ -10,7 +10,6 @@
 /// split — lives in the CPU entry (backend/cpu/conv/conv1d.cpp).
 
 #include "nnops/ops/conv1d.hpp"
-#include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 
@@ -19,40 +18,37 @@ namespace nnops {
 NNOPS_DECLARE_CPU(Conv1DAttributes, conv1d_cpu)
 NNOPS_DECLARE_CUDA(Conv1DAttributes, conv1d_cuda)
 
-NNOPS_OP_BOILERPLATE(Conv1D, Conv1DAttributes, backend::cpu::conv1d_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::conv1d_cuda), nullptr)
+// ---- shape inference and validation ----------------------------------------
 
-std::vector<TensorDesc> Conv1D::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status conv1d_output_desc(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
 {
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
     // HWIO's last axis is OC, so the channel count is the weight's last dim.
-    const bool wt_hwio = inputs.size() > 1 && is_channel_last_weight(inputs[1].layout);
+    const bool wt_hwio = is_channel_last_weight(inputs[1].layout);
     std::vector<TensorDesc> outs =
-        conv1d_output_shape(attrs_.kernel_size, attrs_.stride, attrs_.dilation, attrs_.padding,
-                            static_cast<int>(attrs_.auto_pad), attrs_.groups, inputs, wt_hwio);
-
+        conv1d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, attrs.padding,
+                            static_cast<int>(attrs.auto_pad), attrs.groups, inputs, wt_hwio);
+    if (outs.empty()) {
+        return Status::invalid_argument;
+    }
     // The quantized route writes s8/u8 when output_dtype says so, else the fp
     // activation's dtype (output_dtype for a pre-quantized one).
-    if (inputs.size() > 1 && is_quantized_conv1d(inputs[1].dtype)) {
+    if (is_quantized_conv1d(inputs[1].dtype)) {
         const DataType act = inputs[0].dtype;
         const bool fp_act = (act == DataType::f32 || act == DataType::f16);
-        const DataType odt = attrs_.output_dtype;
+        const DataType odt = attrs.output_dtype;
         const bool int_out = odt == DataType::s8 || odt == DataType::u8;
         outs[0].dtype = (int_out || !fp_act) ? odt : act;
     }
-    return outs;
+    out = outs[0];
+    return Status::ok;
 }
 
-size_t Conv1D::getWorkspaceSize(std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs) const
-{
-    (void)inputs;
-    (void)outputs;
-    // im2col scratch is pooled internally by the CPU kernel.
-    return 0;
-}
-
-Status Conv1D::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status conv1d_validate(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
@@ -78,19 +74,39 @@ Status Conv1D::validate(std::span<const TensorDesc> inputs,
             return Status::unsupported;
         }
     }
+    (void)attrs;
     return Status::ok;
 }
 
-Status Conv1D::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
+// ---- execution -------------------------------------------------------------
 
-    if (!impl_->kernel_fn) {
-        return Status::unsupported;
+Status conv1d(const Conv1DAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx)
+{
+    const TensorView ins[] = {input, weight, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
+                                  std::span<const TensorView>(ins, n), 2, 3, 1));
+
+    detail::SmallVector<TensorDesc, 3> in_d;
+    for (size_t i = 0; i < n; ++i) {
+        in_d.push_back(ins[i].desc());
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(conv1d_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                              std::span<const TensorDesc>(&out_d, 1)));
+
+    const std::span<const TensorView> view_in(ins, n);
+    if (ctx.backend == Backend::CPU) {
+        return backend::cpu::conv1d_cpu(attrs, out, view_in, ctx);
+    }
+#if defined(NNOPS_HAS_CUDA)
+    if (ctx.backend == Backend::CUDA) {
+        return backend::cuda::conv1d_cuda(attrs, out, view_in, ctx);
+    }
+#endif
+    return Status::unsupported;
 }
 
 } // namespace nnops

@@ -130,7 +130,7 @@ void expand_impl(const ExpandAttributes& /*attrs*/, TensorView& output, const Te
 } // anonymous namespace
 
 Status tile_cpu(const TileAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;
@@ -142,8 +142,7 @@ Status tile_cpu(const TileAttributes& attrs, TensorView& output, std::span<const
 }
 
 Status expand_cpu(const ExpandAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;

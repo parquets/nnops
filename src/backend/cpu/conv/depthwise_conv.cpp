@@ -159,8 +159,7 @@ void dwconv_fp_impl(const DepthwiseConvAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status depthwise_conv_cpu(const DepthwiseConvAttributes& attrs, TensorView& output,
-                          std::span<const TensorView> inputs, const ComputeContext& ctx,
-                          void* /*workspace*/)
+                          std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const auto odtype = output.data_type();

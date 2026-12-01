@@ -3,6 +3,7 @@
 /// path, and the fused dequant → activation → quant route.
 
 #include "nnops/ops/activation.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/compare.hpp"
@@ -24,21 +25,21 @@ NNOPS_TEST(activation_relu) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 8);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 8);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     for (int i = 0; i < 8; ++i) {
         NNOPS_EXPECT_NEAR(buf[i], expected[i], 1e-6f);
@@ -56,21 +57,21 @@ NNOPS_TEST(activation_leaky_relu) {
     ActivationAttributes attrs;
     attrs.type = ActivationType::LeakyRelu;
     attrs.alpha = alpha;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 4);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 4);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     NNOPS_EXPECT_NEAR(buf[0], alpha * (-2.0f), 1e-6f);
     NNOPS_EXPECT_NEAR(buf[1], 0.0f, 1e-6f);
@@ -87,21 +88,21 @@ NNOPS_TEST(activation_sigmoid) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Sigmoid;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 3);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 3);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     NNOPS_EXPECT_NEAR(buf[0], 0.5f, 1e-6f);       // sigmoid(0)
     NNOPS_EXPECT_NEAR(buf[1], 0.99995f, 1e-4f);   // sigmoid(10)
@@ -117,21 +118,21 @@ NNOPS_TEST(activation_tanh) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Tanh;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 3);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 3);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     NNOPS_EXPECT_NEAR(buf[0], 0.0f, 1e-6f);     // tanh(0)
     NNOPS_EXPECT_NEAR(buf[1], 0.9640f, 1e-3f);  // tanh(2)
@@ -147,21 +148,21 @@ NNOPS_TEST(activation_gelu) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Gelu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 2);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 2);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     NNOPS_EXPECT_NEAR(buf[0], 0.0f, 1e-3f);    // GELU(0)
     NNOPS_EXPECT_NEAR(buf[1], 0.8413f, 1e-3f); // GELU(1)
@@ -176,21 +177,21 @@ NNOPS_TEST(activation_silu) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Silu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 2);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 2);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     NNOPS_EXPECT_NEAR(buf[0], 0.0f, 1e-6f);    // SiLU(0)
     NNOPS_EXPECT_NEAR(buf[1], 0.7311f, 1e-3f); // SiLU(1)
@@ -202,21 +203,21 @@ NNOPS_TEST(activation_random_relu) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_TRUE(descs[0].rank == 1);
-    NNOPS_EXPECT_TRUE(descs[0].dims[0] == 1000);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::Dense);
-    NNOPS_EXPECT_TRUE(descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(desc0.rank == 1);
+    NNOPS_EXPECT_TRUE(desc0.dims[0] == 1000);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+    NNOPS_EXPECT_TRUE(desc0.dtype == DataType::f32);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = nnops::test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     for (int i = 0; i < 1000; ++i) {
         NNOPS_EXPECT_TRUE(out_buf[i] >= 0.0f);
@@ -237,19 +238,19 @@ NNOPS_TEST(activation_random_relu_f16) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    TensorDesc desc0;
+    activation_output_desc(attrs, arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(500);
-    auto out = nnops::test::make_channel_first(descs[0], out_buf.data());
+    auto out = nnops::test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    activation(attrs, out, ins[0], {});
 
     for (int i = 0; i < 500; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -274,13 +275,12 @@ NNOPS_TEST(activation_quant_per_tensor_relu_s8) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     int8_t out_buf[6] = {};
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    activation(attrs, output, ins[0], {});
 
     // dequant: [-2,-1,0,1,2,3] → relu: [0,0,0,1,2,3] → /0.5: [0,0,0,2,4,6]
     const int8_t expected[] = {0, 0, 0, 2, 4, 6};
@@ -300,13 +300,12 @@ NNOPS_TEST(activation_quant_per_tensor_sigmoid_s8) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Sigmoid;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     int8_t out_buf[2] = {};
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    activation(attrs, output, ins[0], {});
 
     // sigmoid(0)=0.5 → ties-to-even → 0; sigmoid(2)=0.8808 → 1
     NNOPS_EXPECT_EQ(out_buf[0], 0);
@@ -325,13 +324,12 @@ NNOPS_TEST(activation_quant_per_tensor_relu_u8) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     uint8_t out_buf[4] = {};
     TensorView output(shape, DataType::u8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    activation(attrs, output, ins[0], {});
 
     // dequant: [-1,-0.5,0,0.5] → relu: [0,0,0,0.5] → /0.5+128: [128,128,128,129]
     NNOPS_EXPECT_EQ(out_buf[0], 128);
@@ -351,16 +349,15 @@ static void check_activation_f32(const std::vector<int64_t>& shape,
                                  float tol = 1e-4f)
 {
     auto [in_vec, input] = test::make_random_tensor(shape, -3.0f, 3.0f);
-    auto op = Activation::create(attrs, Backend::CPU);
-
     const TensorDesc in_desc[] = {input.desc()};
-    auto out_descs = op->getOutputTensorDesc(in_desc);
+    TensorDesc desc0;
+    activation_output_desc(attrs, in_desc, desc0);
 
-    std::vector<float> buf(static_cast<size_t>(out_descs[0].numel()));
-    auto out = nnops::test::make_channel_first(out_descs[0], buf.data());
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
 
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(activation(attrs, out, ins[0], {})));
 
     for (int64_t i = 0; i < input.numel(); ++i) {
         NNOPS_EXPECT_NEAR(buf[static_cast<size_t>(i)],
@@ -418,14 +415,13 @@ NNOPS_TEST(activation_gelu_exact_saturates) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::GeluExact;
-    auto op = Activation::create(attrs, Backend::CPU);
-
     const TensorDesc in_desc[] = {input.desc()};
-    auto out_descs = op->getOutputTensorDesc(in_desc);
-    std::vector<float> buf(static_cast<size_t>(out_descs[0].numel()));
-    auto out = nnops::test::make_channel_first(out_descs[0], buf.data());
+    TensorDesc desc0;
+    activation_output_desc(attrs, in_desc, desc0);
+    std::vector<float> buf(static_cast<size_t>(desc0.numel()));
+    auto out = nnops::test::make_channel_first(desc0, buf.data());
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(activation(attrs, out, ins[0], {})));
 
     NNOPS_EXPECT_NEAR(buf[0], 8.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(buf[1], 0.0f, 1e-6f);
@@ -475,18 +471,17 @@ NNOPS_TEST(activation_prelu_nhwc) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::PRelu;
-    auto op = Activation::create(attrs);
 
     const TensorDesc in_descs[] = {input.desc(), slope.desc()};
-    auto out_descs = op->getOutputTensorDesc(in_descs);
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == TensorLayout::NHWC);
+    TensorDesc out_desc;
+    activation_output_desc(attrs, in_descs, out_desc);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
 
-    std::vector<float> buf(static_cast<size_t>(out_descs[0].numel()));
+    std::vector<float> buf(static_cast<size_t>(out_desc.numel()));
     TensorView out(std::span<const int64_t>(in_shape, 4), DataType::f32,
                    buf.data(), TensorLayout::NHWC);
 
-    const TensorView ins[] = {input, slope};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(activation(attrs, out, input, slope)));
 
     const auto got = test::to_channel_first<float>(buf, N, C, H * W);
     for (int64_t i = 0; i < N * C * H * W; ++i) {
@@ -511,13 +506,11 @@ NNOPS_TEST(activation_prelu_single_slope) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::PRelu;
-    auto op = Activation::create(attrs);
 
     std::vector<float> buf(static_cast<size_t>(input.numel()));
     TensorView out(in_shape, DataType::f32, buf.data(), TensorLayout::NHWC);
 
-    const TensorView ins[] = {input, slope};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(activation(attrs, out, input, slope)));
 
     const auto got = test::to_channel_first<float>(buf, N, C, H * W);
     for (int64_t i = 0; i < N * C * H * W; ++i) {
@@ -538,10 +531,9 @@ NNOPS_TEST(activation_prelu_rejects_bad_slope) {
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::PRelu;
-    auto op = Activation::create(attrs);
 
     TensorDesc out = x;
     const TensorDesc ins[] = {x, slope};
     const TensorDesc outs[] = {out};
-    NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(activation_validate(attrs, ins, outs) == Status::invalid_argument);
 }

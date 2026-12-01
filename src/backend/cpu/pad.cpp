@@ -176,7 +176,7 @@ void pad_impl(const PadAttributes& attrs, TensorView& output, std::span<const Te
 } // anonymous namespace
 
 Status pad_cpu(const PadAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-               const ComputeContext& ctx, void* /*workspace*/)
+               const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32:

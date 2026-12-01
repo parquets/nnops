@@ -19,14 +19,13 @@
 /// and `residual_pre_activation` folds the destination's old contents into the
 /// sum before the clamp and the activation on every route.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -62,47 +61,17 @@ struct DepthwiseConvAttributes {
     }
 };
 
-class DepthwiseConv : public OpBase {
-public:
-    static std::unique_ptr<DepthwiseConv> create(
-        const DepthwiseConvAttributes& attrs,
-        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<DepthwiseConv> create(Backend backend = Backend::CPU) {
-        return create(DepthwiseConvAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read. The spatial
+/// rank follows the input rank (4→2D, 5→3D).
+Status depthwise_conv_output_desc(const DepthwiseConvAttributes& attrs,
+                                  std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::DepthwiseConv; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const DepthwiseConvAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~DepthwiseConv();
-
-private:
-    DepthwiseConv(const DepthwiseConvAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    DepthwiseConvAttributes attrs_;
-    Backend backend_;
-};
+/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// is read raw — the HWCM [KH][KW][C] order has no packed form.
+Status depthwise_conv(const DepthwiseConvAttributes& attrs, TensorView& out,
+                      TensorView input, TensorView weight, TensorView bias,
+                      const ComputeContext& ctx = {});
 
 }  // namespace nnops

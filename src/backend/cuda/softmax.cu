@@ -503,8 +503,7 @@ void softmax_cuda_impl(const SoftmaxAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status softmax_cuda(const SoftmaxAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                    void* /*workspace*/)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     switch (dtype) {

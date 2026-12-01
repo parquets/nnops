@@ -234,8 +234,7 @@ void conv2d_int8_ref_act(const Conv2DAttributes& attrs,
 void conv2d_int8_ref(const Conv2DAttributes& attrs,
                      TensorView& output,
                      std::span<const TensorView> inputs,
-                     const ComputeContext& ctx,
-                     void* /*workspace*/)
+                     const ComputeContext& ctx)
 {
     const DataType act_dt = inputs[0].data_type();
 

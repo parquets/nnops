@@ -53,7 +53,7 @@ static std::vector<float> run_eltwise_vulkan(
     }
 
     ComputeContext ctx;
-    ctx.expected_backend = Backend::Vulkan;
+    ctx.backend = Backend::Vulkan;
     ctx.vulkan_device = env.device();
     ctx.vulkan_descriptor_pool = env.descriptor_pool();
 
@@ -66,7 +66,6 @@ static std::vector<float> run_eltwise_vulkan(
     EltwiseAttributes attrs;
     attrs.type = op_type;
     attrs.add_to = add_to;
-    auto op = Eltwise::create(attrs, Backend::Vulkan);
 
     VkCommandBuffer cmd = env.begin_cmd();
     ctx.vulkan_cmd_buffer = cmd;
@@ -79,7 +78,7 @@ static std::vector<float> run_eltwise_vulkan(
     TensorView o_view(shape, DataType::f32, nullptr);  // data ptr unused
 
     const TensorView ins[] = {a_view, b_view};
-    op->compute(o_view, ins, ctx, nullptr);
+    eltwise(attrs, o_view, a_view, b_view, ctx);
 
     env.submit_and_wait();
 
@@ -223,7 +222,7 @@ static std::vector<float> run_eltwise_vulkan_f16(
     env.copy_to_device(buf_o, o_f16.data(), buf_size);
 
     ComputeContext ctx;
-    ctx.expected_backend = Backend::Vulkan;
+    ctx.backend = Backend::Vulkan;
     ctx.vulkan_device = env.device();
     ctx.vulkan_descriptor_pool = env.descriptor_pool();
 
@@ -236,7 +235,6 @@ static std::vector<float> run_eltwise_vulkan_f16(
     EltwiseAttributes attrs;
     attrs.type = op_type;
     attrs.add_to = add_to;
-    auto op = Eltwise::create(attrs, Backend::Vulkan);
 
     VkCommandBuffer cmd = env.begin_cmd();
     ctx.vulkan_cmd_buffer = cmd;
@@ -248,7 +246,7 @@ static std::vector<float> run_eltwise_vulkan_f16(
     TensorView o_view(shape, DataType::f16, nullptr);
 
     const TensorView ins[] = {a_view, b_view};
-    op->compute(o_view, ins, ctx, nullptr);
+    eltwise(attrs, o_view, a_view, b_view, ctx);
 
     env.submit_and_wait();
 

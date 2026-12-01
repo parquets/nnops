@@ -211,8 +211,7 @@ void linear_attention_ref_impl(const LinearAttentionAttributes& attrs,
 void linear_attention_ref(const LinearAttentionAttributes& attrs,
                           std::span<TensorView> outputs,
                           std::span<const TensorView> inputs,
-                          const ComputeContext& /*ctx*/,
-                          void* /*workspace*/)
+                          const ComputeContext& /*ctx*/)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32: linear_attention_ref_impl<float>(attrs, outputs, inputs); return;

@@ -8,12 +8,11 @@
 /// gathered axis. Data may be f32/f16/s8/u8/s32/s64 — a gather moves elements
 /// without touching them. Logical order.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -24,39 +23,10 @@ struct GatherAttributes {
     int64_t axis = 0;  ///< negative values wrap
 };
 
-class Gather : public OpBase {
-public:
-    static std::unique_ptr<Gather> create(const GatherAttributes& attrs,
-                                          Backend backend = Backend::CPU);
-    static std::unique_ptr<Gather> create(Backend backend = Backend::CPU) {
-        return create(GatherAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Gather; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Gather();
-
-private:
-    Gather(const GatherAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    GatherAttributes attrs_;
-    Backend backend_;
-};
+Status gather_output_desc(const GatherAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
+Status gather(const GatherAttributes& attrs, TensorView& out, TensorView data,
+              TensorView indices, const ComputeContext& ctx = {});
 
 /// GatherElements: same rank on both sides; the output takes the indices' shape
 /// and out[i] = data[i with idx[i] swapped in at `axis`].
@@ -64,39 +34,10 @@ struct GatherElementsAttributes {
     int64_t axis = 0;
 };
 
-class GatherElements : public OpBase {
-public:
-    static std::unique_ptr<GatherElements> create(
-        const GatherElementsAttributes& attrs, Backend backend = Backend::CPU);
-    static std::unique_ptr<GatherElements> create(Backend backend = Backend::CPU) {
-        return create(GatherElementsAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::GatherElements; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~GatherElements();
-
-private:
-    GatherElements(const GatherElementsAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    GatherElementsAttributes attrs_;
-    Backend backend_;
-};
+Status gather_elements_output_desc(const GatherElementsAttributes& attrs,
+                                   std::span<const TensorDesc> inputs, TensorDesc& out);
+Status gather_elements(const GatherElementsAttributes& attrs, TensorView& out, TensorView data,
+                       TensorView indices, const ComputeContext& ctx = {});
 
 /// GatherND: indices' last axis is a tuple of length K read into data's axes
 /// [batch_dims, batch_dims+K); out = indices[:-1] + data[batch_dims+K:].
@@ -104,38 +45,9 @@ struct GatherNDAttributes {
     int64_t batch_dims = 0;
 };
 
-class GatherND : public OpBase {
-public:
-    static std::unique_ptr<GatherND> create(const GatherNDAttributes& attrs,
-                                            Backend backend = Backend::CPU);
-    static std::unique_ptr<GatherND> create(Backend backend = Backend::CPU) {
-        return create(GatherNDAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::GatherND; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~GatherND();
-
-private:
-    GatherND(const GatherNDAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    GatherNDAttributes attrs_;
-    Backend backend_;
-};
+Status gather_nd_output_desc(const GatherNDAttributes& attrs, std::span<const TensorDesc> inputs,
+                             TensorDesc& out);
+Status gather_nd(const GatherNDAttributes& attrs, TensorView& out, TensorView data,
+                 TensorView indices, const ComputeContext& ctx = {});
 
 }  // namespace nnops

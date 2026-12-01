@@ -28,14 +28,13 @@
 /// column pairs for one residue class — and then runs a boundary-free vector
 /// loop over the class steps, with the edges left to the scalar tap loop.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -102,47 +101,18 @@ struct DepthwiseTransposeConv2DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-class DepthwiseTransposeConv2D : public OpBase {
-public:
-    static std::unique_ptr<DepthwiseTransposeConv2D> create(
-        const DepthwiseTransposeConv2DAttributes& attrs,
-        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<DepthwiseTransposeConv2D> create(Backend backend = Backend::CPU) {
-        return create(DepthwiseTransposeConv2DAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status depthwise_transpose_conv2d_output_desc(
+    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
+    TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::DepthwiseTransposeConv2D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const DepthwiseTransposeConv2DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~DepthwiseTransposeConv2D();
-
-private:
-    DepthwiseTransposeConv2D(const DepthwiseTransposeConv2DAttributes& attrs,
-                             Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    DepthwiseTransposeConv2DAttributes attrs_;
-    Backend backend_;
-};
+/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// is read raw — the per-tap [KH][KW][C] order or the [C][1][KH][KW] form a
+/// grouped TransposeConv2D carries — and there is no packed form.
+Status depthwise_transpose_conv2d(const DepthwiseTransposeConv2DAttributes& attrs,
+                                  TensorView& out, TensorView input, TensorView weight,
+                                  TensorView bias, const ComputeContext& ctx = {});
 
 }  // namespace nnops

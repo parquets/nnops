@@ -31,7 +31,7 @@ Status conv3d_impl(const C3Params& p, dim3 grid, int tile, cudaStream_t stream)
 } // anonymous namespace
 
 Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];

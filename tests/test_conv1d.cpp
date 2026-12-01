@@ -25,8 +25,7 @@ using namespace nnops;
 
 namespace nnops::backend::cpu::reference {
 void conv2d_ref(const Conv2DAttributes& attrs, TensorView& output,
-                std::span<const TensorView> inputs, const ComputeContext& ctx,
-                void* workspace);
+                std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
 namespace {
@@ -82,8 +81,6 @@ void run_case(const Geom& g)
     attrs.padding     = g.P;
     attrs.groups      = g.G;
 
-    auto op = Conv1D::create(attrs);
-
     // NHWC activation [N, L, C], filter [K, IC/G, OC].
     auto cl_in_vec = test::to_channel_last<float>(in_vec, g.N, g.IC, g.L);
     auto hwio_vec = test::oihw_to_hwio<float>(w_vec, g.OC, ICG, 1, g.K);
@@ -95,13 +92,14 @@ void run_case(const Geom& g)
                     TensorLayout::HWIO);
 
     const TensorDesc cl_ds[] = {cl_in.desc(), hwio.desc()};
-    auto cl_out_d = op->getOutputTensorDesc(cl_ds);
-    NNOPS_EXPECT_TRUE(cl_out_d[0].layout == TensorLayout::NHWC);
-    const int64_t OL = cl_out_d[0].dims[1];   // [N, OL, OC]
+    TensorDesc cl_out_d;
+    NNOPS_EXPECT_EQ(conv1d_output_desc(attrs, cl_ds, cl_out_d), Status::ok);
+    NNOPS_EXPECT_TRUE(cl_out_d.layout == TensorLayout::NHWC);
+    const int64_t OL = cl_out_d.dims[1];   // [N, OL, OC]
 
     // The expectation: the 2D reference on the same logical values, in the
     // dense order it reads.
-    std::vector<float> ref_buf(static_cast<size_t>(cl_out_d[0].numel()));
+    std::vector<float> ref_buf(static_cast<size_t>(cl_out_d.numel()));
     {
         // Dense [N, OC, OL]: the order the 2D reference reads.
         const int64_t ref_dims[] = {g.N, g.OC, OL};
@@ -110,15 +108,12 @@ void run_case(const Geom& g)
         ComputeContext ctx;
         TensorView ref4 = wide_act(ref3);
         const TensorView ins[] = {wide_act(in), wide_w(w)};
-        backend::cpu::reference::conv2d_ref(to_2d(attrs), ref4, ins, ctx, nullptr);
+        backend::cpu::reference::conv2d_ref(to_2d(attrs), ref4, ins, ctx);
     }
 
-    std::vector<float> cl_buf(static_cast<size_t>(cl_out_d[0].numel()));
-    TensorView cl_out = test::make_channel_first(cl_out_d[0], cl_buf.data());
-    {
-        const TensorView ins[] = {cl_in, hwio};
-        NNOPS_EXPECT_TRUE(is_ok(op->compute(cl_out, ins)));
-    }
+    std::vector<float> cl_buf(static_cast<size_t>(cl_out_d.numel()));
+    TensorView cl_out = test::make_channel_first(cl_out_d, cl_buf.data());
+    NNOPS_EXPECT_TRUE(is_ok(conv1d(attrs, cl_out, cl_in, hwio, {})));
 
     const auto back = test::to_channel_first<float>(cl_buf, g.N, g.OC, OL);
     for (size_t i = 0; i < ref_buf.size(); ++i) {

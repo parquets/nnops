@@ -32,12 +32,45 @@
 
 using namespace nnops;
 
+namespace {
+
+/// The nine positional views as the named slots moe() takes. Absent optionals
+/// are empty views at both ends of the conversion, so the "omit by leaving it
+/// empty" rule survives the name change.
+MoEInputs moe_inputs(std::span<const TensorView> v)
+{
+    MoEInputs in;
+    const auto at = [v](size_t i) { return i < v.size() ? v[i] : TensorView{}; };
+    in.input               = at(0);
+    in.router_probs        = at(1);
+    in.fc1_experts_weights = at(2);
+    in.fc1_experts_bias    = at(3);
+    in.fc2_experts_weights = at(4);
+    in.fc2_experts_bias    = at(5);
+    in.fc3_experts_weights = at(6);
+    in.fc3_experts_bias    = at(7);
+    in.router_weights      = at(8);
+    return in;
+}
+
+/// The descriptor query as the one-element vector the call sites index.
+std::vector<TensorDesc> moe_out_desc(const MoEAttributes& attrs,
+                                     std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(moe_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+}  // namespace
+
 namespace nnops::backend::cpu::reference {
 void moe_ref(const MoEAttributes& attrs,
              TensorView& output,
              std::span<const TensorView> inputs,
-             const ComputeContext& ctx,
-             void* workspace);
+             const ComputeContext& ctx);
 }
 
 /// Fixed-size pool whose workers rendezvous before the first body call (see the
@@ -276,7 +309,6 @@ struct MoEProblem {
 std::vector<float> run_moe(MoEProblem& p, const MoEAttributes& attrs,
                            const ComputeContext& ctx, DataType dt, bool use_ref)
 {
-    auto op = MoE::create(attrs, Backend::CPU);
     auto ins = p.inputs(dt, p.q4_weights && !use_ref);
     const auto oshape = p.out_shape();
     const size_t n_out = static_cast<size_t>(p.T * p.H);
@@ -293,10 +325,9 @@ std::vector<float> run_moe(MoEProblem& p, const MoEAttributes& attrs,
     }
 
     if (use_ref) {
-        nnops::backend::cpu::reference::moe_ref(attrs, out, ins, ctx, nullptr);
+        nnops::backend::cpu::reference::moe_ref(attrs, out, ins, ctx);
     } else {
-        TensorView outs[] = {out};
-        op->compute(outs, ins, ctx, nullptr);
+        NNOPS_EXPECT_TRUE(is_ok(moe(attrs, out, moe_inputs(ins), ctx)));
     }
 
     if (dt == DataType::f16) { return nnops::test::f16_to_f32(out_f16); }
@@ -374,8 +405,6 @@ void expect_matches_ref(MoEProblem& p, const MoEAttributes& attrs,
 NNOPS_TEST(moe_output_desc)
 {
     MoEAttributes attrs;
-    auto op = MoE::create(attrs, Backend::CPU);
-
     TensorDesc d;
     d.layout = TensorLayout::Dense;
     d.dtype  = DataType::f32;
@@ -383,7 +412,7 @@ NNOPS_TEST(moe_output_desc)
     d.dims   = {4, 8};
 
     const std::vector<TensorDesc> ins(5, d);
-    const auto descs = op->getOutputTensorDesc(ins);
+    const auto descs = moe_out_desc(attrs, ins);
 
     NNOPS_EXPECT_EQ(descs.size(), size_t(1));
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
@@ -391,15 +420,13 @@ NNOPS_TEST(moe_output_desc)
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(8));
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(op->getWorkspaceSize(ins, descs), size_t(0));
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::MoE));
 
     // Rank is carried through as-is: only the trailing dim is the hidden size.
     TensorDesc d3 = d;
     d3.rank = 3;
     d3.dims = {2, 3, 8};
     const std::vector<TensorDesc> ins3(5, d3);
-    const auto descs3 = op->getOutputTensorDesc(ins3);
+    const auto descs3 = moe_out_desc(attrs, ins3);
     NNOPS_EXPECT_EQ(descs3[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs3[0].dims[2], int64_t(8));
 }

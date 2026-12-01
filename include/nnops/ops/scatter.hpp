@@ -9,12 +9,11 @@
 /// wrapping from the end of the axis (ScatterElements) or of each axis the
 /// tuple addresses (ScatterND). Data may be f32/f16/s8/u8/s32/s64.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -32,39 +31,10 @@ struct ScatterElementsAttributes {
     ScatterReduction reduction = ScatterReduction::None;
 };
 
-class ScatterElements : public OpBase {
-public:
-    static std::unique_ptr<ScatterElements> create(
-        const ScatterElementsAttributes& attrs, Backend backend = Backend::CPU);
-    static std::unique_ptr<ScatterElements> create(Backend backend = Backend::CPU) {
-        return create(ScatterElementsAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::ScatterElements; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~ScatterElements();
-
-private:
-    ScatterElements(const ScatterElementsAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ScatterElementsAttributes attrs_;
-    Backend backend_;
-};
+Status scatter_elements_output_desc(const ScatterElementsAttributes& attrs,
+                                    std::span<const TensorDesc> inputs, TensorDesc& out);
+Status scatter_elements(const ScatterElementsAttributes& attrs, TensorView& out, TensorView data,
+                        TensorView indices, TensorView updates, const ComputeContext& ctx = {});
 
 /// ScatterND: indices' last axis is a tuple of K, updates address the slice
 /// data[tuple..., :]; updates = indices[:-1] + data[K:].
@@ -72,38 +42,9 @@ struct ScatterNDAttributes {
     ScatterReduction reduction = ScatterReduction::None;
 };
 
-class ScatterND : public OpBase {
-public:
-    static std::unique_ptr<ScatterND> create(const ScatterNDAttributes& attrs,
-                                             Backend backend = Backend::CPU);
-    static std::unique_ptr<ScatterND> create(Backend backend = Backend::CPU) {
-        return create(ScatterNDAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::ScatterND; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~ScatterND();
-
-private:
-    ScatterND(const ScatterNDAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ScatterNDAttributes attrs_;
-    Backend backend_;
-};
+Status scatter_nd_output_desc(const ScatterNDAttributes& attrs,
+                              std::span<const TensorDesc> inputs, TensorDesc& out);
+Status scatter_nd(const ScatterNDAttributes& attrs, TensorView& out, TensorView data,
+                  TensorView indices, TensorView updates, const ComputeContext& ctx = {});
 
 }  // namespace nnops

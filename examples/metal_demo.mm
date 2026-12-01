@@ -48,15 +48,14 @@ int run_eltwise(id<MTLDevice> dev, int64_t n) {
 
   void* buffers[3] = {(__bridge void*)ba, (__bridge void*)bb, (__bridge void*)bo};
   ComputeContext ctx;
+  ctx.backend = Backend::Metal;
   ctx.metal_buffers = buffers;
   ctx.metal_buffers_count = 3;
 
   EltwiseAttributes attrs;
   attrs.type = EltwiseType::Add;
-  auto gpu = Eltwise::create(attrs, Backend::Metal);
   TensorView ins[] = {A, B};
-  TensorView outs[] = {C};
-  const Status st = gpu->compute(outs, ins, ctx);
+  const Status st = eltwise(attrs, C, A, B, ctx);
   if (st != Status::ok) {
     std::printf("eltwise add: Metal compute returned %d\n", static_cast<int>(st));
     return 1;
@@ -65,9 +64,7 @@ int run_eltwise(id<MTLDevice> dev, int64_t n) {
   // CPU reference on the same inputs.
   std::vector<float> cpu_out(n);
   TensorView Cp(shape, DataType::f32, cpu_out.data());
-  auto cpu = Eltwise::create(attrs, Backend::CPU);
-  TensorView cpu_outs[] = {Cp};
-  cpu->compute(cpu_outs, ins, ComputeContext{});
+  eltwise(attrs, Cp, A, B, ComputeContext{});
 
   const float* got = static_cast<const float*>([bo contents]);
   int bad = 0;
@@ -95,15 +92,14 @@ int run_unary(id<MTLDevice> dev, int64_t n) {
 
   void* buffers[2] = {(__bridge void*)bi, (__bridge void*)bo};
   ComputeContext ctx;
+  ctx.backend = Backend::Metal;
   ctx.metal_buffers = buffers;
   ctx.metal_buffers_count = 2;
 
   UnaryAttributes attrs;
   attrs.type = UnaryType::Exp;
-  auto gpu = Unary::create(attrs, Backend::Metal);
   TensorView ins[] = {X};
-  TensorView outs[] = {Y};
-  const Status st = gpu->compute(outs, ins, ctx);
+  const Status st = unary(attrs, Y, X, ctx);
   if (st != Status::ok) {
     std::printf("unary exp: Metal compute returned %d\n", static_cast<int>(st));
     return 1;
@@ -111,9 +107,7 @@ int run_unary(id<MTLDevice> dev, int64_t n) {
 
   std::vector<float> cpu_out(n);
   TensorView Yp(shape, DataType::f32, cpu_out.data());
-  auto cpu = Unary::create(attrs, Backend::CPU);
-  TensorView cpu_outs[] = {Yp};
-  cpu->compute(cpu_outs, ins, ComputeContext{});
+  unary(attrs, Yp, X, ComputeContext{});
 
   const float* got = static_cast<const float*>([bo contents]);
   float worst = 0.0f;
@@ -142,24 +136,21 @@ int run_unary_f16(id<MTLDevice> dev, int64_t n) {
 
   void* buffers[2] = {(__bridge void*)bi, (__bridge void*)bo};
   ComputeContext ctx;
+  ctx.backend = Backend::Metal;
   ctx.metal_buffers = buffers;
   ctx.metal_buffers_count = 2;
 
   UnaryAttributes attrs;
   attrs.type = UnaryType::Tanh;
-  auto gpu = Unary::create(attrs, Backend::Metal);
   TensorView ins[] = {X};
-  TensorView outs[] = {Y};
-  if (gpu->compute(outs, ins, ctx) != Status::ok) {
+  if (unary(attrs, Y, X, ctx) != Status::ok) {
     std::printf("unary f16 tanh: Metal compute failed\n");
     return 1;
   }
 
   std::vector<half> cpu_out(n);
   TensorView Yp(shape, DataType::f16, cpu_out.data());
-  auto cpu = Unary::create(attrs, Backend::CPU);
-  TensorView cpu_outs[] = {Yp};
-  cpu->compute(cpu_outs, ins, ComputeContext{});
+  unary(attrs, Yp, X, ComputeContext{});
 
   const half* got = static_cast<const half*>([bo contents]);
   float worst = 0.0f;

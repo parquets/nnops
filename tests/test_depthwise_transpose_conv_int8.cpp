@@ -52,8 +52,7 @@ namespace nnops::backend::cpu::reference {
 void depthwise_transpose_conv_int8_ref(const DepthwiseTransposeConv2DAttributes& attrs,
                                        TensorView& output,
                                        std::span<const TensorView> inputs,
-                                       const ComputeContext& ctx,
-                                       void* workspace);
+                                       const ComputeContext& ctx);
 }
 
 namespace {
@@ -325,7 +324,6 @@ struct Result {
 
 Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     Fixture f(c);
-    auto op = DepthwiseTransposeConv2D::create(f.attrs, Backend::CPU);
 
     // Shape inference speaks channel-last whatever the storage, so the query
     // uses the NHWC dims; the reference reads the dense order.
@@ -340,11 +338,13 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     in_cl_desc.layout = TensorLayout::NHWC;
     std::vector<TensorDesc> q_ins = {in_cl_desc};
     for (size_t i = 1; i < cf_ins.size(); ++i) { q_ins.push_back(cf_ins[i]); }
-    const auto cl_out_desc = op->getOutputTensorDesc(q_ins);
-    const int64_t OH = cl_out_desc[0].dims[1];
-    const int64_t OW = cl_out_desc[0].dims[2];
+    TensorDesc cl_out0;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(f.attrs, q_ins, cl_out0),
+                    Status::ok);
+    const int64_t OH = cl_out0.dims[1];
+    const int64_t OW = cl_out0.dims[2];
     const int64_t dense_out_dims[] = {N, C, OH, OW};
-    TensorDesc cf_out = cl_out_desc[0];
+    TensorDesc cf_out = cl_out0;
     cf_out.layout = TensorLayout::Dense;
     cf_out.dims = std::span<const int64_t>(dense_out_dims, 4);
     const size_t  esz = elem_size(cf_out.dtype);
@@ -357,7 +357,7 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
         seed_output(r.buf, cf_out.dtype, c.seed + 3);
         auto out = make_view(cf_out, r.buf.data(), f.out_q);
         nnops::backend::cpu::reference::depthwise_transpose_conv_int8_ref(
-            f.attrs, out, f.ins, ctx, nullptr);
+            f.attrs, out, f.ins, ctx);
         return r;
     }
 
@@ -378,19 +378,18 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     cl_ins.push_back(in_cl.desc());
     cl_ins.push_back(w_cl_v.desc());
     if (c.bias) { cl_ins.push_back(f.ins.back().desc()); }
-    const auto cl_outs = op->getOutputTensorDesc(cl_ins);
-    NNOPS_EXPECT_EQ(cl_outs[0].dtype, cf_out.dtype);
-    NNOPS_EXPECT_EQ(cl_outs[0].layout, TensorLayout::NHWC);
+    TensorDesc cl_outs;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(f.attrs, cl_ins, cl_outs),
+                    Status::ok);
+    NNOPS_EXPECT_EQ(cl_outs.dtype, cf_out.dtype);
+    NNOPS_EXPECT_EQ(cl_outs.layout, TensorLayout::NHWC);
 
-    std::vector<uint8_t> out_cl(static_cast<size_t>(cl_outs[0].numel()) * esz, 0);
-    seed_output(out_cl, cl_outs[0].dtype, c.seed + 3);
-    auto cl_view = make_view(cl_outs[0], out_cl.data(), f.out_q);
+    std::vector<uint8_t> out_cl(static_cast<size_t>(cl_outs.numel()) * esz, 0);
+    seed_output(out_cl, cl_outs.dtype, c.seed + 3);
+    auto cl_view = make_view(cl_outs, out_cl.data(), f.out_q);
 
-    std::vector<TensorView> cl_views;
-    cl_views.push_back(in_cl);
-    cl_views.push_back(w_cl_v);
-    if (c.bias) { cl_views.push_back(f.ins.back()); }
-    r.status = op->compute(cl_view, cl_views, ctx, nullptr);
+    const TensorView cl_bias = c.bias ? f.ins.back() : TensorView{};
+    r.status = depthwise_transpose_conv2d(f.attrs, cl_view, in_cl, w_cl_v, cl_bias, ctx);
 
     r.buf = to_cf(out_cl, esz, N, C, OH, OW);
     return r;
@@ -703,20 +702,19 @@ NNOPS_TEST(dwt_i8_output_desc) {
     attrs.padding = {1, 1};
     attrs.output_padding = {1, 1};
 
-    auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
-    auto outs = op->getOutputTensorDesc(descs);
-    NNOPS_EXPECT_EQ(outs[0].layout, TensorLayout::NHWC);
-    NNOPS_EXPECT_EQ(outs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(outs[0].dims[3], 8);   // C is the last axis
+    TensorDesc out;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, descs, out), Status::ok);
+    NNOPS_EXPECT_EQ(out.layout, TensorLayout::NHWC);
+    NNOPS_EXPECT_EQ(out.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(out.dims[3], 8);   // C is the last axis
     // (6-1)*2 - 2 + 1*(3-1) + 1 + 1 = 12
-    NNOPS_EXPECT_EQ(outs[0].dims[1], 12);
-    NNOPS_EXPECT_EQ(outs[0].dims[2], 12);
+    NNOPS_EXPECT_EQ(out.dims[1], 12);
+    NNOPS_EXPECT_EQ(out.dims[2], 12);
 
     attrs.output_dtype = DataType::u8;
-    op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
-    outs = op->getOutputTensorDesc(descs);
-    NNOPS_EXPECT_EQ(outs[0].layout, TensorLayout::NHWC);
-    NNOPS_EXPECT_EQ(outs[0].dtype, DataType::u8);
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, descs, out), Status::ok);
+    NNOPS_EXPECT_EQ(out.layout, TensorLayout::NHWC);
+    NNOPS_EXPECT_EQ(out.dtype, DataType::u8);
 }
 
 NNOPS_TEST(dwt_i8_refusals) {
@@ -743,13 +741,13 @@ NNOPS_TEST(dwt_i8_refusals) {
                         per_channel(ws5.data(), wz5.data(), 5));
         DepthwiseTransposeConv2DAttributes attrs;
         attrs.kernel_size = {3, 3};
-        auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
         const TensorDesc d[] = {input.desc(), w5_v.desc()};
-        auto outs = op->getOutputTensorDesc(d);
-        std::vector<float> out(static_cast<size_t>(outs[0].numel()), 0.0f);
-        TensorView out_v = make_view(outs[0], out.data());
-        const TensorView ins[] = {input, w5_v};
-        NNOPS_EXPECT_EQ(op->compute(out_v, ins), Status::invalid_argument);
+        TensorDesc outs;
+        NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, d, outs), Status::ok);
+        std::vector<float> out(static_cast<size_t>(outs.numel()), 0.0f);
+        TensorView out_v = make_view(outs, out.data());
+        NNOPS_EXPECT_EQ(depthwise_transpose_conv2d(attrs, out_v, input, w5_v, {}),
+                        Status::invalid_argument);
     }
 
     // An output dtype with no arithmetic is refused.
@@ -757,13 +755,13 @@ NNOPS_TEST(dwt_i8_refusals) {
         DepthwiseTransposeConv2DAttributes attrs;
         attrs.kernel_size = {3, 3};
         attrs.output_dtype = DataType::f8_e4m3;
-        auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
         const TensorDesc d[] = {input.desc(), weight.desc()};
-        auto outs = op->getOutputTensorDesc(d);
-        std::vector<float> out(static_cast<size_t>(outs[0].numel()), 0.0f);
-        TensorView out_v = make_view(outs[0], out.data());
-        const TensorView ins[] = {input, weight};
-        NNOPS_EXPECT_EQ(op->compute(out_v, ins), Status::unsupported);
+        TensorDesc outs;
+        NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, d, outs), Status::ok);
+        std::vector<float> out(static_cast<size_t>(outs.numel()), 0.0f);
+        TensorView out_v = make_view(outs, out.data());
+        NNOPS_EXPECT_EQ(depthwise_transpose_conv2d(attrs, out_v, input, weight, {}),
+                        Status::unsupported);
     }
 }
 

@@ -24,7 +24,7 @@
 /// can rotate its new token where it really belongs instead of at 0. pos0 is
 /// the optional int64 [B] input [5] `position_ids` — the absolute position of
 /// each batch's first row, rows consecutive, which is the same tensor
-/// GroupQueryAttention takes — and falls back to the
+/// causal_attention takes — and falls back to the
 /// scalar attribute `position_offset` when the input is absent. Axis 0 is the
 /// batch axis; a rank-2 [S, D] input takes a one-element vector.
 ///
@@ -54,12 +54,11 @@
 ///            and the band between the two is interpolated smoothly.
 /// With mRoPE sections each section scales independently.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -122,50 +121,36 @@ struct RoPEAttributes {
     float norm_epsilon = 1e-5f;
 };
 
-class RoPE : public OpBase {
-public:
-    static std::unique_ptr<RoPE> create(const RoPEAttributes& attrs = {},
-                                         Backend backend = Backend::CPU);
-
-    static std::unique_ptr<RoPE> create(Backend backend) {
-        return create(RoPEAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::RoPE; }
-    Backend getBackend() const override { return backend_; }
-
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const RoPEAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in rope.cpp
-    ~RoPE();
-
-private:
-    RoPE(const RoPEAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    RoPEAttributes attrs_;
-    Backend backend_;
+/// The inputs, named. Only [0] is mandatory; the rest default to empty.
+///   input         [..., S, D]  the activation
+///   scale, bias   [D]  the fused RMSNorm's per-lane vectors (both optional,
+///                 scale turning the norm on)
+///   cos, sin      [S, rotary_dim/2]  a precomputed table pair, both or
+///                 neither
+///   position_ids  int64 [B]  the absolute position of each batch's first row
+struct RoPEInputs {
+    TensorView input;
+    TensorView scale;
+    TensorView bias;
+    TensorView cos;
+    TensorView sin;
+    TensorView position_ids;
 };
+
+/// ---- functional API -------------------------------------------------------
+
+/// Output descriptor: the input's shape.
+Status rope_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out);
+
+/// Execute.
+Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inputs,
+            const ComputeContext& ctx = {});
+
+/// In-place contract: outputs[0] may take the storage of an input with the same
+/// element geometry. The CPU kernel reads every element before storing it; the
+/// CUDA kernel marks its operands `__restrict__`, so the answer is no there.
+bool rope_supports_inplace(std::span<const TensorDesc> inputs,
+                           std::span<const TensorDesc> outputs,
+                           Backend backend = Backend::CPU) noexcept;
 
 }  // namespace nnops

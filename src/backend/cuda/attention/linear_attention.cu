@@ -927,8 +927,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
 } // anonymous namespace
 
 Status linear_attention_cuda(const LinearAttentionAttributes& attrs, std::span<TensorView> outputs,
-                             std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             void* /*workspace*/)
+                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32:

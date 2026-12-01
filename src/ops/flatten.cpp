@@ -10,26 +10,24 @@ namespace nnops {
 NNOPS_DECLARE_CPU(FlattenAttributes, flatten_cpu)
 NNOPS_DECLARE_CUDA(FlattenAttributes, flatten_cuda)
 
-NNOPS_OP_BOILERPLATE(Flatten, FlattenAttributes, backend::cpu::flatten_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::flatten_cuda), nullptr)
-
-std::vector<TensorDesc> Flatten::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status flatten_output_desc(const FlattenAttributes&, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
     // Same logical shape, dense row-major (the layout carries no channel axis).
     const auto& in = inputs[0];
-    const int64_t rank = in.rank;
-
-    TensorDesc out;
-    out.rank = rank;
+    out = TensorDesc{};
+    out.rank = in.rank;
     out.layout = TensorLayout::Dense;
     out.dtype = in.dtype;
     out.dims = in.dims;
-
-    return {out};
+    return Status::ok;
 }
 
-Status Flatten::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status flatten_validate(const FlattenAttributes&, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     if (!detail::is_movement_dtype(inputs[0].dtype)) {
@@ -41,15 +39,27 @@ Status Flatten::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Flatten::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status flatten(const FlattenAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return flatten_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::flatten_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::flatten_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

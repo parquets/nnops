@@ -45,8 +45,7 @@ static constexpr uint32_t eltwise_op_to_spec(EltwiseType type) noexcept
 }
 
 void eltwise_vulkan(const EltwiseAttributes& attrs, TensorView& /*output*/,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                    void* /*workspace*/)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& A = inputs[0];
     const auto& B = inputs[1];

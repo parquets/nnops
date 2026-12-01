@@ -7,6 +7,7 @@
 /// NHWC case covers the stride walk, and u8 / f16 cover the movement dtypes.
 
 #include "nnops/ops/pixel_shuffle.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
@@ -36,20 +37,20 @@ NNOPS_TEST(space_to_depth_hand) {
 
     SpaceToDepthAttributes attrs;
     attrs.block_size = 2;
-    auto op = SpaceToDepth::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {x.desc()};
-    const auto out_desc = op->getOutputTensorDesc(in_desc);
-    NNOPS_EXPECT_EQ(out_desc[0].rank, 4);
-    NNOPS_EXPECT_EQ(out_desc[0].dims[0], int64_t{1});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[1], int64_t{1});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[2], int64_t{1});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[3], int64_t{4});
+    TensorDesc out_desc;
+    space_to_depth_output_desc(attrs, in_desc, out_desc);
+    NNOPS_EXPECT_EQ(out_desc.rank, 4);
+    NNOPS_EXPECT_EQ(out_desc.dims[0], int64_t{1});
+    NNOPS_EXPECT_EQ(out_desc.dims[1], int64_t{1});
+    NNOPS_EXPECT_EQ(out_desc.dims[2], int64_t{1});
+    NNOPS_EXPECT_EQ(out_desc.dims[3], int64_t{4});
 
     std::vector<float> out_buf;
-    auto out = make_out(out_desc[0], out_buf);
+    auto out = make_out(out_desc, out_buf);
     const TensorView ins[] = {x};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(space_to_depth(attrs, out, ins[0]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-6f);
@@ -66,19 +67,19 @@ NNOPS_TEST(pixel_shuffle_hand_dcr) {
     PixelShuffleAttributes attrs;
     attrs.block_size = 2;
     attrs.mode = PixelShuffleMode::Dcr;
-    auto op = PixelShuffle::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {x.desc()};
-    const auto out_desc = op->getOutputTensorDesc(in_desc);
-    NNOPS_EXPECT_EQ(out_desc[0].dims[0], int64_t{1});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[1], int64_t{2});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[2], int64_t{2});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[3], int64_t{1});
+    TensorDesc out_desc;
+    pixel_shuffle_output_desc(attrs, in_desc, out_desc);
+    NNOPS_EXPECT_EQ(out_desc.dims[0], int64_t{1});
+    NNOPS_EXPECT_EQ(out_desc.dims[1], int64_t{2});
+    NNOPS_EXPECT_EQ(out_desc.dims[2], int64_t{2});
+    NNOPS_EXPECT_EQ(out_desc.dims[3], int64_t{1});
 
     std::vector<float> out_buf;
-    auto out = make_out(out_desc[0], out_buf);
+    auto out = make_out(out_desc, out_buf);
     const TensorView ins[] = {x};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pixel_shuffle(attrs, out, ins[0]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-6f);
@@ -100,16 +101,16 @@ NNOPS_TEST(pixel_shuffle_dcr_vs_crd) {
         PixelShuffleAttributes attrs;
         attrs.block_size = 2;
         attrs.mode = mode == 0 ? PixelShuffleMode::Dcr : PixelShuffleMode::Crd;
-        auto op = PixelShuffle::create(attrs, Backend::CPU);
 
         const TensorDesc in_desc[] = {x.desc()};
-        const auto out_desc = op->getOutputTensorDesc(in_desc);
-        NNOPS_EXPECT_EQ(out_desc[0].dims[3], int64_t{2});
+        TensorDesc out_desc;
+        pixel_shuffle_output_desc(attrs, in_desc, out_desc);
+        NNOPS_EXPECT_EQ(out_desc.dims[3], int64_t{2});
 
         std::vector<float> out_buf;
-        auto out = make_out(out_desc[0], out_buf);
+        auto out = make_out(out_desc, out_buf);
         const TensorView ins[] = {x};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(pixel_shuffle(attrs, out, ins[0]) == Status::ok);
 
         const float* want = mode == 0 ? dcr_want : crd_want;
         for (int i = 0; i < 8; ++i) {
@@ -131,29 +132,29 @@ NNOPS_TEST(pixel_shuffle_round_trip) {
 
         SpaceToDepthAttributes sattrs;
         sattrs.block_size = b;
-        auto s2d = SpaceToDepth::create(sattrs, Backend::CPU);
         const TensorDesc x_desc[] = {x.desc()};
-        const auto down_desc = s2d->getOutputTensorDesc(x_desc);
+        TensorDesc down_desc;
+        space_to_depth_output_desc(sattrs, x_desc, down_desc);
 
         std::vector<float> down_buf;
-        auto down = make_out(down_desc[0], down_buf);
+        auto down = make_out(down_desc, down_buf);
         const TensorView down_ins[] = {x};
-        NNOPS_EXPECT_TRUE(s2d->compute(down, down_ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(space_to_depth(sattrs, down, down_ins[0]) == Status::ok);
 
         PixelShuffleAttributes pattrs;
         pattrs.block_size = b;
         pattrs.mode = PixelShuffleMode::Dcr;
-        auto ps = PixelShuffle::create(pattrs, Backend::CPU);
-        const TensorDesc down_desc_arr[] = {down_desc[0]};
-        const auto back_desc = ps->getOutputTensorDesc(down_desc_arr);
-        NNOPS_EXPECT_EQ(back_desc[0].dims[1], H);
-        NNOPS_EXPECT_EQ(back_desc[0].dims[2], W);
-        NNOPS_EXPECT_EQ(back_desc[0].dims[3], C);
+        const TensorDesc down_desc_arr[] = {down_desc};
+        TensorDesc back_desc;
+        pixel_shuffle_output_desc(pattrs, down_desc_arr, back_desc);
+        NNOPS_EXPECT_EQ(back_desc.dims[1], H);
+        NNOPS_EXPECT_EQ(back_desc.dims[2], W);
+        NNOPS_EXPECT_EQ(back_desc.dims[3], C);
 
         std::vector<float> back_buf;
-        auto back = make_out(back_desc[0], back_buf);
+        auto back = make_out(back_desc, back_buf);
         const TensorView back_ins[] = {down};
-        NNOPS_EXPECT_TRUE(ps->compute(back, back_ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(pixel_shuffle(pattrs, back, back_ins[0]) == Status::ok);
 
         for (size_t i = 0; i < back_buf.size(); ++i) {
             NNOPS_EXPECT_NEAR(back_buf[i], x_vec[i], 1e-6f);
@@ -182,23 +183,24 @@ NNOPS_TEST(space_to_depth_pitched_rows) {
 
     SpaceToDepthAttributes attrs;
     attrs.block_size = 2;
-    auto op = SpaceToDepth::create(attrs, Backend::CPU);
 
     const TensorDesc dense_desc[] = {x_dense.desc()};
-    const auto want_desc = op->getOutputTensorDesc(dense_desc);
+    TensorDesc want_desc;
+    space_to_depth_output_desc(attrs, dense_desc, want_desc);
     std::vector<float> want_buf;
-    auto want = make_out(want_desc[0], want_buf);
+    auto want = make_out(want_desc, want_buf);
     const TensorView dense_ins[] = {x_dense};
-    NNOPS_EXPECT_TRUE(op->compute(want, dense_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(space_to_depth(attrs, want, dense_ins[0]) == Status::ok);
 
     const TensorDesc packed_desc[] = {x_packed.desc()};
-    const auto got_desc = op->getOutputTensorDesc(packed_desc);
-    const int64_t out_pitch = got_desc[0].row_pitch(32);
-    std::vector<uint8_t> out_packed(got_desc[0].storage_bytes(32), 0);
-    TensorView got_view(std::span<const int64_t>(got_desc[0].dims.data(), 4), DataType::f32,
+    TensorDesc got_desc;
+    space_to_depth_output_desc(attrs, packed_desc, got_desc);
+    const int64_t out_pitch = got_desc.row_pitch(32);
+    std::vector<uint8_t> out_packed(got_desc.storage_bytes(32), 0);
+    TensorView got_view(std::span<const int64_t>(got_desc.dims.data(), 4), DataType::f32,
                         out_packed.data(), out_pitch, TensorLayout::NHWC);
     const TensorView packed_ins[] = {x_packed};
-    NNOPS_EXPECT_TRUE(op->compute(got_view, packed_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(space_to_depth(attrs, got_view, packed_ins[0]) == Status::ok);
 
     const int64_t out_row_elems = (W / 2) * (C * 4);
     NNOPS_EXPECT_TRUE(out_pitch > out_row_elems * 4);
@@ -219,16 +221,16 @@ NNOPS_TEST(pixel_shuffle_u8) {
 
     SpaceToDepthAttributes attrs;
     attrs.block_size = 2;
-    auto op = SpaceToDepth::create(attrs, Backend::CPU);
     const TensorDesc in_desc[] = {x.desc()};
-    const auto out_desc = op->getOutputTensorDesc(in_desc);
-    NNOPS_EXPECT_EQ(out_desc[0].dtype, DataType::u8);
+    TensorDesc out_desc;
+    space_to_depth_output_desc(attrs, in_desc, out_desc);
+    NNOPS_EXPECT_EQ(out_desc.dtype, DataType::u8);
 
     uint8_t out_data[4] = {};
-    TensorView out(std::span<const int64_t>(out_desc[0].dims.data(), 4), DataType::u8, out_data,
+    TensorView out(std::span<const int64_t>(out_desc.dims.data(), 4), DataType::u8, out_data,
                    TensorLayout::NHWC);
     const TensorView ins[] = {x};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(space_to_depth(attrs, out, ins[0]) == Status::ok);
     for (int i = 0; i < 4; ++i) {
         NNOPS_EXPECT_EQ(out_data[i], static_cast<uint8_t>(i + 1));
     }
@@ -242,18 +244,18 @@ NNOPS_TEST(pixel_shuffle_f16) {
 
     PixelShuffleAttributes attrs;
     attrs.block_size = 2;
-    auto op = PixelShuffle::create(attrs, Backend::CPU);
     const TensorDesc in_desc[] = {x.desc()};
-    const auto out_desc = op->getOutputTensorDesc(in_desc);
-    NNOPS_EXPECT_EQ(out_desc[0].dims[1], int64_t{6});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[2], int64_t{8});
-    NNOPS_EXPECT_EQ(out_desc[0].dims[3], int64_t{2});
+    TensorDesc out_desc;
+    pixel_shuffle_output_desc(attrs, in_desc, out_desc);
+    NNOPS_EXPECT_EQ(out_desc.dims[1], int64_t{6});
+    NNOPS_EXPECT_EQ(out_desc.dims[2], int64_t{8});
+    NNOPS_EXPECT_EQ(out_desc.dims[3], int64_t{2});
 
-    std::vector<nnops::backend::cpu::half> out_h(static_cast<size_t>(out_desc[0].numel()));
-    TensorView out(std::span<const int64_t>(out_desc[0].dims.data(), 4), DataType::f16,
+    std::vector<nnops::backend::cpu::half> out_h(static_cast<size_t>(out_desc.numel()));
+    TensorView out(std::span<const int64_t>(out_desc.dims.data(), 4), DataType::f16,
                    out_h.data(), TensorLayout::NHWC);
     const TensorView ins[] = {x};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pixel_shuffle(attrs, out, ins[0]) == Status::ok);
 
     // DCR: out[n, h·2+bh, w·2+bw, c] = x[n, h, w, c·4 + bh·2 + bw].
     const auto* xp = x_h.data();
@@ -284,10 +286,9 @@ NNOPS_TEST(pixel_shuffle_validation) {
     TensorView x(xs, DataType::f32, buf.data(), TensorLayout::NHWC);
 
     auto expect = [&](SpaceToDepthAttributes attrs, TensorDesc out, Status want) {
-        auto op = SpaceToDepth::create(attrs, Backend::CPU);
         const TensorDesc in_desc[] = {x.desc()};
         const TensorDesc out_desc[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(in_desc, out_desc) == want);
+        NNOPS_EXPECT_TRUE(space_to_depth_validate(attrs, in_desc, out_desc) == want);
     };
 
     TensorDesc ok_out;
@@ -321,19 +322,19 @@ NNOPS_TEST(pixel_shuffle_validation) {
     // Dense activations have no spatial route.
     TensorView xd(xs, DataType::f32, buf.data(), TensorLayout::Dense);
     {
-        auto op = SpaceToDepth::create(good, Backend::CPU);
         const TensorDesc in_desc[] = {xd.desc()};
         const TensorDesc out_desc[] = {ok_out};
-        NNOPS_EXPECT_TRUE(op->validate(in_desc, out_desc) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(space_to_depth_validate(good, in_desc, out_desc) ==
+                          Status::unsupported);
     }
     // Rank 3 is not a spatial activation here.
     {
         const int64_t r3[] = {2, 2, 4};
         TensorView x3(r3, DataType::f32, buf.data(), TensorLayout::NHWC);
-        auto op = SpaceToDepth::create(good, Backend::CPU);
         const TensorDesc in_desc[] = {x3.desc()};
         const TensorDesc out_desc[] = {ok_out};
-        NNOPS_EXPECT_TRUE(op->validate(in_desc, out_desc) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(space_to_depth_validate(good, in_desc, out_desc) ==
+                          Status::invalid_argument);
     }
 
     // PixelShuffle: the input channels must divide by b².
@@ -343,7 +344,6 @@ NNOPS_TEST(pixel_shuffle_validation) {
     {
         PixelShuffleAttributes a;
         a.block_size = 2;
-        auto op = PixelShuffle::create(a, Backend::CPU);
         const TensorDesc in_desc[] = {ps_x.desc()};
         TensorDesc y;
         y.rank = 4;
@@ -355,6 +355,7 @@ NNOPS_TEST(pixel_shuffle_validation) {
         y.dims[2] = 4;
         y.dims[3] = 0;
         const TensorDesc out_desc[] = {y};
-        NNOPS_EXPECT_TRUE(op->validate(in_desc, out_desc) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(pixel_shuffle_validate(a, in_desc, out_desc) ==
+                          Status::invalid_argument);
     }
 }

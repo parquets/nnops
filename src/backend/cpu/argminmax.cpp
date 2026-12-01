@@ -113,8 +113,7 @@ void argminmax_impl(const ArgMinMaxAttributes& attrs, TensorView& output,
 }
 
 Status argmax_cpu(const ArgMinMaxAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "argmax_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;
@@ -126,11 +125,11 @@ Status argmax_cpu(const ArgMinMaxAttributes& attrs, TensorView& output,
 }
 
 Status argmin_cpu(const ArgMinMaxAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     ArgMinMaxAttributes a = attrs;
     a.type = ArgMinMaxType::Min;
-    argmax_cpu(a, output, inputs, ctx, workspace);
+    argmax_cpu(a, output, inputs, ctx);
     return Status::ok;
 }
 

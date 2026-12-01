@@ -31,7 +31,7 @@ namespace {
 template <class T>
 void attention_standard_impl(const AttentionConfig& cfg, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             const AttentionPlan& plan, void* workspace)
+                             const AttentionPlan& plan, void* scratch)
 {
     const auto& Q = inputs[0];
     const auto& K = inputs[1];
@@ -108,7 +108,7 @@ void attention_standard_impl(const AttentionConfig& cfg, TensorView& output,
     const int64_t sme_kc = sme_kc_for(sme_dt);
 
     const int64_t NG = B * H;
-    T* ws_base = static_cast<T*>(workspace);
+    T* ws_base = static_cast<T*>(scratch);
 
     const auto run = [&](int64_t idx) {
         const int64_t b = idx / H;

@@ -162,8 +162,7 @@ void concat_impl(const ConcatAttributes& attrs, TensorView& output,
 }
 
 Status concat_cpu(const ConcatAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     // A line copy carries every whole-element dtype, f16 bits and int64 indices
     // included.

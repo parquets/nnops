@@ -9,7 +9,7 @@
 /// is a kernel bug.
 ///
 /// Contracts these cases pin beyond "matches the reference":
-/// - A prepacked filter is invisible. Conv2D::prepackWeights is query then
+/// - A prepacked filter is invisible. conv2d_prepack is query then
 ///   fill: an empty output view describes the buffer, the caller owns and
 ///   sizes it, and the packed run must agree with the raw one byte for byte —
 ///   otherwise "should I prepack?" would be a numerical decision.
@@ -62,10 +62,10 @@ using nnops::backend::cpu::half_to_float;
 namespace nnops::backend::cpu::reference {
 void conv2d_ref(const Conv2DAttributes& attrs, TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void* workspace);
+                const ComputeContext& ctx);
 void conv2d_int8_ref(const Conv2DAttributes& attrs, TensorView& output,
                      std::span<const TensorView> inputs,
-                     const ComputeContext& ctx, void* workspace);
+                     const ComputeContext& ctx);
 }
 
 namespace {
@@ -168,13 +168,58 @@ struct FpResult {
     float got = 0.0f, want = 0.0f;
 };
 
+/// Output descriptor as the one-element vector the call sites index.
+static std::vector<TensorDesc> conv_out_desc(const Conv2DAttributes& attrs,
+                                             std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(conv2d_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional trailing bias.
+static Status conv_run(const Conv2DAttributes& attrs, TensorView& out,
+                       std::span<const TensorView> in, const ComputeContext& ctx = {})
+{
+    return conv2d(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+/// The class contract's query-or-fill, per call: an empty outputs[0] receives
+/// the descriptor view (no data), a populated one receives the packed data.
+static void prepack_into(const Conv2DAttributes& attrs, std::span<const TensorView> in,
+                         std::span<TensorView> out, const ComputeContext& ctx = {})
+{
+    if (in.empty() || out.empty()) {
+        return;
+    }
+    if (out[0].is_empty()) {
+        std::optional<TensorDesc> act;
+        if (in.size() > 1) {
+            act = in[1].desc();
+        }
+        TensorDesc d;
+        if (!is_ok(conv2d_prepack_desc(attrs, in[0], act, ctx, d))) {
+            return;
+        }
+        std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
+        const int64_t unit = static_cast<int64_t>(data_type_stride_unit(d.dtype));
+        out[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * unit, d.layout,
+                            in[0].quant_params());
+        return;
+    }
+    NNOPS_EXPECT_TRUE(is_ok(conv2d_prepack(attrs, in[0], out[0], ctx)));
+}
+
 /// Prepack @p w through the op's query-then-fill contract; @p blob must outlive
 /// the returned view, which keeps the source filter's quantization parameters —
 /// a packed quantized filter is only half the operand.
 template <class T>
-// @p act is the activation descriptor an Auto prepack weighs the plane with;
-// without it Auto cannot choose either Winograd order and takes the safe one.
-TensorView prepack_filter(const TensorView& w, Conv2D& op, std::vector<T>& blob,
+// @p act is the activation descriptor a Recommend prepack weighs the plane with;
+// without it Recommend takes the safe order, F(2,3).
+TensorView prepack_filter(const TensorView& w, const Conv2DAttributes& attrs,
+                          std::vector<T>& blob,
                           const TensorView* act = nullptr)
 {
     TensorView q;
@@ -189,7 +234,7 @@ TensorView prepack_filter(const TensorView& w, Conv2D& op, std::vector<T>& blob,
     const std::span<const TensorView> wq_span =
         act != nullptr ? std::span<const TensorView>(wq, 2) : std::span<const TensorView>(wq, 1);
     TensorView oq[] = {q};
-    op.prepackWeights(wq_span, oq);
+    prepack_into(attrs, wq_span, oq);
     q = oq[0];
     // The query view has no data pointer; rank is what says a packed form exists.
     NNOPS_EXPECT_TRUE(q.rank() > 0);
@@ -203,9 +248,9 @@ TensorView prepack_filter(const TensorView& w, Conv2D& op, std::vector<T>& blob,
         wf[1] = *act;
     }
     TensorView of[] = {v};
-    op.prepackWeights(act != nullptr ? std::span<const TensorView>(wf, 2)
-                                     : std::span<const TensorView>(wf, 1),
-                      of);
+    prepack_into(attrs, act != nullptr ? std::span<const TensorView>(wf, 2)
+                                       : std::span<const TensorView>(wf, 1),
+                 of);
     return v;
 }
 
@@ -217,7 +262,7 @@ TensorView prepack_filter(const TensorView& w, Conv2D& op, std::vector<T>& blob,
 FpResult run_fp_case(const FpCase& c, DataType dt,
                      EpilogueActivateType ep = EpilogueActivateType::None,
                      bool add_to = false, uint64_t seed = 900,
-                     ConvAlgorithm alg = ConvAlgorithm::Auto,
+                     ConvAlgorithm alg = ConvAlgorithm::ImplicitGemm,
                      bool packed_filter = false,
                      bool pre_act = false,
                      bool allow_sme = false,
@@ -257,9 +302,8 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
     attrs.add_to      = add_to;
     attrs.residual_pre_activation = pre_act;
     attrs.algorithm   = alg;
-    attrs.winograd_order = c.wino_order;
+    attrs.winograd_order = static_cast<WinogradOrder>(c.wino_order);
 
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     std::vector<TensorView> ref_ins = {in32, w32};
     {
@@ -274,7 +318,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
             ref_ins.push_back(bv);
             d.push_back(bv.desc());
         }
-        auto od = op->getOutputTensorDesc(d);
+        auto od = conv_out_desc(attrs, d);
         // Channel-last output dims: [N, OH, OW, OC].
         const int64_t OH = od[0].dims[1], OW = od[0].dims[2], OC = od[0].dims[3];
         const int64_t out_n = N * OC * OH * OW;
@@ -298,7 +342,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
             ref_buf[static_cast<size_t>(i)] = add_to ? res_channel_first[static_cast<size_t>(i)] : 0.0f;
         }
         auto ref_out = test::make_channel_first(ref_desc, ref_buf.data());
-        nnops::backend::cpu::reference::conv2d_ref(attrs, ref_out, ref_ins, {}, nullptr);
+        nnops::backend::cpu::reference::conv2d_ref(attrs, ref_out, ref_ins, {});
 
         auto in_cl = test::channel_first_to_channel_last<float>(in32v, N, IC, IH, IW);
         auto w_cl  = test::oihw_to_hwio<float>(w32v, c.oc, ICG, c.kh, c.kw);
@@ -344,9 +388,9 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
             std::vector<T> u_buf;
             TensorView u_v;
             if (alg == ConvAlgorithm::Winograd || packed_filter || prepack_auto) {
-                // Only an Auto prepack is told the plane: a pinned order must not
+                // Only a Recommend prepack is told the plane: a pinned order must not
                 // start depending on the policy.
-                u_v = prepack_filter<T>(w_v, *op, u_buf, prepack_auto ? &in_v : nullptr);
+                u_v = prepack_filter<T>(w_v, attrs, u_buf, prepack_auto ? &in_v : nullptr);
                 // The wide fp cases are the ones the SME prepack serves; the
                 // narrow ones stay on PackedHWIO.
                 if (allow_sme && packed_filter && alg != ConvAlgorithm::Winograd) {
@@ -374,7 +418,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
             TensorView out_v(std::span<const int64_t>(osh, 4), dtt, out_buf.data(),
                              TensorLayout::NHWC);
             const std::vector<T> out_seed = out_buf;
-            op->compute(out_v, ins, {}, nullptr);
+            conv_run(attrs, out_v, ins, {});
 
             if (packed_filter && !allow_sme && alg != ConvAlgorithm::Winograd &&
                 !prepack_auto) {
@@ -383,7 +427,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
                                  raw_buf.data(), TensorLayout::NHWC);
                 std::vector<TensorView> raw_ins = ins;
                 raw_ins[1] = w_v;
-                op->compute(raw_v, raw_ins, {}, nullptr);
+                conv_run(attrs, raw_v, raw_ins, {});
                 NNOPS_EXPECT_TRUE(std::memcmp(out_buf.data(), raw_buf.data(),
                                               static_cast<size_t>(out_n) * sizeof(T)) == 0);
             }
@@ -407,7 +451,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
 void expect_fp_close(const FpCase& c, DataType dt, float tol,
                      EpilogueActivateType ep = EpilogueActivateType::None,
                      bool add_to = false, uint64_t seed = 900, int idx = -1,
-                     ConvAlgorithm alg = ConvAlgorithm::Auto,
+                     ConvAlgorithm alg = ConvAlgorithm::ImplicitGemm,
                      bool packed_filter = false, bool pre_act = false,
                      bool allow_sme = false,
                      float min_clip = -std::numeric_limits<float>::infinity(),
@@ -453,9 +497,8 @@ NNOPS_TEST(conv2d_fp_hand_exact) {
     attrs.stride      = {1, 1};
     attrs.padding     = {0, 0};
 
-    auto op = Conv2D::create(attrs, Backend::CPU);
     const TensorDesc descs[] = {input.desc(), weight.desc(), bias.desc()};
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = conv_out_desc(attrs, descs);
     NNOPS_EXPECT_EQ(outs[0].layout, TensorLayout::NHWC);
     // [N, OH, OW, OC]
     NNOPS_EXPECT_EQ(outs[0].dims[1], int64_t{2});
@@ -465,7 +508,7 @@ NNOPS_TEST(conv2d_fp_hand_exact) {
     std::vector<float> out_buf(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto out = test::make_channel_first(outs[0], out_buf.data());
     const TensorView ins[] = {input, weight, bias};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, out, ins)));
 
     for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(i)], 5.0f, 1e-5f); }
 }
@@ -487,14 +530,13 @@ NNOPS_TEST(conv2d_fp_channel_order) {
     TensorView weight(wshape, DataType::f32, w_buf.data(), TensorLayout::HWIO);
 
     Conv2DAttributes attrs;   // 1x1 — the pointwise route
-    auto op = Conv2D::create(attrs, Backend::CPU);
     const TensorDesc descs[] = {input.desc(), weight.desc()};
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = conv_out_desc(attrs, descs);
 
     std::vector<float> out_buf(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto out = test::make_channel_first(outs[0], out_buf.data());
     const TensorView ins[] = {input, weight};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, out, ins)));
 
     // out is [1][2][2][2] = [n][h][w][oc]
     const float want[] = {2.0f, 15.0f,   4.0f, 18.0f,
@@ -682,7 +724,7 @@ NNOPS_TEST(conv2d_tiny_filter_neon_route_matches_ref) {
     };
     for (size_t i = 0; i < std::size(cases); ++i) {
         expect_fp_close(cases[i].c, DataType::f32, 2e-4f, EpilogueActivateType::None, false,
-                        cases[i].seed, static_cast<int>(i), ConvAlgorithm::Auto, false, false,
+                        cases[i].seed, static_cast<int>(i), ConvAlgorithm::ImplicitGemm, false, false,
                         false);
         expect_fp_close(cases[i].c, DataType::f16, nnops::test::kF16AccumTol,
                         EpilogueActivateType::None, false, cases[i].seed,
@@ -691,7 +733,7 @@ NNOPS_TEST(conv2d_tiny_filter_neon_route_matches_ref) {
     // The clamp folds into the half-lane store on the f16 arm; the seed is the
     // bias, which is also the arm's only f32 input.
     expect_fp_close(cases[5].c, DataType::f16, nnops::test::kF16AccumTol,
-                    EpilogueActivateType::Relu6, false, 77, 200, ConvAlgorithm::Auto, false,
+                    EpilogueActivateType::Relu6, false, 77, 200, ConvAlgorithm::ImplicitGemm, false,
                     false, false, 0.0f, 6.0f);
 }
 
@@ -739,23 +781,23 @@ NNOPS_TEST(conv2d_fp_epilogues) {
     // the epilogue runs as a pass. The residuals carry both signs, so the two
     // orders give different answers.
     expect_fp_close(no_bias, DataType::f32, 2e-4f, EpilogueActivateType::Relu,
-                    true, 610, -1, ConvAlgorithm::Auto, false, true);
+                    true, 610, -1, ConvAlgorithm::ImplicitGemm, false, true);
     expect_fp_close(no_bias, DataType::f32, 2e-4f, EpilogueActivateType::Relu6,
-                    true, 611, -1, ConvAlgorithm::Auto, false, true);
+                    true, 611, -1, ConvAlgorithm::ImplicitGemm, false, true);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu,
-                    true, 612, -1, ConvAlgorithm::Auto, false, true);
+                    true, 612, -1, ConvAlgorithm::ImplicitGemm, false, true);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None,
-                    true, 613, -1, ConvAlgorithm::Auto, false, true);
+                    true, 613, -1, ConvAlgorithm::ImplicitGemm, false, true);
     expect_fp_close(c, DataType::f16, nnops::test::kF16AccumTol,
                     EpilogueActivateType::Relu, true, 614, -1,
-                    ConvAlgorithm::Auto, false, true);
+                    ConvAlgorithm::ImplicitGemm, false, true);
     // A 1x1 pointwise filter and a grouped one.
     expect_fp_close({{1, 64, 7, 7}, 32, 1, 1, 1, 1, 0, 0, 1, 1, 1, true},
                     DataType::f32, 2e-4f, EpilogueActivateType::Relu, true, 615,
-                    -1, ConvAlgorithm::Auto, false, true);
+                    -1, ConvAlgorithm::ImplicitGemm, false, true);
     expect_fp_close({{1, 8, 12, 12}, 16, 3, 3, 1, 1, 1, 1, 1, 1, 2, false},
                     DataType::f32, 2e-4f, EpilogueActivateType::Relu, true, 616,
-                    -1, ConvAlgorithm::Auto, false, true);
+                    -1, ConvAlgorithm::ImplicitGemm, false, true);
 }
 
 NNOPS_TEST(conv2d_fp_clip) {
@@ -770,33 +812,33 @@ NNOPS_TEST(conv2d_fp_clip) {
     constexpr float kHi = 0.4f;
 
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None, false, 700,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
     // Composed with the foldable activations rather than replaced by them.
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu, false, 701,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu6, false, 702,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
     // A bound narrower than the activation's: min_clip above 0 with Relu6's 6
     // removed by max_clip below it, which is where an overwrite differs.
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu6, false, 703,
-                    -1, ConvAlgorithm::Auto, false, false, false, 0.1f, 0.2f);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, 0.1f, 0.2f);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu, false, 704,
-                    -1, ConvAlgorithm::Auto, false, false, false, 0.1f, 0.2f);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, 0.1f, 0.2f);
 
     // add_to in both orders, and the f16 route whose seed is a converted panel.
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None, true, 705,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None, true, 706,
-                    -1, ConvAlgorithm::Auto, false, true, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, true, false, kLo, kHi);
     expect_fp_close(c, DataType::f16, nnops::test::kF16AccumTol,
                     EpilogueActivateType::None, false, 707,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
 
     // The pointwise hand-off (a 1x1 filter at unit stride goes to the dense
     // GEMM, whose own fold composes with these bounds) and Winograd.
     expect_fp_close({{1, 64, 7, 7}, 32, 1, 1, 1, 1, 0, 0, 1, 1, 1, true},
                     DataType::f32, 2e-4f, EpilogueActivateType::Relu, false, 708,
-                    -1, ConvAlgorithm::Auto, false, false, false, kLo, kHi);
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, kLo, kHi);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None, false, 709,
                     -1, ConvAlgorithm::Winograd, false, false, false, kLo, kHi);
     expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::Relu, false, 710,
@@ -804,7 +846,7 @@ NNOPS_TEST(conv2d_fp_clip) {
 }
 
 // ============================================================
-// The prepacked filter — Conv2D::prepackWeights on the im2col route
+// The prepacked filter — conv2d_prepack on the im2col route
 // ============================================================
 //
 // A graph engine prepacks a filter once, at load time, and hands the blob to
@@ -824,12 +866,11 @@ NNOPS_TEST(conv2d_prepack_query) {
     Conv2DAttributes attrs;
     attrs.kernel_size = {3, 3};
     attrs.algorithm = ConvAlgorithm::ImplicitGemm;   // no Winograd U here
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     TensorView q;
     const TensorView wi[] = {w_v};
     TensorView wo[] = {q};
-    op->prepackWeights(wi, wo);
+    prepack_into(attrs, wi, wo);
     q = wo[0];
 
     NNOPS_EXPECT_TRUE(q.rank() > 0);
@@ -849,7 +890,7 @@ NNOPS_TEST(conv2d_prepack_query) {
                         q.layout());
     const TensorView pv[] = {w_v};
     TensorView pf[] = {packed_v};
-    op->prepackWeights(pv, pf);
+    prepack_into(attrs, pv, pf);
 
     std::vector<float> out_buf(1 * 16 * 8 * 8, 0.0f);
     const int64_t osh[] = {1, 8, 8, 16};   // [N, OH, OW, OC]
@@ -859,56 +900,56 @@ NNOPS_TEST(conv2d_prepack_query) {
     // The paired forms run; prepacking does not widen what an activation may
     // pair with.
     const TensorView paired[] = {in_v, packed_v};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, paired)));
+    NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, out_v, paired)));
 }
 
-// Auto's answer for the tiny filter is not a U. The transform's own floor is 32
-// channels per group; at four or fewer the route is the direct kernel (NEON,
-// raw filter, no blob) or the GEMM (SME, the ZA panels), and a caller sizes its
-// buffer from this query, so the answer is the contract. Above the floor the
-// transform is still Auto's product.
-NNOPS_TEST(conv2d_prepack_auto_tiny_filter_is_not_winograd) {
-    auto query = [](int64_t ic, int64_t oc) {
+// The tiny filter is a route of its own under ImplicitGemm: on NEON the direct
+// kernel convolves the raw filter, so the query declines the blob; on SME the
+// GEMM reads the ZA panels. An explicit Winograd request always gets its U —
+// the floor is advice, not validity.
+NNOPS_TEST(conv2d_prepack_tiny_filter_declines_blob) {
+    auto query = [](int64_t ic, int64_t oc, ConvAlgorithm alg) {
         const int64_t wsh[] = {3, 3, ic, oc};
         std::vector<float> w_buf(static_cast<size_t>(9 * ic * oc), 0.0f);
         TensorView w_v(std::span<const int64_t>(wsh, 4), DataType::f32, w_buf.data(),
                        TensorLayout::HWIO);
-        Conv2DAttributes attrs;  // Auto, k3s1
+        Conv2DAttributes attrs;
         attrs.kernel_size = {3, 3};
         attrs.padding = {1, 1};
-        auto op = Conv2D::create(attrs, Backend::CPU);
+        attrs.algorithm = alg;
         TensorView q;
         const TensorView wi[] = {w_v};
         TensorView wo[] = {q};
-        op->prepackWeights(wi, wo);
+        prepack_into(attrs, wi, wo);
         return wo[0];
     };
 
-    const TensorView tiny = query(3, 64);
+    const TensorView tiny = query(3, 64, ConvAlgorithm::ImplicitGemm);
     NNOPS_EXPECT_TRUE(!is_wino_weight(tiny.layout()));
-    // NEON declines the blob (the direct kernel convolves the raw filter); SME
-    // answers with the panels its GEMM reads.
     NNOPS_EXPECT_TRUE(tiny.rank() == 0 || tiny.layout() == TensorLayout::PackedHWIOSme);
     if (nnops::backend::cpu::aarch64::available_sme()) {
         NNOPS_EXPECT_EQ(tiny.layout(), TensorLayout::PackedHWIOSme);
     }
 
-    const TensorView wide = query(32, 64);
-    NNOPS_EXPECT_TRUE(is_wino_weight(wide.layout()));
+    // Explicit Winograd: the caller asked for it, so the U is produced.
+    const TensorView tiny_u = query(3, 64, ConvAlgorithm::Winograd);
+    NNOPS_EXPECT_TRUE(is_wino_weight(tiny_u.layout()));
+
+    const TensorView wide = query(32, 64, ConvAlgorithm::ImplicitGemm);
+    NNOPS_EXPECT_TRUE(!is_wino_weight(wide.layout()));
 }
 
-// Auto's order is baked into the U's leading dimension at prepack, so the
-// decision is observable through prepackWeights itself — the path an Auto
-// caller actually takes, and the one the blob-size cap used to get wrong. The
-// U is streamed once per tile block, so what F(4,3) costs is bytes per tile;
-// the plane says how many tiles there are. Four hundred million bytes of U
-// amortized over a 14x14 plane measured 1.3x faster than F(2,3)'s smaller blob
-// (see wino_pick_order), so there is no channel fence left: only the plane.
-NNOPS_TEST(conv2d_auto_prepack_follows_the_order_policy) {
+// The Recommended order is baked into the U's leading dimension at prepack, so
+// the decision is observable through the prepack query itself. The U is
+// streamed once per tile block, so what F(4,3) costs is bytes per tile; the
+// plane says how many tiles there are. A large U amortized over a 14x14 plane
+// measured 1.3x faster than F(2,3)'s smaller blob (see wino_pick_order), so
+// there is no channel fence: only the plane and the team.
+NNOPS_TEST(conv2d_recommend_prepack_follows_the_order_policy) {
     struct Case {
         int64_t ic, oc, h, w;
         int team;
-        int64_t want_pos;   // 36 = F(4,3), 16 = F(2,3), 0 = no U at all
+        int64_t want_pos;   // 36 = F(4,3), 16 = F(2,3)
     };
     const Case cases[] = {
         // A 37.7 MB F(4,3) U (2.4x the L3) on planes that amortize it. Under the
@@ -927,15 +968,6 @@ NNOPS_TEST(conv2d_auto_prepack_follows_the_order_policy) {
         // F(4,3) on four workers and F(2,3) on ten.
         {512, 512, 14, 14, 10, 16},
         {512, 512, 20, 20, 10, 16},
-        // Auto's own product is not gated on the caller-side channel floor
-        // (winograd_applicable's IC >= 32): only the tiny filter is excluded
-        // there, so 16 channels still gets F(4,3) and the caller reads that off
-        // the blob. That asymmetry is older than this rule; the case is here so
-        // a change to it is deliberate.
-        {16, 64, 28, 28, 1, 36},
-        // The tiny filter is the exclusion: under five channels Auto answers
-        // with no U at all (a NEON caller convolves the raw filter in place).
-        {3, 64, 28, 28, 1, 0},
     };
     for (const auto& c : cases) {
         const int64_t wsh[] = {3, 3, c.ic, c.oc};
@@ -947,10 +979,10 @@ NNOPS_TEST(conv2d_auto_prepack_follows_the_order_policy) {
         TensorView in_v(std::span<const int64_t>(ish, 4), DataType::f32, in_buf.data(),
                         TensorLayout::NHWC);
 
-        Conv2DAttributes attrs;   // Auto, k3s1
+        Conv2DAttributes attrs;   // k3s1, Recommended order
         attrs.kernel_size = {3, 3};
         attrs.padding = {1, 1};
-        auto op = Conv2D::create(attrs, Backend::CPU);
+        attrs.algorithm = ConvAlgorithm::Winograd;
 
         // The team the order is chosen for is the caller's worker count.
         SimplePool pool(c.team);
@@ -962,28 +994,24 @@ NNOPS_TEST(conv2d_auto_prepack_follows_the_order_policy) {
         TensorView q;
         const TensorView wi[] = {w_v, in_v};
         TensorView wo[] = {q};
-        op->prepackWeights(wi, wo, ctx);
+        prepack_into(attrs, wi, wo, ctx);
         const TensorView out = wo[0];
-        if (c.want_pos == 0) {
-            NNOPS_EXPECT_TRUE(!is_wino_weight(out.layout()));
-            continue;
-        }
         NNOPS_EXPECT_TRUE(is_wino_weight(out.layout()));
         NNOPS_EXPECT_EQ(out.shape(0), c.want_pos);
     }
 }
 
-// The Auto → U → Winograd chain end to end, which no case covered before: every
-// numeric case either pinned the order or handed prepack no plane (so Auto
-// could only answer F(2,3)). A 28x28 plane is past the floor at any team size.
-NNOPS_TEST(conv2d_auto_prepack_matches_ref) {
+// The Recommend → U → Winograd chain end to end: the prepack query is handed the
+// plane, the order it bakes is F(4,3) for a 28x28 plane at any team size, and
+// compute() reads that order back off the blob.
+NNOPS_TEST(conv2d_recommend_prepack_matches_ref) {
     struct Case { FpCase c; uint64_t seed; };
     const Case cases[] = {
         {{{1, 32, 28, 28}, 64, 3, 3, 1, 1, 1, 1, 1, 1, 1, true,  0}, 951},
         {{{1, 64, 28, 28}, 64, 3, 3, 1, 1, 1, 1, 1, 1, 1, false, 0}, 952},
     };
     for (size_t i = 0; i < std::size(cases); ++i) {
-        // The route the case is here for: Auto builds a 36-position U for this
+        // The route the case is here for: Recommend builds a 36-position U for this
         // plane, so compute runs F(4,3) — 28x28 clears the floor at any team.
         {
             const FpCase& fc = cases[i].c;
@@ -999,24 +1027,24 @@ NNOPS_TEST(conv2d_auto_prepack_matches_ref) {
             Conv2DAttributes attrs;
             attrs.kernel_size = {fc.kh, fc.kw};
             attrs.padding = {fc.ph, fc.pw};
-            auto q = Conv2D::create(attrs, Backend::CPU);
-            TensorView qo;
-            const TensorView wi[] = {w_v, in_v};
-            TensorView wo[] = {qo};
-            q->prepackWeights(wi, wo);
-            NNOPS_EXPECT_TRUE(is_wino_weight(wo[0].layout()));
-            NNOPS_EXPECT_EQ(wo[0].shape(0), int64_t{36});
+            attrs.algorithm = ConvAlgorithm::Winograd;
+            TensorDesc qd;
+            NNOPS_EXPECT_EQ(conv2d_prepack_desc(attrs, w_v, in_v.desc(), ComputeContext{}, qd),
+                            Status::ok);
+            NNOPS_EXPECT_TRUE(is_wino_weight(qd.layout));
+            NNOPS_EXPECT_EQ(qd.dims[0], int64_t{36});
         }
-        // Auto, prepacked by the op itself, compared against the OIHW reference.
+        // Explicit Winograd, prepacked by the op itself with the plane handed to
+        // the query, compared against the OIHW reference.
         const FpResult r = run_fp_case(cases[i].c, DataType::f32, EpilogueActivateType::None,
-                                       false, cases[i].seed, ConvAlgorithm::Auto,
+                                       false, cases[i].seed, ConvAlgorithm::Winograd,
                                        /*packed_filter=*/false, /*pre_act=*/false,
                                        /*allow_sme=*/false,
                                        -std::numeric_limits<float>::infinity(),
                                        std::numeric_limits<float>::infinity(),
                                        /*prepack_auto=*/true);
         if (r.worst > 1e-3f) {
-            throw std::runtime_error("conv2d Auto prepack vs reference (case " +
+            throw std::runtime_error("conv2d Winograd prepack vs reference (case " +
                                      std::to_string(i) + "): worst " +
                                      std::to_string(double(r.worst)));
         }
@@ -1062,7 +1090,7 @@ NNOPS_TEST(conv2d_fp_prepacked_filter) {
         {{{1, 512, 14, 14}, 512, 3, 3, 1, 1, 1, 1, 1, 1, 1, false}, 713},
     };
 
-    // Auto would build the Winograd U for a k3s1 fp filter — a different
+    // Winograd builds the U for a k3s1 fp filter — a different
     // algorithm, not a different filter order.
     for (size_t i = 0; i < std::size(cases); ++i) {
         expect_fp_close(cases[i].c, DataType::f32, 2e-4f,
@@ -1295,25 +1323,24 @@ NNOPS_TEST(conv2d_wino_hand_exact) {
     attrs.kernel_size = {3, 3};
     attrs.padding = {1, 1};
     attrs.algorithm = ConvAlgorithm::Winograd;
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     TensorView q;
     const TensorView wq[] = {w_v};
     TensorView oq[] = {q};
-    op->prepackWeights(wq, oq);
+    prepack_into(attrs, wq, oq);
     std::vector<float> u_buf(static_cast<size_t>(oq[0].storage_bytes() / sizeof(float)), 0.0f);
     TensorView u_v(oq[0].shape_span(), DataType::f32, u_buf.data(), oq[0].pitch(),
                    oq[0].layout());
     const TensorView wf[] = {w_v};
     TensorView of[] = {u_v};
-    op->prepackWeights(wf, of);
+    prepack_into(attrs, wf, of);
 
     const int64_t osh[] = {1, H, W, OC};   // channel-last
     std::vector<float> out_buf(static_cast<size_t>(OC * H * W), 0.0f);
     TensorView out_v(std::span<const int64_t>(osh, 4), DataType::f32, out_buf.data(),
                      TensorLayout::NHWC);
     const TensorView ins[] = {in_v, u_v};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, out_v, ins)));
 
     for (size_t i = 0; i < in_buf.size(); ++i) {
         if (std::abs(out_buf[i] - in_buf[i]) > 1e-5f) {
@@ -1327,7 +1354,7 @@ NNOPS_TEST(conv2d_wino_hand_exact) {
 }
 
 NNOPS_TEST(conv2d_wino_plan_and_auto) {
-    // Auto follows the U it is handed: the panels pair with an NHWC
+    // Winograd consumes the U it is handed: the panels pair with an NHWC
     // activation, and a U that is not the panels must not resolve to a plan at
     // all.
     const int64_t ishape[] = {1, 16, 16, 32};   // [N, H, W, C]
@@ -1461,7 +1488,6 @@ NNOPS_TEST(conv2d_threaded_matches_serial) {
         attrs.padding = {c.ph, c.pw};
         attrs.groups = c.groups;
 
-        auto op = Conv2D::create(attrs, Backend::CPU);
         TensorView in_v(std::span<const int64_t>(ish_cl, 4), DataType::f32, in_cl.data(),
                         TensorLayout::NHWC);
         TensorView w_v(std::span<const int64_t>(wsh_cl, 4), DataType::f32, w_cl.data(),
@@ -1470,7 +1496,7 @@ NNOPS_TEST(conv2d_threaded_matches_serial) {
         if (c.bias) { ins.push_back(TensorView(bsh, DataType::f32, b32v.data())); }
         std::vector<TensorDesc> descs;
         for (const auto& v : ins) { descs.push_back(v.desc()); }
-        auto od = op->getOutputTensorDesc(descs);
+        auto od = conv_out_desc(attrs, descs);
         const int64_t out_n = od[0].numel();
         // [N, OH, OW, OC]
         const int64_t OH = od[0].dims[1], OW = od[0].dims[2], OC = od[0].dims[3];
@@ -1486,7 +1512,7 @@ NNOPS_TEST(conv2d_threaded_matches_serial) {
         std::vector<float> threaded_buf(static_cast<size_t>(out_n));
         auto serial_out = make_out(serial_buf);
         auto threaded_out = make_out(threaded_buf);
-        op->compute(serial_out, ins, {}, nullptr);
+        conv_run(attrs, serial_out, ins, {});
 
         for (int nthreads : {2, 3, 4, 5, 6, 8, 20}) {
             SimplePool pool(nthreads);
@@ -1501,7 +1527,7 @@ NNOPS_TEST(conv2d_threaded_matches_serial) {
             // writes would otherwise keep the previous run's correct values,
             // and the comparison could not tell.
             std::fill(threaded_buf.begin(), threaded_buf.end(), -12345.0f);
-            op->compute(threaded_out, ins, ctx, nullptr);
+            conv_run(attrs, threaded_out, ins, ctx);
             if (std::memcmp(serial_buf.data(), threaded_buf.data(),
                             static_cast<size_t>(out_n) * sizeof(float)) != 0) {
                 throw std::runtime_error(
@@ -1631,17 +1657,16 @@ NNOPS_TEST(conv2d_layout_pairing) {
     Conv2DAttributes attrs;
     attrs.kernel_size = {3, 3};
 
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     auto compute_with = [&](TensorLayout in_lay, TensorLayout w_lay) {
         TensorView in(ishape, DataType::f32, in_buf.data(), in_lay);
         TensorView wt(wshape, DataType::f32, w_buf.data(), w_lay);
         const TensorDesc descs[] = {in.desc(), wt.desc()};
-        const auto outs = op->getOutputTensorDesc(descs);
+        const auto outs = conv_out_desc(attrs, descs);
         std::vector<float> out_buf(static_cast<size_t>(outs[0].numel()), 0.0f);
         auto out = test::make_channel_first(outs[0], out_buf.data());
         const TensorView ins[] = {in, wt};
-        return op->compute(out, ins);
+        return conv_run(attrs, out, ins);
     };
 
     NNOPS_EXPECT_TRUE(is_ok(compute_with(TensorLayout::NHWC, TensorLayout::HWIO)));
@@ -1651,7 +1676,6 @@ NNOPS_TEST(conv2d_layout_pairing) {
                     Status::invalid_argument);
     NNOPS_EXPECT_EQ(compute_with(TensorLayout::Dense, TensorLayout::HWIO),
                     Status::invalid_argument);
-    NNOPS_EXPECT_EQ(op->getLayoutSupport(), LayoutSupport::ChannelLastOnly);
 }
 
 // ============================================================
@@ -1772,7 +1796,6 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     attrs.output_dtype = c.out;
     attrs.act_quant_dtype = c.act_q;
 
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     TensorView ref_in(std::span<const int64_t>(ish, 4), c.act,
                       act_ref.data(), TensorLayout::Dense, qa);
@@ -1790,7 +1813,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     in_for_shape.layout = TensorLayout::NHWC;
     std::vector<TensorDesc> ref_descs = {in_for_shape};
     for (size_t i = 1; i < ref_ins.size(); ++i) { ref_descs.push_back(ref_ins[i].desc()); }
-    const auto od = op->getOutputTensorDesc(ref_descs);
+    const auto od = conv_out_desc(attrs, ref_descs);
 
     // [N, OH, OW, OC]
     const int64_t OH = od[0].dims[1], OW = od[0].dims[2];
@@ -1803,7 +1826,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     {
         auto ref_out = TensorView(std::span<const int64_t>(ref_dims, 4), odt,
                                   ref_buf.data(), TensorLayout::Dense, qo);
-        nnops::backend::cpu::reference::conv2d_int8_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        nnops::backend::cpu::reference::conv2d_int8_ref(attrs, ref_out, ref_ins, ctx);
     }
 
     TensorView op_in(std::span<const int64_t>(ish_cl, 4), c.act,
@@ -1815,7 +1838,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     if (c.bias) { op_ins.push_back(op_b); }
     std::vector<TensorDesc> op_descs;
     for (const auto& v : op_ins) { op_descs.push_back(v.desc()); }
-    const auto od2 = op->getOutputTensorDesc(op_descs);
+    const auto od2 = conv_out_desc(attrs, op_descs);
     if (od2[0].layout != TensorLayout::NHWC) { return "output layout is not NHWC"; }
     if (od2[0].dtype != odt || od2[0].numel() != out_n) { return "output desc mismatch"; }
 
@@ -1823,7 +1846,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     {
         auto op_out = TensorView(std::span<const int64_t>(od2[0].dims.data(), 4), odt,
                                  op_buf.data(), TensorLayout::NHWC, qo);
-        const Status st = op->compute(op_out, op_ins, ctx, nullptr);
+        const Status st = conv_run(attrs, op_out, op_ins, ctx);
         if (!is_ok(st)) { return std::string("kernel returned ") + to_string(st); }
     }
 
@@ -1831,7 +1854,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
         TensorView q;
         const TensorView wq[] = {op_w};
         TensorView oq[] = {q};
-        op->prepackWeights(wq, oq);
+        prepack_into(attrs, wq, oq);
         q = oq[0];
         // The direct stem kernel reads the raw filter, so the tiny filter
         // queries no blob on a NEON backend — the raw call above covers that
@@ -1847,14 +1870,14 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
                           q.layout(), q.quant_params());
             const TensorView wf[] = {op_w};
             TensorView of[] = {pv};
-            op->prepackWeights(wf, of);
+            prepack_into(attrs, wf, of);
 
             std::vector<TensorView> p_ins = op_ins;
             p_ins[1] = pv;
             std::vector<uint8_t> p_buf(od2[0].nbytes(), 0);
             auto p_out = TensorView(std::span<const int64_t>(od2[0].dims.data(), 4), odt,
                                     p_buf.data(), TensorLayout::NHWC, qo);
-            const Status st = op->compute(p_out, p_ins, ctx, nullptr);
+            const Status st = conv_run(attrs, p_out, p_ins, ctx);
             if (!is_ok(st)) {
                 return std::string("packed kernel returned ") + to_string(st);
             }
@@ -1936,9 +1959,8 @@ NNOPS_TEST(conv2d_i8_hand_exact) {
     TensorView weight(wshape, DataType::s8, wt.data(), TensorLayout::HWIO,
                       per_channel(ws.data(), wz.data(), 1));
 
-    auto op = Conv2D::create(attrs, Backend::CPU);
     const TensorDesc descs[] = {input.desc(), weight.desc()};
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = conv_out_desc(attrs, descs);
     NNOPS_EXPECT_EQ(outs[0].layout, TensorLayout::NHWC);
     // [N, OH, OW, OC]
     NNOPS_EXPECT_EQ(outs[0].dims[1], int64_t{2});
@@ -1948,7 +1970,7 @@ NNOPS_TEST(conv2d_i8_hand_exact) {
     std::vector<float> out_buf(4, 0.0f);
     auto out = test::make_channel_first(outs[0], out_buf.data());
     const TensorView ins[] = {input, weight};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, out, ins)));
 
     const float expected[4] = {-0.125f, -0.375f, -0.875f, -1.125f};
     for (int i = 0; i < 4; ++i) {
@@ -1981,7 +2003,6 @@ NNOPS_TEST(conv2d_i8_mixed_float_refused) {
     attrs.kernel_size = {3, 3};
     attrs.stride = {1, 1};
     attrs.padding = {0, 0};
-    auto op = Conv2D::create(attrs, Backend::CPU);
 
     TensorView wv(wshape, DataType::s8, wt.data(), TensorLayout::HWIO,
                   per_channel(ws.data(), wz.data(), OC));
@@ -2003,7 +2024,7 @@ NNOPS_TEST(conv2d_i8_mixed_float_refused) {
                                           TensorLayout::NHWC)
                              : TensorView(oshape, DataType::f32, out_f32.data(),
                                           TensorLayout::NHWC);
-        return op->compute(out, ins, {}, nullptr);
+        return conv_run(attrs, out, ins, {});
     };
 
     // The matching pairs, and an integer activation with either fp output.
@@ -2019,7 +2040,7 @@ NNOPS_TEST(conv2d_i8_mixed_float_refused) {
     // The descriptor already answers with the activation's dtype, which is why
     // the mixed pair only shows up when a caller hands over its own view.
     const TensorDesc f16_descs[] = {input(DataType::f16).desc(), wv.desc()};
-    NNOPS_EXPECT_EQ(op->getOutputTensorDesc(f16_descs)[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(conv_out_desc(attrs, f16_descs)[0].dtype, DataType::f16);
 }
 
 NNOPS_TEST(conv2d_i8_matches_ref_all_routes) {
@@ -2297,11 +2318,10 @@ NNOPS_TEST(conv2d_i8_stem_prepack_query) {
         attrs.stride = {1, 1};
         attrs.padding = {k / 2, k / 2};
         attrs.output_dtype = out;
-        auto op = Conv2D::create(attrs, Backend::CPU);
         const TensorView wq[] = {weight};
         TensorView q;
         TensorView oq[] = {q};
-        op->prepackWeights(wq, oq);
+        prepack_into(attrs, wq, oq);
         return oq[0].rank();
     };
 

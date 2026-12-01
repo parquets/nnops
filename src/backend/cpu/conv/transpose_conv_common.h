@@ -124,7 +124,7 @@ void tconv_chunk(const TconvChunkCall<T, G>& c, Walk&& walk, const ComputeContex
 
         const TensorView mins[] = {am, bm};
         const MatMulAttributes mm{};
-        matmul_cpu(mm, cm, mins, ctx, nullptr);
+        matmul_cpu(mm, cm, mins, ctx);
 
         const T* cbase = c.col;
         if (c.direct_w) {

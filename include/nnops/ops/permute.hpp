@@ -6,13 +6,12 @@
 /// output.shape[i] = input.shape[perm[i]]. Dense layout only; packed layouts
 /// must be dense.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/detail/small_vector.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -22,46 +21,9 @@ struct PermuteAttributes {
     detail::SmallVector<int64_t, TensorDesc::kMaxRank> perm;
 };
 
-class Permute : public OpBase {
-public:
-    static std::unique_ptr<Permute> create(const PermuteAttributes& attrs,
-                                            Backend backend = Backend::CPU);
-
-    static std::unique_ptr<Permute> create(Backend backend) {
-        return create(PermuteAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Permute; }
-    Backend getBackend() const override { return backend_; }
-
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::DenseOnly;
-    }
-
-    const PermuteAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in permute.cpp
-    ~Permute();
-
-private:
-    Permute(const PermuteAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    PermuteAttributes attrs_;
-    Backend backend_;
-};
+Status permute_output_desc(const PermuteAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out);
+Status permute(const PermuteAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx = {});
 
 }  // namespace nnops

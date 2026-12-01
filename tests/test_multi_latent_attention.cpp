@@ -1,5 +1,5 @@
 /// @file test_multi_latent_attention.cpp
-/// @brief MultiLatentAttention tests — the class API against the CPU reference.
+/// @brief multi_latent_attention() tests against the CPU reference.
 ///
 /// reference::multi_latent_attention_ref is f32 only, so f16 is compared against
 /// the f32 reference on the same values with the arch-aware kF16AccumTol.
@@ -13,6 +13,7 @@
 /// which also exercises the flash route's two-segment KV stream.
 
 #include "nnops/ops/multi_latent_attention.hpp"
+#include "ops/validate_api.hpp"
 #include "backend/cpu/attention/attention.h"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
@@ -27,14 +28,62 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+MultiLatentAttentionInputs mla_inputs(const MultiLatentAttentionAttributes& attrs,
+                                      std::span<const TensorView> in)
+{
+    MultiLatentAttentionInputs m;
+    size_t i = 0;
+    const auto take = [&](TensorView& dst) {
+        if (i < in.size()) { dst = in[i]; }
+        ++i;
+    };
+    take(m.query);
+    take(m.key);
+    if (!attrs.absorbed) { take(m.value); }
+    take(m.attention_bias);
+    take(m.past_key);
+    if (!attrs.absorbed) { take(m.past_value); }
+    take(m.seqlens_k);
+    take(m.position_ids);
+    take(m.cu_seqlens_q);
+    take(m.cu_seqlens_k);
+    return m;
+}
+
+std::vector<TensorDesc> mla_desc(const MultiLatentAttentionAttributes& attrs,
+                                 std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(multi_latent_attention_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status mla_run(const MultiLatentAttentionAttributes& attrs, TensorView& out,
+               std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return multi_latent_attention(attrs, out, mla_inputs(attrs, inputs), ctx);
+}
+
+Status mla_run(const MultiLatentAttentionAttributes& attrs, std::span<TensorView> outs,
+               std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return mla_run(attrs, outs[0], inputs, ctx);
+}
+
+}  // namespace
+
 namespace cpu = nnops::backend::cpu;
 
 namespace nnops::backend::cpu::reference {
 void multi_latent_attention_ref(const MultiLatentAttentionAttributes& attrs,
                                 TensorView& output,
                                 std::span<const TensorView> inputs,
-                                const ComputeContext& ctx,
-                                void* workspace);
+                                const ComputeContext& ctx);
 }
 
 namespace {
@@ -106,7 +155,6 @@ bool mla_fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_o
     }
 
     const auto attrs = attrs_of(c);
-    auto op = MultiLatentAttention::create(attrs, Backend::CPU);
 
     // seqlens_k is onnxruntime's convention: the last valid key index, so the
     // run is entry + 1. The Case carries lengths.
@@ -155,7 +203,7 @@ bool mla_fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_o
         descs.push_back(pos_view.desc());
         ins.push_back(pos_view);
     }
-    auto out_descs = op->getOutputTensorDesc(descs);
+    auto out_descs = mla_desc(attrs, descs);
     const int64_t out_numel = out_descs[0].numel();
 
     cpu::AttentionConfig cfg;
@@ -185,11 +233,11 @@ bool mla_fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_o
 
     std::vector<float> fast_buf(static_cast<size_t>(out_numel));
     auto fast_out = test::make_channel_first(out_descs[0], fast_buf.data());
-    op->compute(fast_out, ins, {}, nullptr);
+    mla_run(attrs, fast_out, ins, {});
 
     std::vector<float> ref_buf(static_cast<size_t>(out_numel));
     auto ref_out = test::make_channel_first(out_descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::multi_latent_attention_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::multi_latent_attention_ref(attrs, ref_out, ins, {});
 
     for (int64_t i = 0; i < out_numel; ++i) {
         const float diff = std::abs(fast_buf[static_cast<size_t>(i)] -
@@ -220,13 +268,12 @@ NNOPS_TEST(mla_output_shape_uses_value_width) {
     attrs.qk_rope_head_dim = 8;
     attrs.qk_nope_head_dim = 32;
 
-    auto op = MultiLatentAttention::create(attrs, Backend::CPU);
 
     const int64_t dkv = 24 + 8;
     TensorDesc q  = td({1, 7, 8 * dkv});
     TensorDesc kv = td({1, 11, 1 * dkv});
     const TensorDesc descs[] = {q, kv};
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = mla_desc(attrs, descs);
 
     NNOPS_EXPECT_EQ(outs.size(), size_t(1));
     NNOPS_EXPECT_EQ(outs[0].rank, int64_t(3));
@@ -236,36 +283,33 @@ NNOPS_TEST(mla_output_shape_uses_value_width) {
 
     // An explicit v_head_dim narrows the output.
     attrs.v_head_dim = 16;
-    auto narrow = MultiLatentAttention::create(attrs, Backend::CPU);
-    auto narrow_outs = narrow->getOutputTensorDesc(descs);
+    auto narrow_outs = mla_desc(attrs, descs);
     NNOPS_EXPECT_EQ(narrow_outs[0].dims[2], int64_t(8 * 16));
 
     const TensorDesc out_descs[] = {narrow_outs[0]};
-    NNOPS_EXPECT_TRUE(narrow->validate(descs, out_descs) == Status::ok);
+    NNOPS_EXPECT_TRUE(multi_latent_attention_validate(attrs, descs, out_descs) == Status::ok);
 
     // The latent row must be kv_lora_rank + qk_rope_head_dim wide.
     TensorDesc kv_bad = td({1, 11, 1 * (dkv - 4)});
     const TensorDesc bad_descs[] = {q, kv_bad};
-    NNOPS_EXPECT_TRUE(narrow->validate(bad_descs, out_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(multi_latent_attention_validate(attrs, bad_descs, out_descs) == Status::invalid_argument);
 
     // A value wider than the latent is rejected.
     attrs.v_head_dim = 32;
-    auto too_wide = MultiLatentAttention::create(attrs, Backend::CPU);
-    auto wide_outs = too_wide->getOutputTensorDesc(descs);
+    auto wide_outs = mla_desc(attrs, descs);
     const TensorDesc wide_descs[] = {wide_outs[0]};
-    NNOPS_EXPECT_TRUE(too_wide->validate(descs, wide_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(multi_latent_attention_validate(attrs, descs, wide_descs) == Status::invalid_argument);
 }
 
 NNOPS_TEST(mla_needs_two_inputs) {
     MultiLatentAttentionAttributes attrs;
-    auto op = MultiLatentAttention::create(attrs, Backend::CPU);
 
     const int64_t dkv = attrs.kv_lora_rank + attrs.qk_rope_head_dim;
     TensorDesc q = td({1, 4, attrs.num_heads * dkv});
     const TensorDesc one[] = {q};
-    auto outs = op->getOutputTensorDesc(one);
+    auto outs = mla_desc(attrs, one);
     const TensorDesc out_descs[] = {outs[0]};
-    NNOPS_EXPECT_TRUE(op->validate(one, out_descs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(multi_latent_attention_validate(attrs, one, out_descs) == Status::invalid_argument);
 }
 
 // ============================================================
@@ -445,16 +489,15 @@ NNOPS_TEST(mla_f16_matches_ref) {
         auto [kv32v, kv32] = test::make_random_tensor(c.kvshape, -1.0f, 1.0f, 301);
 
         const auto attrs = attrs_of(c);
-        auto op = MultiLatentAttention::create(attrs, Backend::CPU);
 
         const TensorDesc descs32[] = {q32.desc(), kv32.desc()};
         const TensorView ins32[] = {q32, kv32};
-        auto out_desc = op->getOutputTensorDesc(descs32)[0];
+        auto out_desc = mla_desc(attrs, descs32)[0];
         const int64_t n = out_desc.numel();
 
         std::vector<float> ref_buf(static_cast<size_t>(n));
         auto ref_out = test::make_channel_first(out_desc, ref_buf.data());
-        nnops::backend::cpu::reference::multi_latent_attention_ref(attrs, ref_out, ins32, {}, nullptr);
+        nnops::backend::cpu::reference::multi_latent_attention_ref(attrs, ref_out, ins32, {});
 
         auto q16v  = test::f32_to_f16(q32v);
         auto kv16v = test::f32_to_f16(kv32v);
@@ -464,11 +507,11 @@ NNOPS_TEST(mla_f16_matches_ref) {
         // The output view must carry the f16 descriptor — one taken from the
         // f32 descriptors makes compute() reject the dtype and write nothing.
         const TensorDesc fdescs[] = {q16.desc(), kv16.desc()};
-        const auto fout_desc = op->getOutputTensorDesc(fdescs)[0];
+        const auto fout_desc = mla_desc(attrs, fdescs)[0];
         std::vector<cpu::half> got_buf(static_cast<size_t>(n));
         auto got = test::make_channel_first(fout_desc, got_buf.data());
         const TensorView ins16[] = {q16, kv16};
-        NNOPS_EXPECT_TRUE(op->compute(got, ins16) == Status::ok);
+        NNOPS_EXPECT_TRUE(mla_run(attrs, got, ins16) == Status::ok);
 
         const auto got_f32 = test::f16_to_f32(got_buf);
         float worst = 0.0f;
@@ -514,7 +557,6 @@ bool mla_na_vs_ref(const std::vector<int64_t>& qshape,
         mask = m;
     }
 
-    auto op = MultiLatentAttention::create(attrs, Backend::CPU);
 
     std::vector<TensorView> ins = {q, k, v};
     std::vector<TensorDesc> descs = {q.desc(), k.desc(), v.desc()};
@@ -522,8 +564,8 @@ bool mla_na_vs_ref(const std::vector<int64_t>& qshape,
         ins.push_back(mask);
         descs.push_back(mask.desc());
     }
-    auto out_descs = op->getOutputTensorDesc(descs);
-    if (op->validate(descs, out_descs) != Status::ok) {
+    auto out_descs = mla_desc(attrs, descs);
+    if (multi_latent_attention_validate(attrs, descs, out_descs) != Status::ok) {
         std::printf("        non-absorbed validate rejected the call\n");
         return false;
     }
@@ -546,7 +588,7 @@ bool mla_na_vs_ref(const std::vector<int64_t>& qshape,
     const int64_t n = out_descs[0].numel();
     std::vector<float> fast_buf(static_cast<size_t>(n));
     auto fast_out = test::make_channel_first(out_descs[0], fast_buf.data());
-    if (op->compute(fast_out, ins) != Status::ok) {
+    if (mla_run(attrs, fast_out, ins) != Status::ok) {
         std::printf("        non-absorbed compute failed\n");
         return false;
     }
@@ -554,7 +596,7 @@ bool mla_na_vs_ref(const std::vector<int64_t>& qshape,
     std::vector<float> ref_buf(static_cast<size_t>(n));
     auto ref_out = test::make_channel_first(out_descs[0], ref_buf.data());
     nnops::backend::cpu::reference::multi_latent_attention_ref(attrs, ref_out, ins,
-                                                               {}, nullptr);
+                                                               {});
 
     for (int64_t i = 0; i < n; ++i) {
         const float diff = std::abs(fast_buf[static_cast<size_t>(i)] -
@@ -630,7 +672,6 @@ NNOPS_TEST(mla_non_absorbed_validation) {
     // Three inputs are required, V is its own tensor, and the key keeps the full
     // query/key width.
     const auto a = na_attrs(4, 2, 32, 8, 16);
-    auto op = MultiLatentAttention::create(a, Backend::CPU);
 
     const TensorDesc q = td({1, 6, 4 * 40});
     const TensorDesc k = td({1, 9, 2 * 40});
@@ -640,47 +681,47 @@ NNOPS_TEST(mla_non_absorbed_validation) {
     {
         const TensorDesc ins[] = {q, k, v};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::ok);
     }
     {
         // The absorbed form's two-input call is a different geometry.
         const TensorDesc ins[] = {q, k};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // K must be at the full qk width.
         const TensorDesc k_bad = td({1, 9, 2 * 16});
         const TensorDesc ins[] = {q, k_bad, v};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // V's width is v_head_dim, not the key width.
         const TensorDesc v_bad = td({1, 9, 2 * 40});
         const TensorDesc ins[] = {q, k, v_bad};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // V's key axis has to match K's.
         const TensorDesc v_bad = td({1, 8, 2 * 16});
         const TensorDesc ins[] = {q, k, v_bad};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // V's head count is the kv head count, not the query head count.
         const TensorDesc v_bad = td({1, 9, 4 * 16});
         const TensorDesc ins[] = {q, k, v_bad};
         const TensorDesc outs[] = {out};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // The output is Q's shape at the value width.
         const TensorDesc out_bad = td({1, 6, 4 * 40});
         const TensorDesc ins[] = {q, k, v};
         const TensorDesc outs[] = {out_bad};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(multi_latent_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
 }

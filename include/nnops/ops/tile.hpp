@@ -7,12 +7,11 @@
 /// is right-aligned, a size-1 (or missing) input axis repeats, and every other
 /// axis must match the target exactly. Both are element copies.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -23,77 +22,19 @@ struct TileAttributes {
     std::vector<int64_t> repeats;
 };
 
-class Tile : public OpBase {
-public:
-    static std::unique_ptr<Tile> create(const TileAttributes& attrs,
-                                        Backend backend = Backend::CPU);
-    static std::unique_ptr<Tile> create(Backend backend = Backend::CPU) {
-        return create(TileAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Tile; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Tile();
-
-private:
-    Tile(const TileAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    TileAttributes attrs_;
-    Backend backend_;
-};
+Status tile_output_desc(const TileAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& out);
+Status tile(const TileAttributes& attrs, TensorView& out, TensorView input,
+            const ComputeContext& ctx = {});
 
 struct ExpandAttributes {
     /// Target shape; a negative entry means "same as the input axis there".
     std::vector<int64_t> shape;
 };
 
-class Expand : public OpBase {
-public:
-    static std::unique_ptr<Expand> create(const ExpandAttributes& attrs,
-                                          Backend backend = Backend::CPU);
-    static std::unique_ptr<Expand> create(Backend backend = Backend::CPU) {
-        return create(ExpandAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Expand; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Expand();
-
-private:
-    Expand(const ExpandAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ExpandAttributes attrs_;
-    Backend backend_;
-};
+Status expand_output_desc(const ExpandAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
+Status expand(const ExpandAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
 }  // namespace nnops

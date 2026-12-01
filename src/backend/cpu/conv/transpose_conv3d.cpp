@@ -264,8 +264,7 @@ void tconv3d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
 } // anonymous namespace
 
 Status transpose_conv3d_cpu(const TransposeConv3DAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* /*workspace*/)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];

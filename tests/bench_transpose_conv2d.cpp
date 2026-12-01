@@ -217,15 +217,14 @@ struct Layer {
         attrs.padding     = {c.PH, c.PW};
         attrs.groups      = c.groups;
 
-        op = TransposeConv2D::create(attrs, Backend::CPU);
-
         const TensorDesc dn[] = {in_nhwc.desc(), w.desc(), b.desc()};
-        const auto od = op->getOutputTensorDesc(dn);
-        OH = od[0].dims[1];
-        OW = od[0].dims[2];
-        out_cl.assign(static_cast<size_t>(od[0].numel()), T{});
+        TensorDesc od;
+        nnops::test::check_ok(transpose_conv2d_output_desc(attrs, dn, od), "descriptor");
+        OH = od.dims[1];
+        OW = od.dims[2];
+        out_cl.assign(static_cast<size_t>(od.numel()), T{});
 
-        out_nhwc = TensorView(od[0].dims, dt, out_cl.data(), TensorLayout::NHWC);
+        out_nhwc = TensorView(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), dt, out_cl.data(), TensorLayout::NHWC);
 
         ins_nhwc = {in_nhwc, w, b};
         // Contributions, not output-taps: each input pixel runs its whole
@@ -234,11 +233,13 @@ struct Layer {
                static_cast<double>(icg) * c.KH * c.KW;
     }
 
-    void run_nhwc(const ComputeContext& ctx) { op->compute(out_nhwc, ins_nhwc, ctx, nullptr); }
+    void run_nhwc(const ComputeContext& ctx)
+    {
+        transpose_conv2d(attrs, out_nhwc, ins_nhwc[0], ins_nhwc[1], ins_nhwc[2], ctx);
+    }
 
     Shape s;
     TransposeConv2DAttributes attrs{};
-    std::unique_ptr<TransposeConv2D> op;
     std::vector<T> in_cl, weight, bias;
     std::vector<T> out_cl;
     TensorView in_nhwc, w, b, out_nhwc;
@@ -396,8 +397,6 @@ struct Int8Layer {
         attrs.output_dtype = out_dt;
         attrs.act_quant_dtype = act_dt;
 
-        op = TransposeConv2D::create(attrs, Backend::CPU);
-
         const int64_t ish[] = {s.N, s.IH, s.IW, s.IC};  // channel-last
         const int64_t wsh[] = {s.IC, s.OC / s.groups, s.KH, s.KW};
         in_cl = TensorView(std::span<const int64_t>(ish, 4), act_dt, in_cl_buf.data(),
@@ -406,12 +405,14 @@ struct Int8Layer {
                        TensorLayout::Dense, qw);
 
         const TensorDesc dn[] = {in_cl.desc(), w.desc()};
-        const auto od = op->getOutputTensorDesc(dn);
+        TensorDesc od;
+        nnops::test::check_ok(transpose_conv2d_output_desc(attrs, dn, od), "descriptor");
 
-        out_cl_buf.assign(static_cast<size_t>(od[0].numel()) * elem_bytes(out_dt), 0);
-        out_cl = TensorView(od[0].dims, out_dt, out_cl_buf.data(), TensorLayout::NHWC, qo);
-        OH = od[0].dims[1];
-        OW = od[0].dims[2];
+        out_cl_buf.assign(static_cast<size_t>(od.numel()) * elem_bytes(out_dt), 0);
+        out_cl = TensorView(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), out_dt, out_cl_buf.data(),
+                            TensorLayout::NHWC, qo);
+        OH = od.dims[1];
+        OW = od.dims[2];
 
         ins_cl = {in_cl, w};
         // Same contributions count as the fp arms, so the rates line up.
@@ -419,14 +420,15 @@ struct Int8Layer {
                static_cast<double>(s.IC / s.groups) * s.KH * s.KW;
     }
 
-    Status run_nhwc(const ComputeContext& ctx) {
-        return op->compute(out_cl, ins_cl, ctx, nullptr);
+    Status run_nhwc(const ComputeContext& ctx)
+    {
+        const TensorView bias = ins_cl.size() > 2 ? ins_cl[2] : TensorView{};
+        return transpose_conv2d(attrs, out_cl, ins_cl[0], ins_cl[1], bias, ctx);
     }
 
     Shape s;
     DataType act_dt, out_dt;
     TransposeConv2DAttributes attrs{};
-    std::unique_ptr<TransposeConv2D> op;
     std::vector<uint8_t> in_raw_buf, in_cl_buf, out_cl_buf;
     std::vector<int8_t>  w_buf;
     std::vector<float>   w_s;

@@ -449,8 +449,7 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
 /// routes and its own rejections: matmul_dispatch_quant and
 /// matmul_dispatch_fp above.
 Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* /*workspace*/)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& a = inputs[0];
     const auto& b = inputs[1];
@@ -498,11 +497,11 @@ Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status matmul_cpu(const MatMulAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     NNOPS_ASSERT(inputs.size() >= 2 && inputs.size() <= 3);
     if (inputs.size() < 3) {
-        return matmul_dispatch_impl(attrs, output, inputs, ctx, workspace);
+        return matmul_dispatch_impl(attrs, output, inputs, ctx);
     }
 
     // An optional [N] bias, typed by the output branch. An fp output (f32/f16)
@@ -524,7 +523,7 @@ Status matmul_cpu(const MatMulAttributes& attrs, TensorView& output,
     }
     NNOPS_ASSERT(bias.numel() >= output.shape(output.rank() - 1));
 
-    return matmul_dispatch_impl(attrs, output, inputs, ctx, workspace);
+    return matmul_dispatch_impl(attrs, output, inputs, ctx);
 }
 
 } // namespace nnops::backend::cpu

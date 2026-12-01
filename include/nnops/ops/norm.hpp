@@ -3,8 +3,8 @@
 /// @brief Normalization operators — BatchNorm, LayerNorm, RMSNorm, GroupNorm,
 ///        L2Norm.
 ///
-/// One NormAttributes struct and one Norm class, distinguished by NormType; the
-/// SIMD kernels are consolidated too (simd_kernel/simd_norm.hpp).
+/// One NormAttributes struct and one norm() entry, distinguished by NormType;
+/// the SIMD kernels are consolidated (simd_kernel/simd_norm.hpp).
 ///
 /// Inputs by type: BatchNorm X,scale,bias,mean,var (5); LayerNorm X,scale[,bias]
 /// (2-3); RMSNorm X,scale (2); GroupNorm X,scale[,bias] (2-3); L2Norm X (1).
@@ -34,14 +34,13 @@
 /// BatchNorm and GroupNorm have no quantized route, and add_to is rejected on
 /// it.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/data_type.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -141,46 +140,48 @@ struct NormAttributes {
     bool modulation_gate = false;
 };
 
-class Norm : public OpBase {
-public:
-    static std::unique_ptr<Norm> create(const NormAttributes& attrs = {},
-                                        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Norm> create(Backend backend) {
-        return create(NormAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Norm; }
-    Backend getBackend() const override { return backend_; }
-
-    const NormAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Norm();
-
-private:
-    Norm(const NormAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    NormAttributes attrs_;
-    Backend backend_;
+/// The normalized inputs, named. Only the slots the attributes select are read;
+/// the rest stay default (empty) views.
+///
+/// norm() flattens these back to the positional list the kernel takes, in this
+/// order:
+///   input,
+///   scale, [bias,]               BatchNorm: scale, bias, mean, variance
+///                                 LayerNorm/GroupNorm: scale, bias if present
+///                                 (LayerNorm's bias slot stays even when empty
+///                                 under add_residual); RMSNorm: scale
+///                                 L2Norm: none
+///   [residual,]                  add_residual
+///   [gate,]                      gate_activation (RMSNormGated)
+///   [mod_scale, mod_shift,       modulate (+ modulation_gate)
+///    mod_gate]
+struct NormInputs {
+    TensorView input;
+    TensorView scale;
+    TensorView bias;
+    TensorView mean;      ///< BatchNorm
+    TensorView variance;  ///< BatchNorm
+    TensorView residual;  ///< add_residual
+    TensorView gate;      ///< gate_activation (RMSNormGated)
+    TensorView mod_scale; ///< modulate
+    TensorView mod_shift; ///< modulate
+    TensorView mod_gate;  ///< modulation_gate (AdaLN-Zero)
 };
+
+/// Output descriptor; the output has X's shape, with the storage dtype chosen
+/// by `output_dtype` on the quantized-input path.
+Status norm_output_desc(const NormAttributes& attrs,
+                        std::span<const TensorDesc> inputs, TensorDesc& out);
+
+/// Execute.
+Status norm(const NormAttributes& attrs, TensorView& out, const NormInputs& inputs,
+            const ComputeContext& ctx = {});
+
+/// In-place contract: the CPU row kernels read before they store, so `out` may
+/// take the storage of an input with the same element geometry.
+bool norm_supports_inplace(std::span<const TensorDesc> inputs,
+                           std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

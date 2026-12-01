@@ -1040,7 +1040,7 @@ namespace nnops::backend::cuda {
 int64_t attention_mla_runs() { return attn::g_mla_runs.load(std::memory_order_relaxed); }
 
 Status attention_cuda(const AttentionConfig& cfg, std::span<TensorView> outputs,
-                      std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (outputs.empty() || outputs[0].is_empty()) {
         return Status::invalid_argument;
@@ -1052,19 +1052,18 @@ Status attention_cuda(const AttentionConfig& cfg, std::span<TensorView> outputs,
                : attn::attention_launch(cfg, out, inputs, stream);
 }
 
-Status group_query_attention_cuda(const GroupQueryAttentionAttributes& attrs,
-                                  std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                                  const ComputeContext& ctx, void* workspace)
+Status attention_op_cuda(const AttentionAttributes& attrs, bool causal,
+                         std::span<TensorView> outputs, std::span<const TensorView> inputs,
+                         const ComputeContext& ctx)
 {
-    return attention_cuda(make_attention_config(attrs), outputs, inputs, ctx, workspace);
+    return attention_cuda(make_attention_config(attrs, causal), outputs, inputs, ctx);
 }
 
 Status multi_latent_attention_cuda(const MultiLatentAttentionAttributes& attrs, TensorView& output,
-                                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                                   void* workspace)
+                                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     std::span<TensorView> outputs(&output, 1);
-    return attention_cuda(make_attention_config(attrs), outputs, inputs, ctx, workspace);
+    return attention_cuda(make_attention_config(attrs), outputs, inputs, ctx);
 }
 
 } // namespace nnops::backend::cuda

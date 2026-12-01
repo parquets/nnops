@@ -12,20 +12,22 @@ namespace nnops {
 NNOPS_DECLARE_CPU(SoftmaxAttributes, softmax_cpu)
 NNOPS_DECLARE_CUDA(SoftmaxAttributes, softmax_cuda)
 
-NNOPS_OP_BOILERPLATE(Softmax, SoftmaxAttributes, backend::cpu::softmax_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::softmax_cuda), nullptr)
-
-std::vector<TensorDesc> Softmax::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status softmax_output_desc(const SoftmaxAttributes&, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
-    return identity_output_shape(inputs);
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status Softmax::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status softmax_validate(const SoftmaxAttributes& attrs, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     NNOPS_TRY(detail::check_rank(inputs[0].rank, 1));
-    if (!(attrs_.temperature > 0.0f)) {
+    if (!(attrs.temperature > 0.0f)) {
         return Status::invalid_argument;
     }
 
@@ -35,7 +37,7 @@ Status Softmax::validate(std::span<const TensorDesc> inputs,
         return Status::unsupported;
     }
     // A quantized input would need a dequantizing walk that no longer exists.
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != inputs[0].dtype) {
@@ -44,17 +46,29 @@ Status Softmax::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Softmax::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status softmax(const SoftmaxAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<2>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return softmax_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::softmax_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::softmax_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Softmax)
+NNOPS_INPLACE_ELEMENTWISE_FN(softmax)
 
 } // namespace nnops

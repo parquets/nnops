@@ -271,8 +271,7 @@ void resize_impl_ref(const ResizeAttributes& attrs,
 void resize_ref(const ResizeAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     switch (dtype) {

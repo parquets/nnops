@@ -17,7 +17,7 @@
 ///
 /// Only compiled under NNOPS_HAS_CUDA.
 
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 #include "detail/bench_knobs.hpp"
 #include "backend/cuda/attention/attention_mla_host.hpp"
@@ -68,13 +68,16 @@ void run_gqa(const char* tag, int64_t B, int64_t H, int64_t Hkv, int64_t D, int6
     CudaBuffer obuf(got.bytes.size());
     TensorView ov(got.view.shape_span(), dt, obuf.data(), got.view.pitch());
 
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
-    attrs.causal = causal;
-    auto op = GroupQueryAttention::create(attrs, Backend::CUDA);
+    const auto run = [attrs, causal](TensorView& o, std::span<const TensorView> i,
+                                     const ComputeContext& c) {
+        return causal ? causal_attention(attrs, o, test::causal_attention_slots(i), c)
+                      : attention(attrs, o, test::attention_slots(i), c);
+    };
 
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, ov, dv); });
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(run, ov, dv); });
     print_cuda_row(tag, gqa_geom(B, H, Hkv, D, Sq, Sk, dt), ms, cuda_gflops(ms, flops));
 }
 
@@ -108,13 +111,16 @@ void run_mla(const char* tag, int64_t B, int64_t H, int64_t Hkv, int64_t rank, i
     attrs.qk_nope_head_dim = 128;
     attrs.v_head_dim = vdim;
     attrs.causal = causal;
-    auto op = MultiLatentAttention::create(attrs, Backend::CUDA);
+    const auto run = [attrs](TensorView& o, std::span<const TensorView> i,
+                             const ComputeContext& c) {
+        return multi_latent_attention(attrs, o, test::mla_slots(attrs, i), c);
+    };
 
     // Which route the row actually took: the absorbed tile declines silently by
     // shape, and a row that quietly moved to the general kernel reads as a
     // number, not a mistake.
     const int64_t before = nnops::backend::cuda::attention_mla_runs();
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, ov, dv); });
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(run, ov, dv); });
     const bool tile = nnops::backend::cuda::attention_mla_runs() != before;
 
     char geom[180];
@@ -206,14 +212,16 @@ void run_gqa_i8(const char* tag, int64_t B, int64_t H, int64_t Hkv, int64_t D, i
     CudaBuffer obuf(got.bytes.size());
     TensorView ov(got.view.shape_span(), dt, obuf.data(), got.view.pitch());
 
-    GroupQueryAttentionAttributes attrs;
+    AttentionAttributes attrs;
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
-    attrs.causal = true;
     attrs.quantize_query = q8;
     attrs.quantize_pv = pv8;
-    auto op = GroupQueryAttention::create(attrs, Backend::CUDA);
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, ov, dv); });
+    const auto run = [attrs](TensorView& o, std::span<const TensorView> i,
+                             const ComputeContext& c) {
+        return causal_attention(attrs, o, test::causal_attention_slots(i), c);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(run, ov, dv); });
     print_cuda_row(tag, gqa_geom(B, H, Hkv, D, Sq, Sk, dt), ms, cuda_gflops(ms, flops));
 }
 

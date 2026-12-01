@@ -13,14 +13,13 @@
 /// Data types: f32/f16. The floating-point route only, like Conv3D — there is no
 /// quantized 3-D route, and the operator is refused on any other layout or dtype.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -60,46 +59,16 @@ struct TransposeConv3DAttributes {
     bool residual_pre_activation = false;
 };
 
-class TransposeConv3D : public OpBase {
-public:
-    static std::unique_ptr<TransposeConv3D> create(
-        const TransposeConv3DAttributes& attrs,
-        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<TransposeConv3D> create(Backend backend = Backend::CPU) {
-        return create(TransposeConv3DAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status transpose_conv3d_output_desc(const TransposeConv3DAttributes& attrs,
+                                    std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::TransposeConv3D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const TransposeConv3DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in transpose_conv3d.cpp
-    ~TransposeConv3D();
-
-private:
-    TransposeConv3D(const TransposeConv3DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    TransposeConv3DAttributes attrs_;
-    Backend backend_;
-};
+/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// is read raw — [IC][OC/G][KD][KH][KW] — and there is no packed form.
+Status transpose_conv3d(const TransposeConv3DAttributes& attrs, TensorView& out,
+                        TensorView input, TensorView weight, TensorView bias,
+                        const ComputeContext& ctx = {});
 
 }  // namespace nnops

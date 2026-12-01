@@ -6,18 +6,18 @@
 /// resolves its output from output_dtype -- s32 for the raw MatMulInteger
 /// accumulate, s8/u8 requantized, f32/f16 dequantized -- not from A's dtype.
 ///
-/// prepackWeights is a caller-driven two-step: an empty output buffer is the
-/// query (the call writes back the descriptor that sizes the blob, and rank 0 --
-/// not f32/f16/s8, or an empty extent -- is an answer rather than a failure),
-/// then the same call fills the caller's buffer. A float blob holds the whole K,
-/// which is what makes it independent of the per-call plan -- and why alpha,
-/// which otherwise rides the RHS pack, must be 1. The segmented int8 blob has
-/// its panel correction block read at the call's kc, so the plan pins kc to one
-/// segment instead, and only an s8 activation can read it. On an SME machine an
-/// s8 weight prepacked for an integral output takes the ZA blob instead: raw B,
-/// whole K, s8 and u8 activations both, and an fp output decodes it once. A
-/// packed B carries N but no K: validate() takes K from A, and the backend's
-/// numel check catches a blob packed against another K.
+/// matmul_prepack_desc / matmul_prepack are the caller-driven pair: the query
+/// answers the descriptor that sizes the blob (unsupported when the B has no
+/// packed form, which is an answer rather than a failure), then the fill writes
+/// the caller's buffer. A float blob holds the whole K, which is what makes it
+/// independent of the per-call plan -- and why alpha, which otherwise rides the
+/// RHS pack, must be 1. The segmented int8 blob has its panel correction block
+/// read at the call's kc, so the plan pins kc to one segment instead, and only
+/// an s8 activation can read it. On an SME machine an s8 weight prepacked for
+/// an integral output takes the ZA blob instead: raw B, whole K, s8 and u8
+/// activations both, and an fp output decodes it once. A packed B carries N but
+/// no K: matmul_validate takes K from A, and the backend's numel check catches
+/// a blob packed against another K.
 
 #include "nnops/ops/matmul.hpp"
 #include "nnops/detail/assert.hpp"
@@ -34,40 +34,30 @@ namespace nnops {
 NNOPS_DECLARE_CPU(MatMulAttributes, matmul_cpu)
 NNOPS_DECLARE_CUDA(MatMulAttributes, matmul_cuda)
 
-NNOPS_OP_BOILERPLATE(MatMul, MatMulAttributes, backend::cpu::matmul_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::matmul_cuda), nullptr)
-
-size_t MatMul::getWorkspaceSize(std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs) const
+Status matmul_output_desc(const MatMulAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    (void)inputs;
-    (void)outputs;
-    // Packed-A/packed-B scratch is pooled inside the CPU kernel.
-    return 0;
-}
-
-std::vector<TensorDesc> MatMul::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
-{
-    auto out = matmul_output_shape(attrs_.transpose_a, attrs_.transpose_b, inputs);
+    if (inputs.size() < 2 || inputs[0].rank < 2 || inputs[1].rank < 2) {
+        return Status::invalid_argument;
+    }
+    std::vector<TensorDesc> shape =
+        matmul_output_shape(attrs.transpose_a, attrs.transpose_b, inputs);
 
     if (is_int8_matmul(inputs[0].dtype, inputs[1].dtype)) {
-        out[0].dtype = attrs_.output_dtype;
+        shape[0].dtype = attrs.output_dtype;
     }
 
-    return out;
+    out = shape[0];
+    return Status::ok;
 }
 
-Status MatMul::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status matmul_validate(const MatMulAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     // A, B, [bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     if (!is_layout_supported(inputs[0].layout, LayoutSupport::Any)) {
         return Status::invalid_argument;
-    }
-    // The pre-activation residual is a CPU-route fold (see MatMulAttributes).
-    if (attrs_.residual_pre_activation && backend_ != Backend::CPU) {
-        return Status::unsupported;
     }
 
     const auto& a = inputs[0];
@@ -75,80 +65,104 @@ Status MatMul::validate(std::span<const TensorDesc> inputs,
     NNOPS_TRY(detail::check_rank(a.rank, 2));
     NNOPS_TRY(detail::check_rank(b.rank, 2));
 
-    // The CUDA kernels carry four batch axes, so rank six is their ceiling.
-    // The CPU batch walk is unbounded, which keeps this a backend rule.
-    if (backend_ == Backend::CUDA && (a.rank > 6 || b.rank > 6)) {
-        return Status::unsupported;
-    }
-
-    const int64_t k_a = attrs_.transpose_a ? a.dims[static_cast<size_t>(a.rank - 2)] :
-                                             a.dims[static_cast<size_t>(a.rank - 1)];
+    const int64_t k_a = attrs.transpose_a ? a.dims[static_cast<size_t>(a.rank - 2)] :
+                                            a.dims[static_cast<size_t>(a.rank - 1)];
     // A packed B carries no K: its coherence is the backend's check.
     if (is_packed_matmul_b(b.layout)) {
         return Status::ok;
     }
 
-    const int64_t k_b = attrs_.transpose_b ? b.dims[static_cast<size_t>(b.rank - 1)] :
-                                             b.dims[static_cast<size_t>(b.rank - 2)];
+    const int64_t k_b = attrs.transpose_b ? b.dims[static_cast<size_t>(b.rank - 1)] :
+                                            b.dims[static_cast<size_t>(b.rank - 2)];
     return detail::require(k_a == k_b);
 }
 
-void MatMul::prepackWeights(std::span<const TensorView> inputs, std::span<TensorView> outputs,
-                            const ComputeContext& ctx)
+Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
+              TensorView b, TensorView bias, const ComputeContext& ctx)
 {
-    // CUDA reads B raw (no panel format of its own): an empty query stays
-    // empty, the documented "this weight has no packed form" answer.
-    if (backend_ != Backend::CPU) {
-        return;
-    }
-    NNOPS_ASSERT(inputs.size() >= 1);
-    NNOPS_ASSERT(outputs.size() >= 1);
-    const auto& raw = inputs[0];
-    NNOPS_ASSERT(raw.rank() >= 2);
+    const TensorView ins[] = {a, b, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<3>(
+        ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return matmul_validate(attrs, i, o);
+        }));
 
-    // Which layout, if any, is decided here, once, at load time: a dense f32
-    // weight on an SME machine is packed into the ZA kernels' own blocked form
-    // (matmul_packed_b_desc), which both the SME route and the small-M GEMV can
-    // read — so no per-call RHS pack and no second format.
+    // Backend capabilities that are not descriptor rules. The pre-activation
+    // residual is a CPU-route fold; the CUDA kernels carry four batch axes, so
+    // rank six is their ceiling, while the CPU batch walk is unbounded.
+    if (attrs.residual_pre_activation && ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
+    if (ctx.backend == Backend::CUDA && (a.rank() > 6 || b.rank() > 6)) {
+        return Status::unsupported;
+    }
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::matmul_cpu(attrs, out, std::span<const TensorView>(ins, n), ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::matmul_cuda(attrs, out, std::span<const TensorView>(ins, n), ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
+}
+
+Status matmul_prepack_desc(const MatMulAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out)
+{
+    if (weight.rank() < 2) {
+        return Status::invalid_argument;
+    }
+    // CUDA reads B raw (no panel format of its own).
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
+
     // An integral output says the weight will feed the integer route; an fp
     // output keeps the segmented blob the dequantizing route reads.
-    const DataType odt = attrs_.output_dtype;
+    const DataType odt = attrs.output_dtype;
     const bool sme_i8 =
         odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;
     const TensorDesc d =
-        backend::cpu::matmul_packed_b_desc(raw.desc(), attrs_.transpose_b, sme_i8);
-    std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
-    const int64_t esz = static_cast<int64_t>(data_type_size(d.dtype));
-
-    if (outputs[0].is_empty()) {
-        if (d.rank <= 0) {
-            return;
-        }
-        outputs[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * esz, d.layout,
-                                raw.quant_params());
-        return;
-    }
-
-    NNOPS_ASSERT(d.rank > 0 &&
-                 "MatMul::prepackWeights: this B has no packed form (f32/f16/s8 only)");
-    NNOPS_ASSERT((raw.data_type() == DataType::s8 || attrs_.alpha == 1.0f) &&
-                 "MatMul::prepackWeights: a prepacked B cannot carry alpha "
-                 "(it rode the per-call RHS pack; integer matmul ignores it)");
-    NNOPS_ASSERT(outputs[0].layout() == d.layout && outputs[0].rank() == d.rank &&
-                 outputs[0].shape(0) == shape[0] && outputs[0].shape(1) == shape[1] &&
-                 "MatMul::prepackWeights: the packed buffer does not match the geometry");
-    backend::cpu::matmul_packed_b_pack(raw, outputs[0], attrs_.transpose_b, ctx);
-}
-
-Status MatMul::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+        backend::cpu::matmul_packed_b_desc(weight.desc(), attrs.transpose_b, sme_i8);
+    if (d.rank <= 0) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    out = d;
+    return Status::ok;
+}
+
+Status matmul_prepack(const MatMulAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx)
+{
+    if (weight.rank() < 2 || dst.is_empty()) {
+        return Status::invalid_argument;
+    }
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
+
+    const DataType odt = attrs.output_dtype;
+    const bool sme_i8 =
+        odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;
+    const TensorDesc d =
+        backend::cpu::matmul_packed_b_desc(weight.desc(), attrs.transpose_b, sme_i8);
+    if (d.rank <= 0) {
+        return Status::unsupported;
+    }
+    if (weight.data_type() != DataType::s8 && attrs.alpha != 1.0f) {
+        return Status::invalid_argument;
+    }
+    if (dst.layout() != d.layout || dst.rank() != d.rank || dst.shape(0) != d.dims[0] ||
+        dst.shape(1) != d.dims[1]) {
+        return Status::invalid_argument;
+    }
+    backend::cpu::matmul_packed_b_pack(weight, dst, attrs.transpose_b, ctx);
+    return Status::ok;
 }
 
 } // namespace nnops

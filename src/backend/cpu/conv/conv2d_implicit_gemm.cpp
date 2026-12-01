@@ -493,7 +493,7 @@ template <class T> void pack_sme_filter_shared(FpConvCtx<T>& c, SmeFpShared<T>& 
 template <class T>
 bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                 const Conv2DGemmPlan& plan, void* workspace)
+                 const Conv2DGemmPlan& plan, void* scratch)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
@@ -603,7 +603,7 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
 
     // ---- scratch -----------------------------------------------------------
     c.sc = gemm_scratch_layout(plan, c.esz);
-    c.base = static_cast<char*>(workspace);
+    c.base = static_cast<char*>(scratch);
     c.shared_ptr = reinterpret_cast<T*>(c.base + c.sc.panel_off);
     c.shared = plan.shared_elems > 0;
     // The panels every task reads in place: the caller's blob, or this call's
@@ -934,10 +934,10 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
 template <class T>
 void conv2d_impl(const Conv2DAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                 const Conv2DGemmPlan& plan, void* workspace)
+                 const Conv2DGemmPlan& plan, void* scratch)
 {
     FpConvCtx<T> c;
-    if (!init_fp_ctx(c, attrs, output, inputs, ctx, plan, workspace)) {
+    if (!init_fp_ctx(c, attrs, output, inputs, ctx, plan, scratch)) {
         return;
     }
     ctx.cpu.run(0, c.total, [&](int64_t t) { run_fp_task(c, t); });
@@ -1211,18 +1211,18 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
 /// the ladder disagree, not that the caller asked for something odd.
 Status conv2d_fp_impl(const Conv2DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      const Conv2DGemmPlan& plan, void* workspace)
+                      const Conv2DGemmPlan& plan, void* scratch)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32:
-        conv2d_impl<float>(attrs, output, inputs, ctx, plan, workspace);
+        conv2d_impl<float>(attrs, output, inputs, ctx, plan, scratch);
         return Status::ok;
     case DataType::f16:
-        conv2d_impl<half>(attrs, output, inputs, ctx, plan, workspace);
+        conv2d_impl<half>(attrs, output, inputs, ctx, plan, scratch);
         return Status::ok;
 #ifdef NNOPS_ARCH_AARCH64
     case DataType::bf16:
-        conv2d_impl<bfloat16>(attrs, output, inputs, ctx, plan, workspace);
+        conv2d_impl<bfloat16>(attrs, output, inputs, ctx, plan, scratch);
         return Status::ok;
 #endif
     default:
@@ -1342,8 +1342,7 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
             ops[0] = wide_window(inputs[0], origin, IW - origin);
             TensorView out_c = wide_window(output, o0, o1 - o0);
             const Status st = conv2d_implicit_gemm_kernel(
-                ac, out_c, std::span<const TensorView>(ops, inputs.size()), ComputeContext{},
-                nullptr);
+                ac, out_c, std::span<const TensorView>(ops, inputs.size()), ComputeContext{});
             if (!is_ok(st)) {
                 fail.store(static_cast<int>(st), std::memory_order_relaxed);
             }
@@ -1369,7 +1368,7 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 // =========================================================================
-//  The prepacked filter (Conv2D::prepackWeights, im2col route)
+//  The prepacked filter (conv2d_prepack, im2col route)
 // =========================================================================
 //
 // The pack compute() otherwise does is a function of the filter alone, so it is
@@ -1736,8 +1735,7 @@ Conv2DGemmPlan get_conv2d_implicit_gemm_plan(const Conv2DAttributes& attrs,
 }
 
 Status conv2d_implicit_gemm_kernel(const Conv2DAttributes& attrs, TensorView& output,
-                                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                                   void* /*workspace*/)
+                                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     return conv2d_gemm_run(attrs, output, inputs, ctx);
 }

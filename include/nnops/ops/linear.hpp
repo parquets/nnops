@@ -27,15 +27,25 @@
 /// dtype — int32 on an integer destination. With `gated`, the weight carries
 /// the gate and value halves ([2N, K]) and the output is the SwiGLU combine of
 /// the two.
+///
+/// prepack is the same caller-driven pair as MatMul's, with the weight's
+/// transpose fixed: linear_prepack_desc() answers the blob, linear_prepack()
+/// fills the caller's buffer. For f32/f16 the blob is the GEMM's uniform
+/// nr-wide panels over the whole K, which is what removes the per-call RHS
+/// pack — and why alpha must be 1. An s8 weight is packed into the same panels
+/// cut into ⌈K/512⌉ k segments, read by an s8 activation only. Any other dtype
+/// — u8 and the block-packed q4_1 among them — has no packed form and the query
+/// answers unsupported: a q4_1 weight is already its own compact form, and the
+/// only blob that would remove its per-call decode is a dense one, which would
+/// have to name the activation type it is decoded for.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -88,59 +98,24 @@ struct LinearAttributes {
     float gate_limit = std::numeric_limits<float>::infinity();
 };
 
-class Linear : public OpBase {
-public:
-    static std::unique_ptr<Linear> create(const LinearAttributes& attrs,
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Linear> create(Backend backend = Backend::CPU) {
-        return create(LinearAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status linear_output_desc(const LinearAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute: every buffer is the caller's; bias may be an empty view.
+Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
+/// Prepack query: the blob to allocate for this [N, K] weight, or unsupported
+/// when the weight has no packed form.
+Status linear_prepack_desc(const LinearAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out);
 
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    /// Pack the weight once for compute() to read in place — the same two-step
-    /// contract as Conv2D: an empty outputs[0] is the query, a filled one the
-    /// pack, and the buffer stays the caller's. inputs[0] is the raw [N, K]
-    /// weight. For f32/f16 the blob is the GEMM's uniform nr-wide panels over
-    /// the whole K, which is what removes the per-call RHS pack — and why alpha
-    /// must be 1 (a prepacked B cannot carry a per-call scale). An s8 weight is
-    /// packed into the same panels cut into ⌈K/512⌉ k segments, read by an s8
-    /// activation only (alpha is ignored there). Any other dtype — u8 and the
-    /// block-packed q4_1 among them — has no packed form and the query returns
-    /// an empty view: a q4_1 weight is already its own compact form, and the
-    /// only blob that would remove its per-call decode is a dense one, which
-    /// would have to name the activation type it is decoded for.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::Linear; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const LinearAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Linear();
-
-private:
-    Linear(const LinearAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    LinearAttributes attrs_;
-    Backend backend_;
-};
+/// Fill the caller's buffer from the raw [N, K] weight. For a quantized weight
+/// the buffer must carry the source's QuantParams.
+Status linear_prepack(const LinearAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

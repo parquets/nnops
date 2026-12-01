@@ -70,8 +70,7 @@ void run_case(const RszCase& c, const char* what)
                                       layout);
 
     std::vector<TensorDesc> descs = {act.view.desc()};
-    auto op_cpu = Resize::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, resize_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -84,13 +83,16 @@ void run_case(const RszCase& c, const char* what)
     HostTensor out_dev = seed(37);
 
     std::vector<TensorView> cpu_ins = {act.view};
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn([attrs](TensorView& o, std::span<const TensorView> i,
+                       const ComputeContext& ctx) { return resize(attrs, o, i[0], ctx); },
+               out_ref.view, cpu_ins);
 
-    auto op_dev = Resize::create(attrs, Backend::CUDA);
     DeviceTensor dact = to_device(act);
     std::vector<TensorView> dev_ins = {dact.view};
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn([attrs](TensorView& o, std::span<const TensorView> i,
+                        const ComputeContext& ctx) { return resize(attrs, o, i[0], ctx); },
+                dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol

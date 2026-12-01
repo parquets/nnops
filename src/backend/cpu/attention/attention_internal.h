@@ -10,7 +10,7 @@
 ///   attention_flash.cpp     — FlashAttention-1 online softmax over KV tiles
 ///   attention_decode.cpp    — the Sq == 1 GEMV route, head batching + KV split
 ///   attention_plan.cpp      — get_attention_plan: tile sizes and scratch bytes
-///   attention.cpp           — attention_cpu and the three operator entries
+///   attention.cpp           — attention_cpu and the two operator entries
 ///
 /// What lives here is what those files must agree on: the dtype tiling
 /// constants, head-shape extraction, the scratch-slot rule (a kernel's slot

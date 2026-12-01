@@ -37,6 +37,29 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The descriptor query as the one-element vector the call sites index.
+std::vector<TensorDesc> matmul_out_desc(const MatMulAttributes& attrs,
+                                      std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(matmul_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional trailing bias.
+Status matmul_run(const MatMulAttributes& attrs, TensorView& out,
+                std::span<const TensorView> in, const ComputeContext& ctx = {})
+{
+    return matmul(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+}  // namespace
+
 using nnops::backend::cpu::bfloat16;
 using nnops::test::bf16_to_f32;
 using nnops::test::f32_to_bf16;
@@ -332,10 +355,9 @@ void run_case(const Case& c)
     attrs.beta = c.beta;
     attrs.alpha = c.alpha;
     attrs.epilogue.type = c.ep;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), bv.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].dtype, a_dt);
     NNOPS_EXPECT_EQ(descs[0].dims[0], M);
@@ -392,7 +414,7 @@ void run_case(const Case& c)
 
     const TensorView ins2[] = {a, bv};
     const TensorView ins3[] = {a, bv, bias_view};
-    op->compute(output, c.bias ? std::span<const TensorView>(ins3, 3)
+    matmul_run(attrs, output, c.bias ? std::span<const TensorView>(ins3, 3)
                                : std::span<const TensorView>(ins2, 2));
 
     std::vector<float> want = c.bf16
@@ -487,10 +509,9 @@ NNOPS_TEST(matmul_q4_1_batched) {
 
         MatMulAttributes attrs{};
         attrs.transpose_b = transpose_b;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {a.desc(), bv.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
         NNOPS_EXPECT_EQ(descs[0].dims[0], B);
         NNOPS_EXPECT_EQ(descs[0].dims[1], M);
@@ -500,7 +521,7 @@ NNOPS_TEST(matmul_q4_1_batched) {
         auto output = nnops::test::make_channel_first(descs[0], out.data());
 
         const TensorView ins[] = {a, bv};
-        op->compute(output, ins);
+        matmul_run(attrs, output, ins);
 
         for (int64_t bi = 0; bi < B; ++bi) {
             const Q4Matrix& bm = bi == 0 ? b0 : b1;
@@ -846,21 +867,20 @@ NNOPS_TEST(matmul_q4_1_sme_threaded) {
 
         MatMulAttributes attrs{};
         attrs.transpose_b = tb;
-        auto op = MatMul::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {av.desc(), bv.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         const TensorView ins[] = {av, bv};
 
         std::vector<float> serial(static_cast<size_t>(M * N));
         std::vector<float> threaded(static_cast<size_t>(M * N));
         auto out_serial = nnops::test::make_channel_first(descs[0], serial.data());
         auto out_threaded = nnops::test::make_channel_first(descs[0], threaded.data());
-        op->compute(out_serial, ins);
+        matmul_run(attrs, out_serial, ins);
 
         SimplePool pool(4);
         ComputeContext ctx;
         ctx.cpu = pool.cpu;
-        op->compute(out_threaded, ins, ctx, nullptr);
+        matmul_run(attrs, out_threaded, ins, ctx);
 
         for (int64_t i = 0; i < M * N; ++i) {
             const float s = serial[static_cast<size_t>(i)];
@@ -1090,10 +1110,9 @@ NNOPS_TEST(matmul_q8_0_batched)
 
         MatMulAttributes attrs{};
         attrs.transpose_b = transpose_b;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {a.desc(), bv.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
         NNOPS_EXPECT_EQ(descs[0].dims[0], B);
         NNOPS_EXPECT_EQ(descs[0].dims[1], M);
@@ -1103,7 +1122,7 @@ NNOPS_TEST(matmul_q8_0_batched)
         auto output = nnops::test::make_channel_first(descs[0], out.data());
 
         const TensorView ins[] = {a, bv};
-        op->compute(output, ins);
+        matmul_run(attrs, output, ins);
 
         for (int64_t bi = 0; bi < B; ++bi) {
             const Q4Matrix& bm = bi == 0 ? b0 : b1;

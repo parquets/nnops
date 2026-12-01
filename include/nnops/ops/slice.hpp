@@ -6,13 +6,12 @@
 /// unlisted axes are kept in full. For each listed axis the output dim is
 /// ceil((end - start) / step) after clamping to the input extent. Logical order.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/detail/small_vector.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -32,46 +31,9 @@ struct SliceAttributes {
 };
 
 /// output = input[starts[0]:ends[0]:steps[0], ...] along the listed axes.
-class Slice : public OpBase {
-public:
-    static std::unique_ptr<Slice> create(const SliceAttributes& attrs,
-                                          Backend backend = Backend::CPU);
-
-    static std::unique_ptr<Slice> create(Backend backend) {
-        return create(SliceAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Slice; }
-    Backend getBackend() const override { return backend_; }
-
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const SliceAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in slice.cpp
-    ~Slice();
-
-private:
-    Slice(const SliceAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    SliceAttributes attrs_;
-    Backend backend_;
-};
+Status slice_output_desc(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
+                         TensorDesc& out);
+Status slice(const SliceAttributes& attrs, TensorView& out, TensorView input,
+             const ComputeContext& ctx = {});
 
 }  // namespace nnops

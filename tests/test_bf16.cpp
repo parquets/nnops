@@ -22,7 +22,6 @@
 /// asserts that.
 
 #include "nnops/core/data_type.hpp"
-#include "nnops/core/op_base.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/ops/activation.hpp"
 #include "nnops/ops/clamp.hpp"
@@ -36,7 +35,7 @@
 #include "nnops/ops/eltwise.hpp"
 #include "nnops/ops/embed.hpp"
 #include "nnops/ops/gather.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/linear.hpp"
 #include "nnops/ops/linear_attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
@@ -103,7 +102,248 @@ struct InSpec {
     bool empty = false;      ///< an absent optional, passed as a default view
 };
 
-using OpFactory = std::function<std::unique_ptr<OpBase>()>;
+/// The functional-API pair the operator cases use: output inference and the
+/// call.
+struct FreeOp {
+    std::function<std::vector<TensorDesc>(std::span<const TensorDesc>)> out_desc;
+    std::function<Status(std::span<TensorView>, std::span<const TensorView>,
+                         const ComputeContext&)> compute;
+};
+
+/// A fixed-arity conv-family call as a FreeOp: the output descriptor and the
+/// call both take the attributes first, and bias is the optional third view.
+template <class Attrs, class DescFn, class ComputeFn>
+FreeOp make_conv_op(const Attrs& attrs, DescFn desc, ComputeFn compute)
+{
+    return {[attrs, desc](std::span<const TensorDesc> d) {
+                TensorDesc o;
+                return is_ok(desc(attrs, d, o)) ? std::vector<TensorDesc>{o}
+                                                : std::vector<TensorDesc>{};
+            },
+            [attrs, compute](std::span<TensorView> o, std::span<const TensorView> i,
+                             const ComputeContext& c) {
+                return compute(attrs, o[0], i[0], i[1],
+                               i.size() > 2 ? i[2] : TensorView{}, c);
+            }};
+}
+
+/// The same pair for any fixed-arity free operator: the call is positional.
+template <class Attrs, class DescFn, class Call>
+FreeOp make_op(const Attrs& attrs, DescFn desc, Call call)
+{
+    return {[attrs, desc](std::span<const TensorDesc> d) {
+                TensorDesc o;
+                return is_ok(desc(attrs, d, o)) ? std::vector<TensorDesc>{o}
+                                                : std::vector<TensorDesc>{};
+            },
+            [attrs, call](std::span<TensorView> o, std::span<const TensorView> i,
+                          const ComputeContext& c) { return call(attrs, o, i, c); }};
+}
+
+/// Split is the one variadic-output op: its descriptor query fills N entries.
+template <class Call>
+FreeOp make_split_op(const SplitAttributes& attrs, Call call)
+{
+    return {[attrs](std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(attrs.output_count()));
+                return is_ok(split_output_desc(attrs, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [attrs, call](std::span<TensorView> o, std::span<const TensorView> i,
+                          const ComputeContext& c) { return call(attrs, o, i, c); }};
+}
+
+/// Positional inputs -> NormInputs (the kernel's documented slot order).
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+/// TopK's two-output pair.
+FreeOp make_topk_op(const TopKAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d) {
+                TensorDesc v, i;
+                return is_ok(topk_output_desc(attrs, d, v, i))
+                           ? std::vector<TensorDesc>{v, i}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](std::span<TensorView> o, std::span<const TensorView> i,
+                    const ComputeContext& c) { return topk(attrs, o[0], o[1], i[0], c); }};
+}
+
+
+/// Positional inputs -> the named attention structs.
+AttentionInputs attention_inputs(std::span<const TensorView> in)
+{
+    AttentionInputs a;
+    if (in.size() > 0) { a.query = in[0]; }
+    if (in.size() > 1) { a.key = in[1]; }
+    if (in.size() > 2) { a.value = in[2]; }
+    if (in.size() > 3) { a.attention_bias = in[3]; }
+    if (in.size() > 4) { a.key_padding_mask = in[4]; }
+    if (in.size() > 5) { a.head_sink = in[5]; }
+    if (in.size() > 6) { a.cu_seqlens_q = in[6]; }
+    if (in.size() > 7) { a.cu_seqlens_k = in[7]; }
+    if (in.size() > 8) { a.output_gate = in[8]; }
+    return a;
+}
+
+CausalAttentionInputs causal_attention_inputs(std::span<const TensorView> in)
+{
+    CausalAttentionInputs c;
+    if (in.size() > 0) { c.query = in[0]; }
+    if (in.size() > 1) { c.k_cache = in[1]; }
+    if (in.size() > 2) { c.v_cache = in[2]; }
+    if (in.size() > 3) { c.kv_seqlens = in[3]; }
+    if (in.size() > 4) { c.position_ids = in[4]; }
+    if (in.size() > 5) { c.k_scale = in[5]; }
+    if (in.size() > 6) { c.v_scale = in[6]; }
+    if (in.size() > 7) { c.head_sink = in[7]; }
+    if (in.size() > 8) { c.output_gate = in[8]; }
+    return c;
+}
+
+MultiLatentAttentionInputs mla_inputs(const MultiLatentAttentionAttributes& attrs,
+                                      std::span<const TensorView> in)
+{
+    MultiLatentAttentionInputs m;
+    size_t i = 0;
+    const auto take = [&](TensorView& dst) {
+        if (i < in.size()) { dst = in[i]; }
+        ++i;
+    };
+    take(m.query);
+    take(m.key);
+    if (!attrs.absorbed) { take(m.value); }
+    take(m.attention_bias);
+    take(m.past_key);
+    if (!attrs.absorbed) { take(m.past_value); }
+    take(m.seqlens_k);
+    take(m.position_ids);
+    take(m.cu_seqlens_q);
+    take(m.cu_seqlens_k);
+    return m;
+}
+
+LinearAttentionInputs linear_attention_inputs(std::span<const TensorView> in)
+{
+    LinearAttentionInputs l;
+    if (in.size() > 0) { l.query = in[0]; }
+    if (in.size() > 1) { l.key = in[1]; }
+    if (in.size() > 2) { l.value = in[2]; }
+    if (in.size() > 3) { l.gate = in[3]; }
+    if (in.size() > 4) { l.conv_weight = in[4]; }
+    if (in.size() > 5) { l.beta = in[5]; }
+    return l;
+}
+
+RoPEInputs rope_inputs(std::span<const TensorView> in)
+{
+    RoPEInputs r;
+    if (in.size() > 0) { r.input = in[0]; }
+    if (in.size() > 1) { r.scale = in[1]; }
+    if (in.size() > 2) { r.bias = in[2]; }
+    if (in.size() > 3) { r.cos = in[3]; }
+    if (in.size() > 4) { r.sin = in[4]; }
+    if (in.size() > 5) { r.position_ids = in[5]; }
+    return r;
+}
+
+FreeOp make_attention_op(const AttentionAttributes& attrs, bool causal)
+{
+    return {[attrs](std::span<const TensorDesc> d) {
+                TensorDesc o;
+                return is_ok(attention_output_desc(d, o)) ? std::vector<TensorDesc>{o}
+                                                          : std::vector<TensorDesc>{};
+            },
+            [attrs, causal](std::span<TensorView> o, std::span<const TensorView> i,
+                            const ComputeContext& c) {
+                return causal ? causal_attention(attrs, o[0], causal_attention_inputs(i), c)
+                              : attention(attrs, o[0], attention_inputs(i), c);
+            }};
+}
+
+FreeOp make_mla_op(const MultiLatentAttentionAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d) {
+                TensorDesc o;
+                return is_ok(multi_latent_attention_output_desc(attrs, d, o))
+                           ? std::vector<TensorDesc>{o}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](std::span<TensorView> o, std::span<const TensorView> i,
+                    const ComputeContext& c) {
+                return multi_latent_attention(attrs, o[0], mla_inputs(attrs, i), c);
+            }};
+}
+
+FreeOp make_linear_attention_op(const LinearAttentionAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d) {
+                TensorDesc o, st;
+                return is_ok(linear_attention_output_desc(attrs, d, o, st))
+                           ? std::vector<TensorDesc>{o, st}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](std::span<TensorView> o, std::span<const TensorView> i,
+                    const ComputeContext& c) {
+                return linear_attention(attrs, o[0], o[1], linear_attention_inputs(i), c);
+            }};
+}
+
+FreeOp make_rope_op(const RoPEAttributes& attrs)
+{
+    return {[](std::span<const TensorDesc> d) {
+                TensorDesc o;
+                return is_ok(rope_output_desc(d, o)) ? std::vector<TensorDesc>{o}
+                                                     : std::vector<TensorDesc>{};
+            },
+            [attrs](std::span<TensorView> o, std::span<const TensorView> i,
+                    const ComputeContext& c) {
+                return rope(attrs, o[0], rope_inputs(i), c);
+            }};
+}
 
 constexpr size_t kAlign = 64;
 
@@ -121,11 +361,9 @@ struct RunOut {
 
 /// Run `make()` over `ins` with every fp tensor stored as `dt`; index inputs
 /// stay s32 in both runs.
-std::vector<RunOut> run_op(const OpFactory& make, std::span<const InSpec> ins,
+std::vector<RunOut> run_op(const FreeOp& op, std::span<const InSpec> ins,
                            DataType dt, uint64_t seed)
 {
-    auto op = make();
-
     // All storage first, then every view: a TensorView holds a raw pointer, so
     // nothing it points at may move once the views exist.
     std::vector<std::vector<float>> f32_st;
@@ -185,7 +423,7 @@ std::vector<RunOut> run_op(const OpFactory& make, std::span<const InSpec> ins,
     std::vector<TensorDesc> descs;
     descs.reserve(views.size());
     for (const auto& v : views) { descs.push_back(v.desc()); }
-    const auto odescs = op->getOutputTensorDesc(descs);
+    const auto odescs = op.out_desc(descs);
 
     // Outputs are allocated over-aligned: the kernels store with 16-byte vector
     // writes, and a std::vector's buffer is only max_align_t.
@@ -202,10 +440,7 @@ std::vector<RunOut> run_op(const OpFactory& make, std::span<const InSpec> ins,
                           odescs[i].layout);
     }
 
-    std::vector<uint8_t> wsbuf(op->getWorkspaceSize(descs, odescs) + kAlign);
-    void* ws = wsbuf.size() > kAlign ? align64(wsbuf.data()) : nullptr;
-
-    const Status st = op->compute(outs, views, ComputeContext{}, ws);
+    const Status st = op.compute(outs, views, ComputeContext{});
     if (!is_ok(st)) {
         throw std::runtime_error(std::string("compute returned status ")
                                  + std::to_string(static_cast<int>(st)));
@@ -258,13 +493,13 @@ std::vector<RunOut> run_op(const OpFactory& make, std::span<const InSpec> ins,
 
 /// Run the f32 oracle and the bf16 call, and throw with the worst mismatch if
 /// any element is off by more than `tol` relative to its scale.
-void check_case(const char* name, const OpFactory& make, std::vector<InSpec> ins,
+void check_case(const char* name, const FreeOp& op, std::vector<InSpec> ins,
                 float tol, uint64_t seed = 12345)
 {
     std::vector<RunOut> ref, got;
     try {
-        ref = run_op(make, ins, DataType::f32, seed);
-        got = run_op(make, ins, DataType::bf16, seed);
+        ref = run_op(op, ins, DataType::f32, seed);
+        got = run_op(op, ins, DataType::bf16, seed);
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string(name) + ": " + e.what());
     }
@@ -307,32 +542,57 @@ void run_elementwise()
                     ActivationType::Silu, ActivationType::Sigmoid}) {
         ActivationAttributes a;
         a.type = at;
-        check_case("activation", [a] { return Activation::create(a, Backend::CPU); },
+        check_case("activation",
+                   make_op(a, activation_output_desc,
+                           [](const ActivationAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return activation(at, o[0], i[0], {}, c);
+                           }),
                    {{{2, 3, 4, 5}}}, 2e-2f);
     }
     for (auto ut : {UnaryType::Exp, UnaryType::Tanh, UnaryType::Neg}) {
         UnaryAttributes a;
         a.type = ut;
-        check_case("unary", [a] { return Unary::create(a, Backend::CPU); },
+        check_case("unary",
+                   make_op(a, unary_output_desc,
+                           [](const UnaryAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return unary(at, o[0], i[0], c);
+                           }),
                    {{{3, 5, 7}}}, 2e-2f);
     }
     for (auto et : {EltwiseType::Add, EltwiseType::Mul}) {
         EltwiseAttributes a;
         a.type = et;
-        check_case("eltwise", [a] { return Eltwise::create(a, Backend::CPU); },
+        check_case("eltwise",
+                   make_op(a, eltwise_output_desc,
+                           [](const EltwiseAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return eltwise(at, o[0], i[0], i[1], c);
+                           }),
                    {{{2, 3, 8}}, {{2, 3, 8}}}, 2e-2f);
     }
     ClampAttributes c;
     c.min_val = -0.5f;
     c.max_val = 0.5f;
-    check_case("clamp", [c] { return Clamp::create(c, Backend::CPU); },
+    check_case("clamp",
+               make_op(c, clamp_output_desc,
+                       [](const ClampAttributes& at, std::span<TensorView> o,
+                          std::span<const TensorView> i, const ComputeContext& c) {
+                           return clamp(at, o[0], i[0], c);
+                       }),
                {{{2, 16}}}, 2e-2f);
 
     for (auto rt : {ReduceType::Sum, ReduceType::Mean, ReduceType::Max}) {
         ReduceAttributes a;
         a.type = rt;
         a.axes = {1};
-        check_case("reduce", [a] { return Reduce::create(a, Backend::CPU); },
+        check_case("reduce",
+                   make_op(a, reduce_output_desc,
+                           [](const ReduceAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return reduce(at, o[0], i[0], c);
+                           }),
                    {{{2, 4, 8}}}, 5e-2f);
     }
 }
@@ -343,28 +603,48 @@ void run_normalization()
 {
     SoftmaxAttributes sa;
     sa.axis = -1;
-    check_case("softmax", [sa] { return Softmax::create(sa, Backend::CPU); },
+    check_case("softmax",
+               make_op(sa, softmax_output_desc,
+                       [](const SoftmaxAttributes& at, std::span<TensorView> o,
+                          std::span<const TensorView> i, const ComputeContext& c) {
+                           return softmax(at, o[0], i[0], c);
+                       }),
                {{{2, 5, 7}, TensorLayout::NHWC}}, 3e-2f);
 
     {
         NormAttributes a;
         a.type = NormType::LayerNorm;
         a.axis = -1;
-        check_case("layernorm", [a] { return Norm::create(a, Backend::CPU); },
+        check_case("layernorm",
+                   make_op(a, norm_output_desc,
+                           [](const NormAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return norm(at, o[0], norm_inputs(at, i), c);
+                           }),
                    {{{2, 8, 16}}, {{16}}, {{16}}}, 3e-2f);
     }
     {
         NormAttributes a;
         a.type = NormType::RMSNorm;
         a.axis = -1;
-        check_case("rmsnorm", [a] { return Norm::create(a, Backend::CPU); },
+        check_case("rmsnorm",
+                   make_op(a, norm_output_desc,
+                           [](const NormAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return norm(at, o[0], norm_inputs(at, i), c);
+                           }),
                    {{{2, 8, 16}}, {{16}}}, 3e-2f);
     }
     {
         NormAttributes a;
         a.type = NormType::GroupNorm;
         a.num_groups = 4;
-        check_case("groupnorm", [a] { return Norm::create(a, Backend::CPU); },
+        check_case("groupnorm",
+                   make_op(a, norm_output_desc,
+                           [](const NormAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return norm(at, o[0], norm_inputs(at, i), c);
+                           }),
                    {{{2, 4, 4, 8}, TensorLayout::NHWC}, {{8}}, {{8}}}, 3e-2f);
     }
 }
@@ -377,16 +657,14 @@ void run_conv()
         Conv2DAttributes a;
         a.kernel_size = {3, 3};
         a.padding = {1, 1};
-        check_case("conv2d_cl_3x3",
-                   [a] { return Conv2D::create(a, Backend::CPU); },
+        check_case("conv2d_cl_3x3", make_conv_op(a, conv2d_output_desc, conv2d),
                    {{{1, 8, 8, 4}, TensorLayout::NHWC},
                     {{3, 3, 4, 6}, TensorLayout::HWIO}}, 5e-2f);
     }
     {
         Conv2DAttributes a;
         a.kernel_size = {1, 1};
-        check_case("conv2d_cl_1x1",
-                   [a] { return Conv2D::create(a, Backend::CPU); },
+        check_case("conv2d_cl_1x1", make_conv_op(a, conv2d_output_desc, conv2d),
                    {{{1, 6, 6, 4}, TensorLayout::NHWC},
                     {{1, 1, 4, 6}, TensorLayout::HWIO}, {{6}}}, 5e-2f);
     }
@@ -394,8 +672,7 @@ void run_conv()
         DepthwiseConvAttributes a;
         a.kernel_size = {1, 3, 3};
         a.padding = {0, 1, 1};
-        check_case("depthwise",
-                   [a] { return DepthwiseConv::create(a, Backend::CPU); },
+        check_case("depthwise", make_conv_op(a, depthwise_conv_output_desc, depthwise_conv),
                    {{{1, 8, 8, 4}, TensorLayout::NHWC},
                     {{1, 3, 3, 4}, TensorLayout::HWCM}}, 5e-2f);
     }
@@ -406,7 +683,8 @@ void run_conv()
         a.padding = {1, 1};
         a.output_padding = {1, 1};
         check_case("depthwise_transpose",
-                   [a] { return DepthwiseTransposeConv2D::create(a, Backend::CPU); },
+                   make_conv_op(a, depthwise_transpose_conv2d_output_desc,
+                                depthwise_transpose_conv2d),
                    {{{1, 6, 6, 4}, TensorLayout::NHWC}, {{4, 1, 3, 3}}}, 5e-2f);
     }
     {
@@ -416,23 +694,21 @@ void run_conv()
         a.padding = {1, 1};
         a.output_padding = {1, 1};
         check_case("transpose_conv2d",
-                   [a] { return TransposeConv2D::create(a, Backend::CPU); },
+                   make_conv_op(a, transpose_conv2d_output_desc, transpose_conv2d),
                    {{{1, 6, 6, 3}, TensorLayout::NHWC}, {{3, 4, 3, 3}}}, 5e-2f);
     }
     {
         Conv1DAttributes a;
         a.kernel_size = 3;
         a.padding = 1;
-        check_case("conv1d",
-                   [a] { return Conv1D::create(a, Backend::CPU); },
+        check_case("conv1d", make_conv_op(a, conv1d_output_desc, conv1d),
                    {{{1, 20, 4}, TensorLayout::NHWC},
                     {{3, 4, 6}, TensorLayout::HWIO}}, 5e-2f);
     }
     {
         Conv3DAttributes a;
         a.kernel_size = {2, 2, 2};
-        check_case("conv3d",
-                   [a] { return Conv3D::create(a, Backend::CPU); },
+        check_case("conv3d", make_conv_op(a, conv3d_output_desc, conv3d),
                    {{{1, 5, 5, 5, 2}, TensorLayout::NDHWC},
                     {{2, 2, 2, 2, 3}, TensorLayout::DHWIO}}, 5e-2f);
     }
@@ -445,19 +721,24 @@ void run_matmul_family()
     {
         // [M, K] · [N, K]ᵀ: the plain Linear.
         LinearAttributes a;
-        check_case("linear", [a] { return Linear::create(a, Backend::CPU); },
+        check_case("linear", make_conv_op(a, linear_output_desc, linear),
                    {{{4, 16}}, {{8, 16}}, {{8}}}, 1e-1f);
     }
     {
         // The gated (SwiGLU) form: one GEMM over [2N, K], then the combine.
         LinearAttributes a;
         a.gated = true;
-        check_case("linear_gated", [a] { return Linear::create(a, Backend::CPU); },
+        check_case("linear_gated", make_conv_op(a, linear_output_desc, linear),
                    {{{4, 16}}, {{8, 16}}, {{8}}}, 1e-1f);
     }
     {
         EmbedAttributes a;
-        check_case("embed", [a] { return Embed::create(a, Backend::CPU); },
+        check_case("embed",
+                   make_op(a, embed_output_desc,
+                           [](const EmbedAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return embed(at, o[0], i[0], i[1], c);
+                           }),
                    {{{10, 8}}, {{3, 4}, TensorLayout::Dense, true, 10}}, 2e-2f);
     }
     {
@@ -466,7 +747,25 @@ void run_matmul_family()
         MoEAttributes a;
         a.k = 1;
         a.activation = MoEActivation::Identity;
-        check_case("moe", [a] { return MoE::create(a, Backend::CPU); },
+        check_case("moe",
+                   make_op(a, moe_output_desc,
+                           [](const MoEAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               MoEInputs mi;
+                               const auto at_slot = [i](size_t k) {
+                                   return k < i.size() ? i[k] : TensorView{};
+                               };
+                               mi.input               = at_slot(0);
+                               mi.router_probs        = at_slot(1);
+                               mi.fc1_experts_weights = at_slot(2);
+                               mi.fc1_experts_bias    = at_slot(3);
+                               mi.fc2_experts_weights = at_slot(4);
+                               mi.fc2_experts_bias    = at_slot(5);
+                               mi.fc3_experts_weights = at_slot(6);
+                               mi.fc3_experts_bias    = at_slot(7);
+                               mi.router_weights      = at_slot(8);
+                               return moe(at, o[0], mi, c);
+                           }),
                    {{{4, 8}}, {{4, 2}}, {{2, 8, 8}},
                     {.empty = true}, {{2, 8, 8}}, {.empty = true}}, 1e-1f);
     }
@@ -478,41 +777,33 @@ void run_attention()
 {
     {
         // [B, S, H·D] merged layout, H = Hkv = 4, no mask, no causal.
-        GroupQueryAttentionAttributes a;
+        AttentionAttributes a;
         a.num_heads = 4;
-        a.causal = false;
-        check_case("group_query_attention_mha",
-                   [a] { return GroupQueryAttention::create(a, Backend::CPU); },
+        check_case("group_query_attention_mha", make_attention_op(a, /*causal=*/false),
                    {{{2, 4, 32}}, {{2, 6, 32}}, {{2, 6, 32}}}, 1e-1f);
     }
     {
         // Grouped heads (H = 4, Hkv = 2) in the explicit form: the decode and
         // standard routes share this dispatch.
-        GroupQueryAttentionAttributes a;
+        AttentionAttributes a;
         a.num_heads = 4;
         a.kv_num_heads = 2;
-        a.causal = false;
-        check_case("group_query_attention",
-                   [a] { return GroupQueryAttention::create(a, Backend::CPU); },
+        check_case("group_query_attention", make_attention_op(a, /*causal=*/false),
                    {{{2, 4, 32}}, {{2, 6, 16}}, {{2, 6, 16}}}, 1e-1f);
     }
     {
         // Decode route: one query row and no mask, so both products are GEMV.
-        GroupQueryAttentionAttributes a;
+        AttentionAttributes a;
         a.num_heads = 4;
-        a.causal = false;
-        check_case("group_query_attention_mha_decode",
-                   [a] { return GroupQueryAttention::create(a, Backend::CPU); },
+        check_case("group_query_attention_mha_decode", make_attention_op(a, /*causal=*/false),
                    {{{2, 1, 32}}, {{2, 32, 32}}, {{2, 32, 32}}}, 1e-1f);
     }
     {
         // Flash route: Sq·Sk past kFlashMinScores (1 << 16), so the streaming
         // kernel replaces the standard one.
-        GroupQueryAttentionAttributes a;
+        AttentionAttributes a;
         a.num_heads = 2;
-        a.causal = false;
-        check_case("group_query_attention_mha_flash",
-                   [a] { return GroupQueryAttention::create(a, Backend::CPU); },
+        check_case("group_query_attention_mha_flash", make_attention_op(a, /*causal=*/false),
                    {{{1, 300, 16}}, {{1, 384, 16}}, {{1, 384, 16}}}, 1e-1f);
     }
     {
@@ -521,8 +812,7 @@ void run_attention()
         a.num_heads = 2;
         a.num_kv_heads = 1;
         a.head_dim = 8;
-        check_case("linear_attention",
-                   [a] { return LinearAttention::create(a, Backend::CPU); },
+        check_case("linear_attention", make_linear_attention_op(a),
                    {{{1, 2, 4, 8}}, {{1, 1, 4, 8}}, {{1, 1, 4, 8}}, {{1, 1, 4, 8}}},
                    1e-1f);
     }
@@ -537,8 +827,7 @@ void run_attention()
         a.qk_nope_head_dim = 8;
         a.v_head_dim = 8;
         a.causal = false;
-        check_case("multi_latent_attention",
-                   [a] { return MultiLatentAttention::create(a, Backend::CPU); },
+        check_case("multi_latent_attention", make_mla_op(a),
                    {{{1, 4, 32}}, {{1, 6, 16}}}, 1e-1f);
     }
 }
@@ -553,25 +842,45 @@ void run_pooling_and_movement()
         a.kernel_shape = {1, 3, 3};
         a.stride = {1, 2, 2};
         a.padding = {0, 1, 1};
-        check_case("pooling", [a] { return Pooling::create(a, Backend::CPU); },
+        check_case("pooling",
+                   make_op(a, pooling_output_desc,
+                           [](const PoolingAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return pooling(at, o[0], i[0], c);
+                           }),
                    {{{1, 8, 8, 4}, TensorLayout::NHWC}}, 3e-2f);
     }
     {
         ConcatAttributes a;
         a.axis = 1;
-        check_case("concat", [a] { return Concat::create(a, Backend::CPU); },
+        check_case("concat",
+                   make_op(a, concat_output_desc,
+                           [](const ConcatAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return concat(at, o[0], i, c);
+                           }),
                    {{{2, 3, 4}}, {{2, 5, 4}}}, 2e-2f);
     }
     {
         TileAttributes a;
         a.repeats = {2, 1};
-        check_case("tile", [a] { return Tile::create(a, Backend::CPU); },
+        check_case("tile",
+                   make_op(a, tile_output_desc,
+                           [](const TileAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return tile(at, o[0], i[0], c);
+                           }),
                    {{{2, 3}}}, 2e-2f);
     }
     {
         PermuteAttributes a;
         a.perm = {2, 0, 1};
-        check_case("permute", [a] { return Permute::create(a, Backend::CPU); },
+        check_case("permute",
+                   make_op(a, permute_output_desc,
+                           [](const PermuteAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return permute(at, o[0], i[0], c);
+                           }),
                    {{{2, 3, 4}}}, 2e-2f);
     }
     {
@@ -579,7 +888,12 @@ void run_pooling_and_movement()
         a.starts = {1};
         a.ends = {7};
         a.axes = {1};
-        check_case("slice", [a] { return Slice::create(a, Backend::CPU); },
+        check_case("slice",
+                   make_op(a, slice_output_desc,
+                           [](const SliceAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return slice(at, o[0], i[0], c);
+                           }),
                    {{{3, 8}}}, 2e-2f);
     }
     {
@@ -587,13 +901,23 @@ void run_pooling_and_movement()
         a.mode = PadAttributes::Mode::Constant;
         a.pads = {0, 1, 1, 0};
         a.constant_value = 0.5f;
-        check_case("pad", [a] { return Pad::create(a, Backend::CPU); },
+        check_case("pad",
+                   make_op(a, pad_output_desc,
+                           [](const PadAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return pad(at, o[0], i[0], c);
+                           }),
                    {{{2, 3}}}, 2e-2f);
     }
     {
         GatherAttributes a;
         a.axis = 0;
-        check_case("gather", [a] { return Gather::create(a, Backend::CPU); },
+        check_case("gather",
+                   make_op(a, gather_output_desc,
+                           [](const GatherAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return gather(at, o[0], i[0], i[1], c);
+                           }),
                    {{{4, 5}}, {{6, 2}, TensorLayout::Dense, true, 4}}, 2e-2f);
     }
 }
@@ -610,7 +934,12 @@ void run_misc_ops()
             a.axis = 1;
             a.reverse = rev;
             a.exclusive = excl;
-            check_case("cumsum", [a] { return CumSum::create(a, Backend::CPU); },
+            check_case("cumsum",
+                       make_op(a, cumsum_output_desc,
+                               [](const CumSumAttributes& at, std::span<TensorView> o,
+                                  std::span<const TensorView> i, const ComputeContext& c) {
+                                   return cumsum(at, o[0], i[0], c);
+                               }),
                        {{{2, 6}}}, 2e-2f);
         }
     }
@@ -618,7 +947,12 @@ void run_misc_ops()
         SplitAttributes a;
         a.axis = 1;
         a.split = {2, 6};
-        check_case("split", [a] { return Split::create(a, Backend::CPU); },
+        check_case("split",
+                   make_split_op(a,
+                           [](const SplitAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return split(at, o, i[0], c);
+                           }),
                    {{{3, 8}}}, 2e-2f);
     }
     {
@@ -627,7 +961,7 @@ void run_misc_ops()
         TopKAttributes a;
         a.k = 3;
         a.axis = -1;
-        check_case("topk", [a] { return TopK::create(a, Backend::CPU); },
+        check_case("topk", make_topk_op(a),
                    {{{.shape = {4, 6}, .lo = 0.0f, .hi = 1.0f, .step = 0.125f}}},
                    2e-2f);
     }
@@ -637,7 +971,12 @@ void run_misc_ops()
             ResizeAttributes a;
             a.mode = mode;
             a.output_size = {0, 5, 7};
-            check_case("resize", [a] { return Resize::create(a, Backend::CPU); },
+            check_case("resize",
+                       make_op(a, resize_output_desc,
+                               [](const ResizeAttributes& at, std::span<TensorView> o,
+                                  std::span<const TensorView> i, const ComputeContext& c) {
+                                   return resize(at, o[0], i[0], c);
+                               }),
                        {{{.shape = {1, 4, 5, 3}, .layout = TensorLayout::NHWC}}},
                        3e-2f);
         }
@@ -647,7 +986,7 @@ void run_misc_ops()
         RoPEAttributes a;
         a.base = 500.0f;
         a.interleaved = true;
-        check_case("rope", [a] { return RoPE::create(a, Backend::CPU); },
+        check_case("rope", make_rope_op(a),
                    {{{2, 3, 2, 8}}}, 5e-2f);
     }
     {
@@ -655,14 +994,19 @@ void run_misc_ops()
         a.kernel_shape = 3;
         a.stride = 2;
         a.padding = 1;
-        check_case("pool1d", [a] { return Pool1D::create(a, Backend::CPU); },
+        check_case("pool1d",
+                   make_op(a, pool1d_output_desc,
+                           [](const Pool1DAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return pool1d(at, o[0], i[0], c);
+                           }),
                    {{{1, 9, 4}, TensorLayout::NHWC}}, 3e-2f);
     }
     {
         TransposeConv3DAttributes a;
         a.kernel_size = {2, 2, 2};
         check_case("transpose_conv3d",
-                   [a] { return TransposeConv3D::create(a, Backend::CPU); },
+                   make_conv_op(a, transpose_conv3d_output_desc, transpose_conv3d),
                    {{{1, 3, 3, 3, 2}, TensorLayout::NDHWC}, {{2, 3, 2, 2, 2}}}, 5e-2f);
     }
     {
@@ -673,7 +1017,12 @@ void run_misc_ops()
         where_ins[0].cond = true;
         where_ins[1].shape = {2, 3};
         where_ins[2].shape = {2, 3};
-        check_case("where", [a] { return Where::create(a, Backend::CPU); },
+        check_case("where",
+                   make_op(a, where_output_desc,
+                           [](const WhereAttributes& at, std::span<TensorView> o,
+                              std::span<const TensorView> i, const ComputeContext& c) {
+                               return where(at, o[0], i[0], i[1], i[2], c);
+                           }),
                    where_ins, 2e-2f);
     }
 }
@@ -798,7 +1147,6 @@ NNOPS_TEST(bf16_unsupported_on_x86) {
     // that compute() runs — validate() is the descriptor-only twin and never
     // dispatches, so it lists no dtype here either.
     LinearAttributes a;
-    auto op = Linear::create(a, Backend::CPU);
     std::vector<float> x(4 * 16), w(8 * 16), b(8);
     const int64_t xs_shape[] = {4, 16};
     const int64_t ws_shape[] = {8, 16};
@@ -807,34 +1155,30 @@ NNOPS_TEST(bf16_unsupported_on_x86) {
     TensorView wv(ws_shape, DataType::bf16, w.data());
     TensorView bv(bs_shape, DataType::bf16, b.data());
     const TensorDesc ins[] = {xv.desc(), wv.desc(), bv.desc()};
-    const auto od = op->getOutputTensorDesc(ins);
-    NNOPS_EXPECT_EQ(od[0].dtype, DataType::bf16);
+    TensorDesc od_desc;
+    NNOPS_EXPECT_TRUE(is_ok(linear_output_desc(a, ins, od_desc)));
+    NNOPS_EXPECT_EQ(od_desc.dtype, DataType::bf16);
     std::vector<uint8_t> y(4 * 8 * 2 + 64);
     const int64_t ys_shape[] = {4, 8};
-    TensorView yv(ys_shape, od[0].dtype, y.data());
-    TensorView outs[] = {yv};
-    const TensorView lins[] = {xv, wv, bv};
-    NNOPS_EXPECT_EQ(op->compute(outs, lins), Status::unsupported);
+    TensorView yv(ys_shape, od_desc.dtype, y.data());
+    NNOPS_EXPECT_EQ(linear(a, yv, xv, wv, bv), Status::unsupported);
 
     // An operator that lists no dtype in validate() is caught by the same
     // view check, so compute() refuses rather than dispatching into a kernel
     // that has no bf16 case.
     TopKAttributes ta;
     ta.k = 2;
-    auto topk = TopK::create(ta, Backend::CPU);
     std::vector<float> t(8);
     const int64_t t_shape[] = {8};
     TensorView tv(t_shape, DataType::bf16, t.data());
     const TensorDesc tin[] = {tv.desc()};
-    const auto tout = topk->getOutputTensorDesc(tin);
-    NNOPS_EXPECT_EQ(tout.size(), size_t{2});
-    std::vector<float> tv_buf(static_cast<size_t>(tout[0].numel()));
-    std::vector<int32_t> ti_buf(static_cast<size_t>(tout[1].numel()));
+    TensorDesc vd, idd;
+    NNOPS_EXPECT_TRUE(is_ok(topk_output_desc(ta, tin, vd, idd)));
+    std::vector<float> tv_buf(static_cast<size_t>(vd.numel()));
+    std::vector<int32_t> ti_buf(static_cast<size_t>(idd.numel()));
     const int64_t out_shape[] = {2};
-    TensorView ov(out_shape, tout[0].dtype, tv_buf.data());
-    TensorView oi(out_shape, tout[1].dtype, ti_buf.data());
-    TensorView outs2[] = {ov, oi};
-    const TensorView ins2[] = {tv};
-    NNOPS_EXPECT_EQ(topk->compute(outs2, ins2), Status::unsupported);
+    TensorView ov(out_shape, vd.dtype, tv_buf.data());
+    TensorView oi(out_shape, idd.dtype, ti_buf.data());
+    NNOPS_EXPECT_EQ(topk(ta, ov, oi, tv), Status::unsupported);
 }
 #endif

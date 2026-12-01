@@ -2,9 +2,9 @@
 /// @file compute_context.hpp
 /// @brief ComputeContext — backend-specific execution parameters.
 ///
-/// Each backend reads only the fields it cares about. Nothing in the library
-/// dispatches on expected_backend — an operator is bound to its backend at
-/// creation — so it is informational for callers and tests.
+/// Each backend reads only the fields it cares about. The operator functions
+/// route on `backend` (a backend with no kernel for the operator returns
+/// Status::unsupported); the remaining fields carry that backend's handles.
 ///
 /// Vulkan: descriptor sets are one-shot. vulkan_record_dispatch allocates one
 /// per call from vulkan_descriptor_pool and never frees it individually; the
@@ -40,8 +40,10 @@ public:
 
 /// Execution context passed to operator compute() calls.
 struct ComputeContext {
-    /// Backend this context was prepared for (informational).
-    Backend expected_backend = Backend::CPU;
+    /// Backend every operator call routes to: the operator functions resolve
+    /// their kernel from this field, and a backend with no kernel (or one not
+    /// compiled in) returns Status::unsupported.
+    Backend backend = Backend::CPU;
 
     /// CPU hooks: parallelism, worker count, thread id.
     CpuBackend cpu;

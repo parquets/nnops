@@ -11,19 +11,21 @@ namespace nnops {
 NNOPS_DECLARE_CPU(GridSampleAttributes, grid_sample_cpu)
 NNOPS_DECLARE_CUDA(GridSampleAttributes, grid_sample_cuda)
 
-NNOPS_OP_BOILERPLATE(GridSample, GridSampleAttributes, backend::cpu::grid_sample_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::grid_sample_cuda), nullptr)
-
-std::vector<TensorDesc> GridSample::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status grid_sample_output_desc(const GridSampleAttributes&, std::span<const TensorDesc> inputs,
+                               TensorDesc& out)
 {
-    return grid_sample_output_shape(inputs);
+    if (inputs.size() < 2 || inputs[0].rank < 1 || inputs[1].rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = grid_sample_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status GridSample::validate(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const
+Status grid_sample_validate(const GridSampleAttributes&, std::span<const TensorDesc> inputs,
+                            std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != inputs[0].dtype) {
@@ -37,15 +39,27 @@ Status GridSample::validate(std::span<const TensorDesc> inputs,
         is_layout_supported(inputs[0].layout, LayoutSupport::ChannelLastOnly));
 }
 
-Status GridSample::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                           const ComputeContext& ctx, void* workspace)
+Status grid_sample(const GridSampleAttributes& attrs, TensorView& out, TensorView input,
+                   TensorView grid, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input, grid};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<3>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return grid_sample_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::grid_sample_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::grid_sample_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

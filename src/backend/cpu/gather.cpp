@@ -334,8 +334,7 @@ void gather_nd_impl(const GatherNDAttributes& attrs, TensorView& output, const T
 } // anonymous namespace
 
 Status gather_cpu(const GatherAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -366,8 +365,7 @@ Status gather_cpu(const GatherAttributes& attrs, TensorView& output,
 }
 
 Status gather_elements_cpu(const GatherElementsAttributes& attrs, TensorView& output,
-                           std::span<const TensorView> inputs, const ComputeContext& ctx,
-                           void* /*workspace*/)
+                           std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -394,8 +392,7 @@ Status gather_elements_cpu(const GatherElementsAttributes& attrs, TensorView& ou
 }
 
 Status gather_nd_cpu(const GatherNDAttributes& attrs, TensorView& output,
-                     std::span<const TensorView> inputs, const ComputeContext& ctx,
-                     void* /*workspace*/)
+                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& data = inputs[0];
     const auto& indices = inputs[1];

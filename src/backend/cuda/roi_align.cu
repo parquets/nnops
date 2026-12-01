@@ -261,7 +261,7 @@ Status roi_align_entry(const RoiAlignAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status roi_align_cuda(const RoiAlignAttributes& attrs, TensorView& output,
-                      std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {

@@ -1,7 +1,7 @@
 /// @file test_grid_sample.cpp
 /// @brief GridSample tests on NHWC activations.
 ///
-/// Every case runs the class API end-to-end on an NHWC input:
+/// Every case runs the free function end-to-end on an NHWC input:
 ///   dense -> NHWC view -> GridSample -> dense copy
 /// and checks the dense-order result against known values where the sample
 /// position is predictable, else only finiteness. The grid stays dense.
@@ -21,6 +21,34 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index.
+std::vector<TensorDesc> grid_sample_desc(const GridSampleAttributes& attrs,
+                                         std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(grid_sample_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, TensorView& out,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, out, inputs[0], inputs[1], ctx);
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, std::span<TensorView> outs,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, outs[0], inputs[0], inputs[1], ctx);
+}
+
+}  // namespace
 
 namespace {
 
@@ -96,11 +124,10 @@ NNOPS_TEST(grid_sample_2d_bilinear_identity) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -111,7 +138,7 @@ NNOPS_TEST(grid_sample_2d_bilinear_identity) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -152,11 +179,10 @@ NNOPS_TEST(grid_sample_2d_bilinear_align_corners) {
 
         GridSampleAttributes attrs;
         attrs.align_corners = true;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -172,7 +198,7 @@ NNOPS_TEST(grid_sample_2d_bilinear_align_corners) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -207,11 +233,10 @@ NNOPS_TEST(grid_sample_2d_bilinear_random) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
 
@@ -221,7 +246,7 @@ NNOPS_TEST(grid_sample_2d_bilinear_random) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -260,11 +285,10 @@ NNOPS_TEST(grid_sample_2d_nearest_basic) {
 
         GridSampleAttributes attrs;
         attrs.mode = GridSampleMode::Nearest;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
 
@@ -274,7 +298,7 @@ NNOPS_TEST(grid_sample_2d_nearest_basic) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -305,11 +329,10 @@ NNOPS_TEST(grid_sample_2d_nearest_random) {
 
         GridSampleAttributes attrs;
         attrs.mode = GridSampleMode::Nearest;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
 
@@ -319,7 +342,7 @@ NNOPS_TEST(grid_sample_2d_nearest_random) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -356,11 +379,10 @@ NNOPS_TEST(grid_sample_2d_zeros_padding) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
 
@@ -370,7 +392,7 @@ NNOPS_TEST(grid_sample_2d_zeros_padding) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -404,11 +426,10 @@ NNOPS_TEST(grid_sample_2d_border_padding) {
 
         GridSampleAttributes attrs;
         attrs.padding_mode = GridSamplePaddingMode::Border;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -419,7 +440,7 @@ NNOPS_TEST(grid_sample_2d_border_padding) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -456,11 +477,10 @@ NNOPS_TEST(grid_sample_2d_reflection_padding) {
 
         GridSampleAttributes attrs;
         attrs.padding_mode = GridSamplePaddingMode::Reflection;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
 
@@ -470,7 +490,7 @@ NNOPS_TEST(grid_sample_2d_reflection_padding) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -521,11 +541,10 @@ NNOPS_TEST(grid_sample_3d_bilinear_basic) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NDHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 5);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NDHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -536,7 +555,7 @@ NNOPS_TEST(grid_sample_3d_bilinear_basic) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_ncdhw_dims = dense_dims_of(out_cl);
@@ -567,11 +586,10 @@ NNOPS_TEST(grid_sample_3d_nearest_basic) {
 
         GridSampleAttributes attrs;
         attrs.mode = GridSampleMode::Nearest;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 5);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NDHWC);
 
@@ -581,7 +599,7 @@ NNOPS_TEST(grid_sample_3d_nearest_basic) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_ncdhw_dims = dense_dims_of(out_cl);
@@ -622,11 +640,10 @@ NNOPS_TEST(grid_sample_add_to) {
 
         GridSampleAttributes attrs;
         attrs.add_to = true;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -640,7 +657,7 @@ NNOPS_TEST(grid_sample_add_to) {
         std::fill(gs_buf.begin(), gs_buf.end(), 0.5f);
 
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -674,11 +691,10 @@ NNOPS_TEST(grid_sample_multisample) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -694,7 +710,7 @@ NNOPS_TEST(grid_sample_multisample) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -739,11 +755,10 @@ NNOPS_TEST(grid_sample_2d_align_corners_corners_exact) {
 
         GridSampleAttributes attrs;
         attrs.align_corners = true;
-        auto gs_op = GridSample::create(attrs);
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -754,7 +769,7 @@ NNOPS_TEST(grid_sample_2d_align_corners_corners_exact) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run(attrs, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);
@@ -792,11 +807,10 @@ NNOPS_TEST(grid_sample_partial_channels) {
         TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(),
                          TensorLayout::NHWC);
 
-        auto gs_op = GridSample::create({});
         auto d_in = in_cl.desc();
         auto d_grid = grid.desc();
         const TensorDesc gs_in_arr[] = {d_in, d_grid};
-        auto gs_descs = gs_op->getOutputTensorDesc(gs_in_arr);
+        auto gs_descs = grid_sample_desc({}, gs_in_arr);
         NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
         NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
         NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f32);
@@ -807,7 +821,7 @@ NNOPS_TEST(grid_sample_partial_channels) {
                                      static_cast<size_t>(gs_descs[0].rank)),
             DataType::f32, gs_buf.data(), gs_descs[0].layout);
         const TensorView gs_ins[] = {in_cl, grid};
-        gs_op->compute(out_cl, gs_ins);
+        grid_sample_run({}, out_cl, gs_ins);
 
         std::vector<float> res_buf = to_channel_first_data(out_cl);
         const std::vector<int64_t> res_channel_first_dims = dense_dims_of(out_cl);

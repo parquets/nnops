@@ -12,8 +12,7 @@
 /// not once per comparison: the suppression loop then reads a packed
 /// [x1, y1, x2, y2, area] array instead of re-reading and re-normalizing the
 /// boxes for every pair (the shape onnxruntime's SuppressByIOU pays for). The
-/// candidates and the kept indices come from the CPU backend's scratch pool,
-/// so getWorkspaceSize stays 0.
+/// candidates and the kept indices come from the context's scratch arena.
 ///
 /// The per-class order is (score desc, box index asc), which makes ties
 /// deterministic — ONNX leaves ties unspecified. The output is written in
@@ -256,7 +255,7 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
 
 Status nms_cpu(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
                TensorView& num_selected, std::span<const TensorView> inputs,
-               const ComputeContext& ctx, void* /*workspace*/)
+               const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "nms_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

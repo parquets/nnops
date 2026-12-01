@@ -2,13 +2,12 @@
 /// @file reduce.hpp
 /// @brief Reduce operator — reduce a tensor over one or more axes.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/detail/small_vector.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -36,44 +35,15 @@ struct ReduceAttributes {
     bool noop_with_empty_axes = false;
 };
 
-/// Reduces the axes in `axes`; the output drops them, or keeps them as size 1
-/// if `keepdims`.
-class Reduce : public OpBase {
-public:
-    static std::unique_ptr<Reduce> create(const ReduceAttributes& attrs = {},
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Reduce> create(Backend backend) {
-        return create(ReduceAttributes{}, backend);
-    }
+/// Output descriptor; the reduced axes are dropped, or kept as size 1 when
+/// `keepdims`, through the ONNX opset-18 noop rule.
+Status reduce_output_desc(const ReduceAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Reduce; }
-    Backend getBackend() const override { return backend_; }
-
-    const ReduceAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in reduce.cpp
-    ~Reduce();
-
-private:
-    Reduce(const ReduceAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    ReduceAttributes attrs_;
-    Backend backend_;
-};
+/// Execute.
+Status reduce(const ReduceAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
 }  // namespace nnops

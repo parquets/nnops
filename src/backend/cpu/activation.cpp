@@ -190,8 +190,7 @@ Status activation_quant_impl(const ActivationAttributes& attrs, TensorView& outp
 }
 
 Status activation_cpu(const ActivationAttributes& attrs, TensorView& output,
-                      std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      void* /*workspace*/)
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const bool in_is_int = is_quantized_dtype(dtype);

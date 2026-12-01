@@ -39,6 +39,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/q4.hpp"
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 
@@ -54,6 +55,9 @@
 #include <vector>
 
 using namespace nnops;
+using nnops::test::MatMulOp;
+using nnops::test::LinearOp;
+using nnops::test::BenchOp;
 using nnops::backend::cpu::half;
 
 namespace {
@@ -169,8 +173,8 @@ struct FpProblem {
     std::vector<T> a_buf, w_buf, bias_buf, out_buf;
     TensorView out;
     std::vector<TensorView> ins;
-    std::unique_ptr<OpBase> linear;
-    std::unique_ptr<OpBase> matmul;
+    std::unique_ptr<BenchOp> linear;
+    std::unique_ptr<BenchOp> matmul;
     double flops;
 
     FpProblem(const Shape& s, const LinearAttributes& la, bool with_bias,
@@ -192,22 +196,22 @@ struct FpProblem {
         }
         out = TensorView(std::span<const int64_t>(os, 2), dt, out_buf.data());
 
-        linear = Linear::create(la, Backend::CPU);
+        linear = LinearOp::create(la, Backend::CPU);
         if (!with_bias) {
             MatMulAttributes ma;
             ma.transpose_b = true;
             ma.epilogue = la.epilogue;
-            matmul = MatMul::create(ma, Backend::CPU);
+            matmul = MatMulOp::create(ma, Backend::CPU);
         }
         flops = gemm_flops(s);
     }
 
-    double run(OpBase& op, const ComputeContext& ctx, double target_ms) {
+    double run(BenchOp& op, const ComputeContext& ctx, double target_ms) {
         return time_gflops(
             [&] {
                 op.compute(std::span<TensorView>(&out, 1),
                            std::span<const TensorView>(ins.data(), ins.size()),
-                           ctx, nullptr);
+                           ctx);
             },
             flops, target_ms);
     }
@@ -263,8 +267,8 @@ struct QuantProblem {
     TensorView out;
     std::vector<TensorView> ins;
     QuantParams out_q;
-    std::unique_ptr<OpBase> linear;
-    std::unique_ptr<OpBase> matmul;
+    std::unique_ptr<BenchOp> linear;
+    std::unique_ptr<BenchOp> matmul;
     double flops;
 
     QuantProblem(const Shape& s, DataType a_dt, DataType out_dt,
@@ -349,21 +353,21 @@ struct QuantProblem {
 
         LinearAttributes la;
         la.output_dtype = out_dt;
-        linear = Linear::create(la, Backend::CPU);
+        linear = LinearOp::create(la, Backend::CPU);
 
         MatMulAttributes ma;
         ma.transpose_b = true;
         ma.output_dtype = out_dt;
-        matmul = MatMul::create(ma, Backend::CPU);
+        matmul = MatMulOp::create(ma, Backend::CPU);
         flops = gemm_flops(s);
     }
 
-    double run(OpBase& op, const ComputeContext& ctx, double target_ms) {
+    double run(BenchOp& op, const ComputeContext& ctx, double target_ms) {
         return time_gflops(
             [&] {
                 op.compute(std::span<TensorView>(&out, 1),
                            std::span<const TensorView>(ins.data(), ins.size()),
-                           ctx, nullptr);
+                           ctx);
             },
             flops, target_ms);
     }
@@ -499,7 +503,7 @@ void bench_prepack_vs_raw(const char* tag, const std::vector<Shape>& shapes,
         FpProblem<T> pk(s, LinearAttributes{}, /*with_bias=*/false);
 
         // Pack once, outside every timer — what a graph engine does at load.
-        auto op = Linear::create(LinearAttributes{}, Backend::CPU);
+        auto op = LinearOp::create(LinearAttributes{}, Backend::CPU);
         TensorView query;
         const TensorView win[] = {raw.ins[1]};
         TensorView q[] = {query};
@@ -558,7 +562,7 @@ void bench_prepack_i8_vs_raw(const std::vector<Shape>& shapes,
 
         LinearAttributes la;
         la.output_dtype = dtype_of<OutT>();
-        auto op = Linear::create(la, Backend::CPU);
+        auto op = LinearOp::create(la, Backend::CPU);
         TensorView query;
         const TensorView win[] = {raw.ins[1]};
         TensorView q[] = {query};
@@ -683,7 +687,7 @@ void bench_q4_vs_dense(const char* tag, const std::vector<Shape>& shapes,
         raw.ins[1] = TensorView(wshape, fmt, blocks.data());
 
         // What a q4 -> dense prepack would produce, built by the existing fp path.
-        auto op = Linear::create(LinearAttributes{}, Backend::CPU);
+        auto op = LinearOp::create(LinearAttributes{}, Backend::CPU);
         TensorView query;
         const TensorView win[] = {den.ins[1]};
         TensorView q[] = {query};
@@ -922,14 +926,12 @@ NNOPS_BENCH(linear_gated_swiglu) {
 
         LinearAttributes la;
         la.gated = true;
-        auto op_gated = Linear::create(la, Backend::CPU);
-        auto op_plain = Linear::create(LinearAttributes{}, Backend::CPU);
+        auto op_gated = LinearOp::create(la, Backend::CPU);
+        auto op_plain = LinearOp::create(LinearAttributes{}, Backend::CPU);
         ActivationAttributes aa;
         aa.type = ActivationType::Silu;
-        auto op_silu = Activation::create(aa, Backend::CPU);
         EltwiseAttributes ea;
         ea.type = EltwiseType::Mul;
-        auto op_mul = Eltwise::create(ea, Backend::CPU);
 
         const double flops = 2.0 * static_cast<double>(s.M) * static_cast<double>(n2)
                            * static_cast<double>(s.K);
@@ -938,16 +940,17 @@ NNOPS_BENCH(linear_gated_swiglu) {
         for (int r = 0; r < kRounds; ++r) {
             vg.push_back(time_gflops(
                 [&] {
-                    op_gated->compute(out, ins, nnops::test::bench_context(), nullptr);
+                    op_gated->compute(out, ins, nnops::test::bench_context());
                 },
                 flops, kBudgetMs));
             vc.push_back(time_gflops(
                 [&] {
-                    op_plain->compute(tmp, ins, nnops::test::bench_context(), nullptr);
+                    op_plain->compute(tmp, ins, nnops::test::bench_context());
                     const TensorView gate_in[] = {gate};
-                    op_silu->compute(gate, gate_in, nnops::test::bench_context(), nullptr);
+                    activation(aa, gate, gate_in[0], {}, nnops::test::bench_context());
                     const TensorView mul_ins[] = {gate, value};
-                    op_mul->compute(out, mul_ins, nnops::test::bench_context(), nullptr);
+                    eltwise(ea, out, mul_ins[0], mul_ins[1],
+                            nnops::test::bench_context());
                 },
                 flops, kBudgetMs));
         }

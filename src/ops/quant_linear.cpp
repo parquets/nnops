@@ -10,73 +10,32 @@ namespace nnops {
 
 namespace backend::cpu {
 Status quantize_linear_cpu(const QuantLinearAttributes& attrs, TensorView& output,
-                           std::span<const TensorView> inputs, const ComputeContext& ctx,
-                           void* workspace);
+                           std::span<const TensorView> inputs, const ComputeContext& ctx);
 Status dequantize_linear_cpu(const QuantLinearAttributes& attrs, TensorView& output,
-                             std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             void* workspace);
+                             std::span<const TensorView> inputs, const ComputeContext& ctx);
 } // namespace backend::cpu
 
 #ifdef NNOPS_HAS_CUDA
 namespace backend::cuda {
 Status quantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* workspace);
+                            std::span<const TensorView> inputs, const ComputeContext& ctx);
 Status dequantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
-                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                              void* workspace);
+                              std::span<const TensorView> inputs, const ComputeContext& ctx);
 } // namespace backend::cuda
 #endif
-
-struct QuantizeLinear::Impl {
-    using KernelFn = Status (*)(const QuantLinearAttributes&, TensorView&,
-                                std::span<const TensorView>, const ComputeContext&, void*);
-    KernelFn kernel_fn = nullptr;
-};
-QuantizeLinear::~QuantizeLinear() = default;
-
-namespace {
-auto resolve_quantize_kernel(Backend backend) -> QuantizeLinear::Impl::KernelFn
-{
-    switch (backend) {
-    case Backend::CPU:
-        return backend::cpu::quantize_linear_cpu;
-#ifdef NNOPS_HAS_CUDA
-    case Backend::CUDA:
-        return backend::cuda::quantize_linear_cuda;
-#endif
-    default:
-        return nullptr;
-    }
-}
-} // namespace
-
-NNOPS_OP_CREATE(QuantizeLinear, QuantLinearAttributes)
-
-QuantizeLinear::QuantizeLinear(const QuantLinearAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
-{
-    impl_->kernel_fn = resolve_quantize_kernel(backend);
-}
-
-std::vector<TensorDesc>
-QuantizeLinear::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
-{
-    return quantize_linear_output_shape(inputs, attrs_.output_dtype);
-}
 
 namespace {
 
 /// The two directions share a shape: a float side, an s8/u8 side, an f32 scale
 /// and an s8/u8 zero point. The kernel reads the scale as f32 and the zero point
 /// through its own storage tag, so a mismatch misreads the bytes.
-Status check_quant_linear_dtypes(const Backend be, std::span<const TensorDesc> inputs,
+Status check_quant_linear_dtypes(std::span<const TensorDesc> inputs,
                                  std::span<const TensorDesc> outputs, bool quantize)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const DataType flt = quantize ? inputs[0].dtype : outputs[0].dtype;
     const DataType qnt = quantize ? outputs[0].dtype : inputs[0].dtype;
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(be, flt)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(flt)) {
         return Status::unsupported;
     }
     if (qnt != DataType::s8 && qnt != DataType::u8) {
@@ -95,83 +54,98 @@ Status check_quant_linear_dtypes(const Backend be, std::span<const TensorDesc> i
     return Status::ok;
 }
 
+/// The shared attribute default is s8 (QuantizeLinear's output); a dequantize
+/// output is always float, so an integer request means f32.
+QuantLinearAttributes dequantize_attrs(const QuantLinearAttributes& attrs)
+{
+    QuantLinearAttributes a = attrs;
+    if (a.output_dtype != DataType::f32 && a.output_dtype != DataType::f16) {
+        a.output_dtype = DataType::f32;
+    }
+    return a;
+}
+
 } // namespace
 
-Status QuantizeLinear::validate(std::span<const TensorDesc> inputs,
-                                std::span<const TensorDesc> outputs) const
+Status quantize_linear_output_desc(const QuantLinearAttributes& attrs,
+                                   std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    return check_quant_linear_dtypes(backend_, inputs, outputs, true);
-}
-
-Status QuantizeLinear::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                               const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 3, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
-        return Status::unsupported;
+    if (inputs.empty()) {
+        return Status::invalid_argument;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    out = quantize_linear_output_shape(inputs, attrs.output_dtype)[0];
+    return Status::ok;
 }
 
-struct DequantizeLinear::Impl {
-    using KernelFn = Status (*)(const QuantLinearAttributes&, TensorView&,
-                                std::span<const TensorView>, const ComputeContext&, void*);
-    KernelFn kernel_fn = nullptr;
-};
-DequantizeLinear::~DequantizeLinear() = default;
-
-namespace {
-auto resolve_dequantize_kernel(Backend backend) -> DequantizeLinear::Impl::KernelFn
+Status quantize_linear_validate(const QuantLinearAttributes&, std::span<const TensorDesc> inputs,
+                                std::span<const TensorDesc> outputs)
 {
-    switch (backend) {
+    return check_quant_linear_dtypes(inputs, outputs, true);
+}
+
+Status quantize_linear(const QuantLinearAttributes& attrs, TensorView& out, TensorView input,
+                       TensorView scale, TensorView zero_point, const ComputeContext& ctx)
+{
+    const TensorView ins[] = {input, scale, zero_point};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 3, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return quantize_linear_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
     case Backend::CPU:
-        return backend::cpu::dequantize_linear_cpu;
+        return backend::cpu::quantize_linear_cpu(attrs, out, ins, ctx);
 #ifdef NNOPS_HAS_CUDA
     case Backend::CUDA:
-        return backend::cuda::dequantize_linear_cuda;
+        return backend::cuda::quantize_linear_cuda(attrs, out, ins, ctx);
 #endif
     default:
-        return nullptr;
-    }
-}
-} // namespace
-
-NNOPS_OP_CREATE(DequantizeLinear, QuantLinearAttributes)
-
-DequantizeLinear::DequantizeLinear(const QuantLinearAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
-{
-    impl_->kernel_fn = resolve_dequantize_kernel(backend);
-
-    // The shared attribute default is s8 (QuantizeLinear's output); a
-    // dequantize output is always float, so an integer request means f32.
-    if (attrs_.output_dtype != DataType::f32 && attrs_.output_dtype != DataType::f16) {
-        attrs_.output_dtype = DataType::f32;
-    }
-}
-
-std::vector<TensorDesc>
-DequantizeLinear::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
-{
-    return dequantize_linear_output_shape(inputs, attrs_.output_dtype);
-}
-
-Status DequantizeLinear::validate(std::span<const TensorDesc> inputs,
-                                  std::span<const TensorDesc> outputs) const
-{
-    return check_quant_linear_dtypes(backend_, inputs, outputs, false);
-}
-
-Status DequantizeLinear::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                                 const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 3, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+}
+
+Status dequantize_linear_output_desc(const QuantLinearAttributes& attrs,
+                                     std::span<const TensorDesc> inputs, TensorDesc& out)
+{
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = dequantize_linear_output_shape(inputs, dequantize_attrs(attrs).output_dtype)[0];
+    return Status::ok;
+}
+
+Status dequantize_linear_validate(const QuantLinearAttributes&, std::span<const TensorDesc> inputs,
+                                  std::span<const TensorDesc> outputs)
+{
+    return check_quant_linear_dtypes(inputs, outputs, false);
+}
+
+Status dequantize_linear(const QuantLinearAttributes& attrs_in, TensorView& out, TensorView input,
+                         TensorView scale, TensorView zero_point, const ComputeContext& ctx)
+{
+    // The kernel reads attrs.output_dtype; normalize it the way the descriptor
+    // query does so the two cannot disagree.
+    const QuantLinearAttributes attrs = dequantize_attrs(attrs_in);
+    const TensorView ins[] = {input, scale, zero_point};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 3, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return dequantize_linear_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::dequantize_linear_cpu(attrs, out, ins, ctx);
+#ifdef NNOPS_HAS_CUDA
+    case Backend::CUDA:
+        return backend::cuda::dequantize_linear_cuda(attrs, out, ins, ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
 }
 
 } // namespace nnops

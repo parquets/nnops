@@ -1,7 +1,7 @@
 /// @file test_resize.cpp
 /// @brief Tests for the Resize (interpolation) operator on NHWC/NDHWC tensors.
 ///
-/// All tests use the class API path: dense in -> NHWC view -> Resize::compute ->
+/// All tests go through the free function: dense in -> NHWC view -> resize ->
 /// dense copy -> compare with the scalar reference, which reads dense order.
 
 #include "nnops/ops/resize.hpp"
@@ -18,13 +18,40 @@
 
 using namespace nnops;
 
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index.
+std::vector<TensorDesc> resize_desc(const ResizeAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(resize_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status resize_run(const ResizeAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, out, inputs[0], ctx);
+}
+
+Status resize_run(const ResizeAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
+
 // Scalar reference, in dense order — the ground truth.
 namespace nnops::backend::cpu::reference {
     void resize_ref(const ResizeAttributes& attrs,
                     TensorView& output,
                     std::span<const TensorView> inputs,
-                    const ComputeContext& ctx,
-                    void* workspace);
+                    const ComputeContext& ctx);
 }
 
 namespace {
@@ -82,7 +109,7 @@ void test_nhwc_vs_dense(const std::vector<int64_t>& in_shape,
     {
         ComputeContext ctx;
         const TensorView ref_ins[] = {in_channel_first};
-        backend::cpu::reference::resize_ref(attrs, out_ref, ref_ins, ctx, nullptr);
+        backend::cpu::reference::resize_ref(attrs, out_ref, ref_ins, ctx);
     }
 
     {
@@ -103,10 +130,9 @@ void test_nhwc_vs_dense(const std::vector<int64_t>& in_shape,
         NNOPS_EXPECT_EQ(in_cl.shape(0), in_shape[0]);
         NNOPS_EXPECT_EQ(in_cl.shape(rank - 1), in_shape[1]);   // C is last
 
-        auto resize_op = Resize::create(attrs, Backend::CPU);
         auto pd = in_cl.desc();
         const TensorDesc resize_in[] = {pd};
-        auto resize_descs = resize_op->getOutputTensorDesc(resize_in);
+        auto resize_descs = resize_desc(attrs, resize_in);
 
         NNOPS_EXPECT_EQ(resize_descs[0].rank, rank);
         NNOPS_EXPECT_EQ(resize_descs[0].layout, cl_layout);
@@ -130,7 +156,7 @@ void test_nhwc_vs_dense(const std::vector<int64_t>& in_shape,
                                                    static_cast<size_t>(resize_descs[0].rank)),
                           DataType::f32, resize_buf.data(), cl_layout);
         const TensorView resize_ins[] = {in_cl};
-        resize_op->compute(out_cl, resize_ins);
+        resize_run(attrs, out_cl, resize_ins);
 
         const int64_t out_N = out_cl.shape(0);
         const int64_t out_C = out_cl.shape(rank - 1);
@@ -186,10 +212,9 @@ void run_resize_roundtrip(const std::vector<int64_t>& in_shape,
     NNOPS_EXPECT_EQ(in_cl.layout(), cl_layout);
     NNOPS_EXPECT_EQ(in_cl.data_type(), DataType::f32);
 
-    auto resize_op = Resize::create(attrs, Backend::CPU);
     auto pd = in_cl.desc();
     const TensorDesc resize_in[] = {pd};
-    auto resize_descs = resize_op->getOutputTensorDesc(resize_in);
+    auto resize_descs = resize_desc(attrs, resize_in);
 
     NNOPS_EXPECT_EQ(resize_descs[0].rank, rank);
     NNOPS_EXPECT_EQ(resize_descs[0].layout, cl_layout);
@@ -200,7 +225,7 @@ void run_resize_roundtrip(const std::vector<int64_t>& in_shape,
                                                static_cast<size_t>(resize_descs[0].rank)),
                       DataType::f32, resize_buf.data(), cl_layout);
     const TensorView resize_ins[] = {in_cl};
-    resize_op->compute(out_cl, resize_ins);
+    resize_run(attrs, out_cl, resize_ins);
 
     const int64_t out_N = out_cl.shape(0);
     const int64_t out_C = out_cl.shape(rank - 1);
@@ -473,15 +498,14 @@ NNOPS_TEST(resize_3d_cubic_unsupported) {
     ResizeAttributes attrs;
     attrs.mode = ResizeMode::Cubic;
     attrs.output_size = {4, 4, 4};
-    auto op = Resize::create(attrs, Backend::CPU);
 
     auto d = x.desc();
     const TensorDesc da[] = {d};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = resize_desc(attrs, da);
     std::vector<float> out(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out.data());
     const TensorView ins[] = {x};
-    NNOPS_EXPECT_EQ(op->compute(y, ins), Status::unsupported);
+    NNOPS_EXPECT_EQ(resize_run(attrs, y, ins), Status::unsupported);
 }
 
 // ============================================================

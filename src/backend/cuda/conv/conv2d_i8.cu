@@ -1098,7 +1098,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
 }
 
 // ============================================================
-// the int8 route's prepacked filter, for Conv2D::prepackWeights
+// the int8 route's prepacked filter, for conv2d_prepack
 // ============================================================
 
 static_assert(kConvI8PackBN == ConvShapeI8::BN && kConvI8PackBK == ConvShapeI8::BK &&

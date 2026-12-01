@@ -41,16 +41,14 @@
 /// Outputs: 0 Y [T,D,B,H]  1 Y_h [D,B,H]. Rows whose sequence_lens is 0 (or
 /// shorter than t) keep their state and write Y = 0.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/ops/recurrent.hpp"
 
 #include <cstdint>
-#include <memory>
 #include <span>
-#include <vector>
 
 namespace nnops {
 
@@ -72,54 +70,25 @@ struct RnnAttributes {
     int64_t layout = 0;
 };
 
-class Rnn : public OpBase {
-public:
-    static std::unique_ptr<Rnn> create(const RnnAttributes& attrs,
-                                       Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Rnn> create(Backend backend = Backend::CPU) {
-        return create(RnnAttributes{}, backend);
-    }
+/// Output descriptors: Y [T, D, B, H] and Y_h [D, B, H].
+Status rnn_output_desc(const RnnAttributes& attrs, std::span<const TensorDesc> inputs,
+                       TensorDesc& y, TensorDesc& y_h);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute; Y and Y_h are the caller's buffers.
+Status rnn(const RnnAttributes& attrs, TensorView& y, TensorView& y_h,
+           const RecurrentInputs& inputs, const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    /// The recurrent family's prepacked weights, two-step like Conv2D's and
-    /// MatMul's: an empty outputs[0] queries the blob's descriptor, a
-    /// preallocated one receives W and R interleaved and packed, plus this
-    /// call's bias when inputs[3] is present. The blob is then the whole
-    /// weight — a prepacked compute() adds the bias it was packed with, not
-    /// the one in its own inputs. inputs are this op's own list; weights a
-    /// kernel cannot pack leave the query empty.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::Rnn; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const RnnAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Rnn();
-
-private:
-    Rnn(const RnnAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    RnnAttributes attrs_;
-    Backend backend_;
-};
+/// The recurrent family's prepacked weights, two-step like Conv2D's and
+/// MatMul's: the query answers the blob to allocate, the fill writes it. W and
+/// R are interleaved and packed, plus this call's bias when inputs.b holds
+/// one. The blob is then the whole weight — a prepacked call adds the bias it
+/// was packed with, not the one in its own inputs. Weights a kernel cannot
+/// pack leave the query unsupported.
+Status rnn_prepack_desc(const RnnAttributes& attrs, const RecurrentInputs& inputs,
+                        const ComputeContext& ctx, TensorDesc& out);
+Status rnn_prepack(const RnnAttributes& attrs, const RecurrentInputs& inputs,
+                   TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

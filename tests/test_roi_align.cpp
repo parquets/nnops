@@ -9,6 +9,7 @@
 /// batches and out-of-image ROIs.
 
 #include "nnops/ops/roi_align.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
@@ -19,6 +20,34 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+std::vector<TensorDesc> roi_align_desc(const RoiAlignAttributes& attrs,
+                                       std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(roi_align_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status roi_align_run(const RoiAlignAttributes& attrs, TensorView& out,
+                     std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return roi_align(attrs, out, inputs[0], inputs[1],
+                     inputs.size() > 2 ? inputs[2] : TensorView{}, ctx);
+}
+
+Status roi_align_run(const RoiAlignAttributes& attrs, std::span<TensorView> outs,
+                     std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return roi_align(attrs, outs[0], inputs[0], inputs[1],
+                     inputs.size() > 2 ? inputs[2] : TensorView{}, ctx);
+}
+
+}  // namespace
 
 namespace {
 
@@ -144,10 +173,9 @@ NNOPS_TEST(roi_align_hand_2x2_to_1x1) {
         attrs.sampling_ratio = 1;
         attrs.coordinate_mode = mode == 0 ? RoiAlignCoordinateMode::HalfPixel
                                           : RoiAlignCoordinateMode::OutputHalfPixel;
-        auto op = RoiAlign::create(attrs, Backend::CPU);
 
         const TensorDesc descs[] = {x.desc(), rois.desc()};
-        auto desc = op->getOutputTensorDesc(descs);
+        auto desc = roi_align_desc(attrs, descs);
         NNOPS_EXPECT_EQ(desc[0].rank, 4);
         NNOPS_EXPECT_EQ(desc[0].dims[0], int64_t{1});
         NNOPS_EXPECT_EQ(desc[0].dims[1], int64_t{1});
@@ -158,7 +186,7 @@ NNOPS_TEST(roi_align_hand_2x2_to_1x1) {
         TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f32,
                        out_data, TensorLayout::NHWC);
         const TensorView ins[] = {x, rois};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
 
         // HalfPixel samples (0.5, 0.5) — the image mean; the legacy mode
         // samples (1.0, 1.0), clamped to the bottom-right pixel.
@@ -181,15 +209,14 @@ NNOPS_TEST(roi_align_legacy_clamps_degenerate_roi) {
     attrs.output_width = 1;
     attrs.sampling_ratio = 1;
     attrs.coordinate_mode = RoiAlignCoordinateMode::OutputHalfPixel;
-    auto op = RoiAlign::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x.desc(), rois.desc()};
-    auto desc = op->getOutputTensorDesc(descs);
+    auto desc = roi_align_desc(attrs, descs);
     float out_data[1] = {};
     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f32, out_data,
                    TensorLayout::NHWC);
     const TensorView ins[] = {x, rois};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
     NNOPS_EXPECT_NEAR(out_data[0], 2.5f, 1e-6f);
 }
 
@@ -205,15 +232,14 @@ NNOPS_TEST(roi_align_hand_2x2_to_2x2) {
     attrs.output_height = 2;
     attrs.output_width = 2;
     attrs.sampling_ratio = 1;
-    auto op = RoiAlign::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x.desc(), rois.desc()};
-    auto desc = op->getOutputTensorDesc(descs);
+    auto desc = roi_align_desc(attrs, descs);
     float out_data[4] = {};
     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f32, out_data,
                    TensorLayout::NHWC);
     const TensorView ins[] = {x, rois};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
 
     // HalfPixel starts the grid at (0, 0) and steps 1, so each 1×1 bin samples
     // exactly one pixel: 1, 2, 3, 4.
@@ -260,15 +286,14 @@ NNOPS_TEST(roi_align_random_matches_reference) {
                     attrs.sampling_ratio = ratio;
                     attrs.spatial_scale = scale;
 
-                    auto op = RoiAlign::create(attrs, Backend::CPU);
                     const TensorDesc descs[] = {x.desc(), rois_v.desc(), batch_v.desc()};
-                    auto desc = op->getOutputTensorDesc(descs);
+                    auto desc = roi_align_desc(attrs, descs);
 
                     std::vector<float> got(static_cast<size_t>(desc[0].numel()));
                     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4),
                                    DataType::f32, got.data(), TensorLayout::NHWC);
                     const TensorView ins[] = {x, rois_v, batch_v};
-                    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+                    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
 
                     const std::vector<float> want =
                         roi_align_ref(x_vec, N, H, W, C, rois, batch, attrs);
@@ -295,15 +320,14 @@ NNOPS_TEST(roi_align_bad_batch_index_is_zero) {
     RoiAlignAttributes attrs;
     attrs.output_height = 1;
     attrs.output_width = 1;
-    auto op = RoiAlign::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x.desc(), rois.desc(), batch.desc()};
-    auto desc = op->getOutputTensorDesc(descs);
+    auto desc = roi_align_desc(attrs, descs);
     float out_data[1] = {9.0f};
     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f32, out_data,
                    TensorLayout::NHWC);
     const TensorView ins[] = {x, rois, batch};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
     NNOPS_EXPECT_NEAR(out_data[0], 0.0f, 1e-6f);
 }
 
@@ -322,15 +346,14 @@ NNOPS_TEST(roi_align_non_finite_roi_is_zero) {
     attrs.output_height = 2;
     attrs.output_width = 2;
     attrs.sampling_ratio = 2;
-    auto op = RoiAlign::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x.desc(), rois.desc()};
-    auto desc = op->getOutputTensorDesc(descs);
+    auto desc = roi_align_desc(attrs, descs);
     std::vector<float> out_data(static_cast<size_t>(desc[0].numel()), 9.0f);
     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f32,
                    out_data.data(), TensorLayout::NHWC);
     const TensorView ins[] = {x, rois};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
     for (float v : out_data) {
         NNOPS_EXPECT_NEAR(v, 0.0f, 1e-6f);
     }
@@ -361,15 +384,14 @@ NNOPS_TEST(roi_align_f16_matches_f32) {
     attrs.output_width = 3;
     attrs.sampling_ratio = 2;
     attrs.mode = RoiAlignMode::Avg;
-    auto op = RoiAlign::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x16.desc(), rois_v.desc()};
-    auto desc = op->getOutputTensorDesc(descs);
+    auto desc = roi_align_desc(attrs, descs);
     std::vector<nnops::backend::cpu::half> got(static_cast<size_t>(desc[0].numel()));
     TensorView out(std::span<const int64_t>(desc[0].dims.data(), 4), DataType::f16, got.data(),
                    TensorLayout::NHWC);
     const TensorView ins[] = {x16, rois_v};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(roi_align_run(attrs, out, ins) == Status::ok);
 
     const std::vector<float> x_back = test::f16_to_f32(x_h);
     const std::vector<int64_t> batch_zero(static_cast<size_t>(R), 0);
@@ -397,9 +419,8 @@ NNOPS_TEST(roi_align_validation) {
         RoiAlignAttributes a;
         a.output_height = 2;
         a.output_width = 2;
-        auto op = RoiAlign::create(a, Backend::CPU);
         const TensorDesc bad[] = {xd.desc(), rois.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(bad, 2),
+        NNOPS_EXPECT_TRUE(roi_align_validate(a, std::span<const TensorDesc>(bad, 2),
                                        std::span<const TensorDesc>(out_desc, 1)) ==
                           Status::unsupported);
     }
@@ -410,9 +431,8 @@ NNOPS_TEST(roi_align_validation) {
         RoiAlignAttributes a;
         a.output_height = 2;
         a.output_width = 2;
-        auto op = RoiAlign::create(a, Backend::CPU);
         const TensorDesc bad[] = {x.desc(), bad_rois.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(bad, 2),
+        NNOPS_EXPECT_TRUE(roi_align_validate(a, std::span<const TensorDesc>(bad, 2),
                                        std::span<const TensorDesc>(out_desc, 1)) ==
                           Status::invalid_argument);
     }
@@ -421,8 +441,7 @@ NNOPS_TEST(roi_align_validation) {
         a.output_height = 2;
         a.output_width = 2;
         a.sampling_ratio = -1;
-        auto op = RoiAlign::create(a, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(descs, 2),
+        NNOPS_EXPECT_TRUE(roi_align_validate(a, std::span<const TensorDesc>(descs, 2),
                                        std::span<const TensorDesc>(out_desc, 1)) ==
                           Status::invalid_argument);
     }
@@ -431,9 +450,8 @@ NNOPS_TEST(roi_align_validation) {
         RoiAlignAttributes a;
         a.output_height = 2;
         a.output_width = 2;
-        auto op = RoiAlign::create(a, Backend::CPU);
         const TensorDesc bad_out[] = {make_desc({2, 3, 3, 8}, DataType::f32, TensorLayout::NHWC)};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(descs, 2),
+        NNOPS_EXPECT_TRUE(roi_align_validate(a, std::span<const TensorDesc>(descs, 2),
                                        std::span<const TensorDesc>(bad_out, 1)) ==
                           Status::invalid_argument);
     }

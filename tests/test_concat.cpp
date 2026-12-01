@@ -23,8 +23,7 @@ namespace nnops::backend::cpu::reference {
     void concat_ref(const ConcatAttributes& attrs,
                     TensorView& output,
                     std::span<const TensorView> inputs,
-                    const ComputeContext& ctx,
-                    void* workspace);
+                    const ComputeContext& ctx);
 }
 
 namespace {
@@ -55,15 +54,15 @@ void test_concat_nhwc(const std::vector<std::vector<int64_t>>& in_shapes,
     ConcatAttributes attrs;
     attrs.axis = axis;
 
-    auto op_ref = Concat::create(attrs, Backend::CPU);
     std::vector<TensorDesc> channel_first_descs(N);
     for (int64_t i = 0; i < N; ++i) {
         channel_first_descs[static_cast<size_t>(i)] = in_channel_firsts[static_cast<size_t>(i)].desc();
     }
-    auto ref_out_descs = op_ref->getOutputTensorDesc(channel_first_descs);
+    TensorDesc ref_desc;
+    concat_output_desc(attrs, channel_first_descs, ref_desc);
 
-    std::vector<float> ref_out(static_cast<size_t>(ref_out_descs[0].numel()));
-    TensorView out_ref = test::make_channel_first(ref_out_descs[0], ref_out.data());
+    std::vector<float> ref_out(static_cast<size_t>(ref_desc.numel()));
+    TensorView out_ref = test::make_channel_first(ref_desc, ref_out.data());
 
     std::vector<TensorView> ref_ins(N);
     for (int64_t i = 0; i < N; ++i) {
@@ -72,7 +71,7 @@ void test_concat_nhwc(const std::vector<std::vector<int64_t>>& in_shapes,
 
     {
         ComputeContext ctx;
-        backend::cpu::reference::concat_ref(attrs, out_ref, ref_ins, ctx, nullptr);
+        backend::cpu::reference::concat_ref(attrs, out_ref, ref_ins, ctx);
     }
 
     // Channel-last path: convert each input, concat, convert back. The dense
@@ -105,27 +104,27 @@ void test_concat_nhwc(const std::vector<std::vector<int64_t>>& in_shapes,
 
     ConcatAttributes cl_attrs = attrs;
     cl_attrs.axis = to_cl_axis(axis);
-    auto concat_op = Concat::create(cl_attrs, Backend::CPU);
     std::vector<TensorDesc> cl_descs_in(N);
     for (int64_t i = 0; i < N; ++i) {
         cl_descs_in[static_cast<size_t>(i)] = in_cls[static_cast<size_t>(i)].desc();
     }
-    auto concat_descs = concat_op->getOutputTensorDesc(cl_descs_in);
+    TensorDesc concat_desc;
+    concat_output_desc(cl_attrs, cl_descs_in, concat_desc);
 
-    NNOPS_EXPECT_EQ(concat_descs[0].rank, rank);
-    NNOPS_EXPECT_EQ(concat_descs[0].layout, cl_layout);
-    NNOPS_EXPECT_EQ(concat_descs[0].dtype, dtype);
+    NNOPS_EXPECT_EQ(concat_desc.rank, rank);
+    NNOPS_EXPECT_EQ(concat_desc.layout, cl_layout);
+    NNOPS_EXPECT_EQ(concat_desc.dtype, dtype);
 
-    std::vector<float> concat_buf(static_cast<size_t>(concat_descs[0].numel()));
-    TensorView out_cl(std::span<const int64_t>(concat_descs[0].dims.data(),
-                                              static_cast<size_t>(concat_descs[0].rank)),
+    std::vector<float> concat_buf(static_cast<size_t>(concat_desc.numel()));
+    TensorView out_cl(std::span<const int64_t>(concat_desc.dims.data(),
+                                              static_cast<size_t>(concat_desc.rank)),
                       DataType::f32, concat_buf.data(), cl_layout);
 
     std::vector<TensorView> concat_ins(N);
     for (int64_t i = 0; i < N; ++i) {
         concat_ins[static_cast<size_t>(i)] = in_cls[static_cast<size_t>(i)];
     }
-    concat_op->compute(out_cl, concat_ins);
+    concat(cl_attrs, out_cl, concat_ins);
 
     const int64_t out_N = out_cl.shape(0);
     const int64_t out_C = out_cl.shape(rank - 1);
@@ -156,19 +155,19 @@ NNOPS_TEST(concat_1d_basic) {
 
     ConcatAttributes attrs;
     attrs.axis = 0;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 6);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 6);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 2.0f, 1e-6f);
@@ -191,20 +190,20 @@ NNOPS_TEST(concat_2d_axis0) {
 
     ConcatAttributes attrs;
     attrs.axis = 0;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     // Row 0: from a
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
@@ -235,20 +234,20 @@ NNOPS_TEST(concat_2d_axis1) {
 
     ConcatAttributes attrs;
     attrs.axis = 1;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 5);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 5);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     // Row 0: 1,2,3,7,8
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
@@ -282,21 +281,21 @@ NNOPS_TEST(concat_3d_axis1) {
 
     ConcatAttributes attrs;
     attrs.axis = 1;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 5);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 3);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 5);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 3);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     // Channel 0 (from A): 1,2,3
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
@@ -337,19 +336,19 @@ NNOPS_TEST(concat_three_inputs) {
 
     ConcatAttributes attrs;
     attrs.axis = 0;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     auto d_c = c.desc();
     const TensorDesc desc_arr[] = {d_a, d_b, d_c};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 7);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 7);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b, c};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 2.0f, 1e-6f);
@@ -373,19 +372,19 @@ NNOPS_TEST(concat_negative_axis) {
 
     ConcatAttributes attrs;
     attrs.axis = -1;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 5);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 5);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     // Row 0: 1,2,3,7,8
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
@@ -414,19 +413,19 @@ NNOPS_TEST(concat_channel_first_axis1) {
 
     ConcatAttributes attrs;
     attrs.axis = 1;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 5);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 5);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    concat(attrs, output, ins);
 
     // Check channel 0 (1,2,3,4)
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
@@ -453,27 +452,22 @@ NNOPS_TEST(concat_random_2d_ref_vs_simd) {
     ConcatAttributes attrs;
     attrs.axis = 1;
 
-    auto op = Concat::create(attrs, Backend::CPU);
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    concat_output_desc(attrs, desc_arr, desc0);
 
-    auto output1 = test::make_channel_first(descs[0], out_simd.data());
+    auto output1 = test::make_channel_first(desc0, out_simd.data());
     const TensorView ins[] = {a, b};
-    op->compute(output1, ins);
+    concat(attrs, output1, ins);
 
-    auto output2 = test::make_channel_first(descs[0], out_ref.data());
-    op->compute(output2, ins);
+    auto output2 = test::make_channel_first(desc0, out_ref.data());
+    concat(attrs, output2, ins);
 
     for (int64_t i = 0; i < total_out; ++i) {
         NNOPS_EXPECT_NEAR(out_simd[i], out_ref[i], 1e-6f);
     }
-}
-
-NNOPS_TEST(concat_op_type) {
-    auto op = Concat::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::Concat));
 }
 
 // ============================================================

@@ -1,6 +1,6 @@
 /// @file test_argminmax.cpp
 /// @brief ArgMax / ArgMin (CPU): hand-verified indices, brute-force cross-checks,
-/// and the descriptor / OpType surface.
+/// and the descriptor surface.
 
 #include "nnops/ops/argminmax.hpp"
 #include "common/test_harness.hpp"
@@ -13,6 +13,54 @@
 #include <limits>
 
 using namespace nnops;
+
+namespace {
+
+std::vector<TensorDesc> argmax_desc(const ArgMinMaxAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(argminmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, out, inputs[0], ctx);
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> argmin_desc(const ArgMinMaxAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(argminmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status argmin_run(const ArgMinMaxAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmin(attrs, out, inputs[0], ctx);
+}
+
+Status argmin_run(const ArgMinMaxAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmin(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
 
 // ============================================================
 // Hand-verified tests — ArgMax
@@ -28,18 +76,17 @@ NNOPS_TEST(argmax_1d_basic) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 0;
-    auto op = ArgMax::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);  // scalar
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::s64);
 
     auto output = test::make_channel_first(descs[0], &out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data, 3);  // index of max (9.0)
 }
@@ -55,11 +102,10 @@ NNOPS_TEST(argmax_1d_with_keepdims) {
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 0;
     attrs.keepdims = true;
-    auto op = ArgMax::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
@@ -67,7 +113,7 @@ NNOPS_TEST(argmax_1d_with_keepdims) {
 
     auto output = test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data[0], 0);  // max at index 0 (10.0)
 }
@@ -83,18 +129,17 @@ NNOPS_TEST(argmax_2d_axis1) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 1;
-    auto op = ArgMax::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
 
     auto output = test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data[0], 1);  // row 0: max 9.0 at idx 1
     NNOPS_EXPECT_EQ(out_data[1], 2);  // row 1: max 8.0 at idx 2
@@ -113,11 +158,10 @@ NNOPS_TEST(argmax_3d_axis0) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 0;
-    auto op = ArgMax::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -125,7 +169,7 @@ NNOPS_TEST(argmax_3d_axis0) {
 
     auto output = test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     // Position (0,0): depths [1, 5, 2] → max 5 at depth 1
     NNOPS_EXPECT_EQ(out_data[0], 1);
@@ -151,18 +195,17 @@ NNOPS_TEST(argmin_1d_basic) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Min;
     attrs.axis = 0;
-    auto op = ArgMin::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmin_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);  // scalar
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::s64);
 
     auto output = test::make_channel_first(descs[0], &out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmin_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data, 2);  // min 1.0 at idx 2
 }
@@ -178,15 +221,14 @@ NNOPS_TEST(argmin_2d_axis1) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Min;
     attrs.axis = 1;
-    auto op = ArgMin::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmin_desc(attrs, desc_arr);
 
     auto output = test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmin_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data[0], 1);  // row 0: min 1.0 at idx 1
     NNOPS_EXPECT_EQ(out_data[1], 2);  // row 1: min 2.0 at idx 2
@@ -203,15 +245,14 @@ NNOPS_TEST(argmax_random_vs_ref) {
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 1;
 
-    auto op = ArgMax::create(attrs, Backend::CPU);
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     std::vector<int64_t> out_data(4, -1);
     auto output = test::make_channel_first(descs[0], out_data.data());
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     for (int64_t r = 0; r < 4; ++r) {
         int64_t best_idx = 0;
@@ -233,15 +274,14 @@ NNOPS_TEST(argmin_random_vs_ref) {
     attrs.type = ArgMinMaxType::Min;
     attrs.axis = 1;
 
-    auto op = ArgMin::create(attrs, Backend::CPU);
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmin_desc(attrs, desc_arr);
 
     std::vector<int64_t> out_data(3, -1);
     auto output = test::make_channel_first(descs[0], out_data.data());
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmin_run(attrs, output, ins);
 
     for (int64_t r = 0; r < 3; ++r) {
         int64_t best_idx = 0;
@@ -294,15 +334,14 @@ NNOPS_TEST(argmax_pitched_row) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 1;
-    auto op = ArgMax::create(attrs, Backend::CPU);
     const TensorDesc d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     std::vector<int64_t> out_data(N * H * W, -1);
     auto output = test::make_channel_first(descs[0], out_data.data());
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t h = 0; h < H; ++h) {
@@ -342,17 +381,16 @@ NNOPS_TEST(argmax_nhwc) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 3;  // the channel is the last axis
-    auto op = ArgMax::create(attrs, Backend::CPU);
     const TensorDesc d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     // The output inherits the input layout, so it is NHWC too: the
     // values are read back through its own strides.
     std::vector<int64_t> out_data(N * H * W, -1);
     auto output = test::make_channel_first(descs[0], out_data.data());
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     const int64_t o_n = output.stride_elems(0);
     const int64_t o_h = output.stride_elems(1);
@@ -384,14 +422,13 @@ NNOPS_TEST(argmax_class_1d) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Max;
     attrs.axis = 0;
-    auto op = ArgMax::create(attrs, Backend::CPU);
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmax_desc(attrs, desc_arr);
 
     auto output = test::make_channel_first(descs[0], &out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmax_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data, 1);  // max 8.0 at idx 1
 }
@@ -406,24 +443,13 @@ NNOPS_TEST(argmin_class_1d) {
     ArgMinMaxAttributes attrs;
     attrs.type = ArgMinMaxType::Min;
     attrs.axis = 0;
-    auto op = ArgMin::create(attrs, Backend::CPU);
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = argmin_desc(attrs, desc_arr);
 
     auto output = test::make_channel_first(descs[0], &out_data);
     const TensorView ins[] = {in};
-    op->compute(output, ins);
+    argmin_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(out_data, 3);  // min 1.0 at idx 3
-}
-
-NNOPS_TEST(argmax_op_type) {
-    auto op = ArgMax::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::ArgMax));
-}
-
-NNOPS_TEST(argmin_op_type) {
-    auto op = ArgMin::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::ArgMin));
 }

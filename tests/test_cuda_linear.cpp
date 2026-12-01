@@ -24,6 +24,26 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity Linear call in the shape cpu_run_fn/cuda_run_fn take.
+auto linear_call(const LinearAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return linear(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+/// A single-output span call as the fixed-arity one.
+Status linear_compute(const LinearAttributes& attrs, std::span<TensorView> o,
+                      std::span<const TensorView> i, const ComputeContext& c)
+{
+    return linear(attrs, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -54,8 +74,7 @@ void run_case(const LinearCase& c, const char* what)
     std::vector<TensorDesc> descs = {x.view.desc(), w.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    auto op_cpu = Linear::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, linear_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -68,9 +87,8 @@ void run_case(const LinearCase& c, const char* what)
 
     std::vector<TensorView> cpu_ins = {x.view, w.view};
     if (c.use_bias) { cpu_ins.push_back(bias.view); }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(linear_call(attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = Linear::create(attrs, Backend::CUDA);
     DeviceTensor dx = to_device(x);
     DeviceTensor dw = to_device(w);
     DeviceTensor dbias;
@@ -80,7 +98,7 @@ void run_case(const LinearCase& c, const char* what)
         dev_ins.push_back(dbias.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(linear_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const float tol = c.dtype == DataType::f16 ? kF16AccumTol : 1e-4f;
@@ -110,8 +128,7 @@ void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bo
         descs.push_back(b.view.desc());
     }
 
-    auto op_cpu = Linear::create(attrs, Backend::CPU);
-    const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+    const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
 
     const auto seed = [&](uint64_t s) {
         return add_to ? make_host_random(od.dims, od.dtype, false, s, 0.0f, 0.5f) :
@@ -124,9 +141,8 @@ void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bo
     if (bias) {
         cpu_ins.push_back(b.view);
     }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(linear_call(attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = Linear::create(attrs, Backend::CUDA);
     DeviceTensor dx = to_device(x);
     DeviceTensor dw = to_device(w);
     DeviceTensor db;
@@ -136,7 +152,7 @@ void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bo
         dev_ins.push_back(db.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(linear_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     expect_same(out_dev, out_ref, kF16AccumTol, 2e-2f, what);
@@ -338,8 +354,7 @@ NNOPS_TEST(cuda_linear_i8) {
             descs.push_back(biasv.desc());
         }
 
-        auto op_cpu = Linear::create(attrs, Backend::CPU);
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
         const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
         int64_t on = 1;
         for (auto d : odims) { on *= d; }
@@ -348,7 +363,7 @@ NNOPS_TEST(cuda_linear_i8) {
         std::vector<uint8_t> out_cpu(obytes, 0);
         std::vector<uint8_t> out_dev(obytes, 0);
         TensorView cv = view(odims, od.dtype, out_cpu.data(), qc);
-        cpu_run(*op_cpu, cv, ins);
+        cpu_run_fn(linear_call(attrs), cv, ins);
 
         CudaBuffer dx(x.size()), dw(w.size());
         dx.upload(x.data(), x.size());
@@ -365,8 +380,7 @@ NNOPS_TEST(cuda_linear_i8) {
         CudaBuffer dout(obytes);
         dout.zero();
         TensorView dcv = view(odims, od.dtype, dout.data(), qc);
-        auto op_dev = Linear::create(attrs, Backend::CUDA);
-        cuda_run(*op_dev, dcv, dins);
+        cuda_run_fn(linear_call(attrs), dcv, dins);
         dout.download(out_dev.data(), obytes);
 
         if (int_out) {
@@ -418,9 +432,8 @@ NNOPS_TEST(cuda_linear_rejects_rank_above_six) {
     std::vector<float> out(2 * 4 * 3, 0.0f);
     TensorView cv(cshape, DataType::f32, out.data());
 
-    auto op = Linear::create(LinearAttributes{}, Backend::CUDA);
     const TensorView ins[] = {xv, wv};
-    NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+    NNOPS_EXPECT_EQ(linear_compute(LinearAttributes{}, {&cv, 1}, ins, cuda_context()),
                     Status::unsupported);
 }
 
@@ -489,14 +502,13 @@ NNOPS_TEST(cuda_linear_q4_bf16) {
 
     LinearAttributes attrs;
     attrs.output_dtype = DataType::bf16;
-    auto op = Linear::create(attrs, Backend::CUDA);
     HostTensor out = make_host_zeroed(std::vector<int64_t>{M, N}, DataType::bf16, false);
 
     DeviceTensor dx = to_device(x);
     DeviceTensor dw = to_device(w);
     DeviceTensor dout = alloc_like(out.view, out);
     const TensorView ins[] = {dx.view, dw.view};
-    cuda_run(*op, dout.view, ins);
+    cuda_run_fn(linear_call(attrs), dout.view, ins);
     from_device(dout, out);
 
     const auto* xp = reinterpret_cast<const bfloat16*>(x.bytes.data());
@@ -580,15 +592,14 @@ NNOPS_TEST(cuda_linear_dq) {
         TensorView bv = view({N}, DataType::f32, bias_bytes.data(), {});
         const TensorView ins[] = {xv, wv, bv};
 
-        auto op_cpu = Linear::create(attrs, Backend::CPU);
         const std::vector<TensorDesc> descs = {xv.desc(), wv.desc(), bv.desc()};
-        const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+        const TensorDesc od = desc_one(attrs, linear_output_desc, descs).front();
         NNOPS_EXPECT_TRUE(od.dtype == DataType::f32);
         const int64_t n = od.dims[0] * od.dims[1];
         std::vector<float> out_cpu(static_cast<size_t>(n), 0.0f);
         std::vector<float> out_dev(static_cast<size_t>(n), 0.0f);
         TensorView cv = view({M, N}, DataType::f32, out_cpu.data(), {});
-        cpu_run(*op_cpu, cv, ins);
+        cpu_run_fn(linear_call(attrs), cv, ins);
 
         CudaBuffer dx(x.bytes.size());
         dx.upload(x.bytes.data(), x.bytes.size());
@@ -602,8 +613,7 @@ NNOPS_TEST(cuda_linear_dq) {
                                    view({N, K}, DataType::s8, dw.data(), qw),
                                    view({N}, DataType::f32, db.data(), {})};
         TensorView dcv = view({M, N}, DataType::f32, dout.data(), {});
-        auto op_dev = Linear::create(attrs, Backend::CUDA);
-        cuda_run(*op_dev, dcv, dins);
+        cuda_run_fn(linear_call(attrs), dcv, dins);
         dout.download(out_dev.data(), out_dev.size() * sizeof(float));
 
         for (size_t i = 0; i < out_cpu.size(); ++i) {

@@ -12,7 +12,7 @@
 /// Usage:
 ///   nnops::ComputeContext ctx;
 ///   nnops::extras::install_pool_arena(ctx);   // or a process-wide shared arena
-///   op.compute(output, inputs, ctx, nullptr);
+///   op.compute(output, inputs, ctx);
 
 #include "nnops/core/compute_context.hpp"
 

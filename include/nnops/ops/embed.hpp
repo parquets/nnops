@@ -18,12 +18,11 @@
 ///   outputs[0] output  [<indices dims>, D]
 ///                      the weight's dtype, f32 or f16 when the weight is int
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -32,49 +31,11 @@ struct EmbedAttributes {
     // Reserved for future: float scale, int64_t padding_idx, etc.
 };
 
-class Embed : public OpBase {
-public:
-    static std::unique_ptr<Embed> create(const EmbedAttributes& attrs = {},
-                                          Backend backend = Backend::CPU);
-
-    static std::unique_ptr<Embed> create(Backend backend) {
-        return create(EmbedAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Embed; }
-    Backend getBackend() const override { return backend_; }
-
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const EmbedAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Embed();
-
-private:
-    Embed(const EmbedAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    EmbedAttributes attrs_;
-    Backend backend_;
-};
+Status embed_output_desc(const EmbedAttributes& attrs, std::span<const TensorDesc> inputs,
+                         TensorDesc& out);
+/// `weight` first, `indices` second; a quantized weight must carry its
+/// per-row QuantParams on the view (checked at compute time).
+Status embed(const EmbedAttributes& attrs, TensorView& out, TensorView weight,
+             TensorView indices, const ComputeContext& ctx = {});
 
 }  // namespace nnops

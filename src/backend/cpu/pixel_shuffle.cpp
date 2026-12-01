@@ -249,8 +249,7 @@ void pixel_shuffle_impl(const PixelShuffleAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status space_to_depth_cpu(const SpaceToDepthAttributes& attrs, TensorView& output,
-                          std::span<const TensorView> inputs, const ComputeContext& ctx,
-                          void* /*workspace*/)
+                          std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;
@@ -262,8 +261,7 @@ Status space_to_depth_cpu(const SpaceToDepthAttributes& attrs, TensorView& outpu
 }
 
 Status pixel_shuffle_cpu(const PixelShuffleAttributes& attrs, TensorView& output,
-                         std::span<const TensorView> inputs, const ComputeContext& ctx,
-                         void* /*workspace*/)
+                         std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;

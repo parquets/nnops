@@ -30,6 +30,17 @@ using namespace nnops::test;
 
 namespace {
 
+/// The device/CPU pair the cases below drive through cuda_run_fn/cpu_run_fn.
+auto pooling_call(const PoolingAttributes& attrs)
+{
+    return [attrs](TensorView& out, std::span<const TensorView> in,
+                   const ComputeContext& ctx) {
+        return pooling(attrs, out, in[0], ctx);
+    };
+}
+
+}  // namespace
+
 struct PoolCase {
     std::vector<int64_t> shape;
     PoolingAttributes attrs;
@@ -55,9 +66,8 @@ void run_case(const PoolCase& c, const char* what)
     HostTensor in = make_host_random(c.shape, c.dtype, false, 13, -1.0f, 1.0f,
                                      c.layout);
 
-    auto op_cpu = Pooling::create(attrs, Backend::CPU);
     const TensorDesc in_desc = in.view.desc();
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc({&in_desc, 1});
+    const std::vector<TensorDesc> outs = desc_one(attrs, pooling_output_desc, {&in_desc, 1});
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_TRUE(od.layout == c.layout);
@@ -72,13 +82,12 @@ void run_case(const PoolCase& c, const char* what)
     HostTensor out_dev = seed(41);
 
     const TensorView cpu_ins[] = {in.view};
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(pooling_call(attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = Pooling::create(attrs, Backend::CUDA);
     DeviceTensor din = to_device(in);
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
     const TensorView dev_ins[] = {din.view};
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(pooling_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const auto [tol_abs, tol_rel] = tolerance(c.dtype);
@@ -265,7 +274,11 @@ void run_quant_pool(std::vector<int64_t> shape, PoolingAttributes attrs, DataTyp
     const TensorView ins[] = {with_quant_params(x.view, xq)};
     const HostTensor* owners[] = {&x};
 
-    run_quant_op([&](Backend b) { return Pooling::create(attrs, b); },
+    run_quant_op(free_op(attrs, pooling_output_desc,
+                         [](const PoolingAttributes& a, std::span<TensorView> o,
+                            std::span<const TensorView> i, const ComputeContext& c) {
+                             return pooling(a, o[0], i[0], c);
+                         }),
                  std::span<const TensorView>(ins, 1),
                  std::span<const HostTensor* const>(owners, 1), yq, 1.0f, what);
 }

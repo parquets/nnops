@@ -51,16 +51,14 @@ tests/
 
 列出部分关键接口
  
-+ getWorkspace: 获取算子运行时所需的临时缓存，对于 CPU，该缓存可能和算子内并行数量有关
-+ compute: 对算子进行前向计算，cuda 支持 stream, CPU 支持多线程
-+ create: 构建算子类
-+ getOpType: 对应 onnx 的 OpType
-+ getBackend: 获取当前算子的计算后端
++ `<op>(attrs, out, ins..., ctx)`: 纯函数接口，对算子做一次前向计算；cuda 走 ctx 的 stream，CPU 走 ctx 的 parallel_for
++ `<op>_output_desc(attrs, in_descs, out)`: 只读描述符的输出形状推导，不分配、不读数据
++ `<op>_prepack_desc` / `<op>_prepack`: 可选的两段式权重预打包（卷积、GEMM、循环层）
++ 后端由 `ComputeContext::backend` 决定；临时缓存由 `ComputeContext::scratch`（调用方提供的分配器）提供
 
 # 相关数据结构
 
 + TensorView 类，不持有数据的所有权，但是包含张量数据的描述、数据指针，描述包含 shape、pitch（行字节跨度，类似 OpenCV cv::Mat::step[0]）、layout、data_type 等基本信息。行内元素连续存储；高维 stride 通过 stride_elems(dim) 从 pitch 推导。不再支持显式多维 strides 传入。
-+ OpBase 类：算子的基类
 
 # 参考项目 
 

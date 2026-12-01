@@ -5,15 +5,28 @@
 /// No external dependencies. Uses std::chrono for timing.
 
 #include "nnops/core/compute_context.hpp"
+#include "nnops/core/status.hpp"
 #include "pool_arena.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
 
 namespace nnops::test {
+
+/// A failed status in a bench is a hard error: print where and abort, so a
+/// broken shape query cannot be timed as if it had produced a buffer.
+inline void check_ok(nnops::Status st, const char* what)
+{
+    if (!nnops::is_ok(st)) {
+        std::fprintf(stderr, "bench: %s failed: %s\n", what, nnops::to_string(st));
+        std::abort();
+    }
+}
 
 /// A bench ComputeContext with the reference arena installed: per-call scratch
 /// reuses the shared pool instead of hitting aligned new/delete every call.

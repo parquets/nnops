@@ -6,12 +6,11 @@
 /// stride and the strides of the dims around it, so any layout works — dense,
 /// NHWC/NDHWC, or a padded pitch. f32 and f16.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -22,8 +21,10 @@ enum class ArgMinMaxType : uint8_t {
     Min,
 };
 
-/// Attributes shared by ArgMax and ArgMin.
+/// Attributes shared by argmax() and argmin().
 struct ArgMinMaxAttributes {
+    /// The comparison direction. argmax()/argmin() stamp it from their names;
+    /// argminmax() reads it as given.
     ArgMinMaxType type = ArgMinMaxType::Max;
 
     /// Axis; negative values wrap from the end.
@@ -33,78 +34,21 @@ struct ArgMinMaxAttributes {
     bool keepdims = false;
 };
 
-class ArgMax : public OpBase {
-public:
-    static std::unique_ptr<ArgMax> create(const ArgMinMaxAttributes& attrs = {},
-                                           Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<ArgMax> create(Backend backend) {
-        return create(ArgMinMaxAttributes{}, backend);
-    }
+/// Output descriptor: the axis dim becomes the index (s64), dropped or kept as
+/// size 1 per `keepdims`.
+Status argminmax_output_desc(const ArgMinMaxAttributes& attrs,
+                             std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute with `attrs.type` selecting the comparison direction.
+Status argminmax(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+                 const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::ArgMax; }
-    Backend getBackend() const override { return backend_; }
-
-    const ArgMinMaxAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~ArgMax();
-
-private:
-    ArgMax(const ArgMinMaxAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ArgMinMaxAttributes attrs_;
-    Backend backend_;
-};
-
-class ArgMin : public OpBase {
-public:
-    static std::unique_ptr<ArgMin> create(const ArgMinMaxAttributes& attrs = {},
-                                           Backend backend = Backend::CPU);
-
-    static std::unique_ptr<ArgMin> create(Backend backend) {
-        return create(ArgMinMaxAttributes{ArgMinMaxType::Min}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::ArgMin; }
-    Backend getBackend() const override { return backend_; }
-
-    const ArgMinMaxAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~ArgMin();
-
-private:
-    ArgMin(const ArgMinMaxAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ArgMinMaxAttributes attrs_;
-    Backend backend_;
-};
+/// The two named reductions; they stamp the type and forward to argminmax().
+Status argmax(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
+Status argmin(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
 }  // namespace nnops

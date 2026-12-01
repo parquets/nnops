@@ -1,12 +1,6 @@
-/// Unit tests for CumSum operator (CPU reference) — class API only.
-///
-/// All tests use the CumSum class interface:
-///   1. auto op = CumSum::create(attrs, Backend::CPU)
-///   2. auto d = input.desc(); const TensorDesc arr[] = {d};
-///      auto descs = op->getOutputTensorDesc(arr);
-///   3. Validate descs[0].rank / dims / layout / dtype
-///   4. Create output via test::make_channel_first
-///   5. const TensorView ins[] = {input}; op->compute(out, ins);
+/// Unit tests for CumSum (CPU): inclusive/exclusive, reverse, and a scan over a
+/// middle axis. Each case asks cumsum_output_desc() for the shape, allocates the
+/// caller-owned output and runs cumsum().
 
 #include "nnops/ops/cumsum.hpp"
 #include "common/test_harness.hpp"
@@ -24,20 +18,21 @@ NNOPS_TEST(cumsum_1d_inclusive) {
 
     TensorView input(shape, DataType::f32, in_data);
 
+    CumSumAttributes attrs;
     auto d = input.desc();
-    auto op = CumSum::create(Backend::CPU);
     const TensorDesc desc_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    cumsum_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
-    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(5));
-    NNOPS_EXPECT_EQ(static_cast<int>(descs[0].layout), static_cast<int>(TensorLayout::Dense));
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, int64_t(1));
+    NNOPS_EXPECT_EQ(desc0.dims[0], int64_t(5));
+    NNOPS_EXPECT_EQ(static_cast<int>(desc0.layout), static_cast<int>(TensorLayout::Dense));
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    auto out = test::make_channel_first(descs[0], out_data);
+    auto out = test::make_channel_first(desc0, out_data);
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    cumsum(attrs, out, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 3.0f, 1e-6f);
@@ -57,19 +52,19 @@ NNOPS_TEST(cumsum_1d_exclusive) {
     attrs.exclusive = true;
 
     auto d = input.desc();
-    auto op = CumSum::create(attrs, Backend::CPU);
     const TensorDesc desc_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    cumsum_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
-    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(4));
-    NNOPS_EXPECT_EQ(static_cast<int>(descs[0].layout), static_cast<int>(TensorLayout::Dense));
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, int64_t(1));
+    NNOPS_EXPECT_EQ(desc0.dims[0], int64_t(4));
+    NNOPS_EXPECT_EQ(static_cast<int>(desc0.layout), static_cast<int>(TensorLayout::Dense));
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    auto out = test::make_channel_first(descs[0], out_data);
+    auto out = test::make_channel_first(desc0, out_data);
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    cumsum(attrs, out, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 0.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 2.0f, 1e-6f);
@@ -88,19 +83,19 @@ NNOPS_TEST(cumsum_1d_reverse) {
     attrs.reverse = true;
 
     auto d = input.desc();
-    auto op = CumSum::create(attrs, Backend::CPU);
     const TensorDesc desc_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    cumsum_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
-    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(4));
-    NNOPS_EXPECT_EQ(static_cast<int>(descs[0].layout), static_cast<int>(TensorLayout::Dense));
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, int64_t(1));
+    NNOPS_EXPECT_EQ(desc0.dims[0], int64_t(4));
+    NNOPS_EXPECT_EQ(static_cast<int>(desc0.layout), static_cast<int>(TensorLayout::Dense));
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    auto out = test::make_channel_first(descs[0], out_data);
+    auto out = test::make_channel_first(desc0, out_data);
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    cumsum(attrs, out, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 10.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 9.0f, 1e-6f);
@@ -119,20 +114,20 @@ NNOPS_TEST(cumsum_2d_axis_1) {
     attrs.axis = 1;
 
     auto d = input.desc();
-    auto op = CumSum::create(attrs, Backend::CPU);
     const TensorDesc desc_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    cumsum_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
-    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
-    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(3));
-    NNOPS_EXPECT_EQ(static_cast<int>(descs[0].layout), static_cast<int>(TensorLayout::Dense));
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, int64_t(2));
+    NNOPS_EXPECT_EQ(desc0.dims[0], int64_t(2));
+    NNOPS_EXPECT_EQ(desc0.dims[1], int64_t(3));
+    NNOPS_EXPECT_EQ(static_cast<int>(desc0.layout), static_cast<int>(TensorLayout::Dense));
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    auto out = test::make_channel_first(descs[0], out_data);
+    auto out = test::make_channel_first(desc0, out_data);
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    cumsum(attrs, out, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 3.0f, 1e-6f);
@@ -147,23 +142,23 @@ NNOPS_TEST(cumsum_random) {
 
     CumSumAttributes attrs;
     attrs.axis = 1;
-    auto op = CumSum::create(attrs, Backend::CPU);
 
     auto d = input.desc();
     const TensorDesc desc_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    cumsum_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
-    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(3));
-    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(10));
-    NNOPS_EXPECT_EQ(static_cast<int>(descs[0].layout), static_cast<int>(TensorLayout::Dense));
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, int64_t(2));
+    NNOPS_EXPECT_EQ(desc0.dims[0], int64_t(3));
+    NNOPS_EXPECT_EQ(desc0.dims[1], int64_t(10));
+    NNOPS_EXPECT_EQ(static_cast<int>(desc0.layout), static_cast<int>(TensorLayout::Dense));
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(out, ins);
+    cumsum(attrs, out, ins[0]);
 
     for (int r = 0; r < 3; ++r) {
         NNOPS_EXPECT_NEAR(out_buf[r * 10], in_vec[r * 10], 1e-5f);
@@ -184,17 +179,17 @@ NNOPS_TEST(cumsum_3d_axis_1) {
         CumSumAttributes attrs;
         attrs.axis = 1;
         attrs.reverse = reverse;
-        auto op = CumSum::create(attrs, Backend::CPU);
-
+    
         auto d = input.desc();
         const TensorDesc desc_arr[] = {d};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        TensorDesc desc0;
+        cumsum_output_desc(attrs, desc_arr, desc0);
 
-        std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-        auto out = test::make_channel_first(descs[0], out_buf.data());
+        std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+        auto out = test::make_channel_first(desc0, out_buf.data());
 
         const TensorView ins[] = {input};
-        op->compute(out, ins);
+        cumsum(attrs, out, ins[0]);
 
         for (int n = 0; n < 2; ++n) {
             for (int s = 0; s < 3; ++s) {

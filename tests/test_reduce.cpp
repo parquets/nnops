@@ -30,6 +30,34 @@
 
 using namespace nnops;
 
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index.
+std::vector<TensorDesc> reduce_desc(const ReduceAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(reduce_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status reduce_run(const ReduceAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, out, inputs[0], ctx);
+}
+
+Status reduce_run(const ReduceAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return reduce(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
+
 // ============================================================
 // 1D tests
 // ============================================================
@@ -45,10 +73,9 @@ NNOPS_TEST(reduce_1d_sum) {
     attrs.type = ReduceType::Sum;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -56,7 +83,7 @@ NNOPS_TEST(reduce_1d_sum) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 15.0f, 1e-6f);
 }
@@ -72,10 +99,9 @@ NNOPS_TEST(reduce_1d_max) {
     attrs.type = ReduceType::Max;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -83,7 +109,7 @@ NNOPS_TEST(reduce_1d_max) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 5.0f, 1e-6f);
 }
@@ -99,10 +125,9 @@ NNOPS_TEST(reduce_1d_min) {
     attrs.type = ReduceType::Min;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -110,7 +135,7 @@ NNOPS_TEST(reduce_1d_min) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
 }
@@ -126,10 +151,9 @@ NNOPS_TEST(reduce_1d_mean) {
     attrs.type = ReduceType::Mean;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 0);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -137,7 +161,7 @@ NNOPS_TEST(reduce_1d_mean) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 3.0f, 1e-6f);
 }
@@ -154,10 +178,9 @@ NNOPS_TEST(reduce_1d_keepdims) {
     attrs.axes = {0};
     attrs.keepdims = true;
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
@@ -166,7 +189,7 @@ NNOPS_TEST(reduce_1d_keepdims) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(output.rank(), 1);
     NNOPS_EXPECT_EQ(output.shape(0), 1);
@@ -189,10 +212,9 @@ NNOPS_TEST(reduce_2d_axis0_sum) {
     attrs.type = ReduceType::Sum;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
@@ -201,7 +223,7 @@ NNOPS_TEST(reduce_2d_axis0_sum) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     // Column sums: 1+5+9=15, 2+6+10=18, 3+7+11=21, 4+8+12=24
     NNOPS_EXPECT_NEAR(out_data[0], 15.0f, 1e-6f);
@@ -222,10 +244,9 @@ NNOPS_TEST(reduce_2d_axis1_max) {
     attrs.type = ReduceType::Max;
     attrs.axes = {1};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -234,7 +255,7 @@ NNOPS_TEST(reduce_2d_axis1_max) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 5.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 6.0f, 1e-6f);
@@ -252,10 +273,9 @@ NNOPS_TEST(reduce_2d_axis1_min) {
     attrs.type = ReduceType::Min;
     attrs.axes = {1};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -264,7 +284,7 @@ NNOPS_TEST(reduce_2d_axis1_min) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 2.0f, 1e-6f);
@@ -282,10 +302,9 @@ NNOPS_TEST(reduce_2d_axis0_mean) {
     attrs.type = ReduceType::Mean;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
@@ -294,7 +313,7 @@ NNOPS_TEST(reduce_2d_axis0_mean) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     // (1+4)/2=2.5, (2+5)/2=3.5, (3+6)/2=4.5
     NNOPS_EXPECT_NEAR(out_data[0], 2.5f, 1e-6f);
@@ -315,10 +334,9 @@ NNOPS_TEST(reduce_2d_keepdims) {
     attrs.axes = {1};
     attrs.keepdims = true;
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
@@ -328,7 +346,7 @@ NNOPS_TEST(reduce_2d_keepdims) {
 
     auto output = nnops::test::make_channel_first(descs[0], out_data);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_EQ(output.rank(), 2);
     NNOPS_EXPECT_EQ(output.shape(0), 3);
@@ -351,10 +369,9 @@ NNOPS_TEST(reduce_negative_axis) {
     attrs1.type = ReduceType::Sum;
     attrs1.axes = {2};  // last axis (positive)
 
-    auto op1 = Reduce::create(attrs1, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs1 = op1->getOutputTensorDesc(arr);
+    auto descs1 = reduce_desc(attrs1, arr);
 
     NNOPS_EXPECT_EQ(descs1[0].rank, 2);
     NNOPS_EXPECT_EQ(descs1[0].dims[0], 3);
@@ -363,14 +380,13 @@ NNOPS_TEST(reduce_negative_axis) {
     std::vector<float> out1(static_cast<size_t>(descs1[0].numel()));
     auto output1 = nnops::test::make_channel_first(descs1[0], out1.data());
     const TensorView ins1[] = {input};
-    op1->compute(output1, ins1);
+    reduce_run(attrs1, output1, ins1);
 
     ReduceAttributes attrs2;
     attrs2.type = ReduceType::Sum;
     attrs2.axes = {-1};  // last axis (negative)
 
-    auto op2 = Reduce::create(attrs2, Backend::CPU);
-    auto descs2 = op2->getOutputTensorDesc(arr);
+    auto descs2 = reduce_desc(attrs2, arr);
 
     NNOPS_EXPECT_EQ(descs2[0].rank, 2);
     NNOPS_EXPECT_EQ(descs2[0].dims[0], 3);
@@ -379,7 +395,7 @@ NNOPS_TEST(reduce_negative_axis) {
     std::vector<float> out2(static_cast<size_t>(descs2[0].numel()));
     auto output2 = nnops::test::make_channel_first(descs2[0], out2.data());
     const TensorView ins2[] = {input};
-    op2->compute(output2, ins2);
+    reduce_run(attrs2, output2, ins2);
 
     for (size_t i = 0; i < out1.size(); ++i) {
         NNOPS_EXPECT_NEAR(out1[i], out2[i], 1e-6f);
@@ -397,10 +413,9 @@ NNOPS_TEST(reduce_random_sum) {
     attrs.type = ReduceType::Sum;
     attrs.axes = {1};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 5);
@@ -410,7 +425,7 @@ NNOPS_TEST(reduce_random_sum) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int r = 0; r < 5; ++r) {
         float expected = 0.0f;
@@ -426,10 +441,9 @@ NNOPS_TEST(reduce_random_max) {
     attrs.type = ReduceType::Max;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 10);
@@ -439,7 +453,7 @@ NNOPS_TEST(reduce_random_max) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int c = 0; c < 10; ++c) {
         float expected = -std::numeric_limits<float>::infinity();
@@ -457,10 +471,9 @@ NNOPS_TEST(reduce_random_min) {
     attrs.type = ReduceType::Min;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 7);
@@ -470,7 +483,7 @@ NNOPS_TEST(reduce_random_min) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int c = 0; c < 7; ++c) {
         float expected = std::numeric_limits<float>::infinity();
@@ -488,10 +501,9 @@ NNOPS_TEST(reduce_random_mean) {
     attrs.type = ReduceType::Mean;
     attrs.axes = {1};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 6);
@@ -501,7 +513,7 @@ NNOPS_TEST(reduce_random_mean) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int r = 0; r < 6; ++r) {
         float sum = 0.0f;
@@ -522,10 +534,9 @@ NNOPS_TEST(reduce_3d_middle_axis) {
     attrs.type = ReduceType::Sum;
     attrs.axes = {1};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -536,7 +547,7 @@ NNOPS_TEST(reduce_3d_middle_axis) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int i = 0; i < 2; ++i) {
         for (int k = 0; k < 4; ++k) {
@@ -557,10 +568,9 @@ NNOPS_TEST(reduce_3d_first_axis) {
     attrs.type = ReduceType::Mean;
     attrs.axes = {0};
 
-    auto op = Reduce::create(attrs, Backend::CPU);
     auto d = input.desc();
     const TensorDesc arr[] = {d};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -571,7 +581,7 @@ NNOPS_TEST(reduce_3d_first_axis) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     for (int j = 0; j < 2; ++j) {
         for (int k = 0; k < 5; ++k) {
@@ -687,17 +697,16 @@ void check_reduce_layout(const std::vector<int64_t>& shape,
     attrs.type = type;
     attrs.axes = std::span<const int64_t>(cl_axes.data(), cl_axes.size());
     attrs.keepdims = keepdims;
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc cl_in[] = {in_cl.desc()};
-    auto cl_desc = op->getOutputTensorDesc(cl_in);
+    auto cl_desc = reduce_desc(attrs, cl_in);
     // A rank-preserving output stays channel-last; a rank-dropping one is Dense.
     NNOPS_EXPECT_EQ(cl_desc[0].layout, keepdims ? cl_layout : TensorLayout::Dense);
 
     std::vector<char> out_buf(static_cast<size_t>(cl_desc[0].storage_bytes()));
     auto out_cl = test::make_packed(cl_desc[0], out_buf.data());
     const TensorView cl_ins[] = {in_cl};
-    op->compute(out_cl, cl_ins);
+    reduce_run(attrs, out_cl, cl_ins);
 
     // Reference over the channel-last logical dims: the physical buffer of an
     // NHWC/NDHWC plane *is* row-major in that order.
@@ -824,17 +833,16 @@ NNOPS_TEST(reduce_nhwc_axis_c_sum) {
     ReduceAttributes attrs;
     attrs.type = ReduceType::Sum;
     attrs.axes = {3};  // C is the last axis
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {in_cl.desc()};
-    auto descs = op->getOutputTensorDesc(in_desc);
+    auto descs = reduce_desc(attrs, in_desc);
     NNOPS_EXPECT_EQ(descs[0].rank, 3);
     NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_cl};
-    op->compute(output, ins);
+    reduce_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f + 10.0f + 100.0f - 1.0f, 1e-4f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f + 20.0f + 200.0f - 2.0f, 1e-4f);
@@ -891,18 +899,17 @@ NNOPS_TEST(reduce_random_f16) {
         ReduceAttributes attrs;
         attrs.type = tc.type;
         attrs.axes = {1};
-        auto op = Reduce::create(attrs, Backend::CPU);
 
         auto d = input.desc();
         const TensorDesc arr[] = {d};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = reduce_desc(attrs, arr);
 
         NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
         std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(descs[0].numel()));
         auto output = test::make_channel_first(descs[0], out_buf.data());
         const TensorView ins[] = {input};
-        op->compute(output, ins);
+        reduce_run(attrs, output, ins);
 
         for (int r = 0; r < 5; ++r) {
             float expected = 0.0f;
@@ -956,14 +963,13 @@ void check_reduce_multi(const std::vector<int64_t>& shape,
     attrs.type = type;
     attrs.axes = std::span<const int64_t>(axes.data(), axes.size());
     attrs.keepdims = keepdims;
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_desc);
+    auto descs = reduce_desc(attrs, in_desc);
     std::vector<float> out(static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out.data());
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_EQ(op->compute(output, ins), Status::ok);
+    NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::ok);
 
     const auto expected = reduce_reference(shape, in_vec, axes, type, keepdims);
     NNOPS_EXPECT_EQ(out.size(), expected.size());
@@ -1010,17 +1016,16 @@ NNOPS_TEST(reduce_multi_output_shape) {
     attrs.type = ReduceType::Sum;
     attrs.axes = {0, 2};
     attrs.keepdims = false;
-    auto op = Reduce::create(attrs, Backend::CPU);
-    auto& oattrs = const_cast<ReduceAttributes&>(op->attributes());
+    ReduceAttributes& oattrs = attrs;
 
     const TensorDesc arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(5));
 
     oattrs.keepdims = true;
-    auto kept = op->getOutputTensorDesc(arr);
+    auto kept = reduce_desc(attrs, arr);
     NNOPS_EXPECT_EQ(kept[0].rank, int64_t(4));
     NNOPS_EXPECT_EQ(kept[0].dims[0], int64_t(1));
     NNOPS_EXPECT_EQ(kept[0].dims[1], int64_t(3));
@@ -1030,13 +1035,13 @@ NNOPS_TEST(reduce_multi_output_shape) {
     // Empty axes means all axes.
     oattrs.axes.clear();
     oattrs.keepdims = false;
-    auto all = op->getOutputTensorDesc(arr);
+    auto all = reduce_desc(attrs, arr);
     NNOPS_EXPECT_EQ(all[0].rank, int64_t(0));
     NNOPS_EXPECT_EQ(all[0].numel(), int64_t(1));
 
     // ... unless noop_with_empty_axes copies the input through.
     oattrs.noop_with_empty_axes = true;
-    auto copy = op->getOutputTensorDesc(arr);
+    auto copy = reduce_desc(attrs, arr);
     NNOPS_EXPECT_EQ(copy[0].rank, int64_t(4));
     for (int64_t d = 0; d < 4; ++d) {
         NNOPS_EXPECT_EQ(copy[0].dims[static_cast<size_t>(d)],
@@ -1071,17 +1076,16 @@ NNOPS_TEST(reduce_multi_f16) {
     ReduceAttributes attrs;
     attrs.type = ReduceType::Mean;
     attrs.axes = std::span<const int64_t>(axes.data(), axes.size());
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {input_t.desc()};
-    auto descs = op->getOutputTensorDesc(in_desc);
+    auto descs = reduce_desc(attrs, in_desc);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(
         static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {input_t};
-    NNOPS_EXPECT_EQ(op->compute(output, ins), Status::ok);
+    NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::ok);
 
     const auto expected = reduce_reference(shape, f32_vec, axes,
                                            ReduceType::Mean, false);
@@ -1096,16 +1100,15 @@ NNOPS_TEST(reduce_multi_noop_empty_axes) {
     ReduceAttributes attrs;
     attrs.type = ReduceType::Sum;
     attrs.noop_with_empty_axes = true;
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = reduce_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
 
     std::vector<float> out(static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out.data());
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_EQ(op->compute(output, ins), Status::ok);
+    NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::ok);
     for (size_t i = 0; i < in_vec.size(); ++i) {
         NNOPS_EXPECT_EQ(out[i], in_vec[i]);
     }
@@ -1119,17 +1122,16 @@ NNOPS_TEST(reduce_noop_empty_axes) {
     ReduceAttributes attrs;
     attrs.type = ReduceType::Mean;
     attrs.noop_with_empty_axes = true;
-    auto op = Reduce::create(attrs, Backend::CPU);
 
     const TensorDesc d[] = {cl.desc()};
-    auto descs = op->getOutputTensorDesc(d);
+    auto descs = reduce_desc(attrs, d);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(4));
     NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::NHWC);
 
     std::vector<char> out_buf(descs[0].storage_bytes());
     auto out = test::make_packed(descs[0], out_buf.data());
     const TensorView ins[] = {cl};
-    NNOPS_EXPECT_EQ(op->compute(out, ins), Status::ok);
+    NNOPS_EXPECT_EQ(reduce_run(attrs, out, ins), Status::ok);
     NNOPS_EXPECT_TRUE(same_logical_f32(out, cl));
 }
 
@@ -1143,13 +1145,12 @@ NNOPS_TEST(reduce_multi_invalid_axes) {
         ReduceAttributes attrs;
         attrs.type = ReduceType::Sum;
         attrs.axes = std::span<const int64_t>(axes.data(), axes.size());
-        auto op = Reduce::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {input.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = reduce_desc(attrs, arr);
         std::vector<float> out(static_cast<size_t>(descs[0].numel()));
         auto output = test::make_channel_first(descs[0], out.data());
         const TensorView ins[] = {input};
-        NNOPS_EXPECT_EQ(op->compute(output, ins), Status::invalid_argument);
+        NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::invalid_argument);
     }
 }

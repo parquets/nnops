@@ -22,11 +22,11 @@
 
 namespace nnops::backend::cuda {
 
-// The two entries this file lifts into. Both take the OpBase signature.
+// The two entries this file lifts into. Both take the kernel signature.
 Status conv2d_cuda(const Conv2DAttributes&, TensorView&, std::span<const TensorView>,
-                   const ComputeContext&, void*);
+                   const ComputeContext&);
 Status depthwise_conv_cuda(const DepthwiseConvAttributes&, TensorView&,
-                           std::span<const TensorView>, const ComputeContext&, void*);
+                           std::span<const TensorView>, const ComputeContext&);
 
 namespace {
 
@@ -74,7 +74,7 @@ bool is_depthwise_geometry(const Conv2DAttributes& attrs, const TensorView& w)
 } // anonymous namespace
 
 Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
@@ -104,7 +104,7 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
     a.algorithm = ConvAlgorithm::ImplicitGemm;
 
     // auto_pad is still in the descriptor here — the CPU entry resolves it in
-    // the kernel the same way, and Conv2D::compute is bypassed.
+    // the kernel the same way, and conv2d() is bypassed.
     if (attrs.auto_pad != Conv1DAttributes::AutoPad::NOTSET) {
         a.padding[1] = resolve_leading_padding(input.shape(1), attrs.kernel_size, attrs.stride,
                                                attrs.dilation, attrs.padding,
@@ -129,10 +129,10 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
         dw.padding = {0, 0, a.padding[1]};
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
-        return depthwise_conv_cuda(dw, out4, ins, ctx, workspace);
+        return depthwise_conv_cuda(dw, out4, ins, ctx);
     }
 
-    return conv2d_cuda(a, out4, ins, ctx, workspace);
+    return conv2d_cuda(a, out4, ins, ctx);
 }
 
 } // namespace nnops::backend::cuda

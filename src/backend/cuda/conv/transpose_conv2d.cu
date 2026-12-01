@@ -621,7 +621,7 @@ template <class Elem> void launch_tconv_plane(const ConvParams& p, cudaStream_t 
 } // namespace
 
 Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView& output,
-                             std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];

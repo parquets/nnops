@@ -6,12 +6,11 @@
 /// must match, and the output axis dimension is their sum. Layout-agnostic:
 /// every layout is walked by its logical axis; f32 and f16.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -22,41 +21,12 @@ struct ConcatAttributes {
     int64_t axis = -1;
 };
 
-class Concat : public OpBase {
-public:
-    static std::unique_ptr<Concat> create(const ConcatAttributes& attrs = {},
-                                           Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Concat> create(Backend backend) {
-        return create(ConcatAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Concat; }
-    Backend getBackend() const override { return backend_; }
-
-    const ConcatAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Concat();
-
-private:
-    Concat(const ConcatAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    ConcatAttributes attrs_;
-    Backend backend_;
-};
+Status concat_output_desc(const ConcatAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
+/// Execute over N >= 2 inputs; the backend is ctx.backend.
+Status concat(const ConcatAttributes& attrs, TensorView& out,
+              std::span<const TensorView> inputs, const ComputeContext& ctx = {});
 
 }  // namespace nnops

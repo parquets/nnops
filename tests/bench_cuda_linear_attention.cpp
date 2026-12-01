@@ -31,6 +31,19 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity call in the shape cuda_launch_fn / cpu_run_fn take.
+auto matmul_call(const MatMulAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return matmul(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -93,10 +106,10 @@ void run_case(const char* tag, int64_t B, int64_t Hv, int64_t Hk, int64_t S, int
 
     const std::vector<TensorView> ins = {q.view, k.view, v.view, g.view, cw.view, bt.view};
 
-    auto cpu_op = LinearAttention::create(attrs, Backend::CPU);
+    const test::BackendOp cpu_op = test::linear_attention_op(attrs);
     std::vector<TensorView> cpu_outs = {out_cpu.view, st_cpu.view};
     const double cpu_ms = cpu_median_ms([&] {
-        const Status s = cpu_op->compute(cpu_outs, ins, cpu_context(), nullptr);
+        const Status s = cpu_op.compute(Backend::CPU, cpu_outs, ins);
         if (s != Status::ok) {
             throw std::runtime_error("cpu compute failed");
         }
@@ -112,11 +125,11 @@ void run_case(const char* tag, int64_t B, int64_t Hv, int64_t Hk, int64_t S, int
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
     DeviceTensor dst = alloc_like(st_dev.view, st_dev);
-    auto cuda_op = LinearAttention::create(attrs, Backend::CUDA);
+    const test::BackendOp cuda_op = test::linear_attention_op(attrs);
     std::vector<TensorView> cuda_outs = {dout.view, dst.view};
     const int64_t wy_before = nnops::backend::cuda::la_wy_route_runs();
     const double cuda_ms = cuda_median_ms([&] {
-        const Status s = cuda_op->compute(cuda_outs, dev_ins, cuda_context(), nullptr);
+        const Status s = cuda_op.compute(Backend::CUDA, cuda_outs, dev_ins);
         if (s != Status::ok) {
             throw std::runtime_error("cuda compute failed");
         }
@@ -178,10 +191,9 @@ double wy_gemm(int64_t b, int64_t m, int64_t n, int64_t k, const char* tag)
     DeviceTensor db = to_device(hb);
     DeviceTensor dc = to_device(hc);
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CUDA);
     const TensorView ins[] = {da.view, db.view};
     TensorView out = dc.view;
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, out, ins); });
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(matmul_call(MatMulAttributes{}), out, ins); });
 
     const double flops = 2.0 * double(b) * double(m) * double(n) * double(k);
     char geo[96];

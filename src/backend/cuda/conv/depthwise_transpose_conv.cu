@@ -278,7 +278,7 @@ namespace nnops::backend::cuda {
 
 Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
                                      TensorView& output, std::span<const TensorView> inputs,
-                                     const ComputeContext& ctx, void* /*workspace*/)
+                                     const ComputeContext& ctx)
 {
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];

@@ -11,16 +11,44 @@ namespace nnops {
 NNOPS_DECLARE_CPU(SliceAttributes, slice_cpu)
 NNOPS_DECLARE_CUDA(SliceAttributes, slice_cuda)
 
-NNOPS_OP_BOILERPLATE(Slice, SliceAttributes, backend::cpu::slice_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::slice_cuda), nullptr)
+namespace {
 
-std::vector<TensorDesc> Slice::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+/// The attribute rules the shape helper relies on: one start/end per axis, the
+/// axis inside the rank, and a positive step.
+Status check_slice_attrs(const SliceAttributes& attrs, const TensorDesc& in)
 {
-    return slice_output_shape(attrs_.starts, attrs_.ends, attrs_.axes, attrs_.steps, inputs);
+    const size_t n_axes = attrs.axes.size();
+    if (attrs.starts.size() != n_axes || attrs.ends.size() != n_axes ||
+        (!attrs.steps.empty() && attrs.steps.size() != n_axes)) {
+        return Status::invalid_argument;
+    }
+    for (size_t a = 0; a < n_axes; ++a) {
+        const int64_t ax = resolve_axis(attrs.axes[a], in.rank);
+        if (ax < 0 || ax >= in.rank) {
+            return Status::invalid_argument;
+        }
+        if (a < attrs.steps.size() && attrs.steps[a] <= 0) {
+            return Status::invalid_argument;
+        }
+    }
+    return Status::ok;
 }
 
-Status Slice::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+} // anonymous namespace
+
+Status slice_output_desc(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
+                         TensorDesc& out)
+{
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    NNOPS_TRY(check_slice_attrs(attrs, inputs[0]));
+    out = slice_output_shape(attrs.starts, attrs.ends, attrs.axes, attrs.steps, inputs)[0];
+    return Status::ok;
+}
+
+Status slice_validate(const SliceAttributes& attrs, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
 
@@ -39,14 +67,10 @@ Status Slice::validate(std::span<const TensorDesc> inputs,
         return Status::invalid_argument;
     }
 
-    const size_t n_axes = attrs_.axes.size();
-    if (attrs_.starts.size() != n_axes || attrs_.ends.size() != n_axes ||
-        (!attrs_.steps.empty() && attrs_.steps.size() != n_axes)) {
-        return Status::invalid_argument;
-    }
+    NNOPS_TRY(check_slice_attrs(attrs, in));
 
     const auto expected =
-        slice_output_shape(attrs_.starts, attrs_.ends, attrs_.axes, attrs_.steps, inputs);
+        slice_output_shape(attrs.starts, attrs.ends, attrs.axes, attrs.steps, inputs);
     if (out.rank != expected[0].rank) {
         return Status::invalid_argument;
     }
@@ -58,15 +82,27 @@ Status Slice::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Slice::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status slice(const SliceAttributes& attrs, TensorView& out, TensorView input,
+             const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return slice_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::slice_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::slice_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

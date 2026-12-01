@@ -14,24 +14,24 @@ NNOPS_DECLARE_CUDA(UnaryAttributes, unary_cuda)
 NNOPS_DECLARE_VULKAN(UnaryAttributes, unary_vulkan)
 NNOPS_DECLARE_METAL(UnaryAttributes, unary_metal)
 
-NNOPS_OP_BOILERPLATE_METAL(Unary, UnaryAttributes, backend::cpu::unary_cpu,
-                           NNOPS_IF_CUDA(backend::cuda::unary_cuda),
-                           NNOPS_IF_VULKAN(backend::vulkan::unary_vulkan),
-                           NNOPS_IF_METAL(backend::metal::unary_metal))
-
-std::vector<TensorDesc> Unary::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status unary_output_desc(const UnaryAttributes&, std::span<const TensorDesc> inputs,
+                         TensorDesc& out)
 {
-    return {identity_output_shape(inputs)};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-Status Unary::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+Status unary_validate(const UnaryAttributes&, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const DataType d = inputs[0].dtype;
     // Float, or the int8 pair the fused quantized path carries (it needs the
     // per-tensor scale/zero_point, which only compute() can see).
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, d) && d != DataType::s8 &&
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(d) && d != DataType::s8 &&
         d != DataType::u8) {
         return Status::unsupported;
     }
@@ -41,17 +41,37 @@ Status Unary::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Unary::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status unary(const UnaryAttributes& attrs, TensorView& out, TensorView input,
+             const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return unary_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::unary_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::unary_cuda(attrs, out, ins, ctx);
+#endif
+#if defined(NNOPS_HAS_VULKAN)
+    case Backend::Vulkan:
+        return backend::vulkan::unary_vulkan(attrs, out, ins, ctx);
+#endif
+#if defined(NNOPS_HAS_METAL)
+    case Backend::Metal:
+        return backend::metal::unary_metal(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Unary)
+NNOPS_INPLACE_ELEMENTWISE_FN(unary)
 
 } // namespace nnops

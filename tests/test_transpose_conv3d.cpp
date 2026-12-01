@@ -34,8 +34,7 @@ namespace nnops::backend::cpu::reference {
     void transpose_conv3d_channel_first_ref(const TransposeConv3DAttributes& attrs,
                                             TensorView& output,
                                             std::span<const TensorView> inputs,
-                                            const ComputeContext& ctx,
-                                            void* workspace);
+                                            const ComputeContext& ctx);
 }
 
 // =========================================================================
@@ -76,24 +75,22 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     TensorView in_cl_view(std::span<const int64_t>(in_cl_shape, 5), DataType::f32,
                           const_cast<float*>(in_cl.data()), TensorLayout::NDHWC);
 
-    auto op = TransposeConv3D::create(attrs, Backend::CPU);
-
-    std::vector<TensorDesc> out_descs;
+    TensorDesc out_desc;
     if (has_bias) {
         const TensorDesc d[] = {in_cl_view.desc(), w_view.desc(), b_view.desc()};
-        out_descs = op->getOutputTensorDesc(d);
+        NNOPS_EXPECT_EQ(transpose_conv3d_output_desc(attrs, d, out_desc), Status::ok);
     } else {
         const TensorDesc d[] = {in_cl_view.desc(), w_view.desc()};
-        out_descs = op->getOutputTensorDesc(d);
+        NNOPS_EXPECT_EQ(transpose_conv3d_output_desc(attrs, d, out_desc), Status::ok);
     }
-    NNOPS_EXPECT_EQ(out_descs[0].layout, TensorLayout::NDHWC);
+    NNOPS_EXPECT_EQ(out_desc.layout, TensorLayout::NDHWC);
 
-    const auto numel = static_cast<size_t>(out_descs[0].numel());
+    const auto numel = static_cast<size_t>(out_desc.numel());
     // The reported desc is channel-last [N, OD, OH, OW, OC]; the golden reads
     // dense [N, OC, OD, OH, OW].
-    const int64_t OD = out_descs[0].dims[1];
-    const int64_t OH = out_descs[0].dims[2];
-    const int64_t OW = out_descs[0].dims[3];
+    const int64_t OD = out_desc.dims[1];
+    const int64_t OH = out_desc.dims[2];
+    const int64_t OW = out_desc.dims[3];
     const int64_t ref_dims[] = {N, OC, OD, OH, OW};
     std::vector<float> seed;
     if (residual) {
@@ -101,8 +98,8 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     }
 
     // The golden: dense in, dense out.
-    const auto out_dims = std::span<const int64_t>(
-        out_descs[0].dims.data(), static_cast<size_t>(out_descs[0].rank));
+    const std::span<const int64_t> out_dims(out_desc.dims.data(),
+                                            static_cast<size_t>(out_desc.rank));
     std::vector<float> ref_buf = seed.empty() ? std::vector<float>(numel, 0.0f) : seed;
     TensorView out_ref(std::span<const int64_t>(ref_dims, 5), DataType::f32,
                        ref_buf.data(), TensorLayout::Dense);
@@ -111,11 +108,11 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         if (has_bias) {
             const TensorView ins[] = {in_view, w_view, b_view};
             backend::cpu::reference::transpose_conv3d_channel_first_ref(
-                attrs, out_ref, ins, ctx, nullptr);
+                attrs, out_ref, ins, ctx);
         } else {
             const TensorView ins[] = {in_view, w_view};
             backend::cpu::reference::transpose_conv3d_channel_first_ref(
-                attrs, out_ref, ins, ctx, nullptr);
+                attrs, out_ref, ins, ctx);
         }
     }
 
@@ -127,15 +124,10 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     TensorView out_cl_view(out_dims, DataType::f32, out_cl.data(),
                            TensorLayout::NDHWC);
     {
-        TensorView outs[] = {out_cl_view};
         ComputeContext ctx;
-        if (has_bias) {
-            const TensorView ins[] = {in_cl_view, w_view, b_view};
-            NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
-        } else {
-            const TensorView ins[] = {in_cl_view, w_view};
-            NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
-        }
+        const TensorView bias = has_bias ? b_view : TensorView{};
+        NNOPS_EXPECT_EQ(transpose_conv3d(attrs, out_cl_view, in_cl_view, w_view, bias, ctx),
+                        Status::ok);
     }
 
     const auto got = test::to_channel_first<float>(
@@ -275,13 +267,12 @@ NNOPS_TEST(tconv3d_threaded_matches_serial) {
     attrs.add_to      = true;
     attrs.residual_pre_activation = true;
 
-    auto op = TransposeConv3D::create(attrs, Backend::CPU);
     const TensorDesc d[] = {in_view.desc(), w_view.desc()};
-    const auto out_descs = op->getOutputTensorDesc(d);
-    const auto out_dims = std::span<const int64_t>(
-        out_descs[0].dims.data(), static_cast<size_t>(out_descs[0].rank));
-    const auto numel = static_cast<size_t>(out_descs[0].numel());
-    const int64_t OC = out_descs[0].dims[1];
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(transpose_conv3d_output_desc(attrs, d, out_desc), Status::ok);
+    const auto out_dims = std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank));
+    const auto numel = static_cast<size_t>(out_desc.numel());
+    const int64_t OC = out_desc.dims[1];
     const int64_t outS = static_cast<int64_t>(numel) / (N * OC);
 
     // A logical residual built in dense order, permuted into each destination's order.
@@ -291,9 +282,8 @@ NNOPS_TEST(tconv3d_threaded_matches_serial) {
     std::vector<float> ref_buf = seed_cl;
     TensorView ref(out_dims, DataType::f32, ref_buf.data(), TensorLayout::NDHWC);
     {
-        TensorView outs[] = {ref};
-        const TensorView ins[] = {in_view, w_view};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ComputeContext{}), Status::ok);
+        NNOPS_EXPECT_EQ(transpose_conv3d(attrs, ref, in_view, w_view, {}, ComputeContext{}),
+                        Status::ok);
     }
 
     for (int nt : {2, 4, 20}) {
@@ -302,9 +292,7 @@ NNOPS_TEST(tconv3d_threaded_matches_serial) {
         SimplePool pool(nt);
         ComputeContext ctx;
         ctx.cpu = pool.cpu;
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in_view, w_view};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
+        NNOPS_EXPECT_EQ(transpose_conv3d(attrs, out, in_view, w_view, {}, ctx), Status::ok);
         NNOPS_EXPECT_TRUE(test::allclose(out, ref, 1e-5f, 1e-5f));
     }
 }

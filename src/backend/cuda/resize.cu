@@ -566,8 +566,7 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status resize_cuda(const ResizeAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     // Cubic is the 2D bicubic; PyTorch and ONNX Runtime stop there too.
     if (attrs.mode == ResizeMode::Cubic && ResizeAttributes::spatial_rank(inputs[0].rank()) != 2) {

@@ -213,10 +213,9 @@ Conv2DWinogradPlan get_conv2d_winograd_plan(const Conv2DAttributes& attrs,
 /// Winograd Conv2D kernel (f32 / f16, k3s1, NHWC, F(2,3) or F(4,3)).
 ///
 /// inputs[1] must be the prepacked U (PackedWinoWeightLast) produced by
-/// Conv2D::prepackWeights. Scratch is pooled internally (sized by
+/// conv2d_prepack. Scratch is pooled internally (sized by
 /// get_conv2d_winograd_plan); @p workspace is vestigial.
 Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
-                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                              void* workspace);
+                              std::span<const TensorView> inputs, const ComputeContext& ctx);
 
 } // namespace nnops::backend::cpu

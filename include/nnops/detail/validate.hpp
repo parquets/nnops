@@ -110,6 +110,23 @@ constexpr bool dtype_in(Backend be, DataType d) noexcept
     return ((d == Ds) || ...);
 }
 
+/// Backend-free dtype admission, the descriptor-only twin of dtype_in() for a
+/// free <op>_validate(): the dtype set the operator's kernels cover, with bf16
+/// admitted whenever some backend in this build carries it. The per-backend
+/// half — a bf16 view on a backend without bf16 kernels — belongs to
+/// check_views(), which every operator's compute entry runs with the selected
+/// backend.
+template <DataType... Ds>
+constexpr bool dtype_admitted(DataType d) noexcept
+{
+    if constexpr (bf16_enabled) {
+        if (d == DataType::bf16) {
+            return ((Ds == DataType::f16) || ...);
+        }
+    }
+    return ((d == Ds) || ...);
+}
+
 /// True when the descriptor's rows are packed (row stride == one row's logical
 /// size, or unstated). A kernel that walks flat rows — one stride for the whole
 /// matrix — needs this; it is the descriptor-side twin of is_compact_view.

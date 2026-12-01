@@ -12,11 +12,12 @@ namespace nnops {
 NNOPS_DECLARE_CPU(WhereAttributes, where_cpu)
 NNOPS_DECLARE_CUDA(WhereAttributes, where_cuda)
 
-NNOPS_OP_BOILERPLATE(Where, WhereAttributes, backend::cpu::where_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::where_cuda), nullptr)
-
-std::vector<TensorDesc> Where::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status where_output_desc(const WhereAttributes&, std::span<const TensorDesc> inputs,
+                         TensorDesc& out)
 {
+    if (inputs.size() < 3) {
+        return Status::invalid_argument;
+    }
     const auto& cond = inputs[0];
     const auto& x = inputs[1];
     const auto& y = inputs[2];
@@ -27,30 +28,30 @@ std::vector<TensorDesc> Where::getOutputTensorDesc(std::span<const TensorDesc> i
             std::span<const int64_t>(x.dims.data(), static_cast<size_t>(x.rank))),
         std::span<const int64_t>(y.dims.data(), static_cast<size_t>(y.rank)));
 
-    TensorDesc out;
+    out = TensorDesc{};
     out.rank = static_cast<int64_t>(bc.size());
     out.dtype = x.dtype;
     out.layout = (out.rank == x.rank) ? x.layout : TensorLayout::Dense;
     out.dims = bc;
-    return {out};
+    return Status::ok;
 }
 
-Status Where::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+Status where_validate(const WhereAttributes&, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& cond = inputs[0];
     const auto& x = inputs[1];
     const auto& y = inputs[2];
 
-    if (!detail::dtype_in<DataType::u8, DataType::s8>(backend_, cond.dtype)) {
+    if (!detail::dtype_admitted<DataType::u8, DataType::s8>(cond.dtype)) {
         return Status::unsupported;
     }
     if (x.dtype != y.dtype || outputs[0].dtype != x.dtype) {
         return Status::invalid_argument;
     }
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8, DataType::s32,
-                          DataType::s64>(backend_, x.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8,
+                                DataType::s32, DataType::s64>(x.dtype)) {
         return Status::unsupported;
     }
     if (!is_layout_supported(cond.layout, LayoutSupport::Any) ||
@@ -67,17 +68,29 @@ Status Where::validate(std::span<const TensorDesc> inputs,
                              std::span<const int64_t>(y.dims.data(), static_cast<size_t>(y.rank))));
 }
 
-Status Where::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status where(const WhereAttributes& attrs, TensorView& out, TensorView cond, TensorView x,
+             TensorView y, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 3, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {cond, x, y};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 3, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return where_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::where_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::where_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-NNOPS_INPLACE_ELEMENTWISE(Where)
+NNOPS_INPLACE_ELEMENTWISE_FN(where)
 
 } // namespace nnops

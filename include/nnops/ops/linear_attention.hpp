@@ -5,7 +5,7 @@
 ///
 /// O(n) linear attention (Gated Delta Net / KDA) instead of O(n²) softmax: no
 /// KV cache, one fixed [Dk, Dv] state per value head. The op is stateless — the
-/// caller owns that state as outputs[1], initializes it once and reuses it each
+/// caller owns that state as `state`, initializes it once and reuses it each
 /// step; the kernel reads the old state and overwrites it in place (with S == 1
 /// this is incremental decoding).
 ///
@@ -29,14 +29,15 @@
 /// Delta Net; a narrower value is Kimi-style (D_v != D_k), and more value heads
 /// than key heads is Qwen3-Next (H_v = 2·H_k).
 ///
-/// Inputs (4 required, 2 optional). The optional slots are *positional*: an
-/// omitted input is an empty TensorView, so later entries shift up only when the
-/// omission is a suffix.
-///   [0] Q [B,H_q,S,Dk]   [1] K [B,H_k,S,Dk]   [2] V [B,H_v,S,Dv]
-///   [3] Gate [B,H_v,S,Dk] log-space decay  [4] conv_w [C,1,K] optional
-///   [5] beta [B,H_v,S] optional update rate, default 1.0
-/// `{Q,K,V,Gate,beta}` does not ask for beta without a conv — beta lands in the
-/// conv_w slot; ask with `{Q,K,V,Gate,{},beta}`.
+/// Inputs, named; the four required ones carry the sequence and the optional
+/// two follow it:
+///   query  [B,H_q,S,Dk]   key [B,H_k,S,Dk]   value [B,H_v,S,Dv]
+///   gate   [B,H_v,S,Dk] log-space decay
+///   conv_weight  [C,1,K] optional
+///   beta   [B,H_v,S] optional update rate, default 1.0
+/// `{query,key,value,gate,beta}` does not ask for beta without a conv — beta
+/// lands in the conv_weight slot; ask with `{query,key,value,gate,{},beta}` —
+/// i.e. set `conv_weight` empty and `beta` populated.
 ///
 /// H_k = num_kv_heads (or num_heads when 0); H_v and Dv come from V, and must
 /// satisfy H_v % H_k == 0. Q is indexed by the value head and so must satisfy
@@ -48,20 +49,19 @@
 ///
 /// C = (H_q + H_k) * Dk + H_v * Dv, with the conv channels packed Q | K | V and
 /// one tap set each (depthwise), shared across the batch. Causal, zeros left of
-/// t = 0: y[t] = sum_k conv_w[:,k] * x[t-(K-1)+k]. The conv runs iff conv_w is
-/// present, and its tap count must then equal conv_kernel_size (the attribute
-/// only checks). The Q block is laid out over the *expanded* query heads, so a
-/// blob produced before the key-head-to-value-head repeat must replicate its Q
-/// taps.
+/// t = 0: y[t] = sum_k conv_w[:,k] * x[t-(K-1)+k]. The conv runs iff
+/// conv_weight is present, and its tap count must then equal conv_kernel_size
+/// (the attribute only checks). The Q block is laid out over the *expanded*
+/// query heads, so a blob produced before the key-head-to-value-head repeat must
+/// replicate its Q taps.
 ///
-/// Outputs: [0] [B,H_q,S,Dv] result, [1] [B,H_v,Dk,Dv] state.
+/// Outputs: result [B,H_q,S,Dv], state [B,H_v,Dk,Dv] (read and overwritten).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -82,51 +82,32 @@ struct LinearAttentionAttributes {
     /// Attention scale; 0 means 1/sqrt(Dk).
     float scale = 0.0f;
 
-    /// Causal conv tap count, checked against conv_w — it does not enable the
-    /// conv. See the file header: the conv runs iff conv_w is present.
+    /// Causal conv tap count, checked against conv_weight — it does not enable
+    /// the conv. See the file header: the conv runs iff conv_weight is present.
     int64_t conv_kernel_size = 4;
 };
 
-class LinearAttention : public OpBase {
-public:
-    static std::unique_ptr<LinearAttention> create(
-        const LinearAttentionAttributes& attrs,
-        Backend backend = Backend::CPU);
-
-    static std::unique_ptr<LinearAttention> create(Backend backend = Backend::CPU) {
-        return create(LinearAttentionAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::LinearAttention; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const LinearAttentionAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~LinearAttention();
-
-private:
-    LinearAttention(const LinearAttentionAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    LinearAttentionAttributes attrs_;
-    Backend backend_;
+/// The inputs, named. See the file header.
+struct LinearAttentionInputs {
+    TensorView query;
+    TensorView key;
+    TensorView value;
+    TensorView gate;
+    TensorView conv_weight;
+    TensorView beta;
 };
+
+/// ---- functional API -------------------------------------------------------
+
+/// Output descriptors: the result keeps Q's batch, heads and sequence at the
+/// value width, and the state is [B, H_v, Dk, Dv].
+Status linear_attention_output_desc(const LinearAttentionAttributes& attrs,
+                                    std::span<const TensorDesc> inputs,
+                                    TensorDesc& out, TensorDesc& state);
+
+/// Execute: both buffers are the caller's, and `state` is read and overwritten.
+Status linear_attention(const LinearAttentionAttributes& attrs, TensorView& out,
+                        TensorView& state, const LinearAttentionInputs& inputs,
+                        const ComputeContext& ctx = {});
 
 }  // namespace nnops

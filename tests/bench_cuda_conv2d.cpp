@@ -103,10 +103,13 @@ double measure(const ConvBenchCase& c, int inner = 1)
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dout = to_device(out);
 
-    auto op = Conv2D::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view, dwgt.view};
     TensorView o = dout.view;
-    auto launch = [&] { cuda_launch(*op, o, ins); };
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return conv2d(attrs, out, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, cctx);
+    };
+    auto launch = [&] { cuda_launch_fn(call, o, ins); };
     return cuda_median_ms(launch, 3, 11, inner);
 }
 
@@ -263,8 +266,7 @@ double run_conv_i8(const ConvBenchCase& c, const char* label, bool packed = fals
     TensorView av = view(ashape, adt, a.data(), alay, qa);
     TensorView wv = view(wshape, DataType::s8, w.data(), wlay, qw);
     const TensorDesc descs[] = {av.desc(), wv.desc()};
-    auto op_cpu = Conv2D::create(attrs, Backend::CPU);
-    const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+    const TensorDesc od = desc_one(attrs, conv2d_output_desc, descs).front();
     const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
     int64_t on = 1;
     for (auto d : odims) { on *= d; }
@@ -278,30 +280,31 @@ double run_conv_i8(const ConvBenchCase& c, const char* label, bool packed = fals
     TensorView dwv = view(wshape, DataType::s8, dw.data(), wlay, qw);
     TensorView dcv = view(odims, od.dtype, dout.data(), od.layout, qc);
 
-    auto op = Conv2D::create(attrs, Backend::CUDA);
-
     // The packed arm packs once, outside the timer, exactly as a caller with a
     // loaded model would.
     CudaBuffer dblob;
     std::vector<int64_t> bshape;
     TensorView bv;
     if (packed) {
-        std::vector<TensorView> qin = {dwv};
-        std::vector<TensorView> qout = {TensorView{}};
-        op->prepackWeights(qin, qout, cuda_context());
-        if (qout[0].rank() != 2) {
+        TensorDesc qd;
+        if (!is_ok(conv2d_prepack_desc(attrs, dwv, std::nullopt, cuda_context(), qd)) ||
+            qd.rank != 2) {
             throw std::runtime_error("conv2d int8: the packed filter query is empty");
         }
-        dblob = CudaBuffer(static_cast<size_t>(qout[0].numel()));
-        bshape = {qout[0].shape(0), qout[0].shape(1)};
-        bv = view(bshape, DataType::s8, dblob.data(), qout[0].layout(), qw);
-        std::vector<TensorView> pin = {dwv};
-        std::vector<TensorView> pout = {bv};
-        op->prepackWeights(pin, pout, cuda_context());
+        dblob = CudaBuffer(static_cast<size_t>(qd.numel()));
+        bshape = {qd.dims[0], qd.dims[1]};
+        bv = view(bshape, DataType::s8, dblob.data(), qd.layout, qw);
+        if (!is_ok(conv2d_prepack(attrs, dwv, bv, cuda_context()))) {
+            throw std::runtime_error("conv2d int8: the pack failed");
+        }
         NNOPS_CUDA_CHECK(cudaDeviceSynchronize());
     }
     std::vector<TensorView> ins = {dav, packed ? bv : dwv};
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, dcv, ins); }, 3, 11, inner);
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return conv2d(attrs, out, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, cctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, dcv, ins); }, 3, 11, inner);
     if (print) {
         print_cuda_row(label, conv_geometry(c, "nhwc"), ms, cuda_gflops(ms, c.flops()));
     }

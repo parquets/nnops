@@ -596,7 +596,7 @@ bool tconv2d_int8(const ConvChannels& gm, TensorView& output,
                               static_cast<int64_t>(m * sizeof(int32_t)), TensorLayout::Dense);
 
                 const TensorView mins[] = {am, bm};
-                matmul_cpu(mm, cm, mins, ctx, nullptr);
+                matmul_cpu(mm, cm, mins, ctx);
 
                 ctx.cpu.run(0, gm.OH, [&](int64_t oh) {
                     int32_t* row = rows.data() +

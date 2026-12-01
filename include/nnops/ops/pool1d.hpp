@@ -15,12 +15,11 @@
 /// rows, which for a 1-wide width is one task per batch item — so adaptive
 /// pooling stays sequential at N = 1.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -64,47 +63,15 @@ struct Pool1DAttributes {
     bool adaptive() const noexcept { return output_size > 0; }
 };
 
-/// [N, IL, C] → [N, OL, C]; global → [N, 1, C].
-class Pool1D : public OpBase {
-public:
-    static std::unique_ptr<Pool1D> create(const Pool1DAttributes& attrs,
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Pool1D> create(Backend backend = Backend::CPU) {
-        return create(Pool1DAttributes{}, backend);
-    }
+/// Output descriptor; [N, IL, C] -> [N, OL, C], global -> [N, 1, C].
+Status pool1d_output_desc(const Pool1DAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Pool1D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const Pool1DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in pool1d.cpp
-    ~Pool1D();
-
-private:
-    Pool1D(const Pool1DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    Pool1DAttributes attrs_;
-    Backend backend_;
-};
+/// Execute. The rank-3 call lifts to the 2D pooling kernel with a 1-wide
+/// second spatial axis.
+Status pool1d(const Pool1DAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
 }  // namespace nnops

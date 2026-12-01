@@ -10,85 +10,70 @@ namespace nnops {
 
 namespace backend::cpu {
 Status split_cpu(const SplitAttributes& attrs, std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace);
+                 std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
 namespace backend::cuda {
 Status split_cuda(const SplitAttributes& attrs, std::span<TensorView> outputs,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace);
+                  std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
-struct Split::Impl {
-    using KernelFn = Status (*)(const SplitAttributes&, std::span<TensorView>,
-                                std::span<const TensorView>, const ComputeContext&, void*);
-    KernelFn kernel_fn = nullptr;
-};
-Split::~Split() = default;
-
-NNOPS_OP_CREATE(Split, SplitAttributes)
-
-Split::Split(const SplitAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
+Status split_output_desc(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
+                         std::span<TensorDesc> outs)
 {
-    impl_->kernel_fn = (backend == Backend::CPU)  ? backend::cpu::split_cpu :
-                       (backend == Backend::CUDA) ? NNOPS_IF_CUDA(backend::cuda::split_cuda) :
-                                                    nullptr;
-}
-
-std::vector<TensorDesc> Split::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
-{
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
     const auto& in = inputs[0];
-    const int64_t n = attrs_.output_count();
-    if (n <= 0 || in.rank < 1) {
-        return {};
+    const int64_t n = attrs.output_count();
+    if (n <= 0 || outs.size() != static_cast<size_t>(n) || in.rank < 1) {
+        return Status::invalid_argument;
     }
-    const int64_t axis = resolve_axis(attrs_.axis, in.rank);
+    const int64_t axis = resolve_axis(attrs.axis, in.rank);
     if (axis < 0 || axis >= in.rank) {
-        return {};
+        return Status::invalid_argument;
     }
 
-    std::vector<TensorDesc> outs;
-    outs.reserve(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) {
         TensorDesc d = in;
-        const int64_t len = attrs_.split.empty() ? in.dims[static_cast<size_t>(axis)] / n :
-                                                   attrs_.split[static_cast<size_t>(i)];
+        const int64_t len = attrs.split.empty() ? in.dims[static_cast<size_t>(axis)] / n :
+                                                   attrs.split[static_cast<size_t>(i)];
         d.dims[static_cast<size_t>(axis)] = len;
-        outs.push_back(d);
+        outs[static_cast<size_t>(i)] = d;
     }
-    return outs;
+    return Status::ok;
 }
 
-Status Split::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+Status split_validate(const SplitAttributes& attrs, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
-    const int64_t n = attrs_.output_count();
+    const int64_t n = attrs.output_count();
     if (n <= 0) {
         return Status::invalid_argument;
     }
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, n));
+    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, static_cast<size_t>(n)));
 
     const auto& in = inputs[0];
     if (!is_layout_supported(in.layout, LayoutSupport::Any)) {
         return Status::unsupported;
     }
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8, DataType::s32,
-                          DataType::s64>(backend_, in.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8,
+                                DataType::s32, DataType::s64>(in.dtype)) {
         return Status::unsupported;
     }
-    const int64_t axis = resolve_axis(attrs_.axis, in.rank);
+    const int64_t axis = resolve_axis(attrs.axis, in.rank);
     if (axis < 0 || axis >= in.rank) {
         return Status::invalid_argument;
     }
     const int64_t dim = in.dims[static_cast<size_t>(axis)];
 
-    if (attrs_.split.empty()) {
+    if (attrs.split.empty()) {
         if (dim % n != 0) {
             return Status::invalid_argument;
         }
     } else {
         int64_t sum = 0;
-        for (int64_t s : attrs_.split) {
+        for (int64_t s : attrs.split) {
             if (s < 0) {
                 return Status::invalid_argument;
             }
@@ -104,7 +89,7 @@ Status Split::validate(std::span<const TensorDesc> inputs,
         if (o.dtype != in.dtype || o.rank != in.rank) {
             return Status::invalid_argument;
         }
-        const int64_t want = attrs_.split.empty() ? dim / n : attrs_.split[static_cast<size_t>(i)];
+        const int64_t want = attrs.split.empty() ? dim / n : attrs.split[static_cast<size_t>(i)];
         if (o.dims[static_cast<size_t>(axis)] != want) {
             return Status::invalid_argument;
         }
@@ -112,17 +97,27 @@ Status Split::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Split::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status split(const SplitAttributes& attrs, std::span<TensorView> outputs, TensorView input,
+             const ComputeContext& ctx)
 {
-    const int64_t n = attrs_.output_count();
-    NNOPS_TRY(
-        detail::check_views(backend_, outputs, inputs, 1, 1, static_cast<size_t>(n > 0 ? n : 1)));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const int64_t n = attrs.output_count();
+    const TensorView ins[] = {input};
+    NNOPS_TRY(detail::validate_views<16>(
+        ctx.backend, outputs, ins, 1, 1, static_cast<size_t>(n > 0 ? n : 1),
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return split_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::split_cpu(attrs, outputs, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::split_cuda(attrs, outputs, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs, inputs, ctx, workspace);
 }
 
 } // namespace nnops

@@ -22,8 +22,7 @@ namespace nnops::backend::cpu::reference {
 void transpose_conv3d_channel_first_ref(const TransposeConv3DAttributes& attrs,
                                         TensorView& output,
                                         std::span<const TensorView> inputs,
-                                        const ComputeContext& ctx,
-                                        void* /*workspace*/)
+                                        const ComputeContext& ctx)
 {
     const auto& input  = inputs[0];
     const auto& weight = inputs[1];

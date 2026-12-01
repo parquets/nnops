@@ -34,12 +34,11 @@
 /// pool them to a fixed grid, and hand [R, OH, OW, C] to the next stage.
 /// The 3D sibling (trilinear ROI pooling over NDHWC) is not implemented.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -75,45 +74,14 @@ struct RoiAlignAttributes {
     bool add_to = false;
 };
 
-class RoiAlign : public OpBase {
-public:
-    static std::unique_ptr<RoiAlign> create(const RoiAlignAttributes& attrs,
-                                            Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<RoiAlign> create(Backend backend = Backend::CPU) {
-        return create(RoiAlignAttributes{}, backend);
-    }
+/// Output descriptor: [R, OH, OW, C] from the rois input and the attributes.
+Status roi_align_output_desc(const RoiAlignAttributes& attrs,
+                             std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::RoiAlign; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const RoiAlignAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~RoiAlign();
-
-private:
-    RoiAlign(const RoiAlignAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    RoiAlignAttributes attrs_;
-    Backend backend_;
-};
+/// Execute. `batch` may be an empty view: the batch indices are then all zero.
+Status roi_align(const RoiAlignAttributes& attrs, TensorView& out, TensorView input,
+                 TensorView rois, TensorView batch, const ComputeContext& ctx = {});
 
 }  // namespace nnops

@@ -20,7 +20,7 @@
 /// Three more comparisons ride the same instrument:
 ///  - Winograd vs implicit GEMM on the same NHWC activation, with U
 ///    prepacked outside every timer; only k3s1 routes to Winograd.
-///  - Raw filter vs Conv2D::prepackWeights, which packs the filter once outside
+///  - Raw filter vs conv2d_prepack, which packs the filter once outside
 ///    every timer. The packed arm must never lose — the caller already paid.
 ///  - MobileNetV2's convs in graph order, every call timed alone, so a row is
 ///    the cold cost its neighbours leave it.
@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <thread>
@@ -51,6 +52,50 @@ using namespace nnops;
 using half = nnops::backend::cpu::half;
 
 namespace {
+
+// ---- functional-API call helpers -------------------------------------------
+
+/// Output descriptor as the one-element vector the call sites index.
+std::vector<TensorDesc> bconv_desc(const Conv2DAttributes& attrs,
+                                   std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(conv2d_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+Status bconv_run(const Conv2DAttributes& attrs, TensorView& out,
+                 std::span<const TensorView> in, const ComputeContext& ctx)
+{
+    return conv2d(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+/// The class contract's query-or-fill, per call.
+void bprepack_into(const Conv2DAttributes& attrs, std::span<const TensorView> in,
+                   std::span<TensorView> out, const ComputeContext& ctx = {})
+{
+    if (in.empty() || out.empty()) {
+        return;
+    }
+    if (out[0].is_empty()) {
+        std::optional<TensorDesc> act;
+        if (in.size() > 1) {
+            act = in[1].desc();
+        }
+        TensorDesc d;
+        if (!is_ok(conv2d_prepack_desc(attrs, in[0], act, ctx, d))) {
+            return;
+        }
+        std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
+        const int64_t unit = static_cast<int64_t>(data_type_stride_unit(d.dtype));
+        out[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * unit, d.layout,
+                            in[0].quant_params());
+        return;
+    }
+    conv2d_prepack(attrs, in[0], out[0], ctx);
+}
 
 // ============================================================
 // Pool / timing
@@ -277,15 +322,13 @@ struct AbFp : AbLayer {
                              TensorLayout::HWIO);
         b_v     = TensorView(std::span<const int64_t>(bsh, 1), dt, bias.data());
 
-        Conv2DAttributes attrs{};
         attrs.kernel_size = {c.KH, c.KW};
         attrs.stride = {c.SH, c.SW};
         attrs.padding = {c.PH, c.PW};
         attrs.groups = c.groups;
-        op = Conv2D::create(attrs, Backend::CPU);
 
         const TensorDesc d0[] = {in_nhwc.desc(), w_nhwc.desc()};
-        const auto od = op->getOutputTensorDesc(d0);
+        const auto od = bconv_desc(attrs, d0);
         OH = od[0].dims[1];
         OW = od[0].dims[2];
         work = 2.0 * static_cast<double>(c.N) * c.OC * OH * OW * icg * c.KH * c.KW;
@@ -297,12 +340,12 @@ struct AbFp : AbLayer {
 
     void run_nhwc(const ComputeContext& ctx) override {
         const TensorView ins[] = {in_nhwc, w_nhwc, b_v};
-        op->compute(std::span<TensorView>(&out_nhwc, 1), ins, ctx, nullptr);
+        bconv_run(attrs, out_nhwc, ins, ctx);
     }
 
     Shape s;
     int64_t icg = 1, OH = 0, OW = 0;
-    std::unique_ptr<Conv2D> op;
+    Conv2DAttributes attrs{};
     std::vector<T> in_cl, w_cl, bias;
     std::vector<T> out_nhwc_buf;
     TensorView in_nhwc, w_nhwc, b_v;
@@ -356,12 +399,10 @@ struct AbI8 : AbLayer {
             for (auto& v : bias) { v = rng.next_float(-0.5f, 0.5f); }
         }
 
-        Conv2DAttributes attrs{};
         attrs.kernel_size = {c.KH, c.KW};
         attrs.stride = {c.SH, c.SW};
         attrs.padding = {c.PH, c.PW};
         attrs.groups = c.groups;
-        op = Conv2D::create(attrs, Backend::CPU);
 
         QuantParams qa;
         qa.granularity = QuantGranularity::PerTensor;
@@ -380,7 +421,7 @@ struct AbI8 : AbLayer {
         b_v     = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32, bias.data());
 
         const TensorDesc d0[] = {in_nhwc.desc(), w_nhwc.desc(), b_v.desc()};
-        const auto od = op->getOutputTensorDesc(d0);
+        const auto od = bconv_desc(attrs, d0);
         OH = od[0].dims[1];
         OW = od[0].dims[2];
         work = 2.0 * static_cast<double>(c.N) * c.OC * OH * OW * icg * c.KH * c.KW;
@@ -402,12 +443,12 @@ struct AbI8 : AbLayer {
 
     void run_nhwc(const ComputeContext& ctx) override {
         const TensorView ins[] = {in_nhwc, w_nhwc, b_v};
-        op->compute(std::span<TensorView>(&out_nhwc, 1), ins, ctx, nullptr);
+        bconv_run(attrs, out_nhwc, ins, ctx);
     }
 
     Shape s;
     int64_t icg = 1, OH = 0, OW = 0;
-    std::unique_ptr<Conv2D> op;
+    Conv2DAttributes attrs{};
     std::vector<uint8_t> act_raw, act_cl;
     std::vector<int8_t> w_oihw, w_hwio;
     std::vector<float> w_s, bias;
@@ -486,12 +527,10 @@ struct AbWino {
         im_attrs.algorithm = ConvAlgorithm::ImplicitGemm;
         wn_attrs = attrs;
         wn_attrs.algorithm = ConvAlgorithm::Winograd;
-        wn_attrs.winograd_order = order;
-        im_op = Conv2D::create(im_attrs, Backend::CPU);
-        wn_op = Conv2D::create(wn_attrs, Backend::CPU);
+        wn_attrs.winograd_order = static_cast<WinogradOrder>(order);
 
         const TensorDesc d0[] = {in_v.desc(), w_v.desc()};
-        const auto od = im_op->getOutputTensorDesc(d0);
+        const auto od = bconv_desc(im_attrs, d0);
         out_desc = od[0];
         OH = od[0].dims[1];
         OW = od[0].dims[2];
@@ -512,13 +551,13 @@ struct AbWino {
             TensorView q;
             TensorView wi[] = {w_v, in_v};
             TensorView wo[] = {q};
-            wn_op->prepackWeights(wi, wo, ctx);
+            bprepack_into(wn_attrs, wi, wo, ctx);
             q = wo[0];
             u_buf.assign(static_cast<size_t>(q.storage_bytes() / sizeof(T)), T{});
             u_v = TensorView(q.shape_span(), q.data_type(), u_buf.data(), q.pitch(),
                              q.layout());
             TensorView wo2[] = {u_v};
-            wn_op->prepackWeights(wi, wo2, ctx);
+            bprepack_into(wn_attrs, wi, wo2, ctx);
         }
         // The transform order is prepack's choice, and it is what the row's
         // FLOP count has to reflect: 16 positions over 2x2 tiles or 36 over
@@ -533,11 +572,11 @@ struct AbWino {
 
     void run_im(const ComputeContext& ctx) {
         const TensorView ins[] = {in_v, w_v};
-        im_op->compute(std::span<TensorView>(&out_v, 1), ins, ctx, nullptr);
+        bconv_run(im_attrs, out_v, ins, ctx);
     }
     void run_wn(const ComputeContext& ctx) {
         const TensorView ins[] = {in_v, u_v};
-        wn_op->compute(std::span<TensorView>(&out_v, 1), ins, ctx, nullptr);
+        bconv_run(wn_attrs, out_v, ins, ctx);
     }
 
     Shape s;
@@ -545,7 +584,6 @@ struct AbWino {
     int64_t OH = 0, OW = 0;
     double work_im = 0.0, work_wn = 0.0;
     Conv2DAttributes im_attrs, wn_attrs;
-    std::unique_ptr<Conv2D> im_op, wn_op;
     std::vector<T> in_cl, w_hwio, u_buf, out_buf;
     TensorView in_v, w_v, u_v, out_v;
     TensorDesc out_desc{};
@@ -655,18 +693,14 @@ struct AbPacked {
                           w_raw.data(), TensorLayout::HWIO);
         b_v  = TensorView(std::span<const int64_t>(bsh, 1), dt, bias.data());
 
-        Conv2DAttributes attrs{};
         attrs.kernel_size = {c.KH, c.KW};
         attrs.stride = {c.SH, c.SW};
         attrs.padding = {c.PH, c.PW};
         attrs.groups = c.groups;
-        // Auto would build Winograd U for k3s1 — a different algorithm, not a
-        // different filter order.
         attrs.algorithm = ConvAlgorithm::ImplicitGemm;
-        op = Conv2D::create(attrs, Backend::CPU);
 
         const TensorDesc d0[] = {in_v.desc(), w_v.desc(), b_v.desc()};
-        const auto od = op->getOutputTensorDesc(d0);
+        const auto od = bconv_desc(attrs, d0);
         out_desc = od[0];
         OH = od[0].dims[1];
         OW = od[0].dims[2];
@@ -679,20 +713,20 @@ struct AbPacked {
         TensorView q;
         const TensorView wi[] = {w_v};
         TensorView wo[] = {q};
-        op->prepackWeights(wi, wo);
+        bprepack_into(attrs, wi, wo);
         q = wo[0];
         blob.assign(static_cast<size_t>(q.storage_bytes() / sizeof(T)), T{});
         p_v = TensorView(q.shape_span(), q.data_type(), blob.data(), q.pitch(),
                          q.layout(), q.quant_params());
         const TensorView wi2[] = {w_v};
         TensorView wo2[] = {p_v};
-        op->prepackWeights(wi2, wo2);
+        bprepack_into(attrs, wi2, wo2);
         has_packed = q.rank() == 2;
     }
 
     void run_raw(const ComputeContext& ctx) {
         const TensorView ins[] = {in_v, w_v, b_v};
-        op->compute(std::span<TensorView>(&out_v, 1), ins, ctx, nullptr);
+        bconv_run(attrs, out_v, ins, ctx);
     }
     /// A narrow 3x3..7x7 filter has no packed form by design — the direct route
     /// convolves the raw filter — so the caller must not read a packed timing.
@@ -700,13 +734,13 @@ struct AbPacked {
 
     void run_packed(const ComputeContext& ctx) {
         const TensorView ins[] = {in_v, p_v, b_v};
-        op->compute(std::span<TensorView>(&out_v, 1), ins, ctx, nullptr);
+        bconv_run(attrs, out_v, ins, ctx);
     }
 
     Shape s;
     int64_t icg = 1, OH = 0, OW = 0;
     double work = 0.0;
-    std::unique_ptr<Conv2D> op;
+    Conv2DAttributes attrs{};
     std::vector<T> in_buf, w_raw, bias, blob, out_buf;
     TensorView in_v, w_v, b_v, p_v, out_v;
     TensorDesc out_desc{};
@@ -716,13 +750,13 @@ struct AbPacked {
 /// sums the epilogue compensates with.
 struct AbPackedI8 : AbI8 {
     explicit AbPackedI8(const Shape& c) : AbI8(c) {
-        Conv2DAttributes attrs{};
-        attrs.kernel_size = {c.KH, c.KW};
-        attrs.stride = {c.SH, c.SW};
-        attrs.padding = {c.PH, c.PW};
-        attrs.groups = c.groups;
-        attrs.algorithm = ConvAlgorithm::ImplicitGemm;
-        p_op = Conv2D::create(attrs, Backend::CPU);
+        Conv2DAttributes pattrs{};
+        pattrs.kernel_size = {c.KH, c.KW};
+        pattrs.stride = {c.SH, c.SW};
+        pattrs.padding = {c.PH, c.PW};
+        pattrs.groups = c.groups;
+        pattrs.algorithm = ConvAlgorithm::ImplicitGemm;
+        p_attrs = pattrs;
 
         in  = &in_nhwc;
         w   = &w_nhwc;
@@ -731,28 +765,28 @@ struct AbPackedI8 : AbI8 {
         TensorView q;
         const TensorView wi[] = {*w};
         TensorView wo[] = {q};
-        p_op->prepackWeights(wi, wo);
+        bprepack_into(p_attrs, wi, wo);
         q = wo[0];
         p_blob.assign(static_cast<size_t>(q.storage_bytes()), int8_t{});
         p_v = TensorView(q.shape_span(), q.data_type(), p_blob.data(), q.pitch(),
                          q.layout(), q.quant_params());
         const TensorView wi2[] = {*w};
         TensorView wo2[] = {p_v};
-        p_op->prepackWeights(wi2, wo2);
+        bprepack_into(p_attrs, wi2, wo2);
     }
 
     void run_raw(const ComputeContext& ctx) {
         const TensorView ins[] = {*in, *w, b_v};
-        p_op->compute(std::span<TensorView>(out, 1), ins, ctx, nullptr);
+        bconv_run(p_attrs, *out, ins, ctx);
     }
     bool has_packed = true;   // the s8 blob has no narrow-filter exception
 
     void run_packed(const ComputeContext& ctx) {
         const TensorView ins[] = {*in, p_v, b_v};
-        p_op->compute(std::span<TensorView>(out, 1), ins, ctx, nullptr);
+        bconv_run(p_attrs, *out, ins, ctx);
     }
 
-    std::unique_ptr<Conv2D> p_op;
+    Conv2DAttributes p_attrs{};
     TensorView *in = nullptr, *w = nullptr, *out = nullptr;
     std::vector<int8_t> p_blob;
     TensorView p_v;

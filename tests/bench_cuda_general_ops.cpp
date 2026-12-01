@@ -93,10 +93,10 @@ void row(const char* tag, const char* shape, double ms, double bytes)
     std::fflush(stdout);
 }
 
-/// Run a single-output op over uploaded inputs and time it.
-template <class OpT, class AttrT>
-void bench_op(const char* tag, const char* shape, const AttrT& attrs,
-              std::initializer_list<const HostTensor*> ins, double bytes)
+/// The free-operator twin of bench_op: the same single-output timing over a
+/// BackendOp built by free_op().
+inline void bench_op(const char* tag, const char* shape, const BackendOp& op,
+                     std::initializer_list<const HostTensor*> ins, double bytes)
 {
     std::vector<TensorDesc> descs;
     std::vector<TensorView> views;
@@ -104,8 +104,7 @@ void bench_op(const char* tag, const char* shape, const AttrT& attrs,
         descs.push_back(t->view.desc());
         views.push_back(t->view);
     }
-    auto op = OpT::create(attrs, Backend::CUDA);
-    const auto od = op->getOutputTensorDesc(descs);
+    const auto od = op.out_desc(descs, Backend::CUDA);
     HostTensor zero = make_host_zeroed(od[0].dims, od[0].dtype, false, od[0].layout);
     std::vector<DeviceTensor> dins;
     for (const HostTensor* t : ins) {
@@ -117,21 +116,40 @@ void bench_op(const char* tag, const char* shape, const AttrT& attrs,
     }
     DeviceTensor dout = alloc_like(zero.view, zero);
     TensorView out = dout.view;
-    auto launch = [&] { cuda_launch(*op, out, dv); };
+    auto launch = [&] {
+        TensorView outs[] = {out};
+        const Status st = op.compute(Backend::CUDA, std::span<TensorView>(outs, 1), dv);
+        if (st != Status::ok) {
+            throw std::runtime_error(std::string(tag) + ": " + to_string(st));
+        }
+    };
     row(tag, shape, time_ms(launch), bytes);
 }
 
-/// Multi-output variant (TopK, Split): one zeroed buffer per descriptor.
-template <class OpT, class AttrT>
-void bench_op_multi(const char* tag, const char* shape, const AttrT& attrs,
-                    std::initializer_list<const HostTensor*> ins, double bytes)
+/// TopK's two-output pair as a BackendOp.
+inline test::BackendOp topk_op(const TopKAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc v, i;
+                return is_ok(topk_output_desc(attrs, d, v, i))
+                           ? std::vector<TensorDesc>{v, i}
+                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
+                return topk(attrs, o[0], o[1], i[0],
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+/// Multi-output twin (Split).
+inline void bench_op_multi(const char* tag, const char* shape, const BackendOp& op,
+                           std::initializer_list<const HostTensor*> ins, double bytes)
 {
     std::vector<TensorDesc> descs;
     for (const HostTensor* t : ins) {
         descs.push_back(t->view.desc());
     }
-    auto op = OpT::create(attrs, Backend::CUDA);
-    const auto od = op->getOutputTensorDesc(descs);
+    const auto od = op.out_desc(descs, Backend::CUDA);
 
     std::vector<HostTensor> zeros;
     zeros.reserve(od.size());
@@ -157,7 +175,7 @@ void bench_op_multi(const char* tag, const char* shape, const AttrT& attrs,
         ov.push_back(d.view);
     }
     auto launch = [&] {
-        const Status st = op->compute(ov, views, cuda_context(), nullptr);
+        const Status st = op.compute(Backend::CUDA, ov, views);
         if (st != Status::ok) {
             throw std::runtime_error(std::string(tag) + ": " + to_string(st));
         }
@@ -175,25 +193,24 @@ NNOPS_BENCH(cuda_general_elementwise) {
     {
         CastAttributes to_f16;
         to_f16.to = DataType::f16;
-        bench_op<Cast, CastAttributes>("cast f32->f16", "4M", to_f16, {&x}, n * 6.0);
+        bench_op("cast f32->f16", "4M", free_op(to_f16, cast_output_desc, [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, n * 6.0);
         CastAttributes to_s8;
         to_s8.to = DataType::s8;
-        bench_op<Cast, CastAttributes>("cast f32->s8", "4M", to_s8, {&x}, n * 5.0);
+        bench_op("cast f32->s8", "4M", free_op(to_s8, cast_output_desc, [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, n * 5.0);
     }
     {
         ClampAttributes a;
         a.min_val = -0.5f;
         a.max_val = 0.5f;
-        bench_op<Clamp, ClampAttributes>("clamp f32", "4M", a, {&x}, n * 8.0);
+        bench_op("clamp f32", "4M", free_op(a, clamp_output_desc, [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, n * 8.0);
     }
     {
         HostTensor cond = int_t(sh({n}), DataType::u8, 21, 0, 1);
         HostTensor y = make_host_random(sh({n}), DataType::f32, false, 23, -1.0f, 1.0f);
-        bench_op<Where, WhereAttributes>("where f32", "4M", WhereAttributes{}, {&cond, &x, &y},
-                                         n * 13.0);
+        bench_op("where f32", "4M", free_op(WhereAttributes{}, where_output_desc, [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &x, &y}, n * 13.0);
         CompareAttributes cmp;
         cmp.type = CompareType::Greater;
-        bench_op<Compare, CompareAttributes>("compare f32", "4M", cmp, {&x, &y}, n * 9.0);
+        bench_op("compare f32", "4M", free_op(cmp, compare_output_desc, [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&x, &y}, n * 9.0);
 
 
     }
@@ -203,20 +220,17 @@ NNOPS_BENCH(cuda_general_movement) {
     print_cuda_header("CUDA flatten / pixel shuffle / embedding");
 
     HostTensor a = make_host_random(sh({4, 64, 64, 96}), DataType::f32, false, 31);
-    bench_op<Flatten, FlattenAttributes>("flatten f32", "4x64x64x96", FlattenAttributes{}, {&a},
-                                         a.bytes.size() * 2.0);
+    bench_op("flatten f32", "4x64x64x96", free_op(FlattenAttributes{}, flatten_output_desc, [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&a}, a.bytes.size() * 2.0);
 
     HostTensor c = make_host_random(sh({1, 32, 32, 384}), DataType::f32, false, 37);
     c.view = TensorView(c.view.shape_span(), DataType::f32, c.bytes.data(), TensorLayout::NHWC);
     PixelShuffleAttributes ps;
     ps.block_size = 2;
-    bench_op<PixelShuffle, PixelShuffleAttributes>("pixel_shuffle f32", "1x32x32x384", ps, {&c},
-                                                   c.bytes.size() * 2.0);
+    bench_op("pixel_shuffle f32", "1x32x32x384", free_op(ps, pixel_shuffle_output_desc, [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, c.bytes.size() * 2.0);
 
     HostTensor w = make_host_random(sh({32000, 1024}), DataType::f16, false, 41, -0.1f, 0.1f);
     HostTensor idx = int_t(sh({1024}), DataType::s32, 43, 0, 31999);
-    bench_op<Embed, EmbedAttributes>("embed f16", "1024x1024", EmbedAttributes{}, {&w, &idx},
-                                     1024.0 * 1024 * 2 * 2);
+    bench_op("embed f16", "1024x1024", free_op(EmbedAttributes{}, embed_output_desc, [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&w, &idx}, 1024.0 * 1024 * 2 * 2);
 }
 
 NNOPS_BENCH(cuda_general_quant) {
@@ -229,15 +243,13 @@ NNOPS_BENCH(cuda_general_quant) {
     QuantLinearAttributes qa;
     qa.axis = -1;
     qa.output_dtype = DataType::s8;
-    bench_op<QuantizeLinear, QuantLinearAttributes>("quantize f16->s8", "1024x4096", qa,
-                                                   {&x, &scale, &zp}, rows * cols * 6.0);
+    bench_op("quantize f16->s8", "1024x4096", free_op(qa, quantize_linear_output_desc, [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, rows * cols * 6.0);
 
     HostTensor q = int_t(sh({rows, cols}), DataType::s8, 61, -128, 127);
     QuantLinearAttributes da;
     da.axis = -1;
     da.output_dtype = DataType::f16;
-    bench_op<DequantizeLinear, QuantLinearAttributes>("dequantize s8->f16", "1024x4096", da,
-                                                      {&q, &scale, &zp}, rows * cols * 6.0);
+    bench_op("dequantize s8->f16", "1024x4096", free_op(da, dequantize_linear_output_desc, [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&q, &scale, &zp}, rows * cols * 6.0);
 }
 
 NNOPS_BENCH(cuda_general_spatial) {
@@ -249,8 +261,12 @@ NNOPS_BENCH(cuda_general_spatial) {
                             TensorLayout::NHWC);
         HostTensor grid = make_host_random(sh({1, 128, 128, 2}), DataType::f32, false, 71, -1.0f,
                                            1.0f);
-        bench_op<GridSample, GridSampleAttributes>("grid_sample f16", "128x128x64", {},
-                                                   {&x, &grid}, x.bytes.size() * 2.0);
+        bench_op("grid_sample f16", "128x128x64",
+                 free_op(GridSampleAttributes{}, grid_sample_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return grid_sample(a, o[0], i[0], i[1], c);
+                         }),
+                 {&x, &grid}, x.bytes.size() * 2.0);
     }
     {
         HostTensor x = make_host_random(sh({1, 64, 64, 256}), DataType::f32, false, 73, -1.0f, 1.0f);
@@ -261,8 +277,13 @@ NNOPS_BENCH(cuda_general_spatial) {
         ra.output_height = 7;
         ra.output_width = 7;
         ra.sampling_ratio = 2;
-        bench_op<RoiAlign, RoiAlignAttributes>("roi_align f32", "256 rois 7x7", ra, {&x, &rois},
-                                               x.bytes.size() * 2.0);
+        bench_op("roi_align f32", "256 rois 7x7",
+                 free_op(ra, roi_align_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return roi_align(a, o[0], i[0], i[1],
+                                              i.size() > 2 ? i[2] : TensorView{}, c);
+                         }),
+                 {&x, &rois}, x.bytes.size() * 2.0);
     }
     {
         HostTensor x = make_host_random(sh({8, 4096, 512}), DataType::f32, false, 83, -1.0f, 1.0f);
@@ -273,8 +294,12 @@ NNOPS_BENCH(cuda_general_spatial) {
         pa.kernel_shape = 3;
         pa.stride = 2;
         pa.padding = 1;
-        bench_op<Pool1D, Pool1DAttributes>("pool1d f32", "8x4096x512", pa, {&x},
-                                           x.bytes.size() * 2.0);
+        bench_op("pool1d f32", "8x4096x512",
+                 free_op(pa, pool1d_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return pool1d(a, o[0], i[0], c);
+                         }),
+                 {&x}, x.bytes.size() * 2.0);
     }
 }
 
@@ -285,8 +310,8 @@ NNOPS_BENCH(cuda_general_rope_nms) {
         // [B, S, heads, D] — the last axis is the head width.
         HostTensor x = make_host_random(sh({1, 2048, 32, 128}), DataType::f16, false, 89, -1.0f, 1.0f);
         RoPEAttributes ra;
-        bench_op<RoPE, RoPEAttributes>("rope f16", "S=2048 h=32 D=128", ra, {&x},
-                                       x.bytes.size() * 2.0);
+        bench_op("rope f16", "S=2048 h=32 D=128", test::rope_op(ra), {&x},
+                 x.bytes.size() * 2.0);
     }
     {
         const int64_t B = 8, N = 2000, C = 80;
@@ -299,20 +324,26 @@ NNOPS_BENCH(cuda_general_rope_nms) {
 
         std::vector<TensorDesc> descs = {boxes.view.desc(), scores.view.desc(),
                                          max_out.view.desc(), iou.view.desc()};
-        auto op = NonMaxSuppression::create(na, Backend::CUDA);
-        const auto od = op->getOutputTensorDesc(descs);
-        HostTensor zi = make_host_zeroed(od[0].dims, od[0].dtype, false);
-        HostTensor zn = make_host_zeroed(od[1].dims, od[1].dtype, false);
+        TensorDesc idx_desc, cnt_desc;
+        NNOPS_CHECK_MSG(is_ok(non_max_suppression_output_desc(na, descs, idx_desc, cnt_desc)),
+                        "nms output descriptors");
+        HostTensor zi = make_host_zeroed(idx_desc.dims, idx_desc.dtype, false);
+        HostTensor zn = make_host_zeroed(cnt_desc.dims, cnt_desc.dtype, false);
         DeviceTensor db = to_device(boxes);
         DeviceTensor ds = to_device(scores);
         DeviceTensor dm = to_device(max_out);
         DeviceTensor di = to_device(iou);
         DeviceTensor do1 = alloc_like(zi.view, zi);
         DeviceTensor do2 = alloc_like(zn.view, zn);
-        std::vector<TensorView> dv = {db.view, ds.view, dm.view, di.view};
-        std::vector<TensorView> douts = {do1.view, do2.view};
+        NonMaxSuppressionInputs in;
+        in.boxes = db.view;
+        in.scores = ds.view;
+        in.max_output_boxes_per_class = dm.view;
+        in.iou_threshold = di.view;
+        TensorView oidx = do1.view;
+        TensorView ocnt = do2.view;
         auto launch = [&] {
-            const Status st = op->compute(douts, dv, cuda_context(), nullptr);
+            const Status st = non_max_suppression(na, oidx, ocnt, in, cuda_context());
             if (st != Status::ok) {
                 throw std::runtime_error(std::string("nms: ") + to_string(st));
             }
@@ -332,28 +363,44 @@ NNOPS_BENCH(cuda_general_reduce_select) {
         HostTensor a = make_host_random(sh({4096, 4096}), DataType::f32, false, 111);
         ReduceAttributes ra;
         ra.axes = {1};
-        bench_op<Reduce, ReduceAttributes>("reduce sum ax1 f32", "4096x4096", ra, {&a},
-                                           a.bytes.size() * 1.0);
+        bench_op("reduce sum ax1 f32", "4096x4096",
+                 free_op(ra, reduce_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return reduce(a, o[0], i[0], c);
+                         }),
+                 {&a}, a.bytes.size() * 1.0);
 
         HostTensor b = make_host_random(sh({4096, 4096}), DataType::f32, false, 113);
         ReduceAttributes ra0;
         ra0.axes = {0};
-        bench_op<Reduce, ReduceAttributes>("reduce sum ax0 f32", "4096x4096", ra0, {&b},
-                                           b.bytes.size() * 1.0);
+        bench_op("reduce sum ax0 f32", "4096x4096",
+                 free_op(ra0, reduce_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return reduce(a, o[0], i[0], c);
+                         }),
+                 {&b}, b.bytes.size() * 1.0);
 
         // Many tiny rows: the per-row block cost, not bandwidth, is the metric.
         HostTensor c = make_host_random(sh({262144, 16}), DataType::f16, false, 115);
         ReduceAttributes rsmall;
         rsmall.axes = {1};
-        bench_op<Reduce, ReduceAttributes>("reduce sum ax1 f16", "262144x16", rsmall, {&c},
-                                           c.bytes.size() * 1.0);
+        bench_op("reduce sum ax1 f16", "262144x16",
+                 free_op(rsmall, reduce_output_desc,
+                         [](auto& a, auto o, auto i, auto& c) {
+                             return reduce(a, o[0], i[0], c);
+                         }),
+                 {&c}, c.bytes.size() * 1.0);
     }
     {
         HostTensor a = make_host_random(sh({4096, 1000}), DataType::f32, false, 117);
         ArgMinMaxAttributes aa;
         aa.axis = 1;
-        bench_op<ArgMax, ArgMinMaxAttributes>("argmax ax1 f32", "4096x1000", aa, {&a},
-                                              a.bytes.size() + 4096 * 8);
+        bench_op("argmax ax1 f32", "4096x1000",
+                 free_op(aa, argminmax_output_desc,
+                         [](auto& at, auto o, auto i, auto& c) {
+                             return argmax(at, o[0], i[0], c);
+                         }),
+                 {&a}, a.bytes.size() + 4096 * 8);
     }
     {
         // Decode-time sampling: one row of a 151936-entry vocabulary (the chunk
@@ -361,38 +408,36 @@ NNOPS_BENCH(cuda_general_reduce_select) {
         HostTensor a = make_host_random(sh({1, 151936}), DataType::f32, false, 119);
         TopKAttributes ta;
         ta.k = 50;
-        bench_op_multi<TopK, TopKAttributes>("topk k=50 f32", "1x151936", ta, {&a},
-                                             a.bytes.size() * 2.0);
+        bench_op_multi("topk k=50 f32", "1x151936", topk_op(ta), {&a},
+                       a.bytes.size() * 2.0);
         TopKAttributes t1;
         t1.k = 1;
-        bench_op_multi<TopK, TopKAttributes>("topk k=1 f32", "1x151936", t1, {&a},
-                                             a.bytes.size() * 2.0);
+        bench_op_multi("topk k=1 f32", "1x151936", topk_op(t1), {&a},
+                       a.bytes.size() * 2.0);
 
         HostTensor batch = make_host_random(sh({64, 151936}), DataType::f32, false, 122);
-        bench_op_multi<TopK, TopKAttributes>("topk k=1 f32", "64x151936", t1, {&batch},
-                                             batch.bytes.size() * 2.0);
+        bench_op_multi("topk k=1 f32", "64x151936", topk_op(t1), {&batch},
+                       batch.bytes.size() * 2.0);
 
         // A batched row that repeats per-token work: the register-list route.
         HostTensor b = make_host_random(sh({4096, 32000}), DataType::f32, false, 121);
         TopKAttributes tk1;
         tk1.k = 1;
-        bench_op_multi<TopK, TopKAttributes>("topk k=1 f32", "4096x32000", tk1, {&b},
-                                             b.bytes.size() * 2.0);
+        bench_op_multi("topk k=1 f32", "4096x32000", topk_op(tk1), {&b},
+                       b.bytes.size() * 2.0);
         TopKAttributes tb;
         tb.k = 10;
-        bench_op_multi<TopK, TopKAttributes>("topk k=10 f32", "4096x32000", tb, {&b},
-                                             b.bytes.size() * 2.0 + 4096.0 * 10 * 12);
+        bench_op_multi("topk k=10 f32", "4096x32000", topk_op(tb), {&b},
+                       b.bytes.size() * 2.0 + 4096.0 * 10 * 12);
     }
     {
         HostTensor a = make_host_random(sh({1024, 4096}), DataType::f32, false, 123);
         CumSumAttributes ca;
         ca.axis = 1;
-        bench_op<CumSum, CumSumAttributes>("cumsum ax1 f32", "1024x4096", ca, {&a},
-                                           a.bytes.size() * 2.0);
+        bench_op("cumsum ax1 f32", "1024x4096", free_op(ca, cumsum_output_desc, [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, a.bytes.size() * 2.0);
         CumSumAttributes ca0;
         ca0.axis = 0;
-        bench_op<CumSum, CumSumAttributes>("cumsum ax0 f32", "1024x4096", ca0, {&a},
-                                           a.bytes.size() * 2.0);
+        bench_op("cumsum ax0 f32", "1024x4096", free_op(ca0, cumsum_output_desc, [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, a.bytes.size() * 2.0);
     }
     {
         // Softmax on the non-tail axis is the offset-table route; the tail is
@@ -401,8 +446,12 @@ NNOPS_BENCH(cuda_general_reduce_select) {
                                         -4.0f, 4.0f, TensorLayout::NHWC);
         SoftmaxAttributes s0;
         s0.axis = 1;
-        bench_op<Softmax, SoftmaxAttributes>("softmax NHWC ax1 f32", "64x4096x64", s0, {&a},
-                                             a.bytes.size() * 3.0);
+        bench_op("softmax NHWC ax1 f32", "64x4096x64",
+                 free_op(s0, softmax_output_desc,
+                         [](auto& at, auto o, auto i, auto& c) {
+                             return softmax(at, o[0], i[0], c);
+                         }),
+                 {&a}, a.bytes.size() * 3.0);
     }
 }
 
@@ -412,17 +461,13 @@ NNOPS_BENCH(cuda_general_index_move) {
     {
         HostTensor w = make_host_random(sh({32000, 1024}), DataType::f16, false, 131);
         HostTensor idx = int_t(sh({2048}), DataType::s32, 133, 0, 31999);
-        bench_op<Gather, GatherAttributes>("gather rows f16", "2048 of 32000x1024",
-                                           GatherAttributes{}, {&w, &idx},
-                                           2048.0 * 1024 * 2 * 2);
+        bench_op("gather rows f16", "2048 of 32000x1024", free_op(GatherAttributes{}, gather_output_desc, [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }), {&w, &idx}, 2048.0 * 1024 * 2 * 2);
 
         HostTensor d = make_host_random(sh({512, 4096}), DataType::f32, false, 137);
         HostTensor gi = int_t(sh({512, 512}), DataType::s64, 139, 0, 4095);
         GatherElementsAttributes ge;
         ge.axis = 1;
-        bench_op<GatherElements, GatherElementsAttributes>("gather_elements ax1", "512x512 from 512x4096",
-                                                           ge, {&d, &gi},
-                                                           512.0 * 512 * (8 + 4 + 4));
+        bench_op("gather_elements ax1", "512x512 from 512x4096", free_op(ge, gather_elements_output_desc, [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); }), {&d, &gi}, 512.0 * 512 * (8 + 4 + 4));
     }
     {
         HostTensor d = make_host_random(sh({512, 4096}), DataType::f32, false, 141);
@@ -430,57 +475,57 @@ NNOPS_BENCH(cuda_general_index_move) {
         HostTensor up = make_host_random(sh({512, 512}), DataType::f32, false, 147);
         ScatterElementsAttributes se;
         se.axis = 1;
-        bench_op<ScatterElements, ScatterElementsAttributes>("scatter_elements ax1", "512x512",
-                                                             se, {&d, &si, &up}, 512.0 * 512 * 16);
+        bench_op("scatter_elements ax1", "512x512", free_op(se, scatter_elements_output_desc, [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), {&d, &si, &up}, 512.0 * 512 * 16);
     }
     {
         HostTensor a = make_host_random(sh({32, 64, 64, 96}), DataType::f32, false, 149);
         PadAttributes pa;
         pa.pads = {0, 1, 1, 0, 0, 1, 1, 0};
         pa.mode = PadAttributes::Mode::Edge;
-        bench_op<Pad, PadAttributes>("pad edge f32", "32x64x64x96 +1", pa, {&a},
-                                     a.bytes.size() * 2.0);
+        bench_op("pad edge f32", "32x64x64x96 +1", free_op(pa, pad_output_desc, [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); }), {&a}, a.bytes.size() * 2.0);
 
         HostTensor t = make_host_random(sh({1024, 1024}), DataType::f32, false, 151);
         TileAttributes ta;
         ta.repeats = {1, 2};
-        bench_op<Tile, TileAttributes>("tile f32", "1024x1024 x2", ta, {&t}, t.bytes.size() * 3.0);
+        bench_op("tile f32", "1024x1024 x2", free_op(ta, tile_output_desc, [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }), {&t}, t.bytes.size() * 3.0);
 
         HostTensor s = make_host_random(sh({2048, 4096}), DataType::f32, false, 153);
         SliceAttributes sa;
         sa.starts = {0, 0};
         sa.ends = {2048, 2048};
         sa.axes = {0, 1};
-        bench_op<Slice, SliceAttributes>("slice f32", "2048x4096 -> 2048x2048", sa, {&s},
-                                         s.bytes.size() * 1.5);
+        bench_op("slice f32", "2048x4096 -> 2048x2048", free_op(sa, slice_output_desc, [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), {&s}, s.bytes.size() * 1.5);
     }
     {
         HostTensor a = make_host_random(sh({1024, 1024}), DataType::f32, false, 157);
         HostTensor b = make_host_random(sh({1024, 1024}), DataType::f32, false, 159);
         HostTensor c = make_host_random(sh({1024, 1024}), DataType::f32, false, 161);
         HostTensor d = make_host_random(sh({1024, 1024}), DataType::f32, false, 163);
-        bench_op<Concat, ConcatAttributes>("concat f32", "4 x 1024x1024 ax0", ConcatAttributes{},
-                                           {&a, &b, &c, &d}, a.bytes.size() * 8.0);
+        bench_op("concat f32", "4 x 1024x1024 ax0", free_op(ConcatAttributes{}, concat_output_desc, [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }), {&a, &b, &c, &d}, a.bytes.size() * 8.0);
 
         HostTensor s = make_host_random(sh({4096, 4096}), DataType::f32, false, 167);
         SplitAttributes sp;
         sp.axis = 1;
         sp.split = {1024, 1024, 1024, 1024};
-        bench_op_multi<Split, SplitAttributes>("split f32", "4096x4096 into 4", sp, {&s},
-                                               s.bytes.size() * 2.0);
+        bench_op_multi("split f32", "4096x4096 into 4", free_op_variadic(sp,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                            : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); }), {&s}, s.bytes.size() * 2.0);
 
         HostTensor p = make_host_random(sh({2048, 2048}), DataType::f32, false, 173);
         PermuteAttributes pattr;
         pattr.perm = {1, 0};
-        bench_op<Permute, PermuteAttributes>("permute f32", "2048x2048 T", pattr, {&p},
-                                             p.bytes.size() * 2.0);
+        bench_op("permute f32", "2048x2048 T", free_op(pattr, permute_output_desc, [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }), {&p}, p.bytes.size() * 2.0);
 
         HostTensor u = make_host_random(sh({4 << 20}), DataType::f32, false, 179, 0.1f, 2.0f);
         UnaryAttributes ua;
         ua.type = UnaryType::Exp;
-        bench_op<Unary, UnaryAttributes>("unary exp f32", "4M", ua, {&u}, u.bytes.size() * 2.0);
+        bench_op("unary exp f32", "4M", free_op(ua, unary_output_desc, [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }), {&u}, u.bytes.size() * 2.0);
         ua.type = UnaryType::Sqrt;
-        bench_op<Unary, UnaryAttributes>("unary sqrt f32", "4M", ua, {&u}, u.bytes.size() * 2.0);
+        bench_op("unary sqrt f32", "4M", free_op(ua, unary_output_desc, [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }), {&u}, u.bytes.size() * 2.0);
     }
 }
 

@@ -165,8 +165,7 @@ void logical_not_impl(TensorView& out, std::span<const TensorView> inputs,
 } // anonymous namespace
 
 Status compare_cpu(const CompareAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!for_each_data_type(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;
@@ -178,8 +177,7 @@ Status compare_cpu(const CompareAttributes& attrs, TensorView& output,
 }
 
 Status logical_cpu(const LogicalAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (attrs.type == LogicalType::Not) {
         for_each_int_type(inputs[0].data_type(), [&](auto tag) {

@@ -85,7 +85,7 @@ template <class T> class FlashAttention {
 public:
     FlashAttention(const AttentionConfig& cfg, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   const AttentionPlan& plan, void* workspace)
+                   const AttentionPlan& plan, void* scratch)
         : cfg(cfg), ctx(ctx)
     {
         const auto& Q = inputs[0];
@@ -188,10 +188,10 @@ public:
         splits = plan.flash_splits;
         NG = units * splits;
         nmerge = B * H * NQ;
-        ws_base = static_cast<T*>(workspace);
+        ws_base = static_cast<T*>(scratch);
         partial_step = static_cast<int64_t>(hb) * Br * (Dv + 2);
         if (splits > 1) {
-            char* base = static_cast<char*>(workspace);
+            char* base = static_cast<char*>(scratch);
             const size_t slot_bytes = static_cast<size_t>(plan.num_slots) *
                                       static_cast<size_t>(per_task) * sizeof(T);
             partials = reinterpret_cast<float*>(base + align_up_bytes(slot_bytes, 16));
@@ -1086,9 +1086,9 @@ private:
 template <class T>
 void attention_flash_impl(const AttentionConfig& cfg, TensorView& output,
                           std::span<const TensorView> inputs, const ComputeContext& ctx,
-                          const AttentionPlan& plan, void* workspace)
+                          const AttentionPlan& plan, void* scratch)
 {
-    FlashAttention<T>(cfg, output, inputs, ctx, plan, workspace).dispatch();
+    FlashAttention<T>(cfg, output, inputs, ctx, plan, scratch).dispatch();
 }
 
 } // anonymous namespace

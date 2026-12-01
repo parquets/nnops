@@ -181,7 +181,7 @@ Status matmul_q4_cuda(const MatMulAttributes& attrs, TensorView& output,
 } // namespace
 
 Status matmul_cuda(const MatMulAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& a = inputs[0];
     const TensorView& b = inputs[1];

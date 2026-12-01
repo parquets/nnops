@@ -115,7 +115,7 @@ void gated_combine_act(const T* base, int64_t n2, int64_t n, T* out, int64_t out
 template <typename T>
 Status linear_gated_impl(const LinearAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, int64_t rows, int64_t n2,
-                         const ComputeContext& ctx, void* workspace)
+                         const ComputeContext& ctx)
 {
     const int64_t n = n2 / 2;
     ScratchPtr tmp(ctx, static_cast<size_t>(rows) * static_cast<size_t>(n2) * sizeof(T));
@@ -129,7 +129,7 @@ Status linear_gated_impl(const LinearAttributes& attrs, TensorView& output,
     MatMulAttributes ma;
     ma.transpose_b = true;
     ma.epilogue = Epilogue{}; // the combine applies Linear's
-    NNOPS_TRY(matmul_cpu(ma, mt, inputs, ctx, workspace));
+    NNOPS_TRY(matmul_cpu(ma, mt, inputs, ctx));
 
     T* base = mt.ptr<T>();
     T* out = output.ptr<T>();
@@ -197,7 +197,7 @@ void residual_add(TensorView& out, const TensorView& src, const ComputeContext& 
 } // anonymous namespace
 
 Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     NNOPS_ASSERT(inputs.size() >= 2 && inputs.size() <= 3);
     const auto& x = inputs[0];
@@ -256,16 +256,15 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
     if (attrs.gated) {
         if (x_dt == DataType::bf16) {
 #ifdef NNOPS_ARCH_AARCH64
-            return linear_gated_impl<bfloat16>(attrs, ov, min, ov.total_rows(), w.shape(0), ctx,
-                                               workspace);
+            return linear_gated_impl<bfloat16>(attrs, ov, min, ov.total_rows(), w.shape(0), ctx);
 #else
             return Status::unsupported;
 #endif
         }
         return x_dt == DataType::f32 ? linear_gated_impl<float>(attrs, ov, min, ov.total_rows(),
-                                                                w.shape(0), ctx, workspace) :
+                                                                w.shape(0), ctx) :
                                        linear_gated_impl<half>(attrs, ov, min, ov.total_rows(),
-                                                               w.shape(0), ctx, workspace);
+                                                               w.shape(0), ctx);
     }
 
     MatMulAttributes ma;
@@ -287,7 +286,7 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
         ScratchPtr tmp(ctx, static_cast<size_t>(out_rows) * static_cast<size_t>(N) *
                     data_type_size(out_dt));
         TensorView mt(ov.shape_span(), out_dt, tmp.get());
-        matmul_cpu(ma, mt, min, ctx, workspace);
+        matmul_cpu(ma, mt, min, ctx);
 
         if (out_dt == DataType::f32) {
             residual_add<float>(ov, mt, ctx);
@@ -305,7 +304,7 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
 
     // MatMul's status is Linear's — e.g. a prepacked weight whose K disagrees
     // with the activation is refused there, and the caller must see that.
-    return matmul_cpu(ma, ov, min, ctx, workspace);
+    return matmul_cpu(ma, ov, min, ctx);
 }
 
 } // namespace nnops::backend::cpu

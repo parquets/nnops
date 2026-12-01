@@ -376,8 +376,7 @@ void reduce_cuda_impl(const ReduceAttributes& attrs, TensorView& output, const T
 } // anonymous namespace
 
 Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);

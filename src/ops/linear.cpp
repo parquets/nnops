@@ -3,7 +3,7 @@
 ///        dtype rule, and the packed-weight prepack.
 ///
 /// Linear is MatMul with a transposed RHS: the weight is [N, K] and the product is
-/// X × Wᵀ, so prepackWeights() packs MatMul's transposed RHS over the whole K at
+/// X × Wᵀ, so linear_prepack() packs MatMul's transposed RHS over the whole K at
 /// load time. For an integer GEMM (s8/u8 A against s8 B) the output dtype follows
 /// output_dtype when it names a known type — f32/f16 dequantize, s32/s8/u8 stay
 /// integral — defaulting to f32; the fp path keeps the input dtype the shape
@@ -23,58 +23,44 @@ namespace nnops {
 NNOPS_DECLARE_CPU(LinearAttributes, linear_cpu)
 NNOPS_DECLARE_CUDA(LinearAttributes, linear_cuda)
 
-NNOPS_OP_BOILERPLATE(Linear, LinearAttributes, backend::cpu::linear_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::linear_cuda), nullptr)
-
-std::vector<TensorDesc> Linear::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status linear_output_desc(const LinearAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    auto out = linear_output_shape(inputs);
+    if (inputs.size() < 2 || inputs[0].rank < 1 || inputs[1].rank < 1) {
+        return Status::invalid_argument;
+    }
+    std::vector<TensorDesc> shape = linear_output_shape(inputs);
 
     // The gated form's weight is [2N, K]: the output is the combined [..., N].
-    if (attrs_.gated && !out.empty() && out[0].rank >= 1 && inputs.size() >= 2 &&
-        inputs[1].rank == 2) {
-        out[0].dims[static_cast<size_t>(out[0].rank - 1)] = inputs[1].dims[0] / 2;
+    if (attrs.gated && shape[0].rank >= 1 && inputs[1].rank == 2) {
+        shape[0].dims[static_cast<size_t>(shape[0].rank - 1)] = inputs[1].dims[0] / 2;
     }
 
     if (is_int8_matmul(inputs[0].dtype, inputs[1].dtype)) {
-        const DataType odt = attrs_.output_dtype;
+        const DataType odt = attrs.output_dtype;
         const bool known = odt == DataType::f16 || odt == DataType::f32 || odt == DataType::s32 ||
                            odt == DataType::s8 || odt == DataType::u8;
-        out[0].dtype = known ? odt : DataType::f32;
+        shape[0].dtype = known ? odt : DataType::f32;
     }
 
-    return out;
+    out = shape[0];
+    return Status::ok;
 }
 
-Status Linear::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status linear_validate(const LinearAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     NNOPS_TRY(
         detail::require(is_layout_supported(inputs[0].layout, LayoutSupport::Any)));
 
-    // The CUDA kernels carry four batch axes — the same rank-six ceiling as
-    // MatMul's front end — while the CPU batch walk is unbounded.
-    if (backend_ == Backend::CUDA && inputs[0].rank > 6) {
-        return Status::unsupported;
-    }
-
-    // The CPU routes implement the pre-activation residual — int8 included —
-    // but the gated combine and the CUDA kernel apply the residual after their
-    // own activation. Refusing beats applying it on the wrong side.
-    if (attrs_.add_to && attrs_.residual_pre_activation) {
-        if (attrs_.gated || backend_ != Backend::CPU) {
-            return Status::unsupported;
-        }
-    }
-
-    if (!attrs_.gated) {
+    if (!attrs.gated) {
         return Status::ok;
     }
 
     // The gated combine implements Silu (SwiGLU), Gelu (GeGLU) and the plain
     // activations; anything else has no kernel.
-    switch (attrs_.gate_activation) {
+    switch (attrs.gate_activation) {
     case EpilogueActivateType::Silu:
     case EpilogueActivateType::Gelu:
     case EpilogueActivateType::Relu:
@@ -88,7 +74,7 @@ Status Linear::validate(std::span<const TensorDesc> inputs,
 
     const TensorDesc& x = inputs[0];
     const TensorDesc& w = inputs[1];
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, x.dtype) || w.dtype != x.dtype) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(x.dtype) || w.dtype != x.dtype) {
         return Status::unsupported;
     }
     if (w.rank != 2 || w.dims[0] <= 0 || (w.dims[0] % 2) != 0) {
@@ -108,58 +94,94 @@ Status Linear::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Linear::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
+Status linear(const LinearAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input, weight, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<3>(
+        ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return linear_validate(attrs, i, o);
+        }));
+
+    // Backend capabilities that are not descriptor rules.
+    //
+    // The CPU routes implement the pre-activation residual — int8 included —
+    // but the gated combine and the CUDA kernel apply the residual after their
+    // own activation. Refusing beats applying it on the wrong side.
+    if (attrs.add_to && attrs.residual_pre_activation) {
+        if (attrs.gated || ctx.backend != Backend::CPU) {
+            return Status::unsupported;
+        }
+    }
+    // The CUDA kernels carry four batch axes; the CPU batch walk is unbounded.
+    if (ctx.backend == Backend::CUDA && input.rank() > 6) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::linear_cpu(attrs, out, std::span<const TensorView>(ins, n), ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::linear_cuda(attrs, out, std::span<const TensorView>(ins, n), ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
 }
 
-void Linear::prepackWeights(std::span<const TensorView> inputs, std::span<TensorView> outputs,
-                            const ComputeContext& ctx)
+Status linear_prepack_desc(const LinearAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out)
 {
-    // CUDA reads the raw [N, K] weight in place; the query answers empty.
-    if (backend_ != Backend::CPU) {
-        return;
+    if (weight.rank() != 2) {
+        return Status::invalid_argument;
     }
-    NNOPS_ASSERT(inputs.size() >= 1);
-    NNOPS_ASSERT(outputs.size() >= 1);
-    const auto& weight = inputs[0];
-    NNOPS_ASSERT(weight.rank() == 2);
+    // CUDA reads the raw [N, K] weight in place.
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
+    }
 
     // An integral output says the weight will feed the integer route; an fp
     // output keeps the segmented blob the dequantizing route reads.
-    const DataType odt = attrs_.output_dtype;
+    const DataType odt = attrs.output_dtype;
     const bool sme_i8 =
         odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;
     const TensorDesc d = backend::cpu::matmul_packed_b_desc(weight.desc(),
                                                             /*transpose_b=*/true, sme_i8);
-    std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
-    const int64_t esz = static_cast<int64_t>(data_type_size(d.dtype));
+    if (d.rank <= 0) {
+        return Status::unsupported;
+    }
+    out = d;
+    return Status::ok;
+}
 
-    if (outputs[0].is_empty()) {
-        // Query: [N, ⌈elems / N⌉] pitched at the row length — not aligned to the
-        // 32 B default, so the default alignment would not describe it. A weight
-        // with no packed form answers empty rather than failing, since a graph
-        // engine asks
-        // unconditionally.
-        if (d.rank <= 0) {
-            return;
-        }
-        outputs[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * esz, d.layout,
-                                weight.quant_params());
-        return;
+Status linear_prepack(const LinearAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx)
+{
+    if (weight.rank() != 2 || dst.is_empty()) {
+        return Status::invalid_argument;
+    }
+    if (ctx.backend != Backend::CPU) {
+        return Status::unsupported;
     }
 
-    NNOPS_ASSERT(d.rank > 0 && outputs[0].layout() == d.layout && outputs[0].rank() == d.rank &&
-                 outputs[0].shape(0) == shape[0] && outputs[0].shape(1) == shape[1] &&
-                 "Linear::prepackWeights: the packed buffer does not match the "
-                 "geometry");
-    backend::cpu::matmul_packed_b_pack(weight, outputs[0], /*transpose_b=*/true, ctx);
+    const DataType odt = attrs.output_dtype;
+    const bool sme_i8 =
+        odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;
+    const TensorDesc d = backend::cpu::matmul_packed_b_desc(weight.desc(),
+                                                            /*transpose_b=*/true, sme_i8);
+    if (d.rank <= 0) {
+        return Status::unsupported;
+    }
+    if (dst.layout() != d.layout || dst.rank() != d.rank || dst.shape(0) != d.dims[0] ||
+        dst.shape(1) != d.dims[1]) {
+        return Status::invalid_argument;
+    }
+    backend::cpu::matmul_packed_b_pack(weight, dst, /*transpose_b=*/true, ctx);
+    return Status::ok;
 }
 
 } // namespace nnops

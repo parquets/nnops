@@ -1,5 +1,5 @@
 /// @file test_softmax.cpp
-/// @brief Softmax operator tests (CPU, class API): softmax and log-softmax
+/// @brief Softmax operator tests (CPU): softmax and log-softmax
 ///        along an axis, temperature and f16, on NHWC storage only.
 ///
 /// The layout tests run every axis of a 4-D tensor against a reference that
@@ -8,6 +8,7 @@
 /// tags are rejected.
 
 #include "nnops/ops/softmax.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -20,6 +21,35 @@
 
 using namespace nnops;
 
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index, and the run adapters take
+/// either a bare output view or `outputs[0]`.
+std::vector<TensorDesc> softmax_desc(const SoftmaxAttributes& attrs,
+                                     std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(softmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, TensorView& out,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, out, inputs[0], ctx);
+}
+
+Status softmax_run(const SoftmaxAttributes& attrs, std::span<TensorView> outs,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return softmax(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
+
 NNOPS_TEST(softmax_last_axis) {
     const int64_t shape[] = {3};
     float in_data[]  = {1.0f, 2.0f, 3.0f};
@@ -27,10 +57,8 @@ NNOPS_TEST(softmax_last_axis) {
     TensorView input(shape, DataType::f32, in_data, TensorLayout::NHWC);
     auto d_in = input.desc();
 
-    auto op = Softmax::create({}, Backend::CPU);
-
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc({}, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
@@ -41,7 +69,7 @@ NNOPS_TEST(softmax_last_axis) {
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run({}, output, ins);
 
     float sum_exp = 0.0f;
     for (int i = 0; i < 3; ++i) {
@@ -62,10 +90,9 @@ NNOPS_TEST(softmax_2d_axis_1) {
 
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -77,7 +104,7 @@ NNOPS_TEST(softmax_2d_axis_1) {
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     float sum0 = 0.0f;
     for (int i = 0; i < 3; ++i) {
@@ -100,10 +127,9 @@ NNOPS_TEST(softmax_log_softmax) {
 
     SoftmaxAttributes attrs;
     attrs.log_softmax = true;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -114,7 +140,7 @@ NNOPS_TEST(softmax_log_softmax) {
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     float max_val = std::max(in_data[0], in_data[1]);
     float shifted0 = in_data[0] - max_val;
@@ -133,10 +159,9 @@ NNOPS_TEST(softmax_random) {
 
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
@@ -148,7 +173,7 @@ NNOPS_TEST(softmax_random) {
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     for (int r = 0; r < 4; ++r) {
         float row_sum = 0.0f;
@@ -229,13 +254,12 @@ static void check_all_axes(std::vector<float>& in, const int64_t dims[4],
             SoftmaxAttributes attrs;
             attrs.axis = axis;
             attrs.log_softmax = log_softmax;
-            auto op = Softmax::create(attrs, Backend::CPU);
 
             std::vector<float> out_buf(in.size(), 0.0f);
             TensorView output(shape, DataType::f32, out_buf.data(), layout);
 
             const TensorView ins[] = {input};
-            NNOPS_EXPECT_TRUE(is_ok(op->compute(output, ins)));
+            NNOPS_EXPECT_TRUE(is_ok(softmax_run(attrs, output, ins)));
 
             for (size_t i = 0; i < out_buf.size(); ++i) {
                 NNOPS_EXPECT_NEAR(out_buf[i], expected[i], 1e-5f);
@@ -273,13 +297,12 @@ NNOPS_TEST(softmax_2d_channel) {
 
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(static_cast<size_t>(N * C), 0.0f);
     TensorView output(shape, DataType::f32, out_buf.data(), TensorLayout::NHWC);
 
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(output, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(softmax_run(attrs, output, ins)));
 
     for (int64_t n = 0; n < N; ++n) {
         const float* row = in_data.data() + n * C;
@@ -304,13 +327,12 @@ NNOPS_TEST(softmax_channel_axis_f16) {
 
     SoftmaxAttributes attrs;
     attrs.axis = 3;  // the channel axis is the last one
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(N * C * H * W));
     TensorView output(shape, DataType::f16, out_buf.data(), TensorLayout::NHWC);
 
     const TensorView ins[] = {input};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(output, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(softmax_run(attrs, output, ins)));
 
     // Compare against the same f16 inputs read back as f32, so the only error
     // left is the f16 output rounding.
@@ -337,7 +359,6 @@ NNOPS_TEST(softmax_channel_axis_f16) {
 }
 
 NNOPS_TEST(softmax_rejects_weight_tags) {
-    auto op = Softmax::create(Backend::CPU);
 
     const int64_t shape[] = {4, 128, 32};
     TensorDesc in_desc;
@@ -349,7 +370,7 @@ NNOPS_TEST(softmax_rejects_weight_tags) {
 
     const TensorDesc ins[] = {in_desc};
     const TensorDesc outs[] = {out_desc};
-    NNOPS_EXPECT_EQ(op->validate(ins, outs), Status::unsupported);
+    NNOPS_EXPECT_EQ(softmax_validate(SoftmaxAttributes{}, ins, outs), Status::unsupported);
 }
 
 // ============================================================
@@ -365,10 +386,9 @@ NNOPS_TEST(softmax_temperature_basic) {
 
     SoftmaxAttributes attrs;
     attrs.temperature = 2.0f;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -377,7 +397,7 @@ NNOPS_TEST(softmax_temperature_basic) {
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     float T = 2.0f;
     float max_val = 3.0f;
@@ -401,16 +421,15 @@ NNOPS_TEST(softmax_temperature_sharper) {
 
     SoftmaxAttributes attrs;
     attrs.temperature = 0.5f;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     std::vector<float> out_buf(descs[0].numel());
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     float T = 0.5f;
     float max_val = 3.0f;
@@ -436,23 +455,21 @@ NNOPS_TEST(softmax_temperature_equals_one) {
     auto d_in = input.desc();
 
     SoftmaxAttributes attrs_default;
-    auto op_default = Softmax::create(attrs_default, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op_default->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs_default, in_arr);
 
     std::vector<float> out_default(2);
     TensorView output_default = nnops::test::make_channel_first(descs[0], out_default.data());
     const TensorView ins[] = {input};
-    op_default->compute(output_default, ins);
+    softmax_run(attrs_default, output_default, ins);
 
     SoftmaxAttributes attrs_t1;
     attrs_t1.temperature = 1.0f;
-    auto op_t1 = Softmax::create(attrs_t1, Backend::CPU);
 
     std::vector<float> out_t1(2);
     TensorView output_t1 = nnops::test::make_channel_first(descs[0], out_t1.data());
-    op_t1->compute(output_t1, ins);
+    softmax_run(attrs_t1, output_t1, ins);
 
     NNOPS_EXPECT_NEAR(out_t1[0], out_default[0], 1e-6f);
     NNOPS_EXPECT_NEAR(out_t1[1], out_default[1], 1e-6f);
@@ -468,16 +485,15 @@ NNOPS_TEST(softmax_temperature_log) {
     SoftmaxAttributes attrs;
     attrs.log_softmax = true;
     attrs.temperature = 2.0f;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     std::vector<float> out_buf(3);
     TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     float T = 2.0f;
     float max_val = 3.0f;
@@ -503,16 +519,15 @@ NNOPS_TEST(softmax_temperature_random_2d) {
         SoftmaxAttributes attrs;
         attrs.axis = 1;
         attrs.temperature = T;
-        auto op = Softmax::create(attrs, Backend::CPU);
 
         const TensorDesc in_arr[] = {d_in};
-        auto descs = op->getOutputTensorDesc(in_arr);
+        auto descs = softmax_desc(attrs, in_arr);
 
         std::vector<float> out_buf(descs[0].numel());
         TensorView output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
         const TensorView ins[] = {input};
-        op->compute(output, ins);
+        softmax_run(attrs, output, ins);
 
         for (int r = 0; r < 4; ++r) {
             float row_sum = 0.0f;
@@ -533,11 +548,10 @@ NNOPS_TEST(softmax_random_f16) {
 
     SoftmaxAttributes attrs;
     attrs.axis = 1;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     auto d_in = input.desc();
     const TensorDesc in_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    auto descs = softmax_desc(attrs, in_arr);
 
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
@@ -545,7 +559,7 @@ NNOPS_TEST(softmax_random_f16) {
     auto output = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    softmax_run(attrs, output, ins);
 
     for (int r = 0; r < 4; ++r) {
         float row_sum = 0.0f;
@@ -621,9 +635,8 @@ NNOPS_TEST(softmax_last_axis_pitched_row) {
 
     SoftmaxAttributes attrs;
     attrs.axis = -1;
-    auto op = Softmax::create(attrs, Backend::CPU);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(softmax_run(attrs, out, ins) == Status::ok);
 
     std::vector<double> want;
     softmax_last_axis_ref(in, y.size(), want);
@@ -647,9 +660,8 @@ NNOPS_TEST(softmax_dense_layout) {
 
     SoftmaxAttributes attrs;
     attrs.axis = -1;
-    auto op = Softmax::create(attrs, Backend::CPU);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(softmax_run(attrs, out, ins) == Status::ok);
 
     std::vector<double> want;
     softmax_last_axis_ref(in, y.size(), want);

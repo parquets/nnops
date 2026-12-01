@@ -6,18 +6,17 @@
 /// the KV-cache form (Q, k_cache, v_cache, seqlens, scales, sink, gate).
 
 #include "attention_ref_common.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 
 namespace nnops::backend::cpu::reference {
 
-void group_query_attention_ref(const GroupQueryAttentionAttributes& attrs,
+void attention_ref(bool causal, const AttentionAttributes& attrs,
                                TensorView& output,
                                std::span<const TensorView> inputs,
-                               const ComputeContext& ctx,
-                               void* /*workspace*/)
+                               const ComputeContext& ctx)
 {
     detail::AttentionRefSlots slots;
-    if (attrs.causal) {
+    if (causal) {
         slots.seqlens = 3;
         slots.pos_ids = 4;
         slots.k_scale = 5;
@@ -34,11 +33,11 @@ void group_query_attention_ref(const GroupQueryAttentionAttributes& attrs,
     }
     const bool bshd = attrs.head_layout == AttentionHeadLayout::BSHD;
     detail::attention_ref_generic(
-        attrs.num_heads, attrs.kv_num_heads, 0, attrs.scale, attrs.causal, /*v_is_k=*/false,
-        /*position_offset=*/-1, bshd, /*kv_bshd=*/attrs.causal ? false : bshd, slots,
+        attrs.num_heads, attrs.kv_num_heads, 0, attrs.scale, causal, /*v_is_k=*/false,
+        /*position_offset=*/-1, bshd, /*kv_bshd=*/causal ? false : bshd, slots,
         attrs.mask_filter_value, output, inputs, ctx, attrs.softcap,
         attrs.local_window_size > 0 ? attrs.local_window_size : 0, attrs.output_gate,
-        /*seqlens_plus_one=*/!attrs.causal, attrs.sink_tokens);
+        /*seqlens_plus_one=*/!causal, attrs.sink_tokens);
 }
 
 }  // namespace nnops::backend::cpu::reference

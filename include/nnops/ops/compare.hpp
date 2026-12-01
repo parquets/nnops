@@ -9,12 +9,11 @@
 /// operand (Not) or two, treats a nonzero byte as true, and accepts s8/u8/s32/
 /// s64.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -31,39 +30,11 @@ struct CompareAttributes {
     CompareType type = CompareType::Equal;
 };
 
-class Compare : public OpBase {
-public:
-    static std::unique_ptr<Compare> create(const CompareAttributes& attrs,
-                                           Backend backend = Backend::CPU);
-    static std::unique_ptr<Compare> create(Backend backend = Backend::CPU) {
-        return create(CompareAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Compare; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Compare();
-
-private:
-    Compare(const CompareAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    CompareAttributes attrs_;
-    Backend backend_;
-};
+/// Output descriptor: the broadcast shape, u8 (0 or 1 per element).
+Status compare_output_desc(const CompareAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out);
+Status compare(const CompareAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx = {});
 
 enum class LogicalType : uint8_t {
     And,
@@ -76,38 +47,11 @@ struct LogicalAttributes {
     LogicalType type = LogicalType::And;
 };
 
-class Logical : public OpBase {
-public:
-    static std::unique_ptr<Logical> create(const LogicalAttributes& attrs,
-                                           Backend backend = Backend::CPU);
-    static std::unique_ptr<Logical> create(Backend backend = Backend::CPU) {
-        return create(LogicalAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-    using OpBase::compute;
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Logical; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    struct Impl;
-    ~Logical();
-
-private:
-    Logical(const LogicalAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    LogicalAttributes attrs_;
-    Backend backend_;
-};
+/// Output descriptor: identity for Not, the broadcast shape otherwise; u8.
+Status logical_output_desc(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out);
+/// `b` is read only when type != Not; pass an empty view for Not.
+Status logical(const LogicalAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx = {});
 
 }  // namespace nnops

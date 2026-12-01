@@ -363,8 +363,7 @@ void pooling_impl_ref_quant(const PoolingAttributes& attrs,
 void pooling_ref(const PoolingAttributes& attrs,
                  TensorView& output,
                  std::span<const TensorView> inputs,
-                 const ComputeContext& ctx,
-                 void* /*workspace*/)
+                 const ComputeContext& ctx)
 {
     const auto dtype  = inputs[0].data_type();
     const auto odtype = output.data_type();

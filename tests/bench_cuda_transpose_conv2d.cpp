@@ -104,10 +104,14 @@ double measure(const TConvBenchCase& c)
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dout = to_device(out);
 
-    auto op = TransposeConv2D::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view, dwgt.view};
     TensorView o = dout.view;
-    auto launch = [&] { cuda_launch(*op, o, ins); };
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return transpose_conv2d(attrs, out, i[0], i[1],
+                                i.size() > 2 ? i[2] : TensorView{}, cctx);
+    };
+    auto launch = [&] { cuda_launch_fn(call, o, ins); };
     return cuda_median_ms(launch);
 }
 

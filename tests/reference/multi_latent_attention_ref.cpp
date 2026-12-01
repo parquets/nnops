@@ -16,8 +16,7 @@ namespace nnops::backend::cpu::reference {
 void multi_latent_attention_ref(const MultiLatentAttentionAttributes& attrs,
                                 TensorView& output,
                                 std::span<const TensorView> inputs,
-                                const ComputeContext& ctx,
-                                void* /*workspace*/)
+                                const ComputeContext& ctx)
 {
     const int64_t vd = attrs.v_head_dim > 0 ? attrs.v_head_dim : attrs.kv_lora_rank;
     const float scale = attrs.scale != 0.0f

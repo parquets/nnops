@@ -32,6 +32,19 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity call in the shape cuda_launch_fn / cpu_run_fn take.
+auto linear_call(const LinearAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return linear(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -97,12 +110,11 @@ double run_linear(const std::vector<int64_t>& x_shape, int64_t n, DataType dt,
         dbias = to_device(hbias);
     }
 
-    auto op = Linear::create(attrs, Backend::CUDA);
     std::vector<TensorView> ins = {dx.view, dw.view};
     if (bias) { ins.push_back(dbias.view); }
 
     TensorView out = dc.view;
-    auto launch = [&] { cuda_launch(*op, out, ins); };
+    auto launch = [&] { cuda_launch_fn(linear_call(attrs), out, ins); };
     const double ms = cuda_median_ms(launch);
 
     const double flops = 2.0 * double(m) * double(n) * double(k);
@@ -194,10 +206,9 @@ NNOPS_BENCH(cuda_linear_split_ab) {
         DeviceTensor dw = to_device(hw);
         DeviceTensor dc = to_device(hc);
         LinearAttributes attrs;
-        auto op = Linear::create(attrs, Backend::CUDA);
         std::vector<TensorView> ins = {dx.view, dw.view};
         TensorView out = dc.view;
-        auto launch = [&] { cuda_launch(*op, out, ins); };
+        auto launch = [&] { cuda_launch_fn(linear_call(attrs), out, ins); };
 
         cudaEvent_t begin = nullptr, end = nullptr;
         NNOPS_CUDA_CHECK(cudaEventCreate(&begin));

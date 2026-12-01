@@ -316,36 +316,37 @@ struct PoolPair {
         in = TensorView(std::span<const int64_t>(sh, 3), dt, buf.data(), lay,
                         quant ? qp : QuantParams{});
 
-        op1d = Pool1D::create(attrs_of(c), Backend::CPU);
+        a1d = attrs_of(c);
         const TensorDesc d[] = {in.desc()};
-        const auto od = op1d->getOutputTensorDesc(d);
-        OL = od[0].dims[1];
+        TensorDesc od;
+        (void)pool1d_output_desc(a1d, d, od);
+        OL = od.dims[1];
 
-        out_buf.assign(static_cast<size_t>(od[0].numel()), T{});
-        out = TensorView(od[0].dims, dt, out_buf.data(), lay,
+        out_buf.assign(static_cast<size_t>(od.numel()), T{});
+        out = TensorView(od.dims, dt, out_buf.data(), lay,
                          quant ? qp : QuantParams{});
         ins1d = {in};
 
         // The control arm: the operator's own lift, straight to Pooling.
         in4  = cpu::lift_wide(in);
         out4 = cpu::lift_wide(out);
-        op2d = Pooling::create(attrs_2d(c), Backend::CPU);
+        a2d = attrs_2d(c);
         ins2d = {in4};
 
         // Read plus write, in bytes: what a streaming rate should be.
-        bytes = static_cast<double>(numel + od[0].numel()) *
+        bytes = static_cast<double>(numel + od.numel()) *
                 static_cast<double>(data_type_size(dt));
     }
 
-    Status run_1d(const ComputeContext& ctx) { return op1d->compute(out, ins1d, ctx, nullptr); }
-    Status run_2d(const ComputeContext& ctx) { return op2d->compute(out4, ins2d, ctx, nullptr); }
+    Status run_1d(const ComputeContext& ctx) { return pool1d(a1d, out, ins1d[0], ctx); }
+    Status run_2d(const ComputeContext& ctx) { return pooling(a2d, out4, ins2d[0], ctx); }
 
     PoolShape s;
     std::vector<T> buf, out_buf;
     TensorView in, out, in4, out4;
     std::vector<TensorView> ins1d, ins2d;
-    std::unique_ptr<Pool1D> op1d;
-    std::unique_ptr<Pooling> op2d;
+    Pool1DAttributes a1d;
+    PoolingAttributes a2d;
     int64_t OL = 0;
     double bytes = 0.0;
 };

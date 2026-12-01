@@ -94,12 +94,12 @@ inline int64_t get_ic_block(int64_t karea, int64_t ic_per_group) noexcept
 /// The float family's ladder: f32/f16 everywhere, bf16 where its kernels exist.
 Status conv2d_fp_impl(const Conv2DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      const Conv2DGemmPlan& plan, void* workspace);
+                      const Conv2DGemmPlan& plan, void* scratch);
 
 /// The quantized family's ladder: (activation, output) dtype pairs.
 Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx,
-                         const Conv2DGemmPlan& plan, void* workspace);
+                         const Conv2DGemmPlan& plan, void* scratch);
 
 // =========================================================================
 //  The filter prepack's staging loop — shared by the fp and int8 packers

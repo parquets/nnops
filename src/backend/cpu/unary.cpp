@@ -142,7 +142,7 @@ Status unary_quant_impl(const UnaryAttributes& attrs, TensorView& output,
 }
 
 Status unary_cpu(const UnaryAttributes& attrs, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const bool in_is_int = is_quantized_dtype(dtype);

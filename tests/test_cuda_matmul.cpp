@@ -41,6 +41,26 @@
 #ifdef NNOPS_HAS_CUDA
 
 using namespace nnops;
+
+namespace {
+
+/// The fixed-arity MatMul call in the shape cpu_run_fn/cuda_run_fn take.
+auto matmul_call(const MatMulAttributes& attrs)
+{
+    return [attrs](TensorView& o, std::span<const TensorView> i,
+                   const ComputeContext& c) {
+        return matmul(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+    };
+}
+
+/// A single-output span call as the fixed-arity one.
+Status matmul_compute(const MatMulAttributes& attrs, std::span<TensorView> o,
+                      std::span<const TensorView> i, const ComputeContext& c)
+{
+    return matmul(attrs, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+}
+
+}  // namespace
 using namespace nnops::test;
 
 namespace {
@@ -87,8 +107,7 @@ void run_case(const MatmulCase& c, const char* what)
     std::vector<TensorDesc> descs = {a.view.desc(), b.view.desc()};
     if (c.use_bias) { descs.push_back(bias.view.desc()); }
 
-    auto op_cpu = MatMul::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, matmul_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
 
@@ -104,9 +123,8 @@ void run_case(const MatmulCase& c, const char* what)
 
     std::vector<TensorView> cpu_ins = {a.view, b.view};
     if (c.use_bias) { cpu_ins.push_back(bias.view); }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(matmul_call(attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = MatMul::create(attrs, Backend::CUDA);
     DeviceTensor da = to_device(a);
     DeviceTensor db = to_device(b);
     DeviceTensor dbias;
@@ -116,7 +134,7 @@ void run_case(const MatmulCase& c, const char* what)
         dev_ins.push_back(dbias.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(matmul_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const auto [tol_abs, tol_rel] = tolerance(c.dtype);
@@ -454,12 +472,11 @@ NNOPS_TEST(cuda_matmul_i8_rejects_unsupported) {
     std::vector<float> out(16, 0.0f);
     TensorView bv(bshape, DataType::s8, b.data());
     TensorView cv(cshape, DataType::f32, out.data());
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CUDA);
 
     {
         TensorView av(ashape, DataType::f32, a.data());
         const TensorView ins[] = {av, bv};
-        NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+        NNOPS_EXPECT_EQ(matmul_compute(MatMulAttributes{}, {&cv, 1}, ins, cuda_context()),
                         Status::invalid_argument);
     }
     {
@@ -469,7 +486,7 @@ NNOPS_TEST(cuda_matmul_i8_rejects_unsupported) {
         qa.num_scales = 8;
         TensorView av(ashape, DataType::f32, a.data(), TensorLayout::Dense, qa);
         const TensorView ins[] = {av, bv};
-        NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+        NNOPS_EXPECT_EQ(matmul_compute(MatMulAttributes{}, {&cv, 1}, ins, cuda_context()),
                         Status::invalid_argument);
     }
 }
@@ -599,8 +616,7 @@ void run_i8_case(const I8Case& c, const char* what)
         descs.push_back(biasv.desc());
     }
 
-    auto op_cpu = MatMul::create(attrs, Backend::CPU);
-    const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
     const std::vector<int64_t> odims(od.dims.begin(),
                                      od.dims.begin() + od.rank);
     const size_t obytes = static_cast<size_t>(numel_of(odims)) *
@@ -609,7 +625,7 @@ void run_i8_case(const I8Case& c, const char* what)
     std::vector<uint8_t> out_cpu(obytes, 0);
     std::vector<uint8_t> out_dev(obytes, 0);
     TensorView cv = view_of(odims, od.dtype, out_cpu.data(), qc);
-    cpu_run(*op_cpu, cv, ins);
+    cpu_run_fn(matmul_call(attrs), cv, ins);
 
     CudaBuffer da(static_cast<size_t>(a.size()));
     CudaBuffer db(static_cast<size_t>(b.size()));
@@ -629,8 +645,7 @@ void run_i8_case(const I8Case& c, const char* what)
     CudaBuffer dout(obytes);
     dout.zero();
     TensorView dcv = view_of(odims, od.dtype, dout.data(), qc);
-    auto op_dev = MatMul::create(attrs, Backend::CUDA);
-    cuda_run(*op_dev, dcv, dins);
+    cuda_run_fn(matmul_call(attrs), dcv, dins);
     dout.download(out_dev.data(), obytes);
 
     if (int_out) {
@@ -925,8 +940,7 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
         descs.push_back(bias_t.view.desc());
     }
 
-    auto op_cpu = MatMul::create(attrs, Backend::CPU);
-    const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
     const auto seed = [&](uint64_t s) {
         return beta != 0.0f ? make_host_random(od.dims, od.dtype, false, s, 0.0f, 0.5f) :
                               make_host_zeroed(od.dims, od.dtype, false);
@@ -938,9 +952,8 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
     if (bias) {
         cpu_ins.push_back(bias_t.view);
     }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(matmul_call(attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = MatMul::create(attrs, Backend::CUDA);
     DeviceTensor da = to_device(a);
     DeviceTensor db = to_device(b);
     DeviceTensor dbias;
@@ -950,7 +963,7 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
         dev_ins.push_back(dbias.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(matmul_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     expect_same(out_dev, out_ref, kF16AccumTol, 2e-2f, what);
@@ -1007,9 +1020,8 @@ NNOPS_TEST(cuda_matmul_rejects_rank_above_six) {
     std::vector<float> out(2 * 4 * 3, 0.0f);
     TensorView cv(cshape, DataType::f32, out.data());
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CUDA);
     const TensorView ins[] = {av, bv};
-    NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+    NNOPS_EXPECT_EQ(matmul_compute(MatMulAttributes{}, {&cv, 1}, ins, cuda_context()),
                     Status::unsupported);
 }
 
@@ -1027,9 +1039,8 @@ NNOPS_TEST(cuda_matmul_rejects_oversized_batch) {
     std::vector<float> out(256 * 256 * 4 * 3, 0.0f);
     TensorView cv(cshape, DataType::f32, out.data());
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CUDA);
     const TensorView ins[] = {av, bv};
-    NNOPS_EXPECT_EQ(op->compute({&cv, 1}, ins, cuda_context(), nullptr),
+    NNOPS_EXPECT_EQ(matmul_compute(MatMulAttributes{}, {&cv, 1}, ins, cuda_context()),
                     Status::unsupported);
 }
 
@@ -1134,8 +1145,7 @@ void run_dq_case(const DqCase& c, const char* what)
         descs.push_back(biasv.desc());
     }
 
-    auto op_cpu = MatMul::create(attrs, Backend::CPU);
-    const TensorDesc od = op_cpu->getOutputTensorDesc(descs).front();
+    const TensorDesc od = desc_one(attrs, matmul_output_desc, descs).front();
     NNOPS_EXPECT_TRUE(od.dtype == c.adt);
     const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
     const size_t obytes = static_cast<size_t>(numel_of(odims)) *
@@ -1143,7 +1153,7 @@ void run_dq_case(const DqCase& c, const char* what)
     std::vector<uint8_t> out_cpu(obytes, 0);
     std::vector<uint8_t> out_dev(obytes, 0);
     TensorView cv = view_of(odims, od.dtype, out_cpu.data());
-    cpu_run(*op_cpu, cv, ins);
+    cpu_run_fn(matmul_call(attrs), cv, ins);
 
     CudaBuffer da(a.bytes.size());
     da.upload(a.bytes.data(), a.bytes.size());
@@ -1161,8 +1171,7 @@ void run_dq_case(const DqCase& c, const char* what)
     CudaBuffer dout(obytes);
     dout.zero();
     TensorView dcv = view_of(odims, od.dtype, dout.data());
-    auto op_dev = MatMul::create(attrs, Backend::CUDA);
-    cuda_run(*op_dev, dcv, dins);
+    cuda_run_fn(matmul_call(attrs), dcv, dins);
     dout.download(out_dev.data(), obytes);
 
     const size_t n = obytes / size_t(data_type_size(od.dtype));

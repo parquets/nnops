@@ -389,8 +389,7 @@ Status activation_quant_pair(const ActivationAttributes& attrs, TensorView& outp
 // ============================================================
 
 Status activation_cuda(const ActivationAttributes& attrs, TensorView& output,
-                       std::span<const TensorView> inputs, const ComputeContext& ctx,
-                       void* /*workspace*/)
+                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     // PRelu reads a per-channel slope tensor, which the scalar device-function
     // table has no room for.

@@ -7,16 +7,15 @@
 /// `constant_value`, Edge repeats the border, Reflect mirrors without repeating
 /// the border (each pad must stay below its axis length), Wrap tiles the axis.
 ///
-/// Pads ride as an attribute, not an input: getOutputTensorDesc() reads
+/// Pads ride as an attribute, not an input: pad_output_desc() reads
 /// descriptors only, so a pads *tensor* could not size the output. A graph
 /// front-end resolves a constant pads input into the attribute. Logical order.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -39,45 +38,9 @@ struct PadAttributes {
     float constant_value = 0.0f;
 };
 
-class Pad : public OpBase {
-public:
-    static std::unique_ptr<Pad> create(const PadAttributes& attrs,
-                                       Backend backend = Backend::CPU);
-
-    static std::unique_ptr<Pad> create(Backend backend = Backend::CPU) {
-        return create(PadAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Pad; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const PadAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Pad();
-
-private:
-    Pad(const PadAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    PadAttributes attrs_;
-    Backend backend_;
-};
+Status pad_output_desc(const PadAttributes& attrs, std::span<const TensorDesc> inputs,
+                       TensorDesc& out);
+Status pad(const PadAttributes& attrs, TensorView& out, TensorView input,
+           const ComputeContext& ctx = {});
 
 }  // namespace nnops

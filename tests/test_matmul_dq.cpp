@@ -37,6 +37,29 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The descriptor query as the one-element vector the call sites index.
+std::vector<TensorDesc> matmul_out_desc(const MatMulAttributes& attrs,
+                                      std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(matmul_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional trailing bias.
+Status matmul_run(const MatMulAttributes& attrs, TensorView& out,
+                std::span<const TensorView> in, const ComputeContext& ctx = {})
+{
+    return matmul(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+}  // namespace
+
 using nnops::backend::cpu::half;
 using nnops::backend::cpu::float_to_half;
 using nnops::backend::cpu::half_to_bits;
@@ -45,8 +68,7 @@ namespace nnops::backend::cpu::reference {
 void matmul_dq_ref(const MatMulAttributes& attrs,
                    TensorView& output,
                    std::span<const TensorView> inputs,
-                   const ComputeContext& ctx,
-                   void* workspace);
+                   const ComputeContext& ctx);
 }
 
 namespace {
@@ -154,9 +176,8 @@ void expect_dq_matches_ref(const MatMulAttributes& attrs, const TensorDesc& odes
     TensorView output  = test::make_channel_first(odesc, got.data());
     TensorView ref_out = test::make_channel_first(odesc, want.data());
 
-    auto op = MatMul::create(attrs, Backend::CPU);
-    op->compute(output, ins, ctx, nullptr);
-    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ref_out, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, ctx);
+    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ref_out, ins, {});
 
     for (size_t i = 0; i < got.size(); ++i) {
         NNOPS_EXPECT_EQ(static_cast<long>(bits_of(got[i])),
@@ -193,15 +214,14 @@ NNOPS_TEST(matmul_dq_exact_f32) {
     TensorView b = make_q(3, 2, DataType::s8, b_data, per_tensor(1.0f, 0));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);   // output follows A
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     TensorView output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     // A_q = [[4,8,12],[16,-20,24]]; row dots with B columns {1,3,5} / {2,4,6}.
     // C = acc · 0.25.
@@ -225,14 +245,13 @@ NNOPS_TEST(matmul_dq_per_token_scale) {
     TensorView b = make_q(3, 2, DataType::s8, b_data, per_tensor(1.0f, 0));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     TensorView output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     // row 0: A_q = [4,6,8] → dezeroed [2,4,6]; row 1: A_q = [15,19,23] →
     // dezeroed [16,20,24]. C is A·B: 22,28 / 49,64, whatever the parameters.
@@ -253,9 +272,8 @@ NNOPS_TEST(matmul_dq_per_tensor_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_tensor(0.006f, -2));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -272,9 +290,8 @@ NNOPS_TEST(matmul_dq_symmetric_matches_ref) {
                           per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 
@@ -295,9 +312,8 @@ NNOPS_TEST(matmul_dq_symmetric_f16_matches_ref) {
                           per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<half>(attrs, descs[0], ins);
@@ -311,9 +327,8 @@ NNOPS_TEST(matmul_dq_per_token_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -334,9 +349,8 @@ NNOPS_TEST(matmul_dq_per_token_transpose_b_matches_ref) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -351,9 +365,8 @@ NNOPS_TEST(matmul_dq_per_tensor_b_zp_symmetric_a_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_tensor(0.006f, -7));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -367,9 +380,8 @@ NNOPS_TEST(matmul_dq_per_tensor_b_zp_asymmetric_a_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_tensor(0.006f, 5));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -383,9 +395,8 @@ NNOPS_TEST(matmul_dq_symmetric_a_per_channel_b_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -399,9 +410,8 @@ NNOPS_TEST(matmul_dq_u8_target_matches_ref) {
 
     MatMulAttributes attrs{};
     attrs.act_quant_dtype = DataType::u8;
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
@@ -417,9 +427,8 @@ NNOPS_TEST(matmul_dq_u8_negative_zp_matches_ref) {
 
     MatMulAttributes attrs{};
     attrs.act_quant_dtype = DataType::u8;
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -431,9 +440,8 @@ NNOPS_TEST(matmul_dq_f16_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<half>(attrs, descs[0], ins);
@@ -448,9 +456,8 @@ NNOPS_TEST(matmul_dq_multik_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -464,9 +471,8 @@ NNOPS_TEST(matmul_dq_nsplit_matches_ref) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -524,9 +530,8 @@ void expect_dq_shape(int64_t M, int64_t K, int64_t N, uint64_t seed,
 
     MatMulAttributes attrs{};
     attrs.act_quant_dtype = act_dt;
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, dt);
     NNOPS_EXPECT_EQ(descs[0].dims[0], M);
     NNOPS_EXPECT_EQ(descs[0].dims[1], N);
@@ -595,9 +600,8 @@ NNOPS_TEST(matmul_dq_saturated_rows) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_token(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
@@ -620,9 +624,8 @@ NNOPS_TEST(matmul_dq_padded_a_pitch) {
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
 }
@@ -644,9 +647,8 @@ NNOPS_TEST(matmul_dq_epilogue) {
         attrs.epilogue.alpha = alpha;
         attrs.epilogue.min_clip = min_clip;
         attrs.epilogue.max_clip = max_clip;
-        auto op = MatMul::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         const TensorView ins[] = {a, b};
         expect_dq_matches_ref<float>(attrs, descs[0], ins);
     };
@@ -676,9 +678,8 @@ NNOPS_TEST(matmul_dq_batched) {
                              per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dims[0], B);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
@@ -703,9 +704,8 @@ NNOPS_TEST(matmul_dq_batched_symmetric) {
                              per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dims[0], B);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
@@ -728,9 +728,8 @@ NNOPS_TEST(matmul_dq_batched_broadcast_a) {
                              per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dims[0], B);
     const TensorView ins[] = {a, b};
     expect_dq_matches_ref<float>(attrs, descs[0], ins);
@@ -762,27 +761,25 @@ NNOPS_TEST(matmul_dq_matches_prequantized_int8) {
 
     // Fused route.
     MatMulAttributes dq_attrs{};
-    auto dq_op = MatMul::create(dq_attrs, Backend::CPU);
     const TensorDesc arr[] = {a_fp.desc(), b.desc()};
-    auto descs = dq_op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(dq_attrs, arr);
     std::vector<float> fused(static_cast<size_t>(descs[0].numel()));
     TensorView fused_out = test::make_channel_first(descs[0], fused.data());
     const TensorView ins_fp[] = {a_fp, b};
-    dq_op->compute(fused_out, ins_fp, {}, nullptr);
+    matmul_run(dq_attrs, fused_out, ins_fp, {});
 
     // Pre-quantized int8 route → s32, then dequantize by hand.
     TensorView a_q = make_q(M, K, DataType::s8, aq.data(),
                             per_token(q.a_s.data(), q.a_zp.data(), M));
     MatMulAttributes i8_attrs{};
     i8_attrs.output_dtype = DataType::s32;
-    auto i8_op = MatMul::create(i8_attrs, Backend::CPU);
     const TensorDesc i8_arr[] = {a_q.desc(), b.desc()};
-    auto i8_descs = i8_op->getOutputTensorDesc(i8_arr);
+    auto i8_descs = matmul_out_desc(i8_attrs, i8_arr);
     NNOPS_EXPECT_EQ(i8_descs[0].dtype, DataType::s32);
     std::vector<int32_t> acc(static_cast<size_t>(i8_descs[0].numel()));
     TensorView acc_out = test::make_channel_first(i8_descs[0], acc.data());
     const TensorView ins_q[] = {a_q, b};
-    i8_op->compute(acc_out, ins_q, {}, nullptr);
+    matmul_run(i8_attrs, acc_out, ins_q, {});
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
@@ -814,24 +811,22 @@ NNOPS_TEST(matmul_dq_prequantized_fp_output) {
 
     MatMulAttributes attrs{};
     attrs.output_dtype = DataType::f32;
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a_s8.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     std::vector<float> got(static_cast<size_t>(descs[0].numel()));
     TensorView output = test::make_channel_first(descs[0], got.data());
     const TensorView ins[] = {a_s8, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     // Compare against the s32 route dequantized by hand.
     MatMulAttributes i8_attrs{};
     i8_attrs.output_dtype = DataType::s32;
-    auto i8_op = MatMul::create(i8_attrs, Backend::CPU);
     const TensorDesc i8_arr[] = {a_s8.desc(), b.desc()};
-    auto i8_descs = i8_op->getOutputTensorDesc(i8_arr);
+    auto i8_descs = matmul_out_desc(i8_attrs, i8_arr);
     std::vector<int32_t> acc(static_cast<size_t>(i8_descs[0].numel()));
     TensorView acc_out = test::make_channel_first(i8_descs[0], acc.data());
-    i8_op->compute(acc_out, ins, {}, nullptr);
+    matmul_run(i8_attrs, acc_out, ins, {});
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
@@ -893,9 +888,8 @@ void expect_dq_threaded_matches_ref(int64_t M, int64_t K, int64_t N, int nt, uin
                           per_channel(q.b_s.data(), q.b_zp.data(), N));
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     SimplePool pool(nt);
     ComputeContext ctx;

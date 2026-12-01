@@ -1207,7 +1207,7 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
 } // namespace
 
 Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];

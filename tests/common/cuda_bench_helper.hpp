@@ -33,7 +33,17 @@ namespace nnops::test {
 template <class Op>
 void cuda_launch(Op& op, TensorView& out, std::span<const TensorView> ins)
 {
-    const Status st = op.compute({&out, 1}, ins, cuda_context(), nullptr);
+    const Status st = op.compute({&out, 1}, ins, cuda_context());
+    if (st != Status::ok) {
+        throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
+    }
+}
+
+/// The functional-API twin of cuda_launch: `fn(out, ins, ctx)` is the call.
+template <class Fn>
+void cuda_launch_fn(Fn&& fn, TensorView& out, std::span<const TensorView> ins)
+{
+    const Status st = fn(out, ins, cuda_context());
     if (st != Status::ok) {
         throw std::runtime_error(std::string("cuda compute: ") + to_string(st));
     }

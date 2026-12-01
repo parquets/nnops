@@ -310,10 +310,11 @@ NNOPS_TEST(wino_applicable_thresholds) {
     d2.dilation = {2, 2};
     NNOPS_EXPECT_FALSE(winograd_applicable(d2, 64, 28, 28));
 
-    // The caller's off switch: ImplicitGemm keeps the prepack from happening.
+    // winograd_applicable is advice about the geometry, not a route switch:
+    // the caller's off switch is simply not setting algorithm = Winograd.
     Conv2DAttributes off = a;
     off.algorithm = ConvAlgorithm::ImplicitGemm;
-    NNOPS_EXPECT_FALSE(winograd_applicable(off, 64, 28, 28));
+    NNOPS_EXPECT_TRUE(winograd_applicable(off, 64, 28, 28));
 }
 
 NNOPS_TEST(wino_pick_order_fences) {

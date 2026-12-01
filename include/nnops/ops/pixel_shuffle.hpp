@@ -27,12 +27,11 @@
 /// NHWC view is walked by its strides. Rank 4 only — the 3-D (NDHWC) forms a
 /// video backbone would want are not implemented.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -42,46 +41,10 @@ struct SpaceToDepthAttributes {
     int64_t block_size = 2;
 };
 
-class SpaceToDepth : public OpBase {
-public:
-    static std::unique_ptr<SpaceToDepth> create(const SpaceToDepthAttributes& attrs,
-                                                Backend backend = Backend::CPU);
-
-    static std::unique_ptr<SpaceToDepth> create(Backend backend = Backend::CPU) {
-        return create(SpaceToDepthAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::SpaceToDepth; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const SpaceToDepthAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~SpaceToDepth();
-
-private:
-    SpaceToDepth(const SpaceToDepthAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    SpaceToDepthAttributes attrs_;
-    Backend backend_;
-};
+Status space_to_depth_output_desc(const SpaceToDepthAttributes& attrs,
+                                  std::span<const TensorDesc> inputs, TensorDesc& out);
+Status space_to_depth(const SpaceToDepthAttributes& attrs, TensorView& out, TensorView input,
+                      const ComputeContext& ctx = {});
 
 /// Channel ordering of PixelShuffle / DepthToSpace.
 enum class PixelShuffleMode : uint8_t {
@@ -95,45 +58,9 @@ struct PixelShuffleAttributes {
     PixelShuffleMode mode = PixelShuffleMode::Dcr;
 };
 
-class PixelShuffle : public OpBase {
-public:
-    static std::unique_ptr<PixelShuffle> create(const PixelShuffleAttributes& attrs,
-                                                Backend backend = Backend::CPU);
-
-    static std::unique_ptr<PixelShuffle> create(Backend backend = Backend::CPU) {
-        return create(PixelShuffleAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::PixelShuffle; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const PixelShuffleAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~PixelShuffle();
-
-private:
-    PixelShuffle(const PixelShuffleAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    PixelShuffleAttributes attrs_;
-    Backend backend_;
-};
+Status pixel_shuffle_output_desc(const PixelShuffleAttributes& attrs,
+                                 std::span<const TensorDesc> inputs, TensorDesc& out);
+Status pixel_shuffle(const PixelShuffleAttributes& attrs, TensorView& out, TensorView input,
+                     const ComputeContext& ctx = {});
 
 }  // namespace nnops

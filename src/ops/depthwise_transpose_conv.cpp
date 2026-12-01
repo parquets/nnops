@@ -10,7 +10,6 @@
 /// the per-tap order.
 
 #include "nnops/ops/depthwise_transpose_conv.hpp"
-#include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 #include "nnops/detail/validate.hpp"
@@ -22,32 +21,38 @@ namespace nnops {
 NNOPS_DECLARE_CPU(DepthwiseTransposeConv2DAttributes, depthwise_transpose_conv_cpu)
 NNOPS_DECLARE_CUDA(DepthwiseTransposeConv2DAttributes, depthwise_transpose_conv_cuda)
 
-NNOPS_OP_BOILERPLATE(DepthwiseTransposeConv2D, DepthwiseTransposeConv2DAttributes,
-                     backend::cpu::depthwise_transpose_conv_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::depthwise_transpose_conv_cuda), nullptr)
+// ---- shape inference and validation ----------------------------------------
 
-std::vector<TensorDesc>
-DepthwiseTransposeConv2D::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status depthwise_transpose_conv2d_output_desc(
+    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
+    TensorDesc& out)
 {
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
     std::vector<TensorDesc> outs =
-        depthwise_transpose_conv_output_shape(attrs_.kernel_size, attrs_.stride, attrs_.dilation,
-                                              attrs_.padding, attrs_.output_padding, inputs);
-
+        depthwise_transpose_conv_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation,
+                                              attrs.padding, attrs.output_padding, inputs);
+    if (outs.empty()) {
+        return Status::invalid_argument;
+    }
     // The quantized route writes s8/u8 when output_dtype says so, else the fp
     // activation's dtype (output_dtype for a pre-quantized one); an unsupported
     // request passes through for the kernel to refuse.
-    if (inputs.size() > 1 && is_quantized_depthwise_transpose_conv2d(inputs[1].dtype)) {
+    if (is_quantized_depthwise_transpose_conv2d(inputs[1].dtype)) {
         const DataType act = inputs[0].dtype;
         const bool fp_act = (act == DataType::f32 || act == DataType::f16);
-        const DataType odt = attrs_.output_dtype;
+        const DataType odt = attrs.output_dtype;
         const bool int_out = odt == DataType::s8 || odt == DataType::u8;
         outs[0].dtype = (int_out || !fp_act) ? odt : act;
     }
-    return outs;
+    out = outs[0];
+    return Status::ok;
 }
 
-Status DepthwiseTransposeConv2D::validate(std::span<const TensorDesc> inputs,
-                                          std::span<const TensorDesc> outputs) const
+Status depthwise_transpose_conv2d_validate(
+    const DepthwiseTransposeConv2DAttributes& attrs, std::span<const TensorDesc> inputs,
+    std::span<const TensorDesc> outputs)
 {
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
@@ -59,16 +64,17 @@ Status DepthwiseTransposeConv2D::validate(std::span<const TensorDesc> inputs,
     if (is_quantized_depthwise_transpose_conv2d(weight.dtype)) {
         // The fp kernels fold the residual in before the epilogue; the integer
         // accumulate has no fold for it (add_to is refused below the same way).
-        if (attrs_.add_to && attrs_.residual_pre_activation) {
+        if (attrs.add_to && attrs.residual_pre_activation) {
             return Status::unsupported;
         }
         // s8 weights select the quantized route: the activation arrives fp and
         // is quantized inside, or already quantized; the bias is int32 on an
         // integer destination and the output dtype otherwise.
-        NNOPS_TRY(detail::require(
-            detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8>(backend_,
-                                                                                       in.dtype),
-            Status::unsupported));
+        const DataType adt = in.dtype;
+        if (adt != DataType::f32 && adt != DataType::f16 && adt != DataType::bf16 &&
+            adt != DataType::s8 && adt != DataType::u8) {
+            return Status::unsupported;
+        }
         if (inputs.size() > 2) {
             const DataType odt = outputs[0].dtype;
             const bool int_out = odt == DataType::s8 || odt == DataType::u8;
@@ -76,10 +82,11 @@ Status DepthwiseTransposeConv2D::validate(std::span<const TensorDesc> inputs,
                                       Status::unsupported));
         }
     } else {
-        NNOPS_TRY(
-            detail::require(detail::dtype_in<DataType::f32, DataType::f16>(backend_, in.dtype) &&
-                                weight.dtype == in.dtype,
-                            Status::unsupported));
+        if (in.dtype != DataType::f32 && in.dtype != DataType::f16 &&
+            in.dtype != DataType::bf16) {
+            return Status::unsupported;
+        }
+        NNOPS_TRY(detail::require(weight.dtype == in.dtype, Status::unsupported));
         if (inputs.size() > 2 && inputs[2].dtype != in.dtype) {
             return Status::unsupported;
         }
@@ -102,16 +109,37 @@ Status DepthwiseTransposeConv2D::validate(std::span<const TensorDesc> inputs,
     return detail::require(weight.dims[1] == 1 && weight.dims[0] == in.dims[in.rank - 1]);
 }
 
-Status DepthwiseTransposeConv2D::compute(std::span<TensorView> outputs,
-                                         std::span<const TensorView> inputs,
-                                         const ComputeContext& ctx, void* workspace)
+// ---- execution -------------------------------------------------------------
+
+Status depthwise_transpose_conv2d(const DepthwiseTransposeConv2DAttributes& attrs,
+                                  TensorView& out, TensorView input, TensorView weight,
+                                  TensorView bias, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
-        return Status::unsupported;
+    const TensorView ins[] = {input, weight, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
+                                  std::span<const TensorView>(ins, n), 2, 3, 1));
+
+    detail::SmallVector<TensorDesc, 3> in_d;
+    for (size_t i = 0; i < n; ++i) {
+        in_d.push_back(ins[i].desc());
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(depthwise_transpose_conv2d_validate(
+        attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+        std::span<const TensorDesc>(&out_d, 1)));
+
+    const std::span<const TensorView> view_in(ins, n);
+    if (ctx.backend == Backend::CPU) {
+        return backend::cpu::depthwise_transpose_conv_cpu(attrs, out, view_in, ctx);
+    }
+#if defined(NNOPS_HAS_CUDA)
+    if (ctx.backend == Backend::CUDA) {
+        return backend::cuda::depthwise_transpose_conv_cuda(attrs, out, view_in, ctx);
+    }
+#endif
+    return Status::unsupported;
 }
 
 } // namespace nnops

@@ -55,8 +55,7 @@ namespace nnops::backend::cpu::reference {
 void transpose_conv2d_int8_ref(const TransposeConv2DAttributes& attrs,
                                TensorView& output,
                                std::span<const TensorView> inputs,
-                               const ComputeContext& ctx,
-                               void* workspace);
+                               const ComputeContext& ctx);
 }
 
 namespace {
@@ -322,7 +321,6 @@ std::vector<uint8_t> to_cf(std::span<const uint8_t> src, size_t esz, int64_t N,
 
 Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     Fixture f(c);
-    auto op = TransposeConv2D::create(f.attrs, Backend::CPU);
 
     // Shape inference speaks channel-last whatever the storage, so the query
     // uses the NHWC dims; the reference reads the dense order.
@@ -337,12 +335,13 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     in_cl_desc.layout = TensorLayout::NHWC;
     std::vector<TensorDesc> q_ins = {in_cl_desc};
     for (size_t i = 1; i < cf_ins.size(); ++i) { q_ins.push_back(cf_ins[i]); }
-    const auto cl_outs = op->getOutputTensorDesc(q_ins);
-    const int64_t OH = cl_outs[0].dims[1];
-    const int64_t OW = cl_outs[0].dims[2];
-    const int64_t OC = cl_outs[0].dims[3];
+    TensorDesc cl_out0;
+    NNOPS_EXPECT_EQ(transpose_conv2d_output_desc(f.attrs, q_ins, cl_out0), Status::ok);
+    const int64_t OH = cl_out0.dims[1];
+    const int64_t OW = cl_out0.dims[2];
+    const int64_t OC = cl_out0.dims[3];
     const int64_t dense_out_dims[] = {N, OC, OH, OW};
-    TensorDesc cf_out = cl_outs[0];
+    TensorDesc cf_out = cl_out0;
     cf_out.layout = TensorLayout::Dense;
     cf_out.dims = std::span<const int64_t>(dense_out_dims, 4);
     const TensorDesc* cf_outs_view = &cf_out;
@@ -359,7 +358,7 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
         seed_output(r.buf, cf_out.dtype, c.seed + 3);
         auto out = make_out_view(cf_out, r.buf.data(), f.out_q, p.pitch);
         nnops::backend::cpu::reference::transpose_conv2d_int8_ref(
-            f.attrs, out, f.ins, ctx, nullptr);
+            f.attrs, out, f.ins, ctx);
         return r;
     }
 
@@ -374,17 +373,17 @@ Result run_route(const Case& c, const ComputeContext& ctx, bool reference) {
     std::vector<TensorDesc> cl_ins;
     cl_ins.push_back(in_cl.desc());
     for (size_t i = 1; i < f.ins.size(); ++i) { cl_ins.push_back(f.ins[i].desc()); }
-    const auto cl_outs2 = op->getOutputTensorDesc(cl_ins);
-    NNOPS_EXPECT_EQ(cl_outs2[0].dtype, cf_out.dtype);
-    NNOPS_EXPECT_EQ(cl_outs2[0].layout, TensorLayout::NHWC);
+    TensorDesc cl_outs2;
+    NNOPS_EXPECT_EQ(transpose_conv2d_output_desc(f.attrs, cl_ins, cl_outs2), Status::ok);
+    NNOPS_EXPECT_EQ(cl_outs2.dtype, cf_out.dtype);
+    NNOPS_EXPECT_EQ(cl_outs2.layout, TensorLayout::NHWC);
 
-    std::vector<uint8_t> out_cl(static_cast<size_t>(cl_outs2[0].numel()) * esz, 0);
-    auto cl_view = make_out_view(cl_outs2[0], out_cl.data(), f.out_q);
+    std::vector<uint8_t> out_cl(static_cast<size_t>(cl_outs2.numel()) * esz, 0);
+    auto cl_view = make_out_view(cl_outs2, out_cl.data(), f.out_q);
 
-    std::vector<TensorView> cl_views;
-    cl_views.push_back(in_cl);
-    for (size_t i = 1; i < f.ins.size(); ++i) { cl_views.push_back(f.ins[i]); }
-    NNOPS_EXPECT_EQ(op->compute(cl_view, cl_views, ctx, nullptr), Status::ok);
+    const TensorView cl_bias = f.ins.size() > 2 ? f.ins[2] : TensorView{};
+    NNOPS_EXPECT_EQ(transpose_conv2d(f.attrs, cl_view, in_cl, f.ins[1], cl_bias, ctx),
+                    Status::ok);
 
     Result r;
     r.desc = cf_out;

@@ -9,7 +9,7 @@
 ///
 /// The KV cache is dense and per layer: [H_kv, capacity, D] s8 beside
 /// [H_kv, capacity] f32 scales. A step writes its new rows and then hands the
-/// whole planes to GroupQueryAttention with kv_seqlens = length, so the
+/// whole planes to causal_attention with kv_seqlens = length, so the
 /// operator's causal row range is the only thing that sees the valid prefix.
 
 #include "models/llm/qwen2_model.hpp"
@@ -17,7 +17,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/q4.hpp"
 #include "nnops/ops/eltwise.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/linear.hpp"
 #include "nnops/ops/norm.hpp"
 #include "nnops/ops/permute.hpp"
@@ -536,14 +536,14 @@ struct Qwen2State::Impl {
     bool prof_on = false;
     Qwen2Profile prof;
 
-    std::unique_ptr<Norm> norm;
-    std::unique_ptr<Linear> linear;
-    std::unique_ptr<Linear> linear_silu;
-    std::unique_ptr<RoPE> rope;
-    std::unique_ptr<Permute> permute;
-    std::unique_ptr<Eltwise> add;
-    std::unique_ptr<Eltwise> mul;
-    std::unique_ptr<GroupQueryAttention> attn;
+    NormAttributes norm_attrs;
+    nnops::LinearAttributes linear_attrs;
+    nnops::LinearAttributes linear_silu_attrs;
+    nnops::RoPEAttributes rope_attrs;
+    nnops::PermuteAttributes permute_attrs;
+    nnops::EltwiseAttributes add_attrs;
+    nnops::EltwiseAttributes mul_attrs;
+    nnops::AttentionAttributes attn_attrs;
 
     void ensure_chunk(int64_t S)
     {
@@ -596,36 +596,26 @@ Qwen2State::Qwen2State(const Qwen2Config& cfg, DataType act_dtype, int64_t capac
     na.type = NormType::RMSNorm;
     na.axis = -1;
     na.epsilon = cfg.rms_norm_eps;
-    m.norm = Norm::create(na, backend);
+    m.norm_attrs = na;
 
-    LinearAttributes la;
-    m.linear = Linear::create(la, backend);
-    LinearAttributes ga;
-    ga.epilogue.type = EpilogueActivateType::Silu;
-    m.linear_silu = Linear::create(ga, backend);
+    m.linear_attrs = LinearAttributes{};
+    m.linear_silu_attrs = LinearAttributes{};
+    m.linear_silu_attrs.epilogue.type = EpilogueActivateType::Silu;
 
     RoPEAttributes ra;
     ra.base = cfg.rope_theta;
     ra.interleaved = false; // Qwen2 rotates the split halves (HF rotate_half)
     ra.rotary_dim = 0;      // the whole head
-    m.rope = RoPE::create(ra, backend);
+    m.rope_attrs = ra;
 
-    PermuteAttributes pa;
-    pa.perm = {0, 2, 1, 3};
-    m.permute = Permute::create(pa, backend);
+    m.permute_attrs.perm = {0, 2, 1, 3};
+    m.add_attrs.type = nnops::EltwiseType::Add;
+    m.mul_attrs.type = nnops::EltwiseType::Mul;
 
-    EltwiseAttributes add_attrs;
-    add_attrs.type = EltwiseType::Add;
-    m.add = Eltwise::create(add_attrs, backend);
-    EltwiseAttributes mul_attrs;
-    mul_attrs.type = EltwiseType::Mul;
-    m.mul = Eltwise::create(mul_attrs, backend);
-
-    GroupQueryAttentionAttributes attn_attrs;
+    AttentionAttributes attn_attrs;
     attn_attrs.num_heads = cfg.num_attention_heads;
     attn_attrs.kv_num_heads = cfg.num_key_value_heads;
-    attn_attrs.causal = true; // the KV-cache form
-    m.attn = GroupQueryAttention::create(attn_attrs, backend);
+    m.attn_attrs = attn_attrs;
 }
 
 Qwen2State::~Qwen2State() = default;
@@ -675,16 +665,11 @@ size_t Qwen2State::cache_nbytes() const noexcept
 
 namespace {
 
-Status run_linear(Linear& op, TensorView out, const TensorView& x, const Q4Matrix& w,
-                  const Buffer* bias, const ComputeContext& ctx)
+Status run_linear(const LinearAttributes& attrs, TensorView out, const TensorView& x,
+                  const Q4Matrix& w, const Buffer* bias, const ComputeContext& ctx)
 {
-    TensorView ins[3] = {x, w.view(), TensorView{}};
-    const size_t n = bias != nullptr && !bias->empty() ? 3 : 2;
-    if (n == 3) {
-        ins[2] = bias->view();
-    }
-    TensorView outs[1] = {out};
-    return op.compute(outs, std::span<const TensorView>(ins, n), ctx);
+    const TensorView b = bias != nullptr && !bias->empty() ? bias->view() : TensorView{};
+    return linear(attrs, out, x, w.view(), b, ctx);
 }
 
 } // anonymous namespace
@@ -773,8 +758,10 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
         TensorView xn = s.xn.view();
         {
             PhaseTimer t(m.prof.norm_ms, m.prof_on);
-            TensorView ins[2] = {x_in->view(), lw.attn_norm.view()};
-            const Status st = m.norm->compute({&xn, 1}, ins, ctx);
+            NormInputs ins;
+            ins.input = x_in->view();
+            ins.scale = lw.attn_norm.view();
+            const Status st = norm(m.norm_attrs, xn, ins, ctx);
             if (st != Status::ok) {
                 return st;
             }
@@ -784,19 +771,19 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
         {
             PhaseTimer t(m.prof.qkv_ms, m.prof_on);
             TensorView q = s.q_lin.view();
-            Status st = run_linear(*m.linear, q, xn, lw.q_proj,
+            Status st = run_linear(m.linear_attrs, q, xn, lw.q_proj,
                                    cfg.qkv_bias() ? &lw.q_bias : nullptr, ctx);
             if (st != Status::ok) {
                 return st;
             }
             TensorView k = s.k_lin.view();
-            st = run_linear(*m.linear, k, xn, lw.k_proj,
+            st = run_linear(m.linear_attrs, k, xn, lw.k_proj,
                             cfg.qkv_bias() ? &lw.k_bias : nullptr, ctx);
             if (st != Status::ok) {
                 return st;
             }
             TensorView v = s.v_lin.view();
-            st = run_linear(*m.linear, v, xn, lw.v_proj,
+            st = run_linear(m.linear_attrs, v, xn, lw.v_proj,
                             cfg.qkv_bias() ? &lw.v_bias : nullptr, ctx);
             if (st != Status::ok) {
                 return st;
@@ -811,16 +798,17 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             Status st;
             {
                 PhaseTimer t(m.prof.permute_ms, m.prof_on);
-                st = m.permute->compute({&q_bhsd, 1}, {&q_row, 1}, ctx);
+                st = nnops::permute(m.permute_attrs, q_bhsd, q_row, ctx);
             }
             if (st != Status::ok) {
                 return st;
             }
-            TensorView rin[6] = {q_bhsd, TensorView{}, TensorView{}, TensorView{},
-                                 TensorView{}, pos_view};
+            RoPEInputs q_rope_in;
+            q_rope_in.input = q_bhsd;
+            q_rope_in.position_ids = pos_view;
             {
                 PhaseTimer t(m.prof.rope_ms, m.prof_on);
-                st = m.rope->compute({&q_rope, 1}, rin, ctx);
+                st = nnops::rope(m.rope_attrs, q_rope, q_rope_in, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -831,16 +819,17 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView k_rope = s.k_rope.view();
             {
                 PhaseTimer t(m.prof.permute_ms, m.prof_on);
-                st = m.permute->compute({&k_bhsd, 1}, {&k_row, 1}, ctx);
+                st = nnops::permute(m.permute_attrs, k_bhsd, k_row, ctx);
             }
             if (st != Status::ok) {
                 return st;
             }
-            TensorView kin[6] = {k_bhsd, TensorView{}, TensorView{}, TensorView{},
-                                 TensorView{}, pos_view};
+            RoPEInputs k_rope_in;
+            k_rope_in.input = k_bhsd;
+            k_rope_in.position_ids = pos_view;
             {
                 PhaseTimer t(m.prof.rope_ms, m.prof_on);
-                st = m.rope->compute({&k_rope, 1}, kin, ctx);
+                st = nnops::rope(m.rope_attrs, k_rope, k_rope_in, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -893,11 +882,17 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView v_cache = make_view({1, Hkv, m.capacity, D}, DataType::s8, vp);
             TensorView k_scale = make_view({1, Hkv, m.capacity}, DataType::f32, ksp);
             TensorView v_scale = make_view({1, Hkv, m.capacity}, DataType::f32, vsp);
-            TensorView ins[9] = {q, k_cache, v_cache, len_view, pos_view, k_scale, v_scale,
-                                 TensorView{}, TensorView{}};
+            CausalAttentionInputs ins;
+            ins.query = q;
+            ins.k_cache = k_cache;
+            ins.v_cache = v_cache;
+            ins.kv_seqlens = len_view;
+            ins.position_ids = pos_view;
+            ins.k_scale = k_scale;
+            ins.v_scale = v_scale;
             TensorView out = s.attn_bhsd.view();
             PhaseTimer t(m.prof.attention_ms, m.prof_on);
-            const Status st = m.attn->compute({&out, 1}, ins, ctx);
+            const Status st = nnops::causal_attention(m.attn_attrs, out, ins, ctx);
             if (st != Status::ok) {
                 return st;
             }
@@ -910,7 +905,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             Status st;
             {
                 PhaseTimer t(m.prof.permute_ms, m.prof_on);
-                st = m.permute->compute({&attn_row, 1}, {&attn_bhsd, 1}, ctx);
+                st = nnops::permute(m.permute_attrs, attn_row, attn_bhsd, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -919,7 +914,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView o = s.o.view();
             {
                 PhaseTimer t(m.prof.o_proj_ms, m.prof_on);
-                st = run_linear(*m.linear, o, merged, lw.o_proj, nullptr, ctx);
+                st = run_linear(m.linear_attrs, o, merged, lw.o_proj, nullptr, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -928,7 +923,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView ins[2] = {x_in->view(), o};
             {
                 PhaseTimer t(m.prof.residual_ms, m.prof_on);
-                st = m.add->compute({&h, 1}, ins, ctx);
+                st = nnops::eltwise(m.add_attrs, h, ins[0], ins[1], ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -939,8 +934,10 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
         {
             PhaseTimer t(m.prof.norm_ms, m.prof_on);
             TensorView xn2 = s.xn.view();
-            TensorView ins[2] = {s.h.view(), lw.ffn_norm.view()};
-            const Status st = m.norm->compute({&xn2, 1}, ins, ctx);
+            NormInputs ins;
+            ins.input = s.h.view();
+            ins.scale = lw.ffn_norm.view();
+            const Status st = norm(m.norm_attrs, xn2, ins, ctx);
             if (st != Status::ok) {
                 return st;
             }
@@ -954,7 +951,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             Status st;
             {
                 PhaseTimer t(m.prof.ffn_gate_ms, m.prof_on);
-                st = m.linear_silu->compute({&gate, 1}, gin, ctx);
+                st = linear(m.linear_silu_attrs, gate, gin[0], gin[1], {}, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -963,7 +960,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView uin[2] = {xn2, lw.up_proj.view()};
             {
                 PhaseTimer t(m.prof.ffn_up_ms, m.prof_on);
-                st = m.linear->compute({&up, 1}, uin, ctx);
+                st = linear(m.linear_attrs, up, uin[0], uin[1], {}, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -972,7 +969,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView min[2] = {gate, up};
             {
                 PhaseTimer t(m.prof.ffn_mul_ms, m.prof_on);
-                st = m.mul->compute({&act, 1}, min, ctx);
+                st = nnops::eltwise(m.mul_attrs, act, min[0], min[1], ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -980,7 +977,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             TensorView ffn = s.ffn.view();
             {
                 PhaseTimer t(m.prof.ffn_down_ms, m.prof_on);
-                st = run_linear(*m.linear, ffn, act, lw.down_proj, nullptr, ctx);
+                st = run_linear(m.linear_attrs, ffn, act, lw.down_proj, nullptr, ctx);
             }
             if (st != Status::ok) {
                 return st;
@@ -992,7 +989,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
             PhaseTimer t(m.prof.residual_ms, m.prof_on);
             TensorView out = x_out->view();
             TensorView ins[2] = {s.h.view(), s.ffn.view()};
-            const Status st = m.add->compute({&out, 1}, ins, ctx);
+            const Status st = nnops::eltwise(m.add_attrs, out, ins[0], ins[1], ctx);
             if (st != Status::ok) {
                 return st;
             }
@@ -1008,11 +1005,13 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
                       static_cast<uint8_t*>(x_in->data()) +
                           static_cast<size_t>(S - 1) * static_cast<size_t>(hidden) * esize);
         TensorView ln = s.last_norm.view();
-        TensorView ins[2] = {last, w.final_norm.view()};
+        NormInputs ins;
+        ins.input = last;
+        ins.scale = w.final_norm.view();
         Status st;
         {
             PhaseTimer t(m.prof.norm_ms, m.prof_on);
-            st = m.norm->compute({&ln, 1}, ins, ctx);
+            st = norm(m.norm_attrs, ln, ins, ctx);
         }
         if (st != Status::ok) {
             return st;
@@ -1021,7 +1020,7 @@ Status Qwen2State::run(const Qwen2Weights& w, std::span<const int64_t> tokens,
         const Q4Matrix& head = w.cfg.tie_word_embeddings ? w.embed : w.lm_head;
         {
             PhaseTimer t(m.prof.lm_head_ms, m.prof_on);
-            st = run_linear(*m.linear, logits, ln, head, nullptr, ctx);
+            st = run_linear(m.linear_attrs, logits, ln, head, nullptr, ctx);
             if (st != Status::ok) {
                 return st;
             }

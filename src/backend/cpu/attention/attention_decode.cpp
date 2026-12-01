@@ -143,7 +143,7 @@ inline void dot_row4x2(const Q* q0, const Q* q1, const KV* k0, const KV* k1, con
 template <class T, class KV>
 void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                           const AttentionPlan& plan, void* workspace)
+                           const AttentionPlan& plan, void* scratch)
 {
     constexpr bool kInt8 = std::is_same_v<KV, int8_t>;
     const auto& Q = inputs[0];
@@ -206,7 +206,7 @@ void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
     const int64_t NG = units * splits;
 
     const int64_t per_slot = plan.decode_elems; // f32: [scores][o_acc][max][sum]
-    float* ws = static_cast<float*>(workspace);
+    float* ws = static_cast<float*>(scratch);
     float* partials = ws + plan.num_slots * per_slot;
 
     constexpr int64_t lanes = simd::simd_default_lane_f32;

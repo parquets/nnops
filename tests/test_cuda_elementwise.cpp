@@ -52,7 +52,8 @@ void run_activation(ActivationType type, std::vector<int64_t> shape, DataType dt
     // approximation, so this is a tolerance compare, not a byte compare.
     const float tol_abs = dt == DataType::f16 ? kF16Abs : kF32Abs;
     const float tol_rel = dt == DataType::f16 ? kF16Rel : kF32Rel;
-    run_op_close([&](Backend be) { return Activation::create(attrs, be); }, ins,
+    run_op_close(free_op(attrs, activation_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }), ins,
                  tol_abs, tol_rel, what);
 }
 
@@ -71,8 +72,12 @@ void run_softmax(std::vector<int64_t> shape, int64_t axis, DataType dt,
     const bool pad = padded && !is_channel_last(layout);
     HostTensor in = make_host_random(shape, dt, pad, 19, -4.0f, 4.0f, layout);
     const HostTensor ins[] = {in};
-    run_op_close([&](Backend be) { return Softmax::create(attrs, be); }, ins,
-                 tol_abs, tol_rel, what);
+    run_op_close(free_op(attrs, softmax_output_desc,
+                         [](const SoftmaxAttributes& a, std::span<TensorView> o,
+                            std::span<const TensorView> i, const ComputeContext& c) {
+                             return softmax(a, o[0], i[0], c);
+                         }),
+                 ins, tol_abs, tol_rel, what);
 }
 
 }  // namespace
@@ -153,7 +158,7 @@ NNOPS_TEST(cuda_softmax_temperature) {
 }
 
 NNOPS_TEST(cuda_eltwise_broadcast) {
-    // The operator broadcasts under the NumPy rules (`Eltwise::validate` says
+    // The operator broadcasts under the NumPy rules (eltwise's contract says
     // so); the CUDA kernels used to assume both operands had the output's
     // shape, so a bias add read past the short operand.
     const auto run = [](EltwiseType type, std::vector<int64_t> as, std::vector<int64_t> bs,
@@ -164,7 +169,8 @@ NNOPS_TEST(cuda_eltwise_broadcast) {
         HostTensor a = make_host_random(as, DataType::f32, false, 31, -1.0f, 1.0f);
         HostTensor b = make_host_random(bs, DataType::f32, false, 32, -1.0f, 1.0f);
         const HostTensor ins[] = {a, b};
-        run_op_close([&](Backend be) { return Eltwise::create(attrs, be); }, ins, 1e-5f, 1e-5f,
+        run_op_close(free_op(attrs, eltwise_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }), ins, 1e-5f, 1e-5f,
                      what, padded_out);
     };
     // Trailing-axis broadcast: the bias add a graph produces.
@@ -188,7 +194,8 @@ NNOPS_TEST(cuda_eltwise_broadcast) {
     HostTensor b = make_host_random(std::vector<int64_t>{24}, DataType::f16, false, 34,
                                     -1.0f, 1.0f);
     const HostTensor ins[] = {a, b};
-    run_op_close([&](Backend be) { return Eltwise::create(attrs, be); }, ins, 2e-3f, 2e-3f,
+    run_op_close(free_op(attrs, eltwise_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }), ins, 2e-3f, 2e-3f,
                  "eltwise broadcast f16");
 }
 
@@ -243,7 +250,8 @@ NNOPS_TEST(cuda_activation_quant_per_tensor) {
                              ActivationType::LeakyRelu}) {
         ActivationAttributes attrs;
         attrs.type = t;
-        run_quant_op([&](Backend b) { return Activation::create(attrs, b); },
+        run_quant_op(free_op(attrs, activation_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
                      std::span<const TensorView>(ins, 1),
                      std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                      "activation quant per-tensor");
@@ -261,7 +269,8 @@ NNOPS_TEST(cuda_activation_quant_pairs_and_tokens) {
         const HostTensor* owners[] = {&x};
         ActivationAttributes attrs;
         attrs.type = ActivationType::HardSwish;
-        run_quant_op([&](Backend b) { return Activation::create(attrs, b); },
+        run_quant_op(free_op(attrs, activation_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
                      std::span<const TensorView>(ins, 1),
                      std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                      "activation quant u8");
@@ -276,7 +285,8 @@ NNOPS_TEST(cuda_activation_quant_pairs_and_tokens) {
         const HostTensor* owners[] = {&x};
         ActivationAttributes attrs;
         attrs.type = ActivationType::Elu;
-        run_quant_op([&](Backend b) { return Activation::create(attrs, b); },
+        run_quant_op(free_op(attrs, activation_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
                      std::span<const TensorView>(ins, 1),
                      std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                      "activation quant s8 to u8");
@@ -295,7 +305,8 @@ NNOPS_TEST(cuda_activation_quant_pairs_and_tokens) {
         const HostTensor* owners[] = {&x};
         ActivationAttributes attrs;
         attrs.type = ActivationType::Gelu;
-        run_quant_op([&](Backend b) { return Activation::create(attrs, b); },
+        run_quant_op(free_op(attrs, activation_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
                      std::span<const TensorView>(ins, 1),
                      std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                      "activation quant per-token");
@@ -313,7 +324,8 @@ NNOPS_TEST(cuda_unary_quant) {
     for (UnaryType t : {UnaryType::Exp, UnaryType::Tanh, UnaryType::Abs, UnaryType::Sign}) {
         UnaryAttributes attrs;
         attrs.type = t;
-        run_quant_op([&](Backend b) { return Unary::create(attrs, b); },
+        run_quant_op(free_op(attrs, unary_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
                      std::span<const TensorView>(ins, 1),
                      std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                      "unary quant per-tensor");
@@ -338,7 +350,8 @@ NNOPS_TEST(cuda_unary_quant_per_token_u8) {
     const HostTensor* owners[] = {&x};
     UnaryAttributes attrs;
     attrs.type = UnaryType::Sin;
-    run_quant_op([&](Backend b) { return Unary::create(attrs, b); },
+    run_quant_op(free_op(attrs, unary_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
                  std::span<const TensorView>(ins, 1),
                  std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
                  "unary quant per-token u8");
@@ -359,7 +372,8 @@ NNOPS_TEST(cuda_eltwise_quant) {
                           EltwiseType::Sub}) {
         EltwiseAttributes attrs;
         attrs.type = t;
-        run_quant_op([&](Backend be) { return Eltwise::create(attrs, be); },
+        run_quant_op(free_op(attrs, eltwise_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
                      std::span<const TensorView>(ins, 2),
                      std::span<const HostTensor* const>(owners, 2), yq, 1.0f,
                      "eltwise quant per-tensor");

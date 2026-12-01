@@ -25,15 +25,9 @@
 
 namespace nnops {
 
-struct Lstm::Impl {
-    using KernelFn = detail::RecurrentKernelFn;
-    KernelFn kernel_fn = nullptr;
-};
-Lstm::~Lstm() = default;
-
 namespace {
 
-auto resolve_lstm_kernel(Backend backend) -> Lstm::Impl::KernelFn
+auto resolve_lstm_kernel(Backend backend) -> detail::RecurrentKernelFn
 {
     switch (backend) {
     case Backend::CPU:
@@ -68,47 +62,67 @@ detail::RecurrentSpec lstm_spec(const LstmAttributes& a)
     return s;
 }
 
+constexpr size_t kSlots = 8;
+
 } // anonymous namespace
 
-NNOPS_OP_CREATE(Lstm, LstmAttributes)
-
-Lstm::Lstm(const LstmAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
-{
-    impl_->kernel_fn = resolve_lstm_kernel(backend);
-}
-
-std::vector<TensorDesc> Lstm::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status lstm_output_desc(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& y, TensorDesc& y_h, TensorDesc& y_c)
 {
     if (inputs.size() < 3) {
-        return {};
+        return Status::invalid_argument;
     }
-    return recurrent_output_shape(attrs_.hidden_size, rnn_num_directions(attrs_.direction),
-                                  /*with_cell=*/true, inputs);
+    const std::vector<TensorDesc> shape =
+        recurrent_output_shape(attrs.hidden_size, rnn_num_directions(attrs.direction),
+                               /*with_cell=*/true, inputs);
+    y = shape[0];
+    y_h = shape[1];
+    y_c = shape[2];
+    return Status::ok;
 }
 
-Status Lstm::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
+Status lstm_validate(const LstmAttributes& attrs, std::span<const TensorDesc> inputs,
+                     std::span<const TensorDesc> outputs)
 {
-    if (attrs_.layout != 0) {
+    if (attrs.layout != 0) {
         return Status::unsupported;
     }
-    return detail::recurrent_check(backend_, lstm_spec(attrs_), inputs, outputs,
-                                   /*with_cell=*/true);
+    return detail::recurrent_check(lstm_spec(attrs), inputs, outputs, /*with_cell=*/true);
 }
 
-Status Lstm::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                     const ComputeContext& ctx, void* workspace)
+Status lstm(const LstmAttributes& attrs, TensorView& y, TensorView& y_h, TensorView& y_c,
+            const RecurrentInputs& inputs, const ComputeContext& ctx)
 {
-    (void)workspace;
-    NNOPS_TRY(validate_views(outputs, inputs));
-    return detail::recurrent_run(backend_, lstm_spec(attrs_), impl_->kernel_fn, outputs, inputs,
-                                 ctx);
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    TensorView outs[] = {y, y_h, y_c};
+
+    NNOPS_TRY(detail::recurrent_bf16_gate(ctx.backend, outs, in));
+    detail::SmallVector<TensorDesc, kSlots> in_d;
+    for (const auto& v : in) {
+        in_d.push_back(v.desc());
+    }
+    const TensorDesc out_d[3] = {y.desc(), y_h.desc(), y_c.desc()};
+    NNOPS_TRY(lstm_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                            std::span<const TensorDesc>(out_d, 3)));
+    return detail::recurrent_run(ctx.backend, lstm_spec(attrs), resolve_lstm_kernel(ctx.backend),
+                                 outs, in, ctx);
 }
 
-void Lstm::prepackWeights(std::span<const TensorView> inputs, std::span<TensorView> outputs,
-                          const ComputeContext& ctx)
+Status lstm_prepack_desc(const LstmAttributes& attrs, const RecurrentInputs& inputs,
+                         const ComputeContext& ctx, TensorDesc& out)
 {
-    detail::recurrent_prepack(backend_, lstm_spec(attrs_), inputs, outputs, ctx);
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    return detail::recurrent_prepack_query(ctx.backend, lstm_spec(attrs), in, ctx, out);
+}
+
+Status lstm_prepack(const LstmAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
+                    const ComputeContext& ctx)
+{
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    return detail::recurrent_prepack_fill(ctx.backend, lstm_spec(attrs), in, dst, ctx);
 }
 
 } // namespace nnops

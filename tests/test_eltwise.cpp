@@ -18,6 +18,7 @@
 /// set on them — only the float paths exercise it.
 
 #include "nnops/ops/eltwise.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/compare.hpp"
@@ -40,21 +41,21 @@ NNOPS_TEST(eltwise_add_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 6.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 8.0f, 1e-6f);
@@ -73,21 +74,21 @@ NNOPS_TEST(eltwise_sub_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Sub;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 7.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 15.0f, 1e-6f);
@@ -105,21 +106,21 @@ NNOPS_TEST(eltwise_mul_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 6.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 12.0f, 1e-6f);
@@ -138,21 +139,21 @@ NNOPS_TEST(eltwise_div_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Div;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 3.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 4.0f, 1e-6f);
@@ -171,21 +172,21 @@ NNOPS_TEST(eltwise_add_to) {
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
     attrs.add_to = true;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 10.0f + 2.0f + 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 20.0f + 3.0f + 2.0f, 1e-6f);
@@ -198,22 +199,22 @@ NNOPS_TEST(eltwise_random_add) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1000);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1000);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
     std::vector<float> out_buf(1000);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 1000; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], a_vec[i] + b_vec[i], 1e-4f);
@@ -226,22 +227,22 @@ NNOPS_TEST(eltwise_random_mul) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 500);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 500);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
     std::vector<float> out_buf(500);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 500; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], a_vec[i] * b_vec[i], 1e-4f);
@@ -259,22 +260,22 @@ NNOPS_TEST(eltwise_2d_add) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 6; ++i) {
         NNOPS_EXPECT_NEAR(out_data[i], 7.0f, 1e-6f);
@@ -292,21 +293,21 @@ NNOPS_TEST(eltwise_min_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Min;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-6f);   // min(1, 3)
     NNOPS_EXPECT_NEAR(out_data[1], 2.0f, 1e-6f);   // min(5, 2)
@@ -325,21 +326,21 @@ NNOPS_TEST(eltwise_max_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Max;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 3.0f, 1e-6f);   // max(1, 3)
     NNOPS_EXPECT_NEAR(out_data[1], 5.0f, 1e-6f);   // max(5, 2)
@@ -359,16 +360,16 @@ NNOPS_TEST(eltwise_min_add_to) {
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Min;
     attrs.add_to = true;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 100.0f + 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_data[1], 200.0f + 4.0f, 1e-6f);
@@ -381,17 +382,17 @@ NNOPS_TEST(eltwise_random_min) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Min;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
     std::vector<float> out_buf(1000);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 1000; ++i) {
         float expected = a_vec[i] < b_vec[i] ? a_vec[i] : b_vec[i];
@@ -405,17 +406,17 @@ NNOPS_TEST(eltwise_random_max) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Max;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
     std::vector<float> out_buf(1000);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 1000; ++i) {
         float expected = a_vec[i] > b_vec[i] ? a_vec[i] : b_vec[i];
@@ -434,21 +435,21 @@ NNOPS_TEST(eltwise_pow_1d) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Pow;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 4.0f, 1e-5f);    // 2^2
     NNOPS_EXPECT_NEAR(out_data[1], 27.0f, 1e-5f);   // 3^3
@@ -468,16 +469,16 @@ NNOPS_TEST(eltwise_pow_add_to) {
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Pow;
     attrs.add_to = true;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    auto output = test::make_channel_first(descs[0], out_data);
+    auto output = test::make_channel_first(desc0, out_data);
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_data[0], 10.0f + 4.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_data[1], 20.0f + 9.0f, 1e-5f);
@@ -490,17 +491,17 @@ NNOPS_TEST(eltwise_random_pow) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Pow;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
     std::vector<float> out_buf(1000);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 1000; ++i) {
         float expected = std::pow(a_vec[i], b_vec[i]);
@@ -522,20 +523,20 @@ NNOPS_TEST(eltwise_min_max_2d) {
     {
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Min;
-        auto op = Eltwise::create(attrs, Backend::CPU);
-
+    
         auto d_a = a.desc();
         auto d_b = b.desc();
         const TensorDesc desc_arr[] = {d_a, d_b};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-        NNOPS_EXPECT_EQ(descs[0].rank, 2);
-        NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-        NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+        NNOPS_EXPECT_EQ(desc0.rank, 2);
+        NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+        NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
-        auto output = test::make_channel_first(descs[0], min_out);
+        auto output = test::make_channel_first(desc0, min_out);
         const TensorView ins[] = {a, b};
-        op->compute(output, ins);
+        eltwise(attrs, output, ins[0], ins[1]);
     }
 
     NNOPS_EXPECT_NEAR(min_out[0], 1.0f, 1e-6f);  // min(1, 4)
@@ -549,16 +550,16 @@ NNOPS_TEST(eltwise_min_max_2d) {
     {
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Max;
-        auto op = Eltwise::create(attrs, Backend::CPU);
-
+    
         auto d_a = a.desc();
         auto d_b = b.desc();
         const TensorDesc desc_arr[] = {d_a, d_b};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-        auto output = test::make_channel_first(descs[0], max_out);
+        auto output = test::make_channel_first(desc0, max_out);
         const TensorView ins[] = {a, b};
-        op->compute(output, ins);
+        eltwise(attrs, output, ins[0], ins[1]);
     }
 
     NNOPS_EXPECT_NEAR(max_out[0], 4.0f, 1e-6f);  // max(1, 4)
@@ -582,19 +583,19 @@ NNOPS_TEST(eltwise_random_add_f16) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(500);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 500; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -617,19 +618,19 @@ NNOPS_TEST(eltwise_random_mul_f16) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     auto d_a = a.desc();
     auto d_b = b.desc();
     const TensorDesc desc_arr[] = {d_a, d_b};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, desc_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(300);
-    auto output = test::make_channel_first(descs[0], out_buf.data());
+    auto output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     for (int i = 0; i < 300; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -653,13 +654,12 @@ NNOPS_TEST(eltwise_quant_per_tensor_add_s8) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     int8_t out_buf[4] = {};
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_EQ(out_buf[0], 6);
     NNOPS_EXPECT_EQ(out_buf[1], 8);
@@ -683,13 +683,12 @@ NNOPS_TEST(eltwise_quant_per_token_sub_s8) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Sub;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     int8_t out_buf[6] = {};
     TensorView output(shape, DataType::s8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     // Row0 (scale 0.5): a=[3,4.5,6] b=[0.5,1,1.5] → sub=[2.5,3.5,4.5] → /0.5=[5,7,9]
     // Row1 (scale 0.25): a=[3.75,4.5,5.25] b=[1,1.25,1.5] → sub=[2.75,3.25,3.75] → /0.25=[11,13,15]
@@ -714,13 +713,12 @@ NNOPS_TEST(eltwise_quant_per_tensor_add_u8) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     uint8_t out_buf[3] = {};
     TensorView output(shape, DataType::u8, out_buf, TensorLayout::Dense, qp);
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    eltwise(attrs, output, ins[0], ins[1]);
 
     // dequant a=[0,0.5,1] b=[0,1,2] → add=[0,1.5,3] → /0.5+128 → [128,131,134]
     NNOPS_EXPECT_EQ(out_buf[0], 128);
@@ -742,18 +740,18 @@ NNOPS_TEST(eltwise_broadcast_scalar) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    NNOPS_EXPECT_TRUE(descs[0].rank == 3 && descs[0].dims[0] == 2 &&
-                      descs[0].dims[1] == 3 && descs[0].dims[2] == 4);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    NNOPS_EXPECT_TRUE(desc0.rank == 3 && desc0.dims[0] == 2 &&
+                      desc0.dims[1] == 3 && desc0.dims[2] == 4);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     for (size_t i = 0; i < a_vec.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], a_vec[i] * 2.5f, 1e-5f);
@@ -767,17 +765,17 @@ NNOPS_TEST(eltwise_broadcast_row) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    NNOPS_EXPECT_TRUE(descs[0].rank == 2 && descs[0].dims[0] == 3);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    NNOPS_EXPECT_TRUE(desc0.rank == 2 && desc0.dims[0] == 3);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     for (int64_t r = 0; r < 3; ++r) {
         for (int64_t c = 0; c < 4; ++c) {
@@ -795,15 +793,15 @@ NNOPS_TEST(eltwise_broadcast_column) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Sub;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     for (int64_t r = 0; r < 3; ++r) {
         for (int64_t c = 0; c < 4; ++c) {
@@ -821,17 +819,17 @@ NNOPS_TEST(eltwise_broadcast_rank_mismatch) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Div;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    NNOPS_EXPECT_TRUE(descs[0].rank == 3 && descs[0].dims[2] == 4);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    NNOPS_EXPECT_TRUE(desc0.rank == 3 && desc0.dims[2] == 4);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     for (size_t i = 0; i < b_vec.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], a_vec[i % 4] / b_vec[i], 1e-5f);
@@ -845,15 +843,15 @@ NNOPS_TEST(eltwise_broadcast_add_to) {
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
     attrs.add_to = true;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 1.0f);
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()), 1.0f);
+    auto out = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     for (size_t i = 0; i < a_vec.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], 1.0f + a_vec[i] * b_vec[i % 5], 1e-5f);
@@ -876,17 +874,17 @@ NNOPS_TEST(eltwise_broadcast_per_channel) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc descs_in[] = {a.desc(), scale.desc()};
-    auto descs = op->getOutputTensorDesc(descs_in);
-    NNOPS_EXPECT_TRUE(descs[0].layout == TensorLayout::NHWC);
+    TensorDesc desc0;
+    eltwise_output_desc(attrs, descs_in, desc0);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::NHWC);
 
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+    std::vector<float> out_buf(static_cast<size_t>(desc0.numel()));
     TensorView out(a_shape, DataType::f32, out_buf.data(), TensorLayout::NHWC);
 
     const TensorView ins[] = {a, scale};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, ins[0], ins[1])));
 
     const auto got = test::to_channel_first<float>(out_buf, N, C, H * W);
     for (int64_t i = 0; i < N * C * H * W; ++i) {
@@ -904,9 +902,8 @@ NNOPS_TEST(eltwise_broadcast_rejects_incompatible) {
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     const TensorDesc ins[] = {a, b};
     const TensorDesc outs[] = {o};
-    NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(eltwise_validate(attrs, ins, outs) == Status::invalid_argument);
 }

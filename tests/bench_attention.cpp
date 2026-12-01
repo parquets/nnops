@@ -18,10 +18,11 @@
 /// per call. Both sit behind the same hooks, so two tables differ only in their
 /// scheduler.
 
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 #include "backend/cpu/attention/attention.h"        // get_attention_plan, AttentionConfig
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -190,12 +191,12 @@ void run_mha(const MhaCase& c, const std::vector<int>& threads, int iters) {
         mask_view = m;
     }
 
-    GroupQueryAttentionAttributes attrs{};
+    AttentionAttributes attrs{};
     attrs.num_heads = H;
     attrs.scale = 0.0f;   // auto 1/sqrt(D)
-    attrs.causal = c.causal;
+    const bool causal = c.causal;
 
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
+    auto op = test::AttentionOp::create(attrs, causal, Backend::CPU);
 
     // The cache form reads a [B, H, Sk, D] cache with the step's rows at the
     // tail; the explicit form reads K/V with the bias at slot 3.
@@ -278,7 +279,7 @@ void run_mha(const MhaCase& c, const std::vector<int>& threads, int iters) {
     }
 
     const auto gflops = measure(threads, iters, flops, [&](const ComputeContext& ctx) {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     });
     print_row(threads, gflops);
 }
@@ -326,12 +327,12 @@ void run_gqa(const GqaCase& c, const std::vector<int>& threads, int iters) {
         past_v = vb;
     }
 
-    GroupQueryAttentionAttributes attrs{};
+    AttentionAttributes attrs{};
     attrs.num_heads    = c.H;
     attrs.kv_num_heads = c.Hkv;
-    attrs.causal       = c.causal;
+    const bool causal  = c.causal;
 
-    auto op = GroupQueryAttention::create(attrs, Backend::CPU);
+    auto op = test::AttentionOp::create(attrs, causal, Backend::CPU);
 
     // The cache form reads a [B, H_kv, Sk, D] cache with the step's rows at
     // the tail; the explicit form reads K/V.
@@ -418,7 +419,7 @@ void run_gqa(const GqaCase& c, const std::vector<int>& threads, int iters) {
                 plan.workspace_size);
 
     const auto gflops = measure(threads, iters, flops, [&](const ComputeContext& ctx) {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     });
     print_row(threads, gflops);
 }
@@ -475,7 +476,7 @@ void run_mla(const MlaCase& c, const std::vector<int>& threads, int iters) {
     attrs.causal           = c.causal;
     attrs.position_offset  = Sk_past > 0 ? Sk_past : -1;
 
-    auto op = MultiLatentAttention::create(attrs, Backend::CPU);
+    auto op = test::MultiLatentAttentionOp::create(attrs, Backend::CPU);
 
     std::vector<TensorDesc> descs = {q.desc(), kv.desc()};
     std::vector<TensorView> ins   = {q, kv};
@@ -523,7 +524,7 @@ void run_mla(const MlaCase& c, const std::vector<int>& threads, int iters) {
                 plan.workspace_size);
 
     const auto gflops = measure(threads, iters, flops, [&](const ComputeContext& ctx) {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     });
     print_row(threads, gflops);
 }
@@ -638,12 +639,12 @@ DtypeArm make_mha_arm(const MhaCase& c, double& flops) {
         ins[3] = adopt(m_buf, mshape, 14);   // attention_bias
     }
 
-    GroupQueryAttentionAttributes attrs{};
+    AttentionAttributes attrs{};
     attrs.num_heads = c.H;
     attrs.scale = 0.0f;   // auto 1/sqrt(D)
-    attrs.causal = c.causal;
-    auto op = std::shared_ptr<GroupQueryAttention>(
-        GroupQueryAttention::create(attrs, Backend::CPU));
+    const bool causal = c.causal;
+    auto op = std::shared_ptr<test::AttentionOp>(
+        test::AttentionOp::create(attrs, causal, Backend::CPU));
 
     std::vector<TensorDesc> descs;
     descs.reserve(ins.size());
@@ -681,7 +682,7 @@ DtypeArm make_mha_arm(const MhaCase& c, double& flops) {
                                                   /*use_thread_slots=*/true));
     arm.run = [op, ins = std::move(ins), output, q_buf, k_buf, v_buf, m_buf, ck_buf,
                cv_buf, out_buf](const ComputeContext& ctx) mutable {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     };
     return arm;
 }
@@ -752,12 +753,12 @@ DtypeArm make_gqa_arm(const GqaCase& c, double& flops) {
         ins[2] = TensorView(cdims, dt_of<T>(), cv_buf->data());
     }
 
-    GroupQueryAttentionAttributes attrs{};
+    AttentionAttributes attrs{};
     attrs.num_heads    = c.H;
     attrs.kv_num_heads = c.Hkv;
-    attrs.causal       = c.causal;
-    auto op = std::shared_ptr<GroupQueryAttention>(
-        GroupQueryAttention::create(attrs, Backend::CPU));
+    const bool causal  = c.causal;
+    auto op = std::shared_ptr<test::AttentionOp>(
+        test::AttentionOp::create(attrs, causal, Backend::CPU));
 
     std::vector<TensorDesc> descs;
     descs.reserve(ins.size());
@@ -795,7 +796,7 @@ DtypeArm make_gqa_arm(const GqaCase& c, double& flops) {
                                                   thread_list().back(), true));
     arm.run = [op, ins = std::move(ins), output, q_buf, k_buf, v_buf, pk_buf, pv_buf,
                ck_buf, cv_buf, out_buf](const ComputeContext& ctx) mutable {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     };
     return arm;
 }
@@ -833,8 +834,8 @@ DtypeArm make_mla_arm(const MlaCase& c, double& flops) {
     attrs.v_head_dim       = c.vdim;
     attrs.causal           = c.causal;
     attrs.position_offset  = Sk_past > 0 ? Sk_past : -1;
-    auto op = std::shared_ptr<MultiLatentAttention>(
-        MultiLatentAttention::create(attrs, Backend::CPU));
+    auto op = std::shared_ptr<test::MultiLatentAttentionOp>(
+        test::MultiLatentAttentionOp::create(attrs, Backend::CPU));
 
     std::vector<TensorDesc> descs;
     descs.reserve(ins.size());
@@ -867,7 +868,7 @@ DtypeArm make_mla_arm(const MlaCase& c, double& flops) {
                                                   thread_list().back(), true));
     arm.run = [op, ins = std::move(ins), output, q_buf, kv_buf, pkv_buf, out_buf]
               (const ComputeContext& ctx) mutable {
-        op->compute(output, ins, ctx, nullptr);
+        op->compute(output, ins, ctx);
     };
     return arm;
 }
@@ -1126,15 +1127,14 @@ void bench_gqa_qk8_ab(const char* tag, int64_t B, int64_t Sq, int64_t Sk, int64_
     TensorView vsc(sdim, DataType::f32, sv.data());
     const std::vector<TensorView> ins = {q, ck, cv, TensorView{}, TensorView{}, ksc, vsc};
 
-    GroupQueryAttentionAttributes attrs{};
+    AttentionAttributes attrs{};
     attrs.num_heads = H;
     attrs.kv_num_heads = Hkv;
-    attrs.causal = true;
-    auto op_fp = GroupQueryAttention::create(attrs, Backend::CPU);
+    auto op_fp = test::AttentionOp::create(attrs, /*causal=*/true, Backend::CPU);
     attrs.quantize_query = true;
-    auto op_q8 = GroupQueryAttention::create(attrs, Backend::CPU);
+    auto op_q8 = test::AttentionOp::create(attrs, /*causal=*/true, Backend::CPU);
     attrs.quantize_pv = true;
-    auto op_qp8 = GroupQueryAttention::create(attrs, Backend::CPU);
+    auto op_qp8 = test::AttentionOp::create(attrs, /*causal=*/true, Backend::CPU);
 
     std::vector<TensorDesc> descs;
     for (const auto& t : ins) { descs.push_back(t.desc()); }
@@ -1176,9 +1176,9 @@ void bench_gqa_qk8_ab(const char* tag, int64_t B, int64_t Sq, int64_t Sk, int64_
         std::vector<double> ns_fp, ns_q8, ns_qp8;
         for (int r = 0; r < 3; ++r) {
             for (auto* arm : {op_fp.get(), op_q8.get(), op_qp8.get()}) {
-                for (int i = 0; i < 2; ++i) { arm->compute(output, ins, use_ctx, nullptr); }
+                for (int i = 0; i < 2; ++i) { arm->compute(output, ins, use_ctx); }
                 const auto t0 = std::chrono::high_resolution_clock::now();
-                for (int i = 0; i < iters; ++i) { arm->compute(output, ins, use_ctx, nullptr); }
+                for (int i = 0; i < iters; ++i) { arm->compute(output, ins, use_ctx); }
                 const auto t1 = std::chrono::high_resolution_clock::now();
                 const double per_call =
                     std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;

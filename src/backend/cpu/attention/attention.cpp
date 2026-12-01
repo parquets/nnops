@@ -9,13 +9,14 @@
 /// scratch once, and dispatches.
 ///
 /// The only per-operator code here is the attribute → AttentionConfig mapping
-/// at the bottom: GroupQueryAttention (which also covers ordinary MHA, its
-/// H_kv == H case) and MultiLatentAttention both run the kernels above.
+/// at the bottom: attention() (which also covers ordinary MHA, its H_kv == H
+/// case), its causal_attention() twin and MultiLatentAttention all run the
+/// kernels above.
 
 #include "attention_internal.h"
 #include "backend/cpu/common/dtype_dispatch.hpp"
 #include "backend/cpu/common/scratch.hpp" // context-bound scratch
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 
 namespace nnops::backend::cpu {
@@ -269,8 +270,7 @@ Status apply_output_gate(const AttentionConfig& cfg, TensorView& output,
 // =========================================================================
 
 Status attention_cpu(const AttentionConfig& cfg, std::span<TensorView> outputs,
-                     std::span<const TensorView> inputs, const ComputeContext& ctx,
-                     void* /*workspace*/)
+                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (outputs.empty()) {
         return Status::invalid_argument;
@@ -292,19 +292,19 @@ Status attention_cpu(const AttentionConfig& cfg, std::span<TensorView> outputs,
 //  Operator entry points
 // =========================================================================
 
-Status group_query_attention_cpu(const GroupQueryAttentionAttributes& attrs,
-                                 std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                                 const ComputeContext& ctx, void* workspace)
+Status attention_op_cpu(const AttentionAttributes& attrs, bool causal,
+                        std::span<TensorView> outputs, std::span<const TensorView> inputs,
+                        const ComputeContext& ctx)
 {
-    return attention_cpu(make_attention_config(attrs), outputs, inputs, ctx, workspace);
+    return attention_cpu(make_attention_config(attrs, causal), outputs, inputs, ctx);
 }
 
 Status multi_latent_attention_cpu(const MultiLatentAttentionAttributes& attrs,
                                   TensorView& output, std::span<const TensorView> inputs,
-                                  const ComputeContext& ctx, void* workspace)
+                                  const ComputeContext& ctx)
 {
     std::span<TensorView> outputs(&output, 1);
-    return attention_cpu(make_attention_config(attrs), outputs, inputs, ctx, workspace);
+    return attention_cpu(make_attention_config(attrs), outputs, inputs, ctx);
 }
 
 } // namespace nnops::backend::cpu

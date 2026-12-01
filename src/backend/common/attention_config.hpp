@@ -3,11 +3,11 @@
 /// @brief The head geometry and behaviour one attention call is run with —
 ///        the description the CPU core and the CUDA kernel both read.
 ///
-/// GroupQueryAttention (which covers ordinary MHA as its H_kv == H case) and
-/// MultiLatentAttention differ only in how their attributes and input slots
-/// describe a head geometry; AttentionConfig is that description. Each
-/// operator's front end maps its onnxruntime-aligned input list onto these
-/// fields (see make_attention_config), and neither backend's kernel knows
+/// attention() (which covers ordinary MHA as its H_kv == H case), its
+/// causal_attention() twin and multi_latent_attention() differ only in how
+/// their attributes and input slots describe a head geometry; AttentionConfig
+/// is that description. Each operator's front end maps its input list onto
+/// these fields (see make_attention_config), and neither backend's kernel knows
 /// which operator called it.
 ///
 /// Input slots are positional and an omitted optional input is an empty view.
@@ -29,7 +29,7 @@
 /// new field is defined once and both backends see it.
 
 #include "nnops/core/epilogue.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/multi_latent_attention.hpp"
 
 #include <cmath>
@@ -103,15 +103,16 @@ struct AttentionConfig {
     int64_t kv_heads() const noexcept { return num_kv_heads > 0 ? num_kv_heads : num_heads; }
 };
 
-/// GroupQueryAttention's attribute → config mapping. `causal` selects the
-/// input contract (explicit vs cache), not merely the mask.
-inline AttentionConfig make_attention_config(const GroupQueryAttentionAttributes& attrs)
+/// attention()'s attribute → config mapping. @p causal is the contract, not
+/// merely the mask: the caller of this mapping is attention() (false) or
+/// causal_attention() (true), and it selects the input slot list.
+inline AttentionConfig make_attention_config(const AttentionAttributes& attrs, bool causal)
 {
     AttentionConfig cfg;
     cfg.num_heads = attrs.num_heads;
     cfg.num_kv_heads = attrs.kv_num_heads;
     cfg.scale = attrs.scale;
-    cfg.causal = attrs.causal;
+    cfg.causal = causal;
     cfg.softcap = attrs.softcap;
     cfg.window = attrs.local_window_size > 0 ? attrs.local_window_size : 0;
     cfg.sink_tokens = attrs.sink_tokens;
@@ -121,7 +122,7 @@ inline AttentionConfig make_attention_config(const GroupQueryAttentionAttributes
     cfg.quantize_q = attrs.quantize_query;
     cfg.quantize_pv = attrs.quantize_pv;
 
-    if (attrs.causal) {
+    if (causal) {
         // Cache form: Q, k_cache, v_cache, kv_seqlens, position_ids, k_scale,
         // v_scale, head_sink, output gate. The caches are BNSH whatever Q's
         // layout is.

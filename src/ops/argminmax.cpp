@@ -13,25 +13,21 @@ NNOPS_DECLARE_CPU(ArgMinMaxAttributes, argmin_cpu)
 NNOPS_DECLARE_CUDA(ArgMinMaxAttributes, argmax_cuda)
 NNOPS_DECLARE_CUDA(ArgMinMaxAttributes, argmin_cuda)
 
-NNOPS_OP_BOILERPLATE(ArgMax, ArgMinMaxAttributes, backend::cpu::argmax_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::argmax_cuda), nullptr)
-
-NNOPS_OP_BOILERPLATE(ArgMin, ArgMinMaxAttributes, backend::cpu::argmin_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::argmin_cuda), nullptr)
-
-std::vector<TensorDesc> ArgMax::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status argminmax_output_desc(const ArgMinMaxAttributes& attrs, std::span<const TensorDesc> inputs,
+                             TensorDesc& out)
 {
-    return argminmax_output_shape(attrs_.axis, attrs_.keepdims, inputs);
+    if (inputs.empty() || inputs[0].rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = argminmax_output_shape(attrs.axis, attrs.keepdims, inputs)[0];
+    return Status::ok;
 }
 
-namespace {
-
-/// Both arg reductions read one float row and write an s64 index per position.
-Status check_argminmax(const Backend be, std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs)
+Status argminmax_validate(const ArgMinMaxAttributes&, std::span<const TensorDesc> inputs,
+                          std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(be, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != DataType::s64) {
@@ -40,45 +36,46 @@ Status check_argminmax(const Backend be, std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-} // namespace
-
-Status ArgMax::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status argminmax(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+                 const ComputeContext& ctx)
 {
-    return check_argminmax(backend_, inputs, outputs);
-}
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<2>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return argminmax_validate(attrs, i, o);
+        }));
 
-Status ArgMax::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const bool is_max = attrs.type == ArgMinMaxType::Max;
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return is_max ? backend::cpu::argmax_cpu(attrs, out, ins, ctx)
+                      : backend::cpu::argmin_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return is_max ? backend::cuda::argmax_cuda(attrs, out, ins, ctx)
+                      : backend::cuda::argmin_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
-std::vector<TensorDesc> ArgMin::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status argmax(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx)
 {
-    return argminmax_output_shape(attrs_.axis, attrs_.keepdims, inputs);
+    ArgMinMaxAttributes a = attrs;
+    a.type = ArgMinMaxType::Max;
+    return argminmax(a, out, input, ctx);
 }
 
-Status ArgMin::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status argmin(const ArgMinMaxAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx)
 {
-    return check_argminmax(backend_, inputs, outputs);
-}
-
-Status ArgMin::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
-        return Status::unsupported;
-    }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    ArgMinMaxAttributes a = attrs;
+    a.type = ArgMinMaxType::Min;
+    return argminmax(a, out, input, ctx);
 }
 
 } // namespace nnops

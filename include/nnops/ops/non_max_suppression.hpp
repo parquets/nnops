@@ -39,12 +39,11 @@
 /// wrote, so classes cannot append concurrently without a second compaction
 /// pass. Parallelise across images at the call site when B > 1.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -59,44 +58,27 @@ struct NonMaxSuppressionAttributes {
     int64_t top_k = 0;
 };
 
-class NonMaxSuppression : public OpBase {
-public:
-    static std::unique_ptr<NonMaxSuppression> create(
-        const NonMaxSuppressionAttributes& attrs = {},
-        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<NonMaxSuppression> create(Backend backend) {
-        return create(NonMaxSuppressionAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                   std::span<const TensorView> inputs,
-                   const ComputeContext& ctx = {},
-                   void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::NonMaxSuppression; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const NonMaxSuppressionAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~NonMaxSuppression();
-
-private:
-    NonMaxSuppression(const NonMaxSuppressionAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    NonMaxSuppressionAttributes attrs_;
-    Backend backend_;
+/// The five positional slots, named. The three scalars may be empty views; a
+/// missing slot takes ONNX's default of 0.
+struct NonMaxSuppressionInputs {
+    TensorView boxes;                     ///< [B, N, 4]
+    TensorView scores;                    ///< [B, C, N]
+    TensorView max_output_boxes_per_class;  ///< [1] s32 | s64, optional
+    TensorView iou_threshold;               ///< [1] f32, optional
+    TensorView score_threshold;             ///< [1] f32, optional
 };
+
+/// Both output descriptors in one query: indices are [cap, 3] s64 (cap is the
+/// suggested upper bound B*C*min(N, top_k)) and num_selected is [1] s64.
+Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& attrs,
+                                       std::span<const TensorDesc> inputs,
+                                       TensorDesc& indices, TensorDesc& num_selected);
+
+/// Execute; the caller sizes `indices` and reads `num_selected[0]` back.
+Status non_max_suppression(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
+                           TensorView& num_selected, const NonMaxSuppressionInputs& inputs,
+                           const ComputeContext& ctx = {});
 
 }  // namespace nnops

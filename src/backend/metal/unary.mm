@@ -51,8 +51,7 @@ int32_t unary_code(UnaryType type) {
 }  // namespace
 
 Status unary_metal(const UnaryAttributes& attrs, TensorView& /*output*/,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/) {
+                   std::span<const TensorView> inputs, const ComputeContext& ctx) {
     const auto& input = inputs[0];
     const int64_t total = input.numel();
     if (total == 0) { return Status::ok; }

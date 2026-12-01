@@ -5,7 +5,7 @@
 /// Given an operator's attributes and input descriptors, these compute output
 /// descriptors; no data buffer is touched. The header depends only on
 /// TensorDesc and detail/small_vector.hpp, never on an op header, so an op's
-/// dispatch unit can call it from getOutputTensorDesc without an include cycle.
+/// dispatch unit can call it from <op>_output_desc without an include cycle.
 ///
 /// An output inherits `layout` and `dtype` from inputs[0] unless its helper
 /// says otherwise. Validation belongs to the caller: the helpers assume the
@@ -600,7 +600,7 @@ inline bool broadcast_compatible(std::span<const int64_t> a,
 
 /// Axes reduced, dropped or kept as 1. Empty `axes` means all axes, unless
 /// `noop_with_empty_axes` copies the input through. Out-of-range axes are
-/// ignored here; Reduce::validate rejects them.
+/// ignored here; reduce_validate rejects them.
 inline std::vector<TensorDesc> reduce_output_shape(
     std::span<const int64_t> axes,
     bool keepdims,

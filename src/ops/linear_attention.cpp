@@ -1,5 +1,5 @@
 /// @file linear_attention.cpp
-/// @brief LinearAttention operator dispatch.
+/// @brief LinearAttention dispatch.
 ///
 /// Gated delta-rule linear attention with an optional causal conv1d over the
 /// packed Q | K | V channels. Inputs are Q, K, V, Gate [, conv_weights [, beta]],
@@ -11,100 +11,88 @@
 ///
 /// The operator has two outputs, so the kernel takes the whole span: the
 /// attention output [B, H_q, S, Dv] and the recurrent State [B, H_v, Dk, Dv],
-/// which the kernel carries across the sequence. Optional tails arrive as empty
-/// views with rank 0 -- absent, not malformed -- and conv_weights come shaped
-/// [(H_q + H_k) * Dk + H_v * Dv, 1, K].
+/// which the kernel carries across the sequence. The two optional inputs are
+/// named: a default (empty) TensorView is absent, not malformed, and
+/// conv_weights come shaped [(H_q + H_k) * Dk + H_v * Dv, 1, K].
 
 #include "nnops/ops/linear_attention.hpp"
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 
+#include <algorithm>
+
 namespace nnops {
 
 namespace backend::cpu {
 Status linear_attention_cpu(const LinearAttentionAttributes& attrs, std::span<TensorView> outputs,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* workspace);
+                            std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 
 #ifdef NNOPS_HAS_CUDA
 namespace backend::cuda {
 Status linear_attention_cuda(const LinearAttentionAttributes& attrs, std::span<TensorView> outputs,
-                             std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             void* workspace);
+                             std::span<const TensorView> inputs, const ComputeContext& ctx);
 }
 #endif
-
-struct LinearAttention::Impl {
-    using KernelFn = Status (*)(const LinearAttentionAttributes&, std::span<TensorView>,
-                                std::span<const TensorView>, const ComputeContext&, void*);
-    KernelFn kernel_fn = nullptr;
-};
-LinearAttention::~LinearAttention() = default;
 
 namespace {
-auto resolve_linear_attention_kernel(Backend backend) -> LinearAttention::Impl::KernelFn
+
+constexpr size_t kSlots = 6;
+
+size_t flatten(const LinearAttentionInputs& in, TensorView* slots)
 {
-    switch (backend) {
-    case Backend::CPU:
-        return backend::cpu::linear_attention_cpu;
-#ifdef NNOPS_HAS_CUDA
-    case Backend::CUDA:
-        return backend::cuda::linear_attention_cuda;
-#endif
-#ifdef NNOPS_HAS_VULKAN
-    case Backend::Vulkan:
-        return nullptr;
-#endif
-    default:
-        return nullptr;
+    slots[0] = in.query;
+    slots[1] = in.key;
+    slots[2] = in.value;
+    slots[3] = in.gate;
+    slots[4] = in.conv_weight;
+    slots[5] = in.beta;
+    size_t n = kSlots;
+    while (n > 0 && slots[n - 1].is_empty()) {
+        --n;
     }
+    return n;
 }
+
 } // anonymous namespace
 
-NNOPS_OP_CREATE(LinearAttention, LinearAttentionAttributes)
-
-LinearAttention::LinearAttention(const LinearAttentionAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
+Status linear_attention_output_desc(const LinearAttentionAttributes& attrs,
+                                    std::span<const TensorDesc> inputs, TensorDesc& out,
+                                    TensorDesc& state)
 {
-    impl_->kernel_fn = resolve_linear_attention_kernel(backend);
-}
-
-std::vector<TensorDesc>
-LinearAttention::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
-{
-    NNOPS_ASSERT(inputs.size() >= 4);
-    const auto& Q = inputs[0];
-    const int64_t B = Q.dims[0];
-    const int64_t Dk = Q.dims[3];
+    if (inputs.size() < 4 || inputs[0].rank != 4) {
+        return Status::invalid_argument;
+    }
+    const auto& q = inputs[0];
+    const int64_t b = q.dims[0];
+    const int64_t dk = q.dims[3];
 
     // V owns the value head count and width — the state's columns. Fall back to
-    // the legacy attribute-derived geometry when V's descriptor is unavailable.
+    // the attribute-derived geometry when V's descriptor is unavailable.
     const bool has_v = inputs.size() > 2 && inputs[2].rank == 4;
-    const int64_t Hv = has_v ? inputs[2].dims[1] :
-                               (attrs_.num_kv_heads > 0 ? attrs_.num_kv_heads : attrs_.num_heads);
-    const int64_t Dv = has_v ? inputs[2].dims[3] : attrs_.head_dim;
+    const int64_t hv = has_v ? inputs[2].dims[1]
+                             : (attrs.num_kv_heads > 0 ? attrs.num_kv_heads : attrs.num_heads);
+    const int64_t dv = has_v ? inputs[2].dims[3] : attrs.head_dim;
 
     // The output keeps Q's batch, heads and sequence, at the value width.
-    TensorDesc out_desc = Q;
-    out_desc.dims[3] = Dv;
-    TensorDesc state_desc;
-    state_desc.rank = 4;
-    state_desc.dims = {B, Hv, Dk, Dv};
-    state_desc.dtype = Q.dtype;
-    state_desc.layout = Q.layout;
-
-    return {out_desc, state_desc};
+    out = q;
+    out.dims[3] = dv;
+    state.rank = 4;
+    state.dims = {b, hv, dk, dv};
+    state.dtype = q.dtype;
+    state.layout = q.layout;
+    return Status::ok;
 }
 
-Status LinearAttention::validate(std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs) const
+Status linear_attention_validate(const LinearAttentionAttributes& attrs,
+                                 std::span<const TensorDesc> inputs,
+                                 std::span<const TensorDesc> outputs)
 {
     // Q, K, V, Gate [, conv_weights [, beta]]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 4, 6, 2));
 
     const DataType dt = inputs[0].dtype;
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, dt)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(dt)) {
         return Status::unsupported;
     }
     for (size_t i = 1; i < 4; ++i) {
@@ -123,7 +111,7 @@ Status LinearAttention::validate(std::span<const TensorDesc> inputs,
     const int64_t hq = inputs[0].dims[1];
     const int64_t s = inputs[0].dims[2];
     const int64_t dk = inputs[0].dims[3];
-    const int64_t hk = attrs_.num_kv_heads > 0 ? attrs_.num_kv_heads : hq;
+    const int64_t hk = attrs.num_kv_heads > 0 ? attrs.num_kv_heads : hq;
     if (hq <= 0 || hk <= 0) {
         return Status::invalid_argument;
     }
@@ -173,7 +161,7 @@ Status LinearAttention::validate(std::span<const TensorDesc> inputs,
     if (inputs.size() > 4 && inputs[4].rank != 0) { // [(H_q + H_k)*Dk + H_v*Dv, 1, K]
         const auto& w = inputs[4];
         if (w.dtype != dt || w.rank != 3 || w.dims[0] != (hq + hk) * dk + hv * dv ||
-            w.dims[1] != 1 || w.dims[2] != attrs_.conv_kernel_size) {
+            w.dims[1] != 1 || w.dims[2] != attrs.conv_kernel_size) {
             return Status::invalid_argument;
         }
     }
@@ -187,23 +175,53 @@ Status LinearAttention::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status LinearAttention::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                                const ComputeContext& ctx, void* workspace)
+Status linear_attention(const LinearAttentionAttributes& attrs, TensorView& out,
+                        TensorView& state, const LinearAttentionInputs& inputs,
+                        const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 4, 6, 2));
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, flatten(inputs, slots));
+    TensorView outs[] = {out, state};
+
+    if (out.is_empty() || state.is_empty()) {
+        return Status::invalid_argument;
+    }
     for (size_t i = 0; i < 4; ++i) {
-        if (inputs[i].is_empty()) {
+        if (in[i].is_empty()) {
             return Status::invalid_argument;
         }
     }
-    if (outputs[0].is_empty() || outputs[1].is_empty()) {
-        return Status::invalid_argument;
-    }
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    // The optional tail may be an empty view, so the bf16 gate is applied per
+    // present view instead of through check_views().
+    const bool bf16_ok = detail::backend_has_bf16(ctx.backend);
+    if (!bf16_ok && out.data_type() == DataType::bf16) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs, inputs, ctx, workspace);
+    for (const auto& v : in) {
+        if (!v.is_empty() && !bf16_ok && v.data_type() == DataType::bf16) {
+            return Status::unsupported;
+        }
+    }
+
+    detail::SmallVector<TensorDesc, kSlots> in_d;
+    for (const auto& v : in) {
+        in_d.push_back(v.desc());
+    }
+    TensorDesc out_d[2] = {out.desc(), state.desc()};
+    NNOPS_TRY(linear_attention_validate(attrs,
+                                        std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                                        std::span<const TensorDesc>(out_d, 2)));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::linear_attention_cpu(attrs, outs, in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::linear_attention_cuda(attrs, outs, in, ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
 }
 
 } // namespace nnops

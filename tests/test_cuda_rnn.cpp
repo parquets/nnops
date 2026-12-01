@@ -83,7 +83,7 @@ HostTensor make_sequence(int64_t batch, int64_t seq, uint64_t seed)
     return t;
 }
 
-template <class OpT, class AttrT>
+template <class AttrT>
 void run_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, const char* what)
 {
     const int64_t G = recurrent_gates(mode);
@@ -158,8 +158,8 @@ void run_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, const char* 
         out_src.push_back(g.want_yc ? &yc : nullptr);
     }
 
-    auto op_cpu = OpT::create(attrs, Backend::CPU);
-    const Status cpu_st = op_cpu->compute(outs, ins, cpu_context(), nullptr);
+    const test::BackendOp op = test::recurrent_op(attrs);
+    const Status cpu_st = op.compute(Backend::CPU, outs, ins);
     if (cpu_st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute failed");
     }
@@ -202,8 +202,7 @@ void run_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, const char* 
         dv[i] = douts[i].view;
     }
 
-    auto op_dev = OpT::create(attrs, Backend::CUDA);
-    const Status dev_st = op_dev->compute(dv, dins, cuda_context(), nullptr);
+    const Status dev_st = op.compute(Backend::CUDA, dv, dins);
     if (dev_st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(dev_st));
@@ -262,7 +261,7 @@ NNOPS_TEST(cuda_rnn_forward) {
     g.B = 3;
     g.I = 7;
     g.H = 6;
-    run_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn forward");
+    run_case(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn forward");
 }
 
 NNOPS_TEST(cuda_rnn_reverse_with_state_and_lens) {
@@ -275,7 +274,7 @@ NNOPS_TEST(cuda_rnn_reverse_with_state_and_lens) {
     g.seq = true;
     g.h0 = true;
     g.padded = true;
-    run_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn reverse");
+    run_case(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn reverse");
 }
 
 NNOPS_TEST(cuda_rnn_f16) {
@@ -287,7 +286,7 @@ NNOPS_TEST(cuda_rnn_f16) {
     g.dt = DataType::f16;
     g.seq = true;
     g.h0 = true;
-    run_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn f16");
+    run_case(g, RecurrentMode::Rnn, rnn_attrs(g), "rnn f16");
 }
 
 NNOPS_TEST(cuda_rnn_relu_and_elu) {
@@ -299,7 +298,7 @@ NNOPS_TEST(cuda_rnn_relu_and_elu) {
     for (RnnActivation act : {RnnActivation::Relu, RnnActivation::LeakyRelu,
                               RnnActivation::Elu}) {
         g.seed += 3;
-        run_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g, act, 1.5f),
+        run_case(g, RecurrentMode::Rnn, rnn_attrs(g, act, 1.5f),
                                      "rnn nonlinear activation");
     }
 }
@@ -318,7 +317,7 @@ NNOPS_TEST(cuda_gru_both_reset_readings) {
     g.h0 = true;
     for (bool lbr : {false, true}) {
         g.seed += 11;
-        run_case<Gru, GruAttributes>(g, RecurrentMode::Gru, gru_attrs(g, lbr),
+        run_case(g, RecurrentMode::Gru, gru_attrs(g, lbr),
                                      lbr ? "gru linear_before_reset" : "gru reset-before");
     }
 }
@@ -332,7 +331,7 @@ NNOPS_TEST(cuda_gru_bidirectional_f16) {
     g.dt = DataType::f16;
     g.dir = RnnDirection::Bidirectional;
     g.bias = true;
-    run_case<Gru, GruAttributes>(g, RecurrentMode::Gru, gru_attrs(g, false, 0.75f),
+    run_case(g, RecurrentMode::Gru, gru_attrs(g, false, 0.75f),
                                  "gru bidirectional f16");
 }
 
@@ -349,7 +348,7 @@ NNOPS_TEST(cuda_lstm_forward_with_cell) {
     g.seq = true;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm forward");
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm forward");
 }
 
 NNOPS_TEST(cuda_lstm_bidirectional_reverse_paths) {
@@ -363,7 +362,7 @@ NNOPS_TEST(cuda_lstm_bidirectional_reverse_paths) {
     g.h0 = true;
     g.c0 = true;
     g.padded = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g),
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
                                    "lstm bidirectional");
 }
 
@@ -375,7 +374,7 @@ NNOPS_TEST(cuda_lstm_input_forget_and_clip) {
     g.H = 6;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm,
+    run_case(g, RecurrentMode::Lstm,
                                    lstm_attrs(g, /*input_forget=*/true, 0.5f),
                                    "lstm input_forget + clip");
 }
@@ -390,7 +389,7 @@ NNOPS_TEST(cuda_lstm_f16) {
     g.seq = true;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm f16");
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm f16");
 }
 
 NNOPS_TEST(cuda_lstm_single_step_and_no_y) {
@@ -399,14 +398,14 @@ NNOPS_TEST(cuda_lstm_single_step_and_no_y) {
     g.B = 3;
     g.I = 4;
     g.H = 5;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g),
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
                                    "lstm single step");
 
     Geo only_state = g;
     only_state.want_y = false;
     only_state.h0 = true;
     only_state.c0 = true;
-    run_case<Lstm, LstmAttributes>(only_state, RecurrentMode::Lstm, lstm_attrs(only_state),
+    run_case(only_state, RecurrentMode::Lstm, lstm_attrs(only_state),
                                    "lstm without Y");
 }
 
@@ -421,7 +420,7 @@ NNOPS_TEST(cuda_lstm_single_row_batch) {
     g.seq = true;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm B = 1");
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm B = 1");
 }
 
 NNOPS_TEST(cuda_lstm_hidden_one) {
@@ -430,7 +429,7 @@ NNOPS_TEST(cuda_lstm_hidden_one) {
     g.B = 2;
     g.I = 2;
     g.H = 1;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm H = 1");
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g), "lstm H = 1");
 }
 
 // =========================================================================
@@ -451,7 +450,7 @@ NNOPS_TEST(cuda_lstm_hinted_split_f32) {
     g.seq = true;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g),
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
                                    "lstm hinted split f32");
 }
 
@@ -465,7 +464,7 @@ NNOPS_TEST(cuda_lstm_hinted_split_f16) {
     g.seq = true;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g),
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
                                    "lstm hinted split f16");
 }
 
@@ -478,7 +477,7 @@ NNOPS_TEST(cuda_rnn_hinted_split_f32) {
     g.H = 512;
     g.seq = true;
     g.h0 = true;
-    run_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g),
+    run_case(g, RecurrentMode::Rnn, rnn_attrs(g),
                                  "rnn hinted split f32");
 }
 
@@ -495,7 +494,7 @@ NNOPS_TEST(cuda_gru_hinted_split_f16) {
     g.h0 = true;
     for (bool lbr : {false, true}) {
         g.seed += 7;
-        run_case<Gru, GruAttributes>(g, RecurrentMode::Gru, gru_attrs(g, lbr),
+        run_case(g, RecurrentMode::Gru, gru_attrs(g, lbr),
                                      lbr ? "gru hinted f16 lbr" : "gru hinted f16");
     }
 }
@@ -510,7 +509,7 @@ NNOPS_TEST(cuda_lstm_decode_hinted_projection) {
     g.H = 256;
     g.h0 = true;
     g.c0 = true;
-    run_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g),
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
                                    "lstm decode hinted projection");
 }
 
@@ -546,8 +545,8 @@ NNOPS_TEST(cuda_lstm_bf16_against_rounded_f32) {
 
     LstmAttributes a;
     a.hidden_size = H;
-    auto op_cpu = Lstm::create(a, Backend::CPU);
-    if (op_cpu->compute(outs, ins, cpu_context(), nullptr) != Status::ok) {
+    const test::BackendOp op_cpu = test::recurrent_op(a);
+    if (op_cpu.compute(Backend::CPU, outs, ins) != Status::ok) {
         throw std::runtime_error("lstm bf16: cpu oracle failed");
     }
 
@@ -575,8 +574,7 @@ NNOPS_TEST(cuda_lstm_bf16_against_rounded_f32) {
                                     dh.view, dc.view};
     std::vector<TensorView> douts = {dy.view, dyh.view, dyc.view};
 
-    auto op_dev = Lstm::create(a, Backend::CUDA);
-    const Status st = op_dev->compute(douts, dins, cuda_context(), nullptr);
+    const Status st = op_cpu.compute(Backend::CUDA, douts, dins);
     if (st != Status::ok) {
         throw std::runtime_error(std::string("lstm bf16: cuda compute returned ") +
                                  to_string(st));
@@ -611,7 +609,7 @@ NNOPS_TEST(cuda_rnn_rejects_prepacked) {
     const int64_t rs[] = {1, 2, 2};
     RnnAttributes a;
     a.hidden_size = 2;
-    auto op = Rnn::create(a, Backend::CUDA);
+    const test::BackendOp op = test::recurrent_op(a);
     TensorView xv(xs, DataType::f32, x.data());
     TensorView wv(ws, DataType::f32, blob.data(), TensorLayout::PackedRecurrent);
     TensorView rv(rs, DataType::f32, r.data());
@@ -623,7 +621,7 @@ NNOPS_TEST(cuda_rnn_rejects_prepacked) {
     const int64_t hs[] = {1, 1, 2};
     TensorView hv(hs, DataType::f32, yh.data());
     TensorView outs[] = {yv, hv};
-    const Status st = op->compute(outs, ins, cuda_context(), nullptr);
+    const Status st = op.compute(Backend::CUDA, outs, ins);
     if (st != Status::unsupported) {
         throw std::runtime_error(std::string("prepacked W: status ") + to_string(st));
     }
@@ -639,7 +637,7 @@ NNOPS_TEST(cuda_rnn_rejects_prepacked) {
 /// table per direction), the compute dtype's bias and state, and either a
 /// floating X — quantized per row on the fly — or an s8 X with its own
 /// per-token table.
-template <class OpT, class AttrT>
+template <class AttrT>
 void run_q8_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, bool x_s8,
                  const char* what)
 {
@@ -723,8 +721,8 @@ void run_q8_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, bool x_s8
     std::vector<TensorView> outs = {y.view, yh.view};
     if (lstm) { outs.push_back(yc.view); }
 
-    auto op_cpu = OpT::create(attrs, Backend::CPU);
-    if (op_cpu->compute(outs, ins, cpu_context(), nullptr) != Status::ok) {
+    const test::BackendOp op_cpu = test::recurrent_op(attrs);
+    if (op_cpu.compute(Backend::CPU, outs, ins) != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cpu compute failed");
     }
 
@@ -762,8 +760,7 @@ void run_q8_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, bool x_s8
         dv[i] = douts[i].view;
     }
 
-    auto op_dev = OpT::create(attrs, Backend::CUDA);
-    const Status st = op_dev->compute(dv, dins, cuda_context(), nullptr);
+    const Status st = op_cpu.compute(Backend::CUDA, dv, dins);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": cuda compute returned " +
                                  to_string(st));
@@ -782,7 +779,7 @@ void run_q8_case(const Geo& g, RecurrentMode mode, const AttrT& attrs, bool x_s8
 NNOPS_TEST(cuda_rnn_w8a8) {
     Geo g;
     g.seed = 91;
-    run_q8_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g), false, "rnn w8a8");
+    run_q8_case(g, RecurrentMode::Rnn, rnn_attrs(g), false, "rnn w8a8");
 }
 
 NNOPS_TEST(cuda_lstm_w8a8_bidirectional) {
@@ -793,7 +790,7 @@ NNOPS_TEST(cuda_lstm_w8a8_bidirectional) {
     g.c0 = true;
     g.padded = true;
     g.seed = 93;
-    run_q8_case<Lstm, LstmAttributes>(g, RecurrentMode::Lstm, lstm_attrs(g), false,
+    run_q8_case(g, RecurrentMode::Lstm, lstm_attrs(g), false,
                                       "lstm w8a8 bidirectional");
 }
 
@@ -804,7 +801,7 @@ NNOPS_TEST(cuda_gru_w8a8_f16) {
         g.B = 1;
         g.T = 3;
         g.seed = 95 + (lbr ? 1 : 0);
-        run_q8_case<Gru, GruAttributes>(g, RecurrentMode::Gru, gru_attrs(g, lbr), false,
+        run_q8_case(g, RecurrentMode::Gru, gru_attrs(g, lbr), false,
                                         lbr ? "gru lbr w8a8 f16" : "gru w8a8 f16");
     }
 }
@@ -812,7 +809,7 @@ NNOPS_TEST(cuda_gru_w8a8_f16) {
 NNOPS_TEST(cuda_rnn_w8a8_s8_activation) {
     Geo g;
     g.seed = 97;
-    run_q8_case<Rnn, RnnAttributes>(g, RecurrentMode::Rnn, rnn_attrs(g), true,
+    run_q8_case(g, RecurrentMode::Rnn, rnn_attrs(g), true,
                                     "rnn w8a8 s8 activation");
 }
 

@@ -1012,8 +1012,7 @@ Status eltwise_quant_pair(const EltwiseAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status eltwise_cuda(const EltwiseAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                    void* /*workspace*/)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const DataType dtype = inputs[0].data_type();
     const DataType out_dtype = output.data_type();

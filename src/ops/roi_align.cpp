@@ -10,14 +10,12 @@ namespace nnops {
 NNOPS_DECLARE_CPU(RoiAlignAttributes, roi_align_cpu)
 NNOPS_DECLARE_CUDA(RoiAlignAttributes, roi_align_cuda)
 
-NNOPS_OP_BOILERPLATE(RoiAlign, RoiAlignAttributes, backend::cpu::roi_align_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::roi_align_cuda), nullptr)
-
-std::vector<TensorDesc> RoiAlign::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status roi_align_output_desc(const RoiAlignAttributes& attrs, std::span<const TensorDesc> inputs,
+                             TensorDesc& out)
 {
-    TensorDesc out;
+    out = TensorDesc{};
     if (inputs.empty()) {
-        return {out};
+        return Status::invalid_argument;
     }
     const TensorDesc& x = inputs[0];
     out.dtype = x.dtype;
@@ -25,14 +23,14 @@ std::vector<TensorDesc> RoiAlign::getOutputTensorDesc(std::span<const TensorDesc
     out.rank = 4;
     out.dims.resize(4);
     out.dims[0] = (inputs.size() >= 2 && inputs[1].rank >= 1) ? inputs[1].dims[0] : 0;
-    out.dims[1] = attrs_.output_height;
-    out.dims[2] = attrs_.output_width;
+    out.dims[1] = attrs.output_height;
+    out.dims[2] = attrs.output_width;
     out.dims[3] = x.rank >= 4 ? x.dims[3] : 0;
-    return {out};
+    return Status::ok;
 }
 
-Status RoiAlign::validate(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const
+Status roi_align_validate(const RoiAlignAttributes& attrs, std::span<const TensorDesc> inputs,
+                          std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
 
@@ -41,11 +39,11 @@ Status RoiAlign::validate(std::span<const TensorDesc> inputs,
     if (!is_channel_last(x.layout)) {
         return Status::unsupported;
     }
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, x.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(x.dtype)) {
         return Status::unsupported;
     }
-    if (attrs_.output_height < 1 || attrs_.output_width < 1 || attrs_.sampling_ratio < 0 ||
-        !(attrs_.spatial_scale > 0.0f)) {
+    if (attrs.output_height < 1 || attrs.output_width < 1 || attrs.sampling_ratio < 0 ||
+        !(attrs.spatial_scale > 0.0f)) {
         return Status::invalid_argument;
     }
     for (int64_t d = 0; d < 4; ++d) {
@@ -71,14 +69,14 @@ Status RoiAlign::validate(std::span<const TensorDesc> inputs,
         if (b.dims[0] != num_rois) {
             return Status::invalid_argument;
         }
-        if (!detail::dtype_in<DataType::s32, DataType::s64>(backend_, b.dtype)) {
+        if (!detail::dtype_admitted<DataType::s32, DataType::s64>(b.dtype)) {
             return Status::invalid_argument;
         }
     }
 
     const TensorDesc& y = outputs[0];
-    if (y.rank != 4 || y.dims[0] != num_rois || y.dims[1] != attrs_.output_height ||
-        y.dims[2] != attrs_.output_width || y.dims[3] != x.dims[3]) {
+    if (y.rank != 4 || y.dims[0] != num_rois || y.dims[1] != attrs.output_height ||
+        y.dims[2] != attrs.output_width || y.dims[3] != x.dims[3]) {
         return Status::invalid_argument;
     }
     if (y.dtype != x.dtype || y.layout != x.layout) {
@@ -87,15 +85,29 @@ Status RoiAlign::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status RoiAlign::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                         const ComputeContext& ctx, void* workspace)
+Status roi_align(const RoiAlignAttributes& attrs, TensorView& out, TensorView input,
+                 TensorView rois, TensorView batch, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input, rois, batch};
+    const size_t n = batch.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<3>(
+        ctx.backend, outs, std::span<const TensorView>(ins, n), 2, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return roi_align_validate(attrs, i, o);
+        }));
+
+    const std::span<const TensorView> view_in(ins, n);
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::roi_align_cpu(attrs, out, view_in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::roi_align_cuda(attrs, out, view_in, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

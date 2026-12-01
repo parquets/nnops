@@ -521,7 +521,7 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
 } // anonymous namespace
 
 Status topk_cuda(const TopKAttributes& attrs, TensorView& values, TensorView& indices,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {

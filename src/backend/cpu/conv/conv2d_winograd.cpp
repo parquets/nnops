@@ -150,7 +150,7 @@ template <class T, WinoOrder O>
 void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
                                        std::span<const TensorView> inputs,
                                        const ComputeContext& ctx, const Conv2DWinogradPlan& plan,
-                                       void* workspace)
+                                       void* scratch)
 {
     constexpr int64_t kpos = wino_pos(O);
     constexpr int64_t ktile = wino_tile(O);
@@ -232,8 +232,8 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
 
         const int64_t slot = per_thread ? static_cast<int64_t>(ctx.cpu.current_thread_id()) :
                                           std::min(t, plan.num_slots - 1);
-        T* scratch = static_cast<T*>(workspace) + slot * plan.slot_size;
-        T* v_all = scratch;
+        T* slot_base = static_cast<T*>(scratch) + slot * plan.slot_size;
+        T* v_all = slot_base;
         T* m_all = v_all + plan.v_size;
         T* const a_packed = m_all + plan.m_size;
         (void)a_packed;
@@ -548,8 +548,7 @@ Conv2DWinogradPlan get_conv2d_winograd_plan(const Conv2DAttributes& attrs,
 // =========================================================================
 
 Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
-                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                              void* /*workspace*/)
+                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     // Never fall back to the reference conv2d here: U is not an HWIO filter.
     NNOPS_ASSERT(inputs.size() >= 2);

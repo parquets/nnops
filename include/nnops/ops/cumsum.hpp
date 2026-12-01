@@ -6,12 +6,11 @@
 /// sum(in[0..i-1]). reverse walks from the last element backward. Input rank
 /// >= 1; output has the input's shape.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -23,47 +22,15 @@ struct CumSumAttributes {
     int64_t axis = 0;
 };
 
-class CumSum : public OpBase {
-public:
-    static std::unique_ptr<CumSum> create(const CumSumAttributes& attrs = {},
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<CumSum> create(Backend backend) {
-        return create(CumSumAttributes{}, backend);
-    }
+Status cumsum_output_desc(const CumSumAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
+Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::CumSum; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const CumSumAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in cumsum.cpp (Pimpl pattern)
-    ~CumSum();
-
-private:
-    CumSum(const CumSumAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    CumSumAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store.
+bool cumsum_supports_inplace(std::span<const TensorDesc> inputs,
+                             std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

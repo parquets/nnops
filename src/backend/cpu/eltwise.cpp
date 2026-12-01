@@ -199,8 +199,7 @@ Status eltwise_quant_impl(const EltwiseAttributes& attrs, TensorView& output,
 }
 
 Status eltwise_cpu(const EltwiseAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const bool in_is_int = is_quantized_dtype(dtype);

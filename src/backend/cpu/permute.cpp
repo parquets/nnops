@@ -137,8 +137,7 @@ void permute_impl(const PermuteAttributes& attrs, TensorView& output,
 }
 
 Status permute_cpu(const PermuteAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const int64_t rank = inputs[0].rank();

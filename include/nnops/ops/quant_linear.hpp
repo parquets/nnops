@@ -11,13 +11,12 @@
 /// array, so no layout tag is interpreted. Floats f32/f16;
 /// integers s8/u8.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/quant_params.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -30,7 +29,8 @@ struct QuantLinearAttributes {
     int64_t axis = -1;
 
     /// QuantizeLinear: output integer type (s8/u8). DequantizeLinear: output
-    /// float type (f32/f16; anything else resolves to f32 at construction).
+    /// float type (f32/f16; anything else reads as f32 in the query and the
+    /// call).
     DataType output_dtype = DataType::s8;
 };
 
@@ -44,81 +44,16 @@ inline QuantGranularity resolve_quant_granularity(const TensorView& scale,
 }
 
 /// x (f32/f16), y_scale (f32), y_zero_point (s8/u8) → y (s8/u8).
-class QuantizeLinear : public OpBase {
-public:
-    static std::unique_ptr<QuantizeLinear> create(
-        const QuantLinearAttributes& attrs = {},
-        Backend backend = Backend::CPU);
+Status quantize_linear_output_desc(const QuantLinearAttributes& attrs,
+                                   std::span<const TensorDesc> inputs, TensorDesc& out);
+Status quantize_linear(const QuantLinearAttributes& attrs, TensorView& out, TensorView input,
+                       TensorView scale, TensorView zero_point, const ComputeContext& ctx = {});
 
-    static std::unique_ptr<QuantizeLinear> create(Backend backend) {
-        return create(QuantLinearAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::QuantizeLinear; }
-    Backend getBackend() const override { return backend_; }
-
-    const QuantLinearAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~QuantizeLinear();
-
-private:
-    QuantizeLinear(const QuantLinearAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    QuantLinearAttributes attrs_;
-    Backend backend_;
-};
-
-/// x (s8/u8), x_scale (f32), x_zero_point (s8/u8) → y (f32/f16).
-class DequantizeLinear : public OpBase {
-public:
-    static std::unique_ptr<DequantizeLinear> create(
-        const QuantLinearAttributes& attrs = {},
-        Backend backend = Backend::CPU);
-
-    static std::unique_ptr<DequantizeLinear> create(Backend backend) {
-        return create(QuantLinearAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::DequantizeLinear; }
-    Backend getBackend() const override { return backend_; }
-
-    const QuantLinearAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~DequantizeLinear();
-
-private:
-    DequantizeLinear(const QuantLinearAttributes& attrs, Backend backend);
-    std::unique_ptr<Impl> impl_;
-    QuantLinearAttributes attrs_;
-    Backend backend_;
-};
+/// x (s8/u8), x_scale (f32), x_zero_point (s8/u8) → y (f32/f16). An integer
+/// attrs.output_dtype is read as f32 — a dequantized output is always float.
+Status dequantize_linear_output_desc(const QuantLinearAttributes& attrs,
+                                     std::span<const TensorDesc> inputs, TensorDesc& out);
+Status dequantize_linear(const QuantLinearAttributes& attrs, TensorView& out, TensorView input,
+                         TensorView scale, TensorView zero_point, const ComputeContext& ctx = {});
 
 }  // namespace nnops

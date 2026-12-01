@@ -15,14 +15,13 @@
 /// s8/u8. add_to is refused on the quantized route, and with it the
 /// pre-activation order (residual_pre_activation).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -32,6 +31,14 @@ namespace nnops {
 inline constexpr bool is_quantized_transpose_conv2d(DataType weight_dtype) noexcept {
     return weight_dtype == DataType::s8;
 }
+
+/// Route the caller asks for. There is no inference from the weight shape: the
+/// caller names the route, and validate() refuses a weight that does not belong
+/// to it.
+enum class TransposeConv2DAlgorithm : uint8_t {
+    ColGemm = 0,  ///< Pixel/col-GEMM kernel (any geometry)
+    Depthwise,    ///< groups == IC == OC, raw [C][1][KH][KW] filter
+};
 
 /// Attributes describing a 2D transposed convolution.
 struct TransposeConv2DAttributes {
@@ -60,6 +67,12 @@ struct TransposeConv2DAttributes {
 
     /// If true, add into the existing output buffer instead of overwriting.
     bool add_to = false;
+
+    /// Route. The caller picks it; `ColGemm` is the universal route and is the
+    /// default. `Depthwise` requires groups == IC == OC and the raw
+    /// [C][1][KH][KW] filter. A weight that does not belong to the named route
+    /// is refused at validate(), never silently rerouted.
+    TransposeConv2DAlgorithm algorithm = TransposeConv2DAlgorithm::ColGemm;
 
     /// Order of the add_to term relative to the epilogue:
     ///   false: y = epilogue(conv) + residual
@@ -92,46 +105,28 @@ struct TransposeConv2DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-class TransposeConv2D : public OpBase {
-public:
-    static std::unique_ptr<TransposeConv2D> create(
-        const TransposeConv2DAttributes& attrs,
-        Backend backend = Backend::CPU);
+/// Recommendation, not a validity gate: true when the filter geometry is the
+/// depthwise one (groups == IC == OC and the [C][1][KH][KW] order).
+bool depthwise_applicable(const TransposeConv2DAttributes& attrs, const TensorDesc& weight);
 
-    static std::unique_ptr<TransposeConv2D> create(Backend backend = Backend::CPU) {
-        return create(TransposeConv2DAttributes{}, backend);
-    }
+/// The route the library would recommend: Depthwise for the depthwise geometry,
+/// else ColGemm.
+inline TransposeConv2DAlgorithm transpose_conv2d_recommend(
+    const TransposeConv2DAttributes& attrs, const TensorDesc& weight)
+{
+    return depthwise_applicable(attrs, weight) ? TransposeConv2DAlgorithm::Depthwise
+                                               : TransposeConv2DAlgorithm::ColGemm;
+}
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// ---- functional API -------------------------------------------------------
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& attrs,
+                                    std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::TransposeConv2D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const TransposeConv2DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in transpose_conv2d.cpp
-    ~TransposeConv2D();
-
-private:
-    TransposeConv2D(const TransposeConv2DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    TransposeConv2DAttributes attrs_;
-    Backend backend_;
-};
+/// Execute: every buffer is the caller's; bias may be an empty view.
+Status transpose_conv2d(const TransposeConv2DAttributes& attrs, TensorView& out,
+                        TensorView input, TensorView weight, TensorView bias,
+                        const ComputeContext& ctx = {});
 
 }  // namespace nnops

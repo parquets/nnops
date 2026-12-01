@@ -367,8 +367,7 @@ Status gather_nd_dispatch(const TensorView& data, const TensorView& indices, Ten
 } // anonymous namespace
 
 Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
@@ -395,8 +394,7 @@ Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
 }
 
 Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* /*workspace*/)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
@@ -423,8 +421,7 @@ Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& o
 }
 
 Status gather_nd_cuda(const GatherNDAttributes& attrs, TensorView& output,
-                      std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      void* /*workspace*/)
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];

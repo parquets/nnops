@@ -38,18 +38,18 @@ NNOPS_TEST(slice_1d_basic) {
     attrs.ends   = std::span<const int64_t>(ends, 1);
     attrs.axes   = std::span<const int64_t>(axes, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
 
     std::vector<float> out_buf(4);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 2.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 3.0f, 1e-5f);
@@ -72,17 +72,17 @@ NNOPS_TEST(slice_1d_with_step) {
     attrs.axes   = std::span<const int64_t>(axes, 1);
     attrs.steps  = std::span<const int64_t>(steps, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
 
     std::vector<float> out_buf(4);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-5f);
@@ -108,19 +108,19 @@ NNOPS_TEST(slice_2d_rows) {
     attrs.ends   = std::span<const int64_t>(ends, 1);
     attrs.axes   = std::span<const int64_t>(axes, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
     std::vector<float> out_buf(6);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // Row 0 = input row 1: [3, 4, 5]
     NNOPS_EXPECT_NEAR(out_buf[0], 3.0f, 1e-5f);
@@ -146,19 +146,19 @@ NNOPS_TEST(slice_2d_cols_strided) {
     attrs.axes   = std::span<const int64_t>(axes, 1);
     attrs.steps  = std::span<const int64_t>(steps, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
     std::vector<float> out_buf(12);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // Verify: output[r, c] == input[r, c*2]
     for (int64_t r = 0; r < 4; ++r) {
@@ -182,20 +182,20 @@ NNOPS_TEST(slice_3d_multi_axis) {
     attrs.ends   = std::span<const int64_t>(ends, 2);
     attrs.axes   = std::span<const int64_t>(axes, 2);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 6);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 4);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 6);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 4);
 
     std::vector<float> out_buf(48);  // 2 * 6 * 4
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // Verify: output[i, j, k] == input[i+1, j, k+2]
     for (int64_t i = 0; i < 2; ++i) {
@@ -216,20 +216,20 @@ NNOPS_TEST(slice_identity) {
     SliceAttributes attrs;
     // Empty axes → identity
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 5);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 5);
 
     std::vector<float> out_buf(60);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     for (size_t i = 0; i < 60; ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], in_vec[i], 1e-5f);
@@ -249,17 +249,17 @@ NNOPS_TEST(slice_negative_axes) {
     attrs.ends   = std::span<const int64_t>(ends, 1);
     attrs.axes   = std::span<const int64_t>(axes, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 2);
 
     std::vector<float> out_buf(12);  // 2 * 3 * 2
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // output[b, r, c] == input[b, r, c+1]
     for (int64_t b = 0; b < 2; ++b) {
@@ -285,21 +285,21 @@ NNOPS_TEST(slice_random_f32) {
     attrs.ends   = std::span<const int64_t>(ends, 3);
     attrs.axes   = std::span<const int64_t>(axes, 3);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 6);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 6);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 6);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[3], 6);
 
     int64_t numel = 2 * 6 * 3 * 6;
     std::vector<float> out_buf(static_cast<size_t>(numel));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // Verify: output[i,j,k,l] == input[i+1, j+2, k+3, l]
     for (int64_t i = 0; i < 2; ++i) {
@@ -336,21 +336,21 @@ NNOPS_TEST(slice_random_f16) {
     attrs.ends   = std::span<const int64_t>(ends, 1);
     attrs.axes   = std::span<const int64_t>(axes, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 8);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 4);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 8);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 4);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     int64_t out_numel = 2 * 8 * 4;
     std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(out_numel));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // output[i,j,k] == input[i,j,k] for i in [0,1]
     for (int64_t i = 0; i < 2; ++i) {
@@ -378,18 +378,18 @@ NNOPS_TEST(slice_innermost_strided) {
     attrs.axes   = std::span<const int64_t>(axes, 1);
     attrs.steps  = std::span<const int64_t>(steps, 1);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
     // ceil((7-1)/3) = ceil(6/3) = 2
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 2);
 
     std::vector<float> out_buf(12);  // 2 * 3 * 2
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    slice(attrs, output, ins[0]);
 
     // output[b, r, c] == input[b, r, 1 + c*3]
     for (int64_t b = 0; b < 2; ++b) {
@@ -412,7 +412,6 @@ NNOPS_TEST(slice_shape_inference) {
     attrs.ends   = std::span<const int64_t>(ends, 2);
     attrs.axes   = std::span<const int64_t>(axes, 2);
 
-    auto op = Slice::create(attrs, Backend::CPU);
 
     TensorDesc in_desc;
     in_desc.layout = TensorLayout::Dense;
@@ -424,17 +423,18 @@ NNOPS_TEST(slice_shape_inference) {
     in_desc.dims[2] = 8;
     const TensorDesc in_arr[] = {in_desc};
 
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 6);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 5);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 6);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 5);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 }
 
-NNOPS_TEST(slice_class_api) {
+NNOPS_TEST(slice_repeat_agrees) {
     const int64_t in_shape[] = {2, 3, 4};
     auto [in_vec, input] = test::make_random_tensor(in_shape, -1.0f, 1.0f, 999);
 
@@ -446,19 +446,19 @@ NNOPS_TEST(slice_class_api) {
     attrs.ends   = std::span<const int64_t>(ends, 2);
     attrs.axes   = std::span<const int64_t>(axes, 2);
 
-    auto op = Slice::create(attrs, Backend::CPU);
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    slice_output_desc(attrs, in_arr, desc0);
     int64_t numel = 2 * 3 * 2;
     std::vector<float> out_class(static_cast<size_t>(numel));
-    TensorView out_view1 = test::make_channel_first(descs[0], out_class.data());
+    TensorView out_view1 = test::make_channel_first(desc0, out_class.data());
     const TensorView ins[] = {input};
-    op->compute(out_view1, ins);
+    slice(attrs, out_view1, ins[0]);
 
-    // A second compute through the same op must reproduce the first exactly.
+    // A second call must reproduce the first exactly.
     std::vector<float> out_func(static_cast<size_t>(numel));
-    TensorView out_view2 = test::make_channel_first(descs[0], out_func.data());
-    op->compute(out_view2, ins);
+    TensorView out_view2 = test::make_channel_first(desc0, out_func.data());
+    slice(attrs, out_view2, ins[0]);
 
     for (size_t i = 0; i < static_cast<size_t>(numel); ++i) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);

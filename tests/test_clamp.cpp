@@ -4,8 +4,8 @@
 ///
 /// Clamp is elementwise, so a re-layout cannot change a value: the NHWC
 /// case converts in, clamps, converts back and compares against a scalar clamp
-/// of the logical input. The class API test only checks that two independently
-/// created instances of the same attributes agree.
+/// of the logical input. The last case only checks that two independent calls
+/// agree.
 
 #include "nnops/ops/clamp.hpp"
 #include "common/test_harness.hpp"
@@ -36,18 +36,18 @@ NNOPS_TEST(clamp_basic) {
     ClampAttributes attrs;
     attrs.min_val = 2.0f;
     attrs.max_val = 8.0f;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 2.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);
@@ -63,13 +63,13 @@ NNOPS_TEST(clamp_no_min) {
 
     ClampAttributes attrs;
     attrs.max_val = 10.0f;  // only upper bound
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], -100.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], -1.0f, 1e-5f);
@@ -86,13 +86,13 @@ NNOPS_TEST(clamp_no_max) {
 
     ClampAttributes attrs;
     attrs.min_val = 0.0f;  // only lower bound
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-5f);
@@ -111,16 +111,16 @@ NNOPS_TEST(clamp_random_f32) {
     ClampAttributes attrs;
     attrs.min_val = -2.0f;
     attrs.max_val = 3.0f;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1000);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1000);
 
     std::vector<float> out_buf(1000);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     for (int i = 0; i < 1000; ++i) {
         float expected = std::max(-2.0f, std::min(3.0f, in_vec[i]));
@@ -143,16 +143,16 @@ NNOPS_TEST(clamp_random_f16) {
     ClampAttributes attrs;
     attrs.min_val = -1.0f;
     attrs.max_val = 2.0f;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {d};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
     std::vector<nnops::backend::cpu::half> out_buf(500);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     for (int i = 0; i < 500; ++i) {
         float result = simd::s_load(&out_buf[i]);
@@ -172,13 +172,13 @@ NNOPS_TEST(clamp_add_to) {
     attrs.min_val = 2.0f;
     attrs.max_val = 8.0f;
     attrs.add_to = true;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorDesc desc0;
+    clamp_output_desc(attrs, in_arr, desc0);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    clamp(attrs, output, ins[0]);
 
     // out = prefill + clamp(in): 1+2=3, 2+5=7, 3+8=11
     NNOPS_EXPECT_NEAR(out_buf[0], 3.0f, 1e-5f);
@@ -209,10 +209,9 @@ NNOPS_TEST(clamp_nhwc_layout) {
     ClampAttributes attrs;
     attrs.min_val = -2.0f;
     attrs.max_val = 3.0f;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const TensorView ins[] = {input_cl};
-    op->compute(output_cl, ins);
+    clamp(attrs, output_cl, ins[0]);
 
     // Back to dense order so the comparison is against logical order.
     std::vector<float> out_channel_first = test::to_channel_first(
@@ -225,38 +224,34 @@ NNOPS_TEST(clamp_nhwc_layout) {
     }
 }
 
-NNOPS_TEST(clamp_class_api) {
+NNOPS_TEST(clamp_repeat_agrees) {
     const int64_t shape[] = {4};
     float in_data[]  = {-5.0f, 0.0f, 5.0f, 10.0f};
-    float out_buf_class[4] = {};
-    float out_buf_func[4] = {};
+    float out_buf_a[4] = {};
+    float out_buf_b[4] = {};
 
     TensorView input(shape, DataType::f32, in_data);
-    auto d = input.desc();
+    const TensorDesc in_arr[] = {input.desc()};
 
     ClampAttributes attrs;
     attrs.min_val = 0.0f;
     attrs.max_val = 7.0f;
 
     {
-        auto op = Clamp::create(attrs, Backend::CPU);
-        const TensorDesc in_arr[] = {d};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_buf_class);
-        const TensorView ins[] = {input};
-        op->compute(output, ins);
+        TensorDesc desc0;
+        clamp_output_desc(attrs, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_buf_a);
+        clamp(attrs, output, input);
     }
 
     {
-        auto op = Clamp::create(attrs, Backend::CPU);
-        const TensorDesc in_arr[] = {d};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_buf_func);
-        const TensorView ins[] = {input};
-        op->compute(output, ins);
+        TensorDesc desc0;
+        clamp_output_desc(attrs, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_buf_b);
+        clamp(attrs, output, input);
     }
 
     for (int i = 0; i < 4; ++i) {
-        NNOPS_EXPECT_NEAR(out_buf_class[i], out_buf_func[i], 1e-5f);
+        NNOPS_EXPECT_NEAR(out_buf_a[i], out_buf_b[i], 1e-5f);
     }
 }

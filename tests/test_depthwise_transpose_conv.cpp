@@ -43,8 +43,7 @@ namespace nnops::backend::cpu::reference {
     void depthwise_transpose_conv_ref(const DepthwiseTransposeConv2DAttributes& attrs,
                                       TensorView& output,
                                       std::span<const TensorView> inputs,
-                                      const ComputeContext& ctx,
-                                      void* workspace);
+                                      const ComputeContext& ctx);
 }
 
 // ============================================================
@@ -105,8 +104,6 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         b_channel_first = p.second;
     }
 
-    auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
-
     // ---- Reference, in dense order ---------------------------------------------
     // Shape inference speaks channel-last whatever the storage.
     int64_t cl_dims[4] = {};
@@ -116,11 +113,14 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     in_for_shape.layout = TensorLayout::NHWC;
     const TensorDesc ref_in[] = {
         in_for_shape, w_channel_first.desc(), b_channel_first.desc()};
-    auto ref_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2));
-    const int64_t outS  = ref_descs[0].numel() / (N * C);
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(
+                        attrs, std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2),
+                        ref_cl_desc),
+                    Status::ok);
+    const int64_t outS  = ref_cl_desc.numel() / (N * C);
     const int64_t out_n = N * C * outS;
-    const int64_t ref_dims[] = {N, C, ref_descs[0].dims[1], ref_descs[0].dims[2]};
+    const int64_t ref_dims[] = {N, C, ref_cl_desc.dims[1], ref_cl_desc.dims[2]};
     TensorDesc ref_desc;
     ref_desc.rank = 4;
     ref_desc.dims = std::span<const int64_t>(ref_dims, 4);
@@ -141,7 +141,7 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         ComputeContext ctx;
         const TensorView r[] = {in_channel_first, w_channel_first, b_channel_first};
         backend::cpu::reference::depthwise_transpose_conv_ref(
-            attrs, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx, nullptr);
+            attrs, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx);
     }
 
     // ---- The same values, in NHWC/HWCM order -----------------------------------
@@ -172,10 +172,12 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     }
 
     const TensorDesc cl_in[] = {in_v.desc(), w_v.desc(), b_v.desc()};
-    auto out_descs = op->getOutputTensorDesc(
-        std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2));
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == TensorLayout::NHWC);
-    NNOPS_EXPECT_EQ(out_descs[0].numel(), out_n);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(
+                        attrs, std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
+    NNOPS_EXPECT_EQ(out_desc.numel(), out_n);
 
     // The same residual, permuted into the NHWC order the kernel writes.
     std::vector<T> out_buf(static_cast<size_t>(out_n), to_T(0.0f));
@@ -185,13 +187,10 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
             out_buf[i] = to_T(res_cl[i]);
         }
     }
-    TensorView out_v(std::span<const int64_t>(out_descs[0].dims.data(),
-                                              static_cast<size_t>(out_descs[0].rank)),
-                     dt, out_buf.data(), TensorLayout::NHWC);
+    TensorView out_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), dt, out_buf.data(), TensorLayout::NHWC);
 
-    std::vector<TensorView> ins = {in_v, w_v};
-    if (has_bias) { ins.push_back(b_v); }
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(depthwise_transpose_conv2d(
+        attrs, out_v, in_v, w_v, has_bias ? b_v : TensorView{})));
 
     // ---- Back to dense order for the comparison --------------------------------
     const auto got = test::to_channel_first<T>(out_buf, N, C, outS);
@@ -341,7 +340,6 @@ NNOPS_TEST(dwtconv_threaded_matches_serial) {
     for (const auto& c : cases) {
         DepthwiseTransposeConv2DAttributes attrs{
             {c.kh, c.kw}, {c.sh, c.sw}, {1, 1}, {c.ph, c.pw}, {0, 0}};
-        auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
 
         auto [in_vec, _] = test::make_random_tensor(
             std::span<const int64_t>(c.in, 4));
@@ -358,15 +356,15 @@ NNOPS_TEST(dwtconv_threaded_matches_serial) {
                      const_cast<float*>(w_cl.data()), TensorLayout::HWCM);
 
         const TensorDesc in_desc[] = {in.desc(), w.desc()};
-        auto out_descs = op->getOutputTensorDesc(in_desc);
-        const size_t out_numel = static_cast<size_t>(out_descs[0].numel());
+        TensorDesc out_desc;
+        NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, in_desc, out_desc),
+                        Status::ok);
+        const size_t out_numel = static_cast<size_t>(out_desc.numel());
 
         std::vector<float> serial(out_numel);
-        TensorView serial_v(std::span<const int64_t>(out_descs[0].dims.data(),
-                                                     static_cast<size_t>(out_descs[0].rank)),
-                            DataType::f32, serial.data(), TensorLayout::NHWC);
-        const TensorView ins[] = {in, w};
-        NNOPS_EXPECT_TRUE(is_ok(op->compute(serial_v, ins)));
+        TensorView serial_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), DataType::f32, serial.data(),
+                            TensorLayout::NHWC);
+        NNOPS_EXPECT_TRUE(is_ok(depthwise_transpose_conv2d(attrs, serial_v, in, w, {})));
 
         for (int nthreads : {2, 4, 8}) {
             SimplePool pool(nthreads);
@@ -374,10 +372,9 @@ NNOPS_TEST(dwtconv_threaded_matches_serial) {
             ctx.cpu = pool.cpu;
 
             std::vector<float> threaded(out_numel);
-            TensorView out_v(std::span<const int64_t>(out_descs[0].dims.data(),
-                                                      static_cast<size_t>(out_descs[0].rank)),
-                             DataType::f32, threaded.data(), TensorLayout::NHWC);
-            NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins, ctx)));
+            TensorView out_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), DataType::f32, threaded.data(),
+                             TensorLayout::NHWC);
+            NNOPS_EXPECT_TRUE(is_ok(depthwise_transpose_conv2d(attrs, out_v, in, w, {}, ctx)));
 
             const bool same = std::memcmp(serial.data(), threaded.data(),
                                           out_numel * sizeof(float)) == 0;
@@ -406,24 +403,24 @@ NNOPS_TEST(dwtconv_output_desc) {
                  TensorLayout::HWCM);
 
     DepthwiseTransposeConv2DAttributes attrs{{3, 3}, {2, 2}, {1, 1}, {1, 1}, {1, 1}};
-    auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
 
     const TensorDesc in_desc[] = {in.desc(), w.desc()};
-    auto out_descs = op->getOutputTensorDesc(in_desc);
-    NNOPS_EXPECT_EQ(out_descs[0].rank, 4);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, in_desc, out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_EQ(out_desc.rank, 4);
     // [N, OH, OW, C]
-    NNOPS_EXPECT_EQ(out_descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(out_descs[0].dims[3], 4);
+    NNOPS_EXPECT_EQ(out_desc.dims[0], 2);
+    NNOPS_EXPECT_EQ(out_desc.dims[3], 4);
     // (7-1)*2 - 2 + 1*(3-1) + 1 + 1 = 14; (9-1)*2 - 2 + 2 + 1 + 1 = 18
-    NNOPS_EXPECT_EQ(out_descs[0].dims[1], 14);
-    NNOPS_EXPECT_EQ(out_descs[0].dims[2], 18);
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == TensorLayout::NHWC);
-    NNOPS_EXPECT_TRUE(out_descs[0].dtype == DataType::f32);
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 14);
+    NNOPS_EXPECT_EQ(out_desc.dims[2], 18);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
+    NNOPS_EXPECT_TRUE(out_desc.dtype == DataType::f32);
 }
 
 NNOPS_TEST(dwtconv_refusals) {
     DepthwiseTransposeConv2DAttributes attrs{{3, 3}, {1, 1}, {1, 1}, {0, 0}, {0, 0}};
-    auto op = DepthwiseTransposeConv2D::create(attrs, Backend::CPU);
 
     const int64_t ishape[] = {1, 4, 6, 6};
     std::vector<float> in_buf(4 * 36, 0.0f);
@@ -434,24 +431,26 @@ NNOPS_TEST(dwtconv_refusals) {
     TensorView w(std::span<const int64_t>(wshape, 3), DataType::f32, w_buf.data(),
                  TensorLayout::HWCM);
     const TensorDesc in_desc[] = {in.desc(), w.desc()};
-    auto out_descs = op->getOutputTensorDesc(in_desc);
-    std::vector<float> out_buf(static_cast<size_t>(out_descs[0].numel()));
-    auto out = test::make_channel_first(out_descs[0], out_buf.data());
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(attrs, in_desc, out_desc),
+                    Status::ok);
+    std::vector<float> out_buf(static_cast<size_t>(out_desc.numel()));
+    auto out = test::make_channel_first(out_desc, out_buf.data());
 
     // An NHWC activation takes the transpose-conv [C, 1, KH, KW] filter as well
     // as HWCM, but one filter per channel is the geometry here: a multiplier is
     // refused.
     {
         auto [wm_vec, wm] = test::make_random_tensor({4, 2, 3, 3});
-        const TensorView ins[] = {in, wm};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(depthwise_transpose_conv2d(attrs, out, in, wm, {}) ==
+                          Status::invalid_argument);
     }
 
     // Channel counts must agree.
     {
         auto [w3_vec, w3] = test::make_random_tensor({3, 1, 3, 3});
-        const TensorView ins[] = {in, w3};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(depthwise_transpose_conv2d(attrs, out, in, w3, {}) ==
+                          Status::invalid_argument);
     }
 
     // Only f32/f16 here: an s8 weight selects the quantized route (whose own
@@ -461,8 +460,8 @@ NNOPS_TEST(dwtconv_refusals) {
         std::vector<int8_t> in_i8(4 * 36, 1);
         TensorView in_s8(std::span<const int64_t>(ishape, 4), DataType::s8,
                          in_i8.data(), TensorLayout::NHWC);
-        const TensorView ins[] = {in_s8, w};
-        NNOPS_EXPECT_TRUE(op->compute(out, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(depthwise_transpose_conv2d(attrs, out, in_s8, w, {}) ==
+                          Status::unsupported);
     }
 }
 
@@ -500,18 +499,20 @@ static void transpose_conv2d_depthwise_vs_ref(
     }
 
     // ---- The reference: the depthwise operator's own shape rule and kernel ---
-    auto dw_op = DepthwiseTransposeConv2D::create(dw, Backend::CPU);
     int64_t cl_dims[4] = {};
     dwt_cl_dims(in_shape, cl_dims);
     TensorDesc in_for_shape = in_cf.desc();
     in_for_shape.dims = std::span<const int64_t>(cl_dims, 4);
     in_for_shape.layout = TensorLayout::NHWC;
     const TensorDesc ref_in[] = {in_for_shape, w_cf.desc(), b_cf.desc()};
-    auto ref_descs = dw_op->getOutputTensorDesc(
-        std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2));
-    const int64_t out_n = ref_descs[0].numel();
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(
+                        dw, std::span<const TensorDesc>(ref_in, has_bias ? 3 : 2),
+                        ref_cl_desc),
+                    Status::ok);
+    const int64_t out_n = ref_cl_desc.numel();
     const int64_t out_S = out_n / (N * C);
-    const int64_t ref_dims[] = {N, C, ref_descs[0].dims[1], ref_descs[0].dims[2]};
+    const int64_t ref_dims[] = {N, C, ref_cl_desc.dims[1], ref_cl_desc.dims[2]};
     TensorDesc ref_desc;
     ref_desc.rank = 4;
     ref_desc.dims = std::span<const int64_t>(ref_dims, 4);
@@ -530,7 +531,7 @@ static void transpose_conv2d_depthwise_vs_ref(
         ComputeContext ctx;
         const TensorView r[] = {in_cf, w_cf, b_cf};
         backend::cpu::reference::depthwise_transpose_conv_ref(
-            dw, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx, nullptr);
+            dw, ref, std::span<const TensorView>(r, has_bias ? 3 : 2), ctx);
     }
 
     // ---- TransposeConv2D at the same geometry --------------------------------
@@ -544,8 +545,7 @@ static void transpose_conv2d_depthwise_vs_ref(
     attrs.epilogue       = dw.epilogue;
     attrs.add_to         = dw.add_to;
     attrs.residual_pre_activation = dw.residual_pre_activation;
-
-    auto conv = TransposeConv2D::create(attrs, Backend::CPU);
+    attrs.algorithm      = TransposeConv2DAlgorithm::Depthwise;
 
     // A residual is a logical [N,C,OH,OW] value, so the NHWC buffer takes it
     // permuted rather than in the dense order it was built in.
@@ -558,15 +558,16 @@ static void transpose_conv2d_depthwise_vs_ref(
     TensorView in_v(in_cl_shape, DataType::f32, in_cl.data(), TensorLayout::NHWC);
 
     const TensorDesc cl_in[] = {in_v.desc(), w_cf.desc(), b_cf.desc()};
-    auto out_descs = conv->getOutputTensorDesc(
-        std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2));
-    NNOPS_EXPECT_EQ(out_descs[0].numel(), out_n);
-    NNOPS_EXPECT_TRUE(out_descs[0].layout == TensorLayout::NHWC);
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(transpose_conv2d_output_desc(
+                        attrs, std::span<const TensorDesc>(cl_in, has_bias ? 3 : 2), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_EQ(out_desc.numel(), out_n);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
 
-    auto out = test::make_channel_first(out_descs[0], out_buf.data());
-    const TensorView ins[] = {in_v, w_cf, b_cf};
-    NNOPS_EXPECT_TRUE(is_ok(conv->compute(
-        out, std::span<const TensorView>(ins, has_bias ? 3 : 2))));
+    auto out = test::make_channel_first(out_desc, out_buf.data());
+    NNOPS_EXPECT_TRUE(is_ok(transpose_conv2d(
+        attrs, out, in_v, w_cf, has_bias ? b_cf : TensorView{})));
     out_buf = test::to_channel_first<float>(out_buf, N, C, out_S);
 
     for (int64_t i = 0; i < out_n; ++i) {

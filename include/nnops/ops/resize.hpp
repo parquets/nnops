@@ -11,13 +11,12 @@
 /// outside the image clamp to the edge, so their weight folds into the border
 /// pixel.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -65,46 +64,14 @@ struct ResizeAttributes {
     }
 };
 
-/// 2D: [N, IH, IW, C] → [N, OH, OW, C]; 3D adds a D axis.
-class Resize : public OpBase {
-public:
-    static std::unique_ptr<Resize> create(const ResizeAttributes& attrs,
-                                           Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Resize> create(Backend backend = Backend::CPU) {
-        return create(ResizeAttributes{}, backend);
-    }
+/// Output descriptor; 2D [N, IH, IW, C] -> [N, OH, OW, C], 3D adds a D axis.
+Status resize_output_desc(const ResizeAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Resize; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const ResizeAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in resize.cpp
-    ~Resize();
-
-private:
-    Resize(const ResizeAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    ResizeAttributes attrs_;
-    Backend backend_;
-};
+/// Execute.
+Status resize(const ResizeAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx = {});
 
 }  // namespace nnops

@@ -17,45 +17,46 @@ namespace nnops {
 NNOPS_DECLARE_CPU(PoolingAttributes, pooling_cpu)
 NNOPS_DECLARE_CUDA(PoolingAttributes, pooling_cuda)
 
-NNOPS_OP_BOILERPLATE(Pooling, PoolingAttributes, backend::cpu::pooling_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::pooling_cuda), nullptr)
-
-std::vector<TensorDesc> Pooling::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status pooling_output_desc(const PoolingAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
-    if (attrs_.global || attrs_.adaptive()) {
+    if (inputs.empty() || inputs[0].rank < 3) {
+        return Status::invalid_argument;
+    }
+    if (attrs.global || attrs.adaptive()) {
         const auto& in = inputs[0];
         const int64_t srank = PoolingAttributes::spatial_rank(in.rank);
-        TensorDesc out;
         out.rank = in.rank;
         out.layout = in.layout;
         out.dtype = in.dtype;
         out.dims.resize(static_cast<size_t>(in.rank));
         // Channel-last: C is the last axis, the spatial axes sit between.
         out.dims[0] = in.dims[0];
-        out.dims[in.rank - 1] = in.dims[in.rank - 1];
+        out.dims[static_cast<size_t>(in.rank - 1)] = in.dims[static_cast<size_t>(in.rank - 1)];
         for (int64_t d = 1; d < in.rank - 1; ++d) {
             // A 2D input reads output_size's H/W slots; 3D reads all three.
             const size_t ai = static_cast<size_t>(3 - srank + (d - 1));
-            out.dims[static_cast<size_t>(d)] = attrs_.global ? 1 : attrs_.output_size[ai];
+            out.dims[static_cast<size_t>(d)] = attrs.global ? 1 : attrs.output_size[ai];
         }
-        return {out};
+        return Status::ok;
     }
-    return {pooling_output_shape(attrs_.kernel_shape, attrs_.stride, attrs_.dilation,
-                                 attrs_.padding, static_cast<int>(attrs_.auto_pad), inputs)};
+    out = pooling_output_shape(attrs.kernel_shape, attrs.stride, attrs.dilation, attrs.padding,
+                               static_cast<int>(attrs.auto_pad), inputs)[0];
+    return Status::ok;
 }
 
-Status Pooling::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status pooling_validate(const PoolingAttributes& attrs, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
     const auto& in = inputs[0];
 
-    if (attrs_.adaptive()) {
+    if (attrs.adaptive()) {
         // Every spatial axis needs an output size; a 2D input reads [1] and [2].
         const int64_t srank = PoolingAttributes::spatial_rank(in.rank);
         const size_t first = static_cast<size_t>(3 - srank);
         for (int64_t d = 0; d < srank; ++d) {
-            if (attrs_.output_size[first + static_cast<size_t>(d)] <= 0) {
+            if (attrs.output_size[first + static_cast<size_t>(d)] <= 0) {
                 return Status::invalid_argument;
             }
         }
@@ -66,24 +67,26 @@ Status Pooling::validate(std::span<const TensorDesc> inputs,
     }
     // Adaptive pooling walks the window per output position; the quantized
     // channel-lane kernel has no such form, so it stays float.
-    if (attrs_.adaptive() && detail::dtype_in<DataType::s8, DataType::u8>(backend_, in.dtype)) {
+    if (attrs.adaptive() && detail::dtype_admitted<DataType::s8, DataType::u8>(in.dtype)) {
         return Status::unsupported;
     }
     return detail::require(
-        detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8>(backend_,
-                                                                                   in.dtype));
+        detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8>(
+            in.dtype));
 }
 
-Status Pooling::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status pooling(const PoolingAttributes& attrs_in, TensorView& out, TensorView input,
+               const ComputeContext& ctx)
 {
-    (void)workspace;
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    auto& output = outputs[0];
-    auto& input = inputs[0];
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<2>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return pooling_validate(attrs_in, i, o);
+        }));
 
-    PoolingAttributes attrs = attrs_;
+    PoolingAttributes attrs = attrs_in;
     // Adaptive ignores the window fields; the all-ones output becomes the
     // global scan in the backend, where the 1D op reaches it too.
     if (attrs.adaptive()) {
@@ -104,10 +107,16 @@ Status Pooling::compute(std::span<TensorView> outputs, std::span<const TensorVie
         attrs.auto_pad = PoolingAttributes::AutoPad::NOTSET;
     }
 
-    if (!impl_->kernel_fn) {
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::pooling_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::pooling_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs, output, inputs, ctx, nullptr);
 }
 
 } // namespace nnops

@@ -33,6 +33,7 @@
 #include "common/test_helpers.hpp"
 
 #include "nnops/core/openmp_backend.hpp"
+#include "ops/validate_api.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,116 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+RecurrentInputs recurrent_inputs(std::span<const TensorView> in)
+{
+    RecurrentInputs r;
+    if (in.size() > 0) { r.x = in[0]; }
+    if (in.size() > 1) { r.w = in[1]; }
+    if (in.size() > 2) { r.r = in[2]; }
+    if (in.size() > 3) { r.b = in[3]; }
+    if (in.size() > 4) { r.sequence_lens = in[4]; }
+    if (in.size() > 5) { r.initial_h = in[5]; }
+    if (in.size() > 6) { r.initial_c = in[6]; }
+    if (in.size() > 7) { r.p = in[7]; }
+    return r;
+}
+
+std::vector<TensorDesc> rnn_desc(const RnnAttributes& a, std::span<const TensorDesc> in)
+{
+    TensorDesc y, yh;
+    if (!is_ok(rnn_output_desc(a, in, y, yh))) { return {}; }
+    return {y, yh};
+}
+
+std::vector<TensorDesc> gru_desc(const GruAttributes& a, std::span<const TensorDesc> in)
+{
+    TensorDesc y, yh;
+    if (!is_ok(gru_output_desc(a, in, y, yh))) { return {}; }
+    return {y, yh};
+}
+
+std::vector<TensorDesc> lstm_desc(const LstmAttributes& a, std::span<const TensorDesc> in)
+{
+    TensorDesc y, yh, yc;
+    if (!is_ok(lstm_output_desc(a, in, y, yh, yc))) { return {}; }
+    return {y, yh, yc};
+}
+
+Status rnn_run(const RnnAttributes& a, std::span<TensorView> outs,
+               std::span<const TensorView> ins, const ComputeContext& ctx = {})
+{
+    return rnn(a, outs[0], outs[1], recurrent_inputs(ins), ctx);
+}
+
+Status gru_run(const GruAttributes& a, std::span<TensorView> outs,
+               std::span<const TensorView> ins, const ComputeContext& ctx = {})
+{
+    return gru(a, outs[0], outs[1], recurrent_inputs(ins), ctx);
+}
+
+Status lstm_run(const LstmAttributes& a, std::span<TensorView> outs,
+                std::span<const TensorView> ins, const ComputeContext& ctx = {})
+{
+    static TensorView no_cell{};
+    TensorView& yc = outs.size() > 2 ? outs[2] : no_cell;
+    return lstm(a, outs[0], outs[1], yc, recurrent_inputs(ins), ctx);
+}
+
+/// One adapter per operator, so the prepack template below stays generic over
+/// the free-function surface the three now share.
+struct Rnn {
+    using Attrs = RnnAttributes;
+    static Status run(const Attrs& a, std::span<TensorView> outs,
+                      std::span<const TensorView> ins, const ComputeContext& ctx) {
+        return rnn_run(a, outs, ins, ctx);
+    }
+    static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
+                               const ComputeContext& ctx, TensorDesc& out) {
+        return rnn_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+    }
+    static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
+                          const ComputeContext& ctx) {
+        return rnn_prepack(a, recurrent_inputs(ins), dst, ctx);
+    }
+};
+
+struct Gru {
+    using Attrs = GruAttributes;
+    static Status run(const Attrs& a, std::span<TensorView> outs,
+                      std::span<const TensorView> ins, const ComputeContext& ctx) {
+        return gru_run(a, outs, ins, ctx);
+    }
+    static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
+                               const ComputeContext& ctx, TensorDesc& out) {
+        return gru_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+    }
+    static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
+                          const ComputeContext& ctx) {
+        return gru_prepack(a, recurrent_inputs(ins), dst, ctx);
+    }
+};
+
+struct Lstm {
+    using Attrs = LstmAttributes;
+    static Status run(const Attrs& a, std::span<TensorView> outs,
+                      std::span<const TensorView> ins, const ComputeContext& ctx) {
+        return lstm_run(a, outs, ins, ctx);
+    }
+    static Status prepack_desc(const Attrs& a, std::span<const TensorView> ins,
+                               const ComputeContext& ctx, TensorDesc& out) {
+        return lstm_prepack_desc(a, recurrent_inputs(ins), ctx, out);
+    }
+    static Status prepack(const Attrs& a, std::span<const TensorView> ins, TensorView& dst,
+                          const ComputeContext& ctx) {
+        return lstm_prepack(a, recurrent_inputs(ins), dst, ctx);
+    }
+};
+
+}  // namespace
+
 using nnops::test::XorShift128;
 
 // Test-local declarations; the references are defined in their own unit.
@@ -355,8 +466,7 @@ template <typename T>
 void check_rnn(const Geo& g, const RnnAttributes& a, float tol) {
     Fixture<T> f;
     f.build(RecurrentMode::Rnn, g);
-    auto op = Rnn::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(rnn_run(a, f.outs, f.ins, ComputeContext{})));
     f.run_reference(RecurrentMode::Rnn, a, {}, {});
     compare_outputs(f, g, false, tol, "rnn");
 }
@@ -365,8 +475,7 @@ template <typename T>
 void check_gru(const Geo& g, const GruAttributes& a, float tol) {
     Fixture<T> f;
     f.build(RecurrentMode::Gru, g);
-    auto op = Gru::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(gru_run(a, f.outs, f.ins, ComputeContext{})));
     f.run_reference(RecurrentMode::Gru, {}, a, {});
     compare_outputs(f, g, false, tol, "gru");
 }
@@ -375,8 +484,7 @@ template <typename T>
 void check_lstm(const Geo& g, const LstmAttributes& a, float tol) {
     Fixture<T> f;
     f.build(RecurrentMode::Lstm, g);
-    auto op = Lstm::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, f.outs, f.ins, ComputeContext{})));
     f.run_reference(RecurrentMode::Lstm, {}, {}, a);
     compare_outputs(f, g, true, tol, "lstm");
 }
@@ -391,44 +499,41 @@ void expect_same(const std::vector<T>& a, const std::vector<T>& b, const char* w
 }
 
 /// One op, twice: as its caller would run it with the raw weights, then with W
-/// replaced by the blob prepackWeights() built from those same weights. The blob
+/// replaced by the blob the prepack pair built from those same weights. The blob
 /// holds the interleave and the packs the kernel would otherwise redo per call,
 /// in the same order, so the two runs must agree bit for bit — a tolerance here
 /// would hide a blob read at the wrong offset.
-template <typename T, typename OpT, typename AttrT>
+template <typename T, typename Op, typename AttrT>
 void check_prepacked(RecurrentMode mode, const Geo& g, const AttrT& a) {
     Fixture<T> f;
     f.build(mode, g);
-    auto op = OpT::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(Op::run(a, f.outs, f.ins, ComputeContext{})));
     const std::vector<T> raw_y = f.y, raw_yh = f.yh, raw_yc = f.yc;
 
-    // The documented two-step: an empty view asks for the descriptor, a
-    // populated one receives the data.
-    TensorView query{};
-    op->prepackWeights(f.ins, std::span<TensorView>(&query, 1), {});
-    // The answer carries no storage — rank separates it from "no packed form",
-    // not is_empty(), which is the question that was asked.
-    NNOPS_EXPECT_EQ(query.rank(), 1);
+    // The documented two-step: the query answers the descriptor, the fill
+    // writes the buffer it names.
+    TensorDesc query{};
+    NNOPS_EXPECT_TRUE(is_ok(Op::prepack_desc(a, f.ins, {}, query)));
+    // "No packed form" is unsupported, so a rank here separates the two.
+    NNOPS_EXPECT_EQ(query.rank, 1);
     NNOPS_EXPECT_TRUE(query.numel() > 0);
-    NNOPS_EXPECT_TRUE(query.layout() == TensorLayout::PackedRecurrent);
+    NNOPS_EXPECT_TRUE(query.layout == TensorLayout::PackedRecurrent);
     // A quantized blob is its own element size — s8, one byte per panel — so the
     // buffer is sized from what the query answered, not from the compute type.
-    NNOPS_EXPECT_TRUE(query.data_type() == f.ins[1].data_type());
+    NNOPS_EXPECT_TRUE(query.dtype == f.ins[1].data_type());
 
-    const size_t blob_bytes =
-        static_cast<size_t>(query.numel()) * data_type_size(query.data_type());
+    const size_t blob_bytes = static_cast<size_t>(query.numel()) * data_type_size(query.dtype);
     std::vector<uint8_t> blob(blob_bytes, uint8_t{});
     const int64_t bs[1] = {query.numel()};
-    TensorView packed(std::span<const int64_t>(bs, 1), query.data_type(), blob.data(),
+    TensorView packed(std::span<const int64_t>(bs, 1), query.dtype, blob.data(),
                       TensorLayout::PackedRecurrent);
-    op->prepackWeights(f.ins, std::span<TensorView>(&packed, 1), {});
+    NNOPS_EXPECT_TRUE(is_ok(Op::prepack(a, f.ins, packed, {})));
 
     f.ins[1] = packed;
     std::fill(f.y.begin(), f.y.end(), T{});
     std::fill(f.yh.begin(), f.yh.end(), T{});
     std::fill(f.yc.begin(), f.yc.end(), T{});
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(Op::run(a, f.outs, f.ins, ComputeContext{})));
     expect_same(f.y, raw_y, "Y");
     expect_same(f.yh, raw_yh, "Y_h");
     expect_same(f.yc, raw_yc, "Y_c");
@@ -1062,10 +1167,9 @@ NNOPS_TEST(q8_rejects_asymmetric_quantisation) {
     g.T = 2; g.B = 2; g.I = 4; g.H = 5; g.q8 = true;
     Fixture<float> f;
     f.build(RecurrentMode::Lstm, g);
-    auto op = Lstm::create(a, Backend::CPU);
 
     // The baseline runs.
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, f.outs, f.ins, ComputeContext{})));
 
     const int64_t D = 1, G = 4;
     int64_t s_w[3] = {D, G * g.H, g.I};
@@ -1079,7 +1183,7 @@ NNOPS_TEST(q8_rejects_asymmetric_quantisation) {
                       TensorLayout::Dense, qp);
         std::vector<TensorView> ins = f.ins;
         ins[1] = wv;
-        NNOPS_EXPECT_EQ(op->compute(f.outs, ins, ComputeContext{}, nullptr),
+        NNOPS_EXPECT_EQ(lstm_run(a, f.outs, ins, ComputeContext{}),
                         Status::unsupported);
     }
     {
@@ -1092,7 +1196,7 @@ NNOPS_TEST(q8_rejects_asymmetric_quantisation) {
                       TensorLayout::Dense, qp);
         std::vector<TensorView> ins = f.ins;
         ins[1] = wv;
-        NNOPS_EXPECT_EQ(op->compute(f.outs, ins, ComputeContext{}, nullptr),
+        NNOPS_EXPECT_EQ(lstm_run(a, f.outs, ins, ComputeContext{}),
                         Status::unsupported);
     }
     {
@@ -1108,9 +1212,9 @@ NNOPS_TEST(q8_rejects_asymmetric_quantisation) {
                       TensorLayout::Dense, qp);
         std::vector<TensorView> ins = f.ins;
         ins[1] = wv;
-        TensorView q{};
-        op->prepackWeights(ins, std::span<TensorView>(&q, 1), {});
-        NNOPS_EXPECT_EQ(q.rank(), 0);
+        TensorDesc q{};
+        NNOPS_EXPECT_EQ(lstm_prepack_desc(a, recurrent_inputs(ins), {}, q), Status::unsupported);
+        NNOPS_EXPECT_EQ(q.rank, 0);
     }
 }
 
@@ -1129,20 +1233,19 @@ NNOPS_TEST(q8_validation_is_dtype_only) {
 
     LstmAttributes a;
     a.hidden_size = 5;
-    auto op = Lstm::create(a);
-    NNOPS_EXPECT_TRUE(is_ok(op->validate(in, out)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_validate(a, in, out)));
 
     // An f16 activation with s8 weights is the f16 compute route.
     auto in_f16 = in;
     in_f16[0].dtype = DataType::f16;
     auto out_f16 = out;
     for (auto& o : out_f16) { o.dtype = DataType::f16; }
-    NNOPS_EXPECT_TRUE(is_ok(op->validate(in_f16, out_f16)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_validate(a, in_f16, out_f16)));
 
     // An s8 R is required beside an s8 W.
     auto bad = in;
     bad[2].dtype = DataType::f32;
-    NNOPS_EXPECT_EQ(op->validate(bad, out), Status::invalid_argument);
+    NNOPS_EXPECT_EQ(lstm_validate(a, bad, out), Status::invalid_argument);
 
     // The bias and states are the compute dtype, not the weight's.
     auto bad_bias = in;
@@ -1150,7 +1253,7 @@ NNOPS_TEST(q8_validation_is_dtype_only) {
     bad_bias[3].rank = 2;
     bad_bias[3].dims = {1, 2 * 4 * 5};
     bad_bias[3].dtype = DataType::s8;
-    NNOPS_EXPECT_EQ(op->validate(bad_bias, out), Status::invalid_argument);
+    NNOPS_EXPECT_EQ(lstm_validate(a, bad_bias, out), Status::invalid_argument);
 }
 
 // =========================================================================
@@ -1178,8 +1281,7 @@ NNOPS_TEST(sequence_lens_zero_row) {
     g.seq = true; g.h0 = true; g.c0 = true;
     Fixture<float> f;
     f.build(RecurrentMode::Lstm, g);
-    auto op = Lstm::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, f.outs, f.ins, ComputeContext{})));
     for (int64_t d = 0; d < 2; ++d) {
         for (int64_t h = 0; h < 5; ++h) {
             const size_t at = static_cast<size_t>((d * g.B + 0) * g.H + h);
@@ -1205,12 +1307,11 @@ NNOPS_TEST(threaded_matches_sequential) {
     th_f.build(RecurrentMode::Lstm, g);
     th_f.y = seq_f.y;  // same initial contents, though both start zeroed
 
-    auto op = Lstm::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(seq_f.outs, seq_f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, seq_f.outs, seq_f.ins, ComputeContext{})));
 
     ComputeContext ctx;
     ctx.cpu = openmp_backend(4);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(th_f.outs, th_f.ins, ctx, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, th_f.outs, th_f.ins, ctx)));
 
     // Not bit-exact: the thread count picks a different tile grid, and the MMA
     // micro-kernels for different m-levels accumulate in different orders.
@@ -1284,12 +1385,11 @@ NNOPS_TEST(batch_one_threaded_matches_sequential) {
     seq_f.build(RecurrentMode::Lstm, g);
     th_f.build(RecurrentMode::Lstm, g);
 
-    auto op = Lstm::create(a, Backend::CPU);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(seq_f.outs, seq_f.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, seq_f.outs, seq_f.ins, ComputeContext{})));
 
     ComputeContext ctx;
     ctx.cpu = openmp_backend(4);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(th_f.outs, th_f.ins, ctx, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, th_f.outs, th_f.ins, ctx)));
 
     // Each block owns a disjoint width of the gate row, so a block that also
     // reads its neighbour's within-row offset still lands on the reference.
@@ -1309,10 +1409,9 @@ NNOPS_TEST(wide_step_threaded_matches_sequential) {
 
     Fixture<float> f;
     f.build(RecurrentMode::Lstm, g);
-    auto op = Lstm::create(a, Backend::CPU);
     ComputeContext ctx;
     ctx.cpu = openmp_backend(4);
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(f.outs, f.ins, ctx, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(a, f.outs, f.ins, ctx)));
     f.run_reference(RecurrentMode::Lstm, {}, {}, a);
     compare_outputs(f, g, true, kF32Tol, "lstm wide split");
 }
@@ -1428,19 +1527,18 @@ NNOPS_TEST(prepacked_weights_reject_foreign_blobs) {
     gw.T = 2; gw.B = 2; gw.I = 5; gw.H = 11;
     Fixture<float> fw;
     fw.build(RecurrentMode::Lstm, gw);
-    auto opw = Lstm::create(wide, Backend::CPU);
 
-    TensorView q{};
-    opw->prepackWeights(fw.ins, std::span<TensorView>(&q, 1), {});
+    TensorDesc q{};
+    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack_desc(wide, recurrent_inputs(fw.ins), {}, q)));
     NNOPS_EXPECT_TRUE(q.numel() > 0);
     std::vector<float> blob(static_cast<size_t>(q.numel()), 0.0f);
     const int64_t bs[1] = {q.numel()};
     TensorView packed(std::span<const int64_t>(bs, 1), DataType::f32, blob.data(),
                       TensorLayout::PackedRecurrent);
-    opw->prepackWeights(fw.ins, std::span<TensorView>(&packed, 1), {});
+    NNOPS_EXPECT_TRUE(is_ok(lstm_prepack(wide, recurrent_inputs(fw.ins), packed, {})));
     // The geometry it was packed for still runs.
     fw.ins[1] = packed;
-    NNOPS_EXPECT_TRUE(is_ok(opw->compute(fw.outs, fw.ins, ComputeContext{}, nullptr)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_run(wide, fw.outs, fw.ins, ComputeContext{})));
 
     // A narrower layer with the same I: only the header's hidden disagrees.
     LstmAttributes narrow;
@@ -1450,8 +1548,7 @@ NNOPS_TEST(prepacked_weights_reject_foreign_blobs) {
     Fixture<float> fn;
     fn.build(RecurrentMode::Lstm, gn);
     fn.ins[1] = packed;
-    auto opn = Lstm::create(narrow, Backend::CPU);
-    NNOPS_EXPECT_EQ(opn->compute(fn.outs, fn.ins, ComputeContext{}, nullptr),
+    NNOPS_EXPECT_EQ(lstm_run(narrow, fn.outs, fn.ins, ComputeContext{}),
                     Status::invalid_argument);
 
     // Zeroes of the right size: the magic does not match.
@@ -1459,7 +1556,7 @@ NNOPS_TEST(prepacked_weights_reject_foreign_blobs) {
     TensorView not_a_blob(std::span<const int64_t>(bs, 1), DataType::f32, zeros.data(),
                           TensorLayout::PackedRecurrent);
     fw.ins[1] = not_a_blob;
-    NNOPS_EXPECT_EQ(opw->compute(fw.outs, fw.ins, ComputeContext{}, nullptr),
+    NNOPS_EXPECT_EQ(lstm_run(wide, fw.outs, fw.ins, ComputeContext{}),
                     Status::invalid_argument);
 }
 
@@ -1487,8 +1584,7 @@ NNOPS_TEST(shape_inference) {
     LstmAttributes la;
     la.hidden_size = 6;
     la.direction = RnnDirection::Bidirectional;
-    auto lstm = Lstm::create(la);
-    auto out = lstm->getOutputTensorDesc(in);
+    auto out = lstm_desc(la, in);
     NNOPS_EXPECT_EQ(out.size(), size_t{3});
     NNOPS_EXPECT_EQ(out[0].rank, 4);
     NNOPS_EXPECT_EQ(out[0].dims[0], 5);
@@ -1504,8 +1600,7 @@ NNOPS_TEST(shape_inference) {
     in[1].dims = {1, 12, 7};
     in[2].dims = {1, 12, 4};
     RnnAttributes ra;
-    auto rnn = Rnn::create(ra);
-    auto rout = rnn->getOutputTensorDesc(in);
+    auto rout = rnn_desc(ra, in);
     NNOPS_EXPECT_EQ(rout.size(), size_t{2});
     NNOPS_EXPECT_EQ(rout[0].dims[3], 4);
     NNOPS_EXPECT_EQ(rout[1].dims[0], 1);
@@ -1527,15 +1622,13 @@ NNOPS_TEST(validation_rejects) {
 
     LstmAttributes ok_a;
     ok_a.hidden_size = 5;
-    auto lstm = Lstm::create(ok_a);
-    NNOPS_EXPECT_TRUE(is_ok(lstm->validate(make(5), gout)));
+    NNOPS_EXPECT_TRUE(is_ok(lstm_validate(ok_a, make(5), gout)));
 
     // An attribute hidden width that disagrees with R.
     {
         LstmAttributes wide;
         wide.hidden_size = 6;
-        auto op = Lstm::create(wide);
-        NNOPS_EXPECT_EQ(op->validate(make(5), gout), Status::invalid_argument);
+        NNOPS_EXPECT_EQ(lstm_validate(wide, make(5), gout), Status::invalid_argument);
     }
 
     // A gate count that is not 4·H (an RNN weight handed to an LSTM).
@@ -1543,7 +1636,7 @@ NNOPS_TEST(validation_rejects) {
         auto in = make(5);
         in[1].dims = {1, 3 * 5, 3};
         in[2].dims = {1, 3 * 5, 5};
-        NNOPS_EXPECT_EQ(lstm->validate(in, gout), Status::invalid_argument);
+        NNOPS_EXPECT_EQ(lstm_validate(ok_a, in, gout), Status::invalid_argument);
     }
     // Peepholes are not implemented, and are refused rather than ignored. Input 7
     // is P, so the three optionals before it have to be named as absent.
@@ -1553,11 +1646,11 @@ NNOPS_TEST(validation_rejects) {
         TensorDesc p;
         p.rank = 1; p.dims = {15}; p.dtype = DataType::f32;
         in[7] = p;
-        NNOPS_EXPECT_EQ(lstm->validate(in, gout), Status::unsupported);
+        NNOPS_EXPECT_EQ(lstm_validate(ok_a, in, gout), Status::unsupported);
 
         // The same list without P is fine.
         in[7] = TensorDesc{};
-        NNOPS_EXPECT_TRUE(is_ok(lstm->validate(in, gout)));
+        NNOPS_EXPECT_TRUE(is_ok(lstm_validate(ok_a, in, gout)));
     }
     // An activation with no kernel here (ScaledTanh and HardSigmoid are ONNX's,
     // not this library's).
@@ -1565,31 +1658,34 @@ NNOPS_TEST(validation_rejects) {
         LstmAttributes bad;
         bad.hidden_size = 5;
         bad.activation_f = static_cast<RnnActivation>(42);
-        auto op = Lstm::create(bad);
-        NNOPS_EXPECT_EQ(op->validate(make(5), gout), Status::unsupported);
+        NNOPS_EXPECT_EQ(lstm_validate(bad, make(5), gout), Status::unsupported);
     }
     // NHWC is not a layout this kernel reads.
     {
         LstmAttributes last;
         last.hidden_size = 5;
         last.layout = 1;
-        auto op = Lstm::create(last);
-        NNOPS_EXPECT_EQ(op->validate(make(5), gout), Status::unsupported);
+        NNOPS_EXPECT_EQ(lstm_validate(last, make(5), gout), Status::unsupported);
     }
     // Too few inputs.
     {
         auto in = make(5);
         in.resize(2);
-        NNOPS_EXPECT_EQ(lstm->validate(in, gout), Status::invalid_argument);
+        NNOPS_EXPECT_EQ(lstm_validate(ok_a, in, gout), Status::invalid_argument);
     }
 }
 
 NNOPS_TEST(unsupported_backend_and_dtype) {
-    // A backend with no kernel still constructs, and compute() says so.
+    // A backend with no kernel says so instead of running the wrong code.
     LstmAttributes a;
     a.hidden_size = 4;
-    auto op = Lstm::create(a, Backend::CUDA);
-    NNOPS_EXPECT_EQ(op->getBackend(), Backend::CUDA);
+    Geo g;
+    g.T = 2; g.B = 1; g.I = 3; g.H = 4;
+    Fixture<float> f;
+    f.build(RecurrentMode::Lstm, g);
+    ComputeContext other;
+    other.backend = Backend::Vulkan;
+    NNOPS_EXPECT_EQ(lstm_run(a, f.outs, f.ins, other), Status::unsupported);
 
     // bf16 is a compute dtype where the CPU kernel has one and is refused up
     // front everywhere else — the descriptor check, not a failed call.
@@ -1598,11 +1694,10 @@ NNOPS_TEST(unsupported_backend_and_dtype) {
     in[1].rank = 3; in[1].dims = {1, 16, 3}; in[1].dtype = DataType::bf16;
     in[2].rank = 3; in[2].dims = {1, 16, 4}; in[2].dtype = DataType::bf16;
     std::vector<TensorDesc> out(2);
-    auto op2 = Lstm::create(a);
 #if defined(NNOPS_ARCH_AARCH64)
-    NNOPS_EXPECT_EQ(op2->validate(in, out), Status::ok);
+    NNOPS_EXPECT_EQ(lstm_validate(a, in, out), Status::ok);
 #else
-    NNOPS_EXPECT_EQ(op2->validate(in, out), Status::unsupported);
+    NNOPS_EXPECT_EQ(lstm_validate(a, in, out), Status::unsupported);
 #endif
 }
 

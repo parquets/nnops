@@ -13,8 +13,7 @@ namespace nnops::backend::cpu::reference {
 void conv2d_ref(const Conv2DAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const auto& input  = inputs[0];
     const auto& weight = inputs[1];

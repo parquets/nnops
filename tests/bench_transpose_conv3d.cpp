@@ -153,12 +153,14 @@ void run_one(const Case& c, int nt, int rounds)
     TensorView in_cl_view(std::span<const int64_t>(in_cl_dims, 5), DataType::f32,
                           const_cast<float*>(in_cl.data()), TensorLayout::NDHWC);
 
-    auto op = TransposeConv3D::create(c.attrs, Backend::CPU);
     const TensorDesc d[] = {in_cl_view.desc(), w_view.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    const auto numel = static_cast<size_t>(descs[0].numel());
-    const auto out_dims = std::span<const int64_t>(
-        descs[0].dims.data(), static_cast<size_t>(descs[0].rank));
+    TensorDesc out_desc;
+    if (!is_ok(transpose_conv3d_output_desc(c.attrs, d, out_desc))) {
+        std::printf("    %-36s | output_desc failed\n", c.name);
+        return;
+    }
+    const auto numel = static_cast<size_t>(out_desc.numel());
+    const auto out_dims = std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank));
 
     std::vector<float> out_cl_buf(numel, 0.0f);
     TensorView out_cl(out_dims, DataType::f32, out_cl_buf.data(),
@@ -170,9 +172,8 @@ void run_one(const Case& c, int nt, int rounds)
     const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
     const TensorView ins_cl[] = {in_cl_view, w_view};
-    TensorView outs_cl[] = {out_cl};
 
-    auto arm_cl = [&]() { op->compute(outs_cl, ins_cl, use_ctx); };
+    auto arm_cl = [&]() { transpose_conv3d(c.attrs, out_cl, ins_cl[0], ins_cl[1], {}, use_ctx); };
 
     const int op_iters = 3;
 

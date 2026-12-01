@@ -13,10 +13,10 @@
 ///   scores = Q·KVᵀ·scale (+ mask);  output = softmax(scores, -1)·KV[:, :v_head_dim]
 ///
 /// Inputs (the layout onnxruntime's latent PagedAttention reads):
-///   [0] Q  [B, Sq, H·Dkv]     or [B, H,    Sq, Dkv]
-///   [1] KV [B, Sk, H_kv·Dkv]  or [B, H_kv, Sk, Dkv]
-///   [2] optional additive mask, flat [Sq, Sk] shared by every batch and head,
-///       or a per-head bias [B, H, Sq, Sk].
+///   query  [B, Sq, H·Dkv]     or [B, H,    Sq, Dkv]
+///   key    [B, Sk, H_kv·Dkv]  or [B, H_kv, Sk, Dkv]
+///   attention_bias  optional additive mask, flat [Sq, Sk] shared by every
+///       batch and head, or a per-head bias [B, H, Sq, Sk].
 /// with Dkv = kv_lora_rank + qk_rope_head_dim, H_kv = kv_num_heads (1 for the
 /// DeepSeek models — one latent head shared by every query head).
 ///
@@ -30,14 +30,12 @@
 /// per-layer spelling when the caller keeps the up-projections): the talkers
 /// are not folded in, so Q and K are the full per-head width
 /// Dqk = qk_nope_head_dim + qk_rope_head_dim and V is a third tensor of
-/// v_head_dim. The slots then match GroupQueryAttention's:
-///   [0] Q [B, Sq, H·Dqk]    or [B, H,    Sq, Dqk]
-///   [1] K [B, Sk, H_kv·Dqk] or [B, H_kv, Sk, Dqk]
-///   [2] V [B, Sk, H_kv·vd]  or [B, H_kv, Sk, vd]
-///   [3] optional mask / per-head bias, [4]/[5] optional past K/V,
-///   [6] optional seqlens_k, [7] optional int64 [B] position_ids (the same
-///   input GroupQueryAttention and RoPE take: the absolute position of each
-///   batch's first query row), [8]/[9] optional cu_seqlens_q / cu_seqlens_k.
+/// v_head_dim. The inputs then match attention()'s:
+///   query [B, Sq, H·Dqk]   or [B, H,    Sq, Dqk]
+///   key   [B, Sk, H_kv·Dqk] or [B, H_kv, Sk, Dqk]
+///   value [B, Sk, H_kv·vd]  or [B, H_kv, Sk, vd]
+///   attention_bias, past_key / past_value, seqlens_k, position_ids,
+///   cu_seqlens_q / cu_seqlens_k — all optional, see below.
 /// `kv_lora_rank` only supplies the default v_head_dim here; the latent width is
 /// positional, it is checked against the tensor shapes.
 ///
@@ -49,38 +47,35 @@
 /// position_offset or, by default, Sk - Sq (bottom-right): a single-token
 /// decode against a cache passes the whole cached run as KV.
 ///
-/// Chunked input: inputs[3] is an optional past KV — the same layout, with
+/// Chunked input: `past_key` is an optional past KV — the same layout, with
 /// Sk_past latent rows. The operator reads [past | new] by streaming each
 /// segment in place, so latents gathered out of a paged cache need no per-step
 /// concatenation, and the mask stays [Sq, Sk_past + Sk_new]. The past is
-/// read-only. Optional slots are positional, so a step call without a mask
-/// passes an empty view in inputs[2].
+/// read-only.
 ///
 /// `position_offset` is the absolute position of query row 0; set it when the
 /// chunk is not the tail of the run.
 ///
-/// inputs[4] is an optional int32 [B] `seqlens_k`, with the same meaning as
-/// GroupQueryAttention's: the last valid key index of batch b, so the run is
+/// `seqlens_k` is an optional int32 [B], with the same meaning as
+/// causal_attention's: the last valid key index of batch b, so the run is
 /// the prefix [0, seqlens_k[b] + 1) — right padding is truncated and batches
 /// may sit at different positions. Causal masking then takes the per-batch
 /// bottom-right q0 = (seqlens_k[b] + 1) - Sq.
 ///
-/// inputs[5] (absorbed) or [7] (non-absorbed) is the optional int64 [B]
-/// `position_ids`: the absolute position of batch b's first query row, rows
-/// consecutive. It overrides both the bottom-right default and the scalar
-/// `position_offset`, and is the same input RoPE and GroupQueryAttention read.
+/// `position_ids` is the optional int64 [B]: the absolute position of batch b's
+/// first query row, rows consecutive. It overrides both the bottom-right
+/// default and the scalar `position_offset`, and is the same input RoPE and
+/// causal_attention read.
 ///
-/// inputs[6]/[7] (absorbed) or [8]/[9] (non-absorbed) are the optional int32
-/// [segments + 1] `cu_seqlens_q` / `cu_seqlens_k` of a packed varlen batch; see
-/// GroupQueryAttention. Exclusive with the mask, a past segment, seqlens_k,
-/// position_ids and position_offset.
+/// `cu_seqlens_q` / `cu_seqlens_k` are the optional int32 [segments + 1] prefix
+/// offsets of a packed varlen batch; see attention(). Exclusive with the mask,
+/// a past segment, seqlens_k, position_ids and position_offset.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -122,47 +117,38 @@ struct MultiLatentAttentionAttributes {
     int64_t position_offset = -1;
 };
 
-class MultiLatentAttention : public OpBase {
-public:
-    static std::unique_ptr<MultiLatentAttention> create(
-        const MultiLatentAttentionAttributes& attrs,
-        Backend backend = Backend::CPU);
-
-    static std::unique_ptr<MultiLatentAttention> create(Backend backend = Backend::CPU) {
-        return create(MultiLatentAttentionAttributes{}, backend);
-    }
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::MultiLatentAttention; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const MultiLatentAttentionAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~MultiLatentAttention();
-
-private:
-    MultiLatentAttention(const MultiLatentAttentionAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    MultiLatentAttentionAttributes attrs_;
-    Backend backend_;
+/// The inputs, named. Only the slots the form selects are read; the rest stay
+/// default (empty) views. multi_latent_attention() flattens these back to the
+/// positional list the kernel takes:
+///   absorbed      query, key, [attention_bias], [past_key], [seqlens_k],
+///                 [position_ids], [cu_seqlens_q], [cu_seqlens_k]
+///   non-absorbed  query, key, value, [attention_bias], [past_key],
+///                 [past_value], [seqlens_k], [position_ids],
+///                 [cu_seqlens_q], [cu_seqlens_k]
+struct MultiLatentAttentionInputs {
+    TensorView query;
+    TensorView key;            ///< the packed latent KV row (absorbed) or K
+    TensorView value;          ///< non-absorbed only
+    TensorView attention_bias;
+    TensorView past_key;
+    TensorView past_value;     ///< non-absorbed only
+    TensorView seqlens_k;
+    TensorView position_ids;
+    TensorView cu_seqlens_q;
+    TensorView cu_seqlens_k;
 };
+
+/// ---- functional API -------------------------------------------------------
+
+/// Output descriptor: Q's shape with the last dim swapped from H·Dkv to
+/// H·v_head_dim (rank 3) or v_head_dim (rank 4).
+Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& attrs,
+                                          std::span<const TensorDesc> inputs,
+                                          TensorDesc& out);
+
+/// Execute.
+Status multi_latent_attention(const MultiLatentAttentionAttributes& attrs,
+                              TensorView& out, const MultiLatentAttentionInputs& inputs,
+                              const ComputeContext& ctx = {});
 
 }  // namespace nnops

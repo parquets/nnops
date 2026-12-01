@@ -249,7 +249,7 @@ Status logical_not_type(const TensorView& a, TensorView& out, int64_t rank, cuda
 } // anonymous namespace
 
 Status compare_cuda(const CompareAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
@@ -275,7 +275,7 @@ Status compare_cuda(const CompareAttributes& attrs, TensorView& output,
 }
 
 Status logical_cuda(const LogicalAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     if (attrs.type == LogicalType::Not) {

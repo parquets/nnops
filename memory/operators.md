@@ -10,7 +10,7 @@ metadata:
 
 # Implemented Operators
 
-All operators support: class API (`Op::create()` → `op->compute()`) and functional API (free function).
+All operators are free functions: `<op>(attrs, out, ins..., ctx)`, `<op>_output_desc(...)`, and for the weight operators the two-step `<op>_prepack_desc` / `<op>_prepack`. There is no operator class.
 Reference project patterns from onnxruntime (OpKernel + attributes struct), ComputeLibrary (IOperator + kernel dispatch), and TensorRT (plugin capability interfaces).
 
 ## Epilogue (Core Type)
@@ -109,7 +109,7 @@ Reference project patterns from onnxruntime (OpKernel + attributes struct), Comp
 - **Formula:** `output = input × weight^T + bias`
 - **Shapes:** input `[M, K]`, weight `[N, K]`, bias `[N]`, output `[M, N]`
 - **CPU Reference:** Triple-nested GEMM, per-row parallel; output write: `apply_epilogue(attrs.epilogue, sum, n)`
-- **Convenience:** `Linear::create(Backend::CPU)` still works (defaults to empty `LinearAttributes{}`)
+- **Call:** `linear(attrs, out, input, weight, bias, ctx)`; bias may be an empty view.
 
 ## MatMul
 
@@ -207,14 +207,14 @@ Reference project patterns from onnxruntime (OpKernel + attributes struct), Comp
 
 Every operator follows this recipe:
 
-1. **Header** (`include/nnops/ops/<name>.hpp`): Attributes struct + Op class (inherits OpBase) + functional free function declarations. Class includes `using OpBase::compute;` to expose single-output convenience overload alongside the span-based override.
-2. **Dispatch** (`src/ops/<name>.cpp`): `create()` factory, `compute()` with `switch(backend_)`, functional wrappers. Dispatch layer asserts `outputs.size() == 1` and extracts `outputs[0]` before calling backend kernels (which keep `TensorView& output` parameter).
+1. **Header** (`include/nnops/ops/<name>.hpp`): Attributes struct + the free functions: `<op>_output_desc()`, `<op>()`, and the optional prepack pair. No class.
+2. **Entry** (`src/ops/<name>.cpp`): `<op>()` runs the whole contract at the top (counts, descriptor rules, view data, backend capability), then switches on `ctx.backend` to the kernel. The descriptor rules are one internal function shared by the entry and the test tree.
 3. **CPU Reference** (`src/backend/cpu/reference/<name>_ref.cpp`): Naive implementation in `nnops::backend::cpu::reference` namespace
-4. **Tests** (`tests/test_<name>.cpp`): Hand-verified small tests + random data tests + class/functional parity tests
+4. **Tests** (`tests/test_<name>.cpp`): Hand-verified small tests + random data tests
 
 ### Multi-Output Support (2026-07-22)
 
-`OpBase::compute()` primary virtual takes `std::span<TensorView> outputs` (mutable, matching the span-based inputs). A non-virtual convenience overload `compute(TensorView& output, ...)` delegates to the span version for single-output callers. Output tensors are writable — only input tensors are `const`. Kernel functions receive `outputs[0]` extracted by the dispatch layer. Future multi-output operators (Split, TopK, etc.) can iterate `outputs[i]` directly.
+A fixed-arity operator lists its outputs as parameters (`topk(attrs, values, indices, input, ctx)`, `linear_attention(attrs, out, state, inputs, ctx)`); a variadic one takes a caller-sized `std::span<TensorView>` (Split, Concat). Output views are writable — only inputs are `const`. Kernel functions take the output by `TensorView&` and find multiple outputs through the span.
 
 ## GEMM Micro-Kernels (Backend Infrastructure)
 

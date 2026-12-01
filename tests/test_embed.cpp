@@ -10,7 +10,7 @@
 /// An integer weight dequantizes per row (PerToken, or PerChannel on a [V, D]
 /// table, where axis 0 is the vocab entry and so the same axis), with or without
 /// a zero point, and writes f16 directly when asked. Asking means overwriting
-/// descs[0].dtype after getOutputTensorDesc, which reports f32 for an integer
+/// desc0.dtype after getOutputTensorDesc, which reports f32 for an integer
 /// weight.
 
 #include "nnops/ops/embed.hpp"
@@ -39,20 +39,20 @@ NNOPS_TEST(embed_basic) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
 
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(6);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.1f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 1.2f, 1e-5f);
@@ -75,14 +75,14 @@ NNOPS_TEST(embed_out_of_bounds) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
     std::vector<float> out_buf(4);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.1f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.2f, 1e-5f);
@@ -101,18 +101,18 @@ NNOPS_TEST(embed_random_f32) {
     const int64_t idx_shape[] = {N};
     TensorView indices(idx_shape, DataType::s64, idx_vec.data());
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], N);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], D);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], N);
+    NNOPS_EXPECT_EQ(desc0.dims[1], D);
 
     std::vector<float> out_buf(static_cast<size_t>(N * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     for (int64_t n = 0; n < N; ++n) {
         int64_t idx = idx_vec[n];
@@ -143,16 +143,16 @@ NNOPS_TEST(embed_random_f16) {
     const int64_t idx_shape[] = {N};
     TensorView indices(idx_shape, DataType::s64, idx_vec.data());
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(N * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     for (int64_t n = 0; n < N; ++n) {
         int64_t idx = idx_vec[n];
@@ -172,19 +172,19 @@ NNOPS_TEST(embed_batch_indices) {
     const int64_t idx_shape[] = {B, S};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], B);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], S);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], D);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], B);
+    NNOPS_EXPECT_EQ(desc0.dims[1], S);
+    NNOPS_EXPECT_EQ(desc0.dims[2], D);
 
     std::vector<float> out_buf(static_cast<size_t>(B * S * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     for (int64_t b = 0; b < B; ++b) {
         for (int64_t s = 0; s < S; ++s) {
@@ -207,18 +207,18 @@ NNOPS_TEST(embed_zero_dim) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 1);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 1);
 
     float out_buf[2] = {};
-    TensorView output = test::make_channel_first(descs[0], out_buf);
+    TensorView output = test::make_channel_first(desc0, out_buf);
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 10.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 30.0f, 1e-5f);
@@ -232,17 +232,16 @@ NNOPS_TEST(embed_shape_inference) {
     TensorView weight(w_shape, DataType::f32, w_dummy);
     TensorView indices(i_shape, DataType::s64, i_dummy);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs.size(), 1u);
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);  // indices.rank(2) + weight.rank-1(1) = 3
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 5);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 64);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);  // indices.rank(2) + weight.rank-1(1) = 3
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 5);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 64);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 }
 
 NNOPS_TEST(embed_class_api) {
@@ -259,22 +258,22 @@ NNOPS_TEST(embed_class_api) {
 
     std::vector<float> out_class(6);
     {
-        auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
-        const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_class.data());
+            const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
+        TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_class.data());
         const TensorView ins[] = {weight, indices};
-        op->compute(output, ins);
+        embed(EmbedAttributes{}, output, ins[0], ins[1]);
     }
 
     std::vector<float> out_func(6);
     {
-        auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
-        const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_func.data());
+            const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
+        TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_func.data());
         const TensorView ins[] = {weight, indices};
-        op->compute(output, ins);
+        embed(EmbedAttributes{}, output, ins[0], ins[1]);
     }
 
     for (size_t i = 0; i < 6; ++i) {
@@ -301,14 +300,14 @@ NNOPS_TEST(embed_int8_per_token_f32) {
     const int64_t idx_shape[] = {3};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
     std::vector<float> out_buf(static_cast<size_t>(3 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 2.5f, 1e-5f);   // index 0: w * 0.25
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);
@@ -345,14 +344,14 @@ NNOPS_TEST(embed_int8_with_zero_point) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
     std::vector<float> out_buf(static_cast<size_t>(2 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);   // index 0: (w - 10) * 0.5
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);
@@ -381,16 +380,16 @@ NNOPS_TEST(embed_int8_per_channel_f32) {
     const int64_t idx_shape[] = {3};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(static_cast<size_t>(3 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 2.5f, 1e-5f);   // index 0: w * 0.25
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);
@@ -427,16 +426,16 @@ NNOPS_TEST(embed_uint8_per_channel_zp) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(static_cast<size_t>(2 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);   // index 0: (w - 10) * 0.5
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);
@@ -464,21 +463,21 @@ NNOPS_TEST(embed_int8_output_f16) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
 
     auto dw = weight.desc();
     auto di = indices.desc();
     const TensorDesc in_arr[] = {dw, di};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
     // An integer weight reports f32; override the desc to ask for f16
-    descs[0].dtype = DataType::f16;
+    desc0.dtype = DataType::f16;
 
     using nnops::backend::cpu::half;
     std::vector<half> out_buf(static_cast<size_t>(2 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
 
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins, {}, nullptr);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[0]), 0.0f, 1e-3f);   // index 0: w * 0.1
     NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[1]), 2.0f, 1e-3f);
@@ -508,14 +507,14 @@ NNOPS_TEST(embed_int8_out_of_bounds) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
     std::vector<float> out_buf(static_cast<size_t>(2 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 2.0f, 1e-5f);   // row 0: [1,2] * 2.0
     NNOPS_EXPECT_NEAR(out_buf[1], 4.0f, 1e-5f);
@@ -541,14 +540,14 @@ NNOPS_TEST(embed_int8_uint8_weight) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
 
     std::vector<float> out_buf(static_cast<size_t>(2 * D));
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {weight, indices};
-    op->compute(output, ins);
+    embed(EmbedAttributes{}, output, ins[0], ins[1]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);   // index 0: w * 0.02
     NNOPS_EXPECT_NEAR(out_buf[1], 2.56f, 1e-5f);
@@ -558,7 +557,7 @@ NNOPS_TEST(embed_int8_uint8_weight) {
     NNOPS_EXPECT_NEAR(out_buf[5], 4.0f, 1e-5f);
 }
 
-NNOPS_TEST(embed_int8_class_api) {
+NNOPS_TEST(embed_int8_repeat_agrees) {
     const int64_t V = 2, D = 2;
     int8_t w_data[] = {10, 20, 30, 40};
     const int64_t w_shape[] = {V, D};
@@ -575,17 +574,17 @@ NNOPS_TEST(embed_int8_class_api) {
     const int64_t idx_shape[] = {2};
     TensorView indices(idx_shape, DataType::s64, idx_data);
 
-    auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
     const TensorDesc in_arr[] = {weight.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    std::vector<float> out_class(static_cast<size_t>(descs[0].numel()));
-    TensorView out1 = test::make_channel_first(descs[0], out_class.data());
+    TensorDesc desc0;
+    embed_output_desc(EmbedAttributes{}, in_arr, desc0);
+    std::vector<float> out_class(static_cast<size_t>(desc0.numel()));
+    TensorView out1 = test::make_channel_first(desc0, out_class.data());
     const TensorView ins1[] = {weight, indices};
-    op->compute(out1, ins1);
+    embed(EmbedAttributes{}, out1, ins1[0], ins1[1]);
 
-    std::vector<float> out_func(static_cast<size_t>(descs[0].numel()));
-    TensorView out2 = test::make_channel_first(descs[0], out_func.data());
-    op->compute(out2, ins1);
+    std::vector<float> out_func(static_cast<size_t>(desc0.numel()));
+    TensorView out2 = test::make_channel_first(desc0, out_func.data());
+    embed(EmbedAttributes{}, out2, ins1[0], ins1[1]);
 
     for (size_t i = 0; i < out_class.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);

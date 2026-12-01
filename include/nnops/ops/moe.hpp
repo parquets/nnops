@@ -28,18 +28,19 @@
 /// halves and one GEMM covers them. use_sparse_mixer exists in the interface
 /// but is rejected by an assertion.
 ///
-/// Inputs (an optional one is omitted by passing an empty TensorView):
-///   [0] input                  [num_tokens, hidden_size]     f32/f16
-///   [1] router_probs           [num_tokens, num_experts]     raw LOGITS
-///   [2] fc1_experts_weights    [E, fc1_out, hidden_size]     gate (or gate+value)
-///   [3] fc1_experts_bias       [E, fc1_out]                  optional
-///   [4] fc2_experts_weights    [E, hidden_size, inter_size]  down-projection
-///   [5] fc2_experts_bias       [E, hidden_size]              optional
-///   [6] fc3_experts_weights    [E, inter_size, hidden_size]  optional; gated
-///                                                            Separate value half
-///   [7] fc3_experts_bias       [E, inter_size]               optional
-///   [8] router_weights         [num_tokens, num_experts]     optional; separate
-///                                                            mixing weights
+/// Inputs, as the named slots of MoEInputs (an optional slot is omitted by
+/// leaving it default — an empty TensorView):
+///   input                  [num_tokens, hidden_size]     f32/f16
+///   router_probs           [num_tokens, num_experts]     raw LOGITS
+///   fc1_experts_weights    [E, fc1_out, hidden_size]     gate (or gate+value)
+///   fc1_experts_bias       [E, fc1_out]                  optional
+///   fc2_experts_weights    [E, hidden_size, inter_size]  down-projection
+///   fc2_experts_bias       [E, hidden_size]              optional
+///   fc3_experts_weights    [E, inter_size, hidden_size]  optional; gated
+///                                                        Separate value half
+///   fc3_experts_bias       [E, inter_size]               optional
+///   router_weights         [num_tokens, num_experts]     optional; separate
+///                                                        mixing weights
 ///
 /// E = num_experts; fc1_out = inter_size on Separate / non-gated, and
 /// 2 * inter_size on Interleaved / Block gated. Output is
@@ -50,13 +51,12 @@
 /// mixing weights; with `router_weights` present the weights are gathered from
 /// it at the selected indices and `router_probs` only selects.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -128,7 +128,7 @@ struct MoEAttributes {
     float routed_scaling_factor = 1.0f;
 
     /// Re-normalize the selected weights to sum to 1. When `router_weights`
-    /// (input 8) is present this renormalizes the gathered weights instead; the
+    /// is present this renormalizes the gathered weights instead; the
     /// selection still comes from `router_probs`. Strongly recommended with
     /// `Sigmoid` / `SqrtSoftplus`, whose scores do not sum to 1.
     bool normalize_routing_weights = false;
@@ -151,47 +151,31 @@ struct MoEAttributes {
     float swiglu_limit = std::numeric_limits<float>::infinity();
 };
 
-class MoE : public OpBase {
-public:
-    static std::unique_ptr<MoE> create(const MoEAttributes& attrs = {},
-                                       Backend backend = Backend::CPU);
-
-    static std::unique_ptr<MoE> create(Backend backend = Backend::CPU) {
-        return create(MoEAttributes{}, backend);
-    }
-
-    ~MoE();
-
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::MoE; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const MoEAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-
-private:
-    MoE(const MoEAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    MoEAttributes attrs_;
-    Backend backend_;
+/// The operator's inputs, one named slot each. A slot left default is absent
+/// (an empty TensorView) — the same "omit by leaving it empty" the positional
+/// form had, answered by name instead of by index. The first four fields plus
+/// fc2_experts_weights are required; the rest are optional.
+struct MoEInputs {
+    TensorView input;
+    TensorView router_probs;
+    TensorView fc1_experts_weights;
+    TensorView fc1_experts_bias;      ///< optional
+    TensorView fc2_experts_weights;
+    TensorView fc2_experts_bias;      ///< optional
+    TensorView fc3_experts_weights;   ///< optional; gated Separate value half
+    TensorView fc3_experts_bias;      ///< optional
+    TensorView router_weights;        ///< optional; separate mixing weights
 };
+
+/// ---- functional API -------------------------------------------------------
+
+/// Output descriptor; reads inputs[0] only, so a partial descriptor span is
+/// fine. Descriptor-only, no allocation, no data read.
+Status moe_output_desc(const MoEAttributes& attrs,
+                       std::span<const TensorDesc> inputs, TensorDesc& out);
+
+/// Execute; the output is the caller's, the nine slots come by name.
+Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,
+           const ComputeContext& ctx = {});
 
 }  // namespace nnops

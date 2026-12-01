@@ -168,8 +168,7 @@ Status permute_entry(const PermuteAttributes& attrs, TensorView& output, const T
 } // anonymous namespace
 
 Status permute_cuda(const PermuteAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                    void* /*workspace*/)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_move_dtype(inputs[0].data_type(), [&](auto tag) {

@@ -1,5 +1,5 @@
 /// @file test_inplace.cpp
-/// @brief The in-place contract: OpBase::supports_inplace() and the aliased
+/// @brief The in-place contract: `<op>_supports_inplace()` and the aliased
 ///        calls it promises.
 ///
 /// An aliased call is run four ways — out-of-place and in-place, serial and on
@@ -7,9 +7,9 @@
 /// the point: the aliased call is the same computation, so nothing but the
 /// storage should differ.
 ///
-/// The query is also checked against geometry it must refuse (another extent,
-/// dtype or layout), against an operator instance whose backend kernel it does
-/// not cover, and against an operator that never opted in.
+/// The free query answers the CPU contract, so it is checked against geometry it
+/// must refuse (another extent, dtype or layout); planning in-place for another
+/// backend is the caller's decision.
 
 #include "nnops/ops/activation.hpp"
 #include "nnops/ops/cast.hpp"
@@ -141,15 +141,13 @@ NNOPS_TEST(inplace_activation)
 
     ActivationAttributes attrs;
     attrs.type = ActivationType::Relu;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const TensorDesc in_d[] = {x.desc()};
     const TensorDesc out_d[] = {out_sep.desc()};
-    NNOPS_EXPECT_TRUE(op->supports_inplace(in_d, out_d));
+    NNOPS_EXPECT_TRUE(activation_supports_inplace(in_d, out_d));
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return activation(attrs, o, x, {}, ctx);
     };
     expect_alias_equal("activation", run, [&] { xbuf = x0; }, out_sep, out_alias,
                        n * sizeof(float));
@@ -172,11 +170,9 @@ NNOPS_TEST(inplace_activation_add_to)
     ActivationAttributes attrs;
     attrs.type = ActivationType::Silu;
     attrs.add_to = true;
-    auto op = Activation::create(attrs, Backend::CPU);
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return activation(attrs, o, x, {}, ctx);
     };
     expect_alias_equal("activation/add_to", run,
                        [&] {
@@ -200,11 +196,9 @@ NNOPS_TEST(inplace_unary)
 
     UnaryAttributes attrs;
     attrs.type = UnaryType::Exp;
-    auto op = Unary::create(attrs, Backend::CPU);
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return unary(attrs, o, x, ctx);
     };
     expect_alias_equal("unary", run, [&] { xbuf = x0; }, out_sep, out_alias, n * sizeof(float));
 }
@@ -224,11 +218,9 @@ NNOPS_TEST(inplace_clamp)
     ClampAttributes attrs;
     attrs.min_val = -0.5f;
     attrs.max_val = 0.5f;
-    auto op = Clamp::create(attrs, Backend::CPU);
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return clamp(attrs, o, x, ctx);
     };
     expect_alias_equal("clamp", run, [&] { xbuf = x0; }, out_sep, out_alias, n * sizeof(float));
 }
@@ -242,7 +234,6 @@ NNOPS_TEST(inplace_eltwise)
 
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Mul;
-    auto op = Eltwise::create(attrs, Backend::CPU);
 
     // out == a
     {
@@ -255,8 +246,7 @@ NNOPS_TEST(inplace_eltwise)
         TensorView out_alias(shape_of(dims, 2), DataType::f32, abuf.data());
 
         const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-            const TensorView ins[] = {a, b};
-            return op->compute(o, ins, ctx);
+            return eltwise(attrs, o, a, b, ctx);
         };
         expect_alias_equal("eltwise/a", run, [&] { abuf = a0; }, out_sep, out_alias,
                            n * sizeof(float));
@@ -273,8 +263,7 @@ NNOPS_TEST(inplace_eltwise)
         TensorView out_alias(shape_of(dims, 2), DataType::f32, bbuf.data());
 
         const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-            const TensorView ins[] = {a, b};
-            return op->compute(o, ins, ctx);
+            return eltwise(attrs, o, a, b, ctx);
         };
         expect_alias_equal("eltwise/b", run, [&] { bbuf = b0; }, out_sep, out_alias,
                            n * sizeof(float));
@@ -301,10 +290,9 @@ NNOPS_TEST(inplace_where)
     TensorView out_sep(shape_of(dims, 2), DataType::f32, sep.data());
     TensorView out_alias(shape_of(dims, 2), DataType::f32, xbuf.data());
 
-    auto op = Where::create(WhereAttributes{}, Backend::CPU);
+    WhereAttributes attrs;
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {c, x, y};
-        return op->compute(o, ins, ctx);
+        return where(attrs, o, c, x, y, ctx);
     };
     expect_alias_equal("where", run, [&] { xbuf = x0; }, out_sep, out_alias, n * sizeof(float));
 }
@@ -327,11 +315,10 @@ NNOPS_TEST(inplace_softmax)
 
     SoftmaxAttributes attrs;
     attrs.axis = -1;
-    auto op = Softmax::create(attrs, Backend::CPU);
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
         const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return softmax(attrs, o, ins[0], ctx);
     };
     expect_alias_equal("softmax", run, [&] { xbuf = x0; }, out_sep, out_alias, n * sizeof(float));
 }
@@ -356,15 +343,17 @@ NNOPS_TEST(inplace_norm)
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
     attrs.axis = -1;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc in_d[] = {x.desc(), s.desc(), b.desc()};
     const TensorDesc out_d[] = {out_sep.desc()};
-    NNOPS_EXPECT_TRUE(op->supports_inplace(in_d, out_d));
+    NNOPS_EXPECT_TRUE(norm_supports_inplace(in_d, out_d));
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x, s, b};
-        return op->compute(o, ins, ctx);
+        NormInputs ins;
+        ins.input = x;
+        ins.scale = s;
+        ins.bias = b;
+        return norm(attrs, o, ins, ctx);
     };
     expect_alias_equal("norm/layernorm", run, [&] { xbuf = x0; }, out_sep, out_alias,
                        n * sizeof(float));
@@ -386,11 +375,9 @@ NNOPS_TEST(inplace_cumsum)
         CumSumAttributes attrs;
         attrs.axis = 1;
         attrs.reverse = reverse;
-        auto op = CumSum::create(attrs, Backend::CPU);
 
         const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-            const TensorView ins[] = {x};
-            return op->compute(o, ins, ctx);
+            return cumsum(attrs, o, x, ctx);
         };
         expect_alias_equal("cumsum", run, [&] { xbuf = x0; }, out_sep, out_alias,
                            n * sizeof(float));
@@ -414,11 +401,11 @@ NNOPS_TEST(inplace_rope)
 
         RoPEAttributes attrs;
         attrs.interleaved = interleaved;
-        auto op = RoPE::create(attrs, Backend::CPU);
 
         const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-            const TensorView ins[] = {x};
-            return op->compute(o, ins, ctx);
+            RoPEInputs in;
+            in.input = x;
+            return rope(attrs, o, in, ctx);
         };
         expect_alias_equal("rope", run, [&] { xbuf = x0; }, out_sep, out_alias,
                            n * sizeof(float));
@@ -440,11 +427,9 @@ NNOPS_TEST(inplace_cast)
 
     CastAttributes attrs;
     attrs.to = DataType::f32;
-    auto op = Cast::create(attrs, Backend::CPU);
 
     const auto run = [&](const ComputeContext& ctx, TensorView& o) {
-        const TensorView ins[] = {x};
-        return op->compute(o, ins, ctx);
+        return cast(attrs, o, x, ctx);
     };
     expect_alias_equal("cast", run, [&] { xbuf = x0; }, out_sep, out_alias, n * sizeof(float));
 }
@@ -466,23 +451,18 @@ NNOPS_TEST(supports_inplace_geometry)
     TensorView c(shape_of(dims, 2), DataType::f16, buf16.data());
     TensorView l(shape_of(dims, 2), DataType::f32, buf.data(), TensorLayout::NHWC);
 
-    auto op = Activation::create(Backend::CPU);
     const TensorDesc ad[] = {a.desc()};
     const TensorDesc bd[] = {b.desc()};
     const TensorDesc cd[] = {c.desc()};
     const TensorDesc ld[] = {l.desc()};
 
-    NNOPS_EXPECT_TRUE(op->supports_inplace(ad, ad));
-    NNOPS_EXPECT_TRUE(!op->supports_inplace(ad, bd)); // extent
-    NNOPS_EXPECT_TRUE(!op->supports_inplace(ad, cd)); // dtype
-    NNOPS_EXPECT_TRUE(!op->supports_inplace(ad, ld)); // layout
+    // The free query answers the CPU contract; a caller plans in-place only for
+    // the backend it will run on.
+    NNOPS_EXPECT_TRUE(activation_supports_inplace(ad, ad));
+    NNOPS_EXPECT_TRUE(!activation_supports_inplace(ad, bd)); // extent
+    NNOPS_EXPECT_TRUE(!activation_supports_inplace(ad, cd)); // dtype
+    NNOPS_EXPECT_TRUE(!activation_supports_inplace(ad, ld)); // layout
 
-    // A backend whose kernel has not been verified never opts in.
-    auto cuda = Activation::create(Backend::CUDA);
-    NNOPS_EXPECT_TRUE(!cuda->supports_inplace(ad, ad));
-
-    // An operator that did not opt in answers false by default.
-    auto mm = MatMul::create(MatMulAttributes{}, Backend::CPU);
-    const TensorDesc mm_in[] = {a.desc(), a.desc()};
-    NNOPS_EXPECT_TRUE(!mm->supports_inplace(mm_in, ad));
+    // An operator that did not opt in has no such function to call; the
+    // element-wise family above is the opted-in set.
 }

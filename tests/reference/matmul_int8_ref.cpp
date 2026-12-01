@@ -206,8 +206,7 @@ void matmul_int8_ref_impl(const MatMulAttributes& attrs,
 void matmul_int8_ref(const MatMulAttributes& attrs,
                      TensorView& output,
                      std::span<const TensorView> inputs,
-                     const ComputeContext& ctx,
-                     void* /*workspace*/)
+                     const ComputeContext& ctx)
 {
     if (inputs[0].data_type() == DataType::u8) {
         matmul_int8_ref_impl<uint8_t>(attrs, output, inputs, ctx);

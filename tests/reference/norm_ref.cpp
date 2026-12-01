@@ -537,8 +537,7 @@ void group_norm_ref_impl(const NormAttributes& attrs,
 void norm_ref(const NormAttributes& attrs,
               TensorView& output,
               std::span<const TensorView> inputs,
-              const ComputeContext& ctx,
-              void* /*workspace*/)
+              const ComputeContext& ctx)
 {
     switch (attrs.type) {
     case NormType::BatchNorm:

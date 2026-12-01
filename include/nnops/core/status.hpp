@@ -3,8 +3,8 @@
 /// @brief Status — the error code returned by operators.
 ///
 /// Every fallible entry point returns a Status. Caller mistakes (wrong shape,
-/// dtype, tensor count, missing workspace) come back as a code; the library
-/// only aborts on an internal invariant it has already checked — see
+/// dtype, tensor count, bad attribute) come back as a code; the library only
+/// aborts on an internal invariant it has already checked — see
 /// detail/assert.hpp for that boundary.
 ///
 /// Why a code and not an exception: nnops is dropped into host engines that
@@ -24,8 +24,9 @@ enum class Status : uint8_t {
     /// The call is well-formed but this backend has no implementation for it
     /// (dtype, layout, quantization granularity, fusions such as add_to).
     unsupported,
-    /// Required state is absent: a workspace the operator asked for, a
-    /// weight packed by prepackWeights().
+    /// A prerequisite the caller must supply is absent (for example a packed
+    /// weight where the kernel reads only the packed form). No operator
+    /// returns it today; the code is kept for the callers that carry it.
     not_initialized,
     out_of_memory,
     /// A library invariant failed. Reaching this is a bug in nnops.

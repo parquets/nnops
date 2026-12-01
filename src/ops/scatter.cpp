@@ -13,24 +13,19 @@ NNOPS_DECLARE_CPU(ScatterNDAttributes, scatter_nd_cpu)
 NNOPS_DECLARE_CUDA(ScatterElementsAttributes, scatter_elements_cuda)
 NNOPS_DECLARE_CUDA(ScatterNDAttributes, scatter_nd_cuda)
 
-NNOPS_OP_BOILERPLATE(ScatterElements, ScatterElementsAttributes, backend::cpu::scatter_elements_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::scatter_elements_cuda), nullptr)
-NNOPS_OP_BOILERPLATE(ScatterND, ScatterNDAttributes, backend::cpu::scatter_nd_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::scatter_nd_cuda), nullptr)
-
 namespace {
 
-Status check_scatter_dtypes(Backend be, const TensorDesc& data, const TensorDesc& indices,
+Status check_scatter_dtypes(const TensorDesc& data, const TensorDesc& indices,
                             const TensorDesc& updates)
 {
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8, DataType::s32,
-                          DataType::s64>(be, data.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s8, DataType::u8,
+                                DataType::s32, DataType::s64>(data.dtype)) {
         return Status::unsupported;
     }
     if (updates.dtype != data.dtype) {
         return Status::invalid_argument;
     }
-    return detail::require(detail::dtype_in<DataType::s64, DataType::s32>(be, indices.dtype));
+    return detail::require(detail::dtype_admitted<DataType::s64, DataType::s32>(indices.dtype));
 }
 
 Status check_scatter_layouts(const TensorDesc& data, const TensorDesc& indices,
@@ -47,26 +42,31 @@ Status check_scatter_layouts(const TensorDesc& data, const TensorDesc& indices,
 // ScatterElements
 // ============================================================
 
-std::vector<TensorDesc>
-ScatterElements::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status scatter_elements_output_desc(const ScatterElementsAttributes&,
+                                    std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    return {inputs[0]};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = inputs[0];
+    return Status::ok;
 }
 
-Status ScatterElements::validate(std::span<const TensorDesc> inputs,
-                                 std::span<const TensorDesc> outputs) const
+Status scatter_elements_validate(const ScatterElementsAttributes& attrs,
+                                 std::span<const TensorDesc> inputs,
+                                 std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
-    NNOPS_TRY(check_scatter_dtypes(backend_, data, indices, updates));
+    NNOPS_TRY(check_scatter_dtypes(data, indices, updates));
     NNOPS_TRY(check_scatter_layouts(data, indices, updates));
 
     if (data.rank < 1 || indices.rank != data.rank || updates.rank != data.rank) {
         return Status::invalid_argument;
     }
-    const int64_t axis = resolve_axis(attrs_.axis, data.rank);
+    const int64_t axis = resolve_axis(attrs.axis, data.rank);
     if (axis < 0 || axis >= data.rank) {
         return Status::invalid_argument;
     }
@@ -85,34 +85,52 @@ Status ScatterElements::validate(std::span<const TensorDesc> inputs,
     return detail::require(outputs[0].dtype == data.dtype);
 }
 
-Status ScatterElements::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                                const ComputeContext& ctx, void* workspace)
+Status scatter_elements(const ScatterElementsAttributes& attrs, TensorView& out,
+                        TensorView data, TensorView indices, TensorView updates,
+                        const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 3, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {data, indices, updates};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 3, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return scatter_elements_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::scatter_elements_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::scatter_elements_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 // ============================================================
 // ScatterND
 // ============================================================
 
-std::vector<TensorDesc> ScatterND::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status scatter_nd_output_desc(const ScatterNDAttributes&, std::span<const TensorDesc> inputs,
+                              TensorDesc& out)
 {
-    return {inputs[0]};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = inputs[0];
+    return Status::ok;
 }
 
-Status ScatterND::validate(std::span<const TensorDesc> inputs,
-                           std::span<const TensorDesc> outputs) const
+Status scatter_nd_validate(const ScatterNDAttributes&, std::span<const TensorDesc> inputs,
+                           std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, 3, 1));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
-    NNOPS_TRY(check_scatter_dtypes(backend_, data, indices, updates));
+    NNOPS_TRY(check_scatter_dtypes(data, indices, updates));
     NNOPS_TRY(check_scatter_layouts(data, indices, updates));
 
     if (indices.rank < 1) {
@@ -143,15 +161,27 @@ Status ScatterND::validate(std::span<const TensorDesc> inputs,
     return detail::require(outputs[0].dtype == data.dtype);
 }
 
-Status ScatterND::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                          const ComputeContext& ctx, void* workspace)
+Status scatter_nd(const ScatterNDAttributes& attrs, TensorView& out, TensorView data,
+                  TensorView indices, TensorView updates, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 3, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {data, indices, updates};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 3, 3, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return scatter_nd_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::scatter_nd_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::scatter_nd_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

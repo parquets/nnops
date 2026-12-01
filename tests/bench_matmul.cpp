@@ -73,6 +73,7 @@
 #include "detail/bench_knobs.hpp"                 // disable_sme — the A/B pin
 #include "backend/cpu/simd_kernel/simd_quant.hpp" // quant_kernel::quantization (the dq quantize pass)
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -92,6 +93,7 @@
 #endif
 
 using namespace nnops;
+using nnops::test::MatMulOp;
 using half = nnops::backend::cpu::half;
 using bfloat16 = nnops::backend::cpu::bfloat16;
 namespace cpu = nnops::backend::cpu;
@@ -285,7 +287,7 @@ GeMMReport run_geMM(const GeMMCase& c, const std::vector<int>& threads, int iter
     MatMulAttributes attrs{};
     attrs.transpose_a = c.ta;
     attrs.transpose_b = c.tb;
-    auto op = MatMul::create(attrs, Backend::CPU);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
@@ -320,12 +322,12 @@ GeMMReport run_geMM(const GeMMCase& c, const std::vector<int>& threads, int iter
 
         // Warm-up; also faults the pages.
         for (int i = 0; i < 2; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
 
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < iters; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
         auto end = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -380,7 +382,7 @@ GeMMReport run_geMM_i8(const GeMMCase& c, const std::vector<int>& threads, int i
     attrs.transpose_a = c.ta;
     attrs.transpose_b = c.tb;
     attrs.output_dtype = DataType::s32;   // MatMulInteger semantics
-    auto op = MatMul::create(attrs, Backend::CPU);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
@@ -416,12 +418,12 @@ GeMMReport run_geMM_i8(const GeMMCase& c, const std::vector<int>& threads, int i
         const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
 
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < iters; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
         auto end = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -461,7 +463,7 @@ GeMMReport run_geMM_q4(const GeMMCase& c, const std::vector<int>& threads, int i
     MatMulAttributes attrs{};
     attrs.transpose_a = c.ta;
     attrs.transpose_b = c.tb;
-    auto op = MatMul::create(attrs, Backend::CPU);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
@@ -512,12 +514,12 @@ GeMMReport run_geMM_q4(const GeMMCase& c, const std::vector<int>& threads, int i
         const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
 
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < iters; ++i) {
-            op->compute(output, ins, use_ctx, nullptr);
+            op->compute(output, ins, use_ctx);
         }
         auto end = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -557,7 +559,7 @@ void bench_q4_sme_ab(const char* tag, int64_t M, int64_t K, int64_t N, bool tran
 
     MatMulAttributes attrs{};
     attrs.transpose_b = transpose_b;
-    auto op = MatMul::create(attrs, Backend::CPU);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
     auto descs = op->getOutputTensorDesc(arr);
     std::vector<T> out_buf(static_cast<size_t>(descs[0].numel()));
@@ -605,7 +607,7 @@ void bench_q4_sme_ab(const char* tag, int64_t M, int64_t K, int64_t N, bool tran
 // route twice, since the row pitch never enters the pack decision.
 template <typename T>
 struct RouteAB {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     OpPtr op;
     std::vector<T> a_buf, b_buf, out_buf;
@@ -629,7 +631,7 @@ struct RouteAB {
 
         MatMulAttributes attrs{};
         attrs.transpose_a = transpose_a;
-        op = MatMul::create(attrs, Backend::CPU);
+        op = MatMulOp::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = op->getOutputTensorDesc(arr);
@@ -642,9 +644,9 @@ struct RouteAB {
     }
 
     double time(int iters, const ComputeContext& ctx = {}) {
-        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx, nullptr); }
+        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op->compute(out, ins, ctx, nullptr); }
+        for (int i = 0; i < iters; ++i) { op->compute(out, ins, ctx); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return 2.0 * static_cast<double>(M) * static_cast<double>(N)
@@ -760,9 +762,9 @@ void bench_sme_prepack(const char* tag, int64_t M, int64_t K, int64_t N, int rou
         return v[v.size() / 2];
     };
     auto gflops = [&](const TensorView* ins) {
-        for (int i = 0; i < 2; ++i) { r.op->compute(r.out, {ins, ins + 2}, {}, nullptr); }
+        for (int i = 0; i < 2; ++i) { r.op->compute(r.out, {ins, ins + 2}, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { r.op->compute(r.out, {ins, ins + 2}, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { r.op->compute(r.out, {ins, ins + 2}, {}); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         return 2.0 * M * N * K * iters /
                (std::chrono::duration<double, std::milli>(t1 - t0).count() * 1e6);
@@ -859,7 +861,7 @@ void print_sweep_row(const SweepShape& s, const char* route, int mc, int nc, int
 /// One (M,K,N) fp problem, built once and reused across pool sizes.
 template <typename T>
 struct SweepOp {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     OpPtr op;
     std::vector<T> a_buf, b_buf, out_buf;
@@ -880,7 +882,7 @@ struct SweepOp {
 
         MatMulAttributes attrs{};
         attrs.transpose_b = tb;
-        op = MatMul::create(attrs, Backend::CPU);
+        op = MatMulOp::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = op->getOutputTensorDesc(arr);
         out_buf.assign(static_cast<size_t>(descs[0].numel()), T{});
@@ -901,13 +903,13 @@ struct SweepOp {
     /// elapses. One block is long enough that its spread sits below the
     /// between-size differences this table is read for.
     double time_budget(const ComputeContext& ctx, double target_ms) {
-        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx, nullptr); }
+        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx); }
         const auto t0 = std::chrono::high_resolution_clock::now();
         int64_t iters = 0;
         double ms = 0.0;
         constexpr int64_t kMaxIters = 20000;   // the floor is 64^3 against 100 ms
         do {
-            op->compute(out, ins, ctx, nullptr);
+            op->compute(out, ins, ctx);
             ++iters;
             ms = std::chrono::duration<double, std::milli>(
                      std::chrono::high_resolution_clock::now() - t0).count();
@@ -937,7 +939,7 @@ void sweep_fp(const char* tag, const std::vector<SweepShape>& shapes,
 
 /// int8 counterpart of SweepOp, on the s8|u8 × s8 → s32 path.
 struct SweepOpI8 {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     OpPtr op;
     std::vector<int8_t> a_buf, b_buf;
@@ -958,7 +960,7 @@ struct SweepOpI8 {
 
         MatMulAttributes attrs{};
         attrs.output_dtype = DataType::s32;
-        op = MatMul::create(attrs, Backend::CPU);
+        op = MatMulOp::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = op->getOutputTensorDesc(arr);
         out_buf.assign(static_cast<size_t>(descs[0].numel()), 0);
@@ -976,13 +978,13 @@ struct SweepOpI8 {
     }
 
     double time_budget(const ComputeContext& ctx, double target_ms) {
-        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx, nullptr); }
+        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx); }
         const auto t0 = std::chrono::high_resolution_clock::now();
         int64_t iters = 0;
         double ms = 0.0;
         constexpr int64_t kMaxIters = 20000;
         do {
-            op->compute(out, ins, ctx, nullptr);
+            op->compute(out, ins, ctx);
             ++iters;
             ms = std::chrono::duration<double, std::milli>(
                      std::chrono::high_resolution_clock::now() - t0).count();
@@ -1013,7 +1015,7 @@ void sweep_i8(const std::vector<SweepShape>& shapes, const std::vector<int>& thr
 /// The Q4_1 counterpart to SweepOp: A is dense f32/f16, B is a block stream.
 template <typename T>
 struct SweepOpQ4 {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     OpPtr op;
     std::vector<T> a_buf, out_buf;
@@ -1036,7 +1038,7 @@ struct SweepOpQ4 {
 
         MatMulAttributes attrs{};
         attrs.transpose_b = tb;
-        op = MatMul::create(attrs, Backend::CPU);
+        op = MatMulOp::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = op->getOutputTensorDesc(arr);
         out_buf.assign(static_cast<size_t>(descs[0].numel()), T{});
@@ -1056,13 +1058,13 @@ struct SweepOpQ4 {
     /// GFLOPS of one budgeted block, plus the weight bandwidth it pulls: the
     /// block stream is swept once per call, so this is b_bytes / time.
     double time_budget(const ComputeContext& ctx, double target_ms, double* gbps) {
-        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx, nullptr); }
+        for (int i = 0; i < 2; ++i) { op->compute(out, ins, ctx); }
         const auto t0 = std::chrono::high_resolution_clock::now();
         int64_t iters = 0;
         double ms = 0.0;
         constexpr int64_t kMaxIters = 20000;
         do {
-            op->compute(out, ins, ctx, nullptr);
+            op->compute(out, ins, ctx);
             ++iters;
             ms = std::chrono::duration<double, std::milli>(
                      std::chrono::high_resolution_clock::now() - t0).count();
@@ -1181,7 +1183,7 @@ template <typename T>
 void bench_b_format_ab(const char* tag, int64_t M, int64_t K, int64_t N, int rounds = 5,
                        int iters = 20)
 {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     auto [av, a] = make_tensor<T>(M, K, K, 1);
     auto [bfv, bf] = make_tensor<T>(K, N, N, 2);
@@ -1189,8 +1191,8 @@ void bench_b_format_ab(const char* tag, int64_t M, int64_t K, int64_t N, int rou
     auto [b1v, b1] = make_tensor_q4(K, N, 2, DataType::q4_1);
 
     MatMulAttributes attrs{};
-    OpPtr ops[3] = {MatMul::create(attrs, Backend::CPU), MatMul::create(attrs, Backend::CPU),
-                    MatMul::create(attrs, Backend::CPU)};
+    OpPtr ops[3] = {MatMulOp::create(attrs, Backend::CPU), MatMulOp::create(attrs, Backend::CPU),
+                    MatMulOp::create(attrs, Backend::CPU)};
     const TensorView ins[3][2] = {{a, bf}, {a, b0}, {a, b1}};
 
     std::vector<T> out_buf[3];
@@ -1206,11 +1208,11 @@ void bench_b_format_ab(const char* tag, int64_t M, int64_t K, int64_t N, int rou
         2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
     auto time_arm = [&](int i) {
         for (int w = 0; w < 2; ++w) {
-            ops[i]->compute(vout[i], ins[i], {}, nullptr);
+            ops[i]->compute(vout[i], ins[i], {});
         }
         const auto t0 = std::chrono::high_resolution_clock::now();
         for (int it = 0; it < iters; ++it) {
-            ops[i]->compute(vout[i], ins[i], {}, nullptr);
+            ops[i]->compute(vout[i], ins[i], {});
         }
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::high_resolution_clock::now() - t0)
@@ -1265,8 +1267,8 @@ void bench_i8_u8_ab(const char* tag, int64_t M, int64_t K, int64_t N,
 
     MatMulAttributes attrs{};
     attrs.output_dtype = DataType::s32;
-    auto op_s8 = MatMul::create(attrs, Backend::CPU);
-    auto op_u8 = MatMul::create(attrs, Backend::CPU);
+    auto op_s8 = MatMulOp::create(attrs, Backend::CPU);
+    auto op_u8 = MatMulOp::create(attrs, Backend::CPU);
 
     const TensorDesc arr_s8[] = {a_s8.desc(), b.desc()};
     const TensorDesc arr_u8[] = {a_u8.desc(), b.desc()};
@@ -1284,17 +1286,17 @@ void bench_i8_u8_ab(const char* tag, int64_t M, int64_t K, int64_t N,
                        * static_cast<double>(K);
 
     auto time_s8 = [&]() {
-        for (int i = 0; i < 2; ++i) { op_s8->compute(vout_s8, ins_s8, {}, nullptr); }
+        for (int i = 0; i < 2; ++i) { op_s8->compute(vout_s8, ins_s8, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op_s8->compute(vout_s8, ins_s8, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { op_s8->compute(vout_s8, ins_s8, {}); }
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - t0).count();
         return flops * iters / (ms * 1e6);
     };
     auto time_u8 = [&]() {
-        for (int i = 0; i < 2; ++i) { op_u8->compute(vout_u8, ins_u8, {}, nullptr); }
+        for (int i = 0; i < 2; ++i) { op_u8->compute(vout_u8, ins_u8, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op_u8->compute(vout_u8, ins_u8, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { op_u8->compute(vout_u8, ins_u8, {}); }
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - t0).count();
         return flops * iters / (ms * 1e6);
@@ -1361,9 +1363,9 @@ void bench_i8_out_ab(const char* tag, int64_t M, int64_t K, int64_t N,
     attrs_s32.output_dtype = DataType::s32;
     attrs_s8.output_dtype = DataType::s8;
     attrs_u8.output_dtype = DataType::u8;
-    auto op_s32 = MatMul::create(attrs_s32, Backend::CPU);
-    auto op_s8 = MatMul::create(attrs_s8, Backend::CPU);
-    auto op_u8 = MatMul::create(attrs_u8, Backend::CPU);
+    auto op_s32 = MatMulOp::create(attrs_s32, Backend::CPU);
+    auto op_s8 = MatMulOp::create(attrs_s8, Backend::CPU);
+    auto op_u8 = MatMulOp::create(attrs_u8, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
     const TensorDesc od_s32 = op_s32->getOutputTensorDesc(arr)[0];
@@ -1400,9 +1402,9 @@ void bench_i8_out_ab(const char* tag, int64_t M, int64_t K, int64_t N,
 
     std::vector<double> v32, v8, vu8;
     for (int r = 0; r < rounds; ++r) {
-        const double g32 = timed([&] { op_s32->compute(vout_s32, ins, {}, nullptr); });
-        const double g8  = timed([&] { op_s8->compute(vout_s8, ins, {}, nullptr); });
-        const double gu8 = timed([&] { op_u8->compute(vout_u8, ins, {}, nullptr); });
+        const double g32 = timed([&] { op_s32->compute(vout_s32, ins, {}); });
+        const double g8  = timed([&] { op_s8->compute(vout_s8, ins, {}); });
+        const double gu8 = timed([&] { op_u8->compute(vout_u8, ins, {}); });
         v32.push_back(g32);
         v8.push_back(g8);
         vu8.push_back(gu8);
@@ -1622,8 +1624,7 @@ namespace nnops::backend::cpu::reference {
 void matmul_ref(const MatMulAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* workspace);
+                const ComputeContext& ctx);
 }
 
 NNOPS_BENCH(matmul_small_naive_ab) {
@@ -1640,7 +1641,7 @@ NNOPS_BENCH(matmul_small_naive_ab) {
         auto [b_vec, b] = make_tensor<float>(s.K, s.N, s.N, 2);
 
         MatMulAttributes attrs{};
-        auto op = MatMul::create(attrs, Backend::CPU);
+        auto op = MatMulOp::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = op->getOutputTensorDesc(arr);
         std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
@@ -1657,9 +1658,9 @@ NNOPS_BENCH(matmul_small_naive_ab) {
 
         std::vector<double> vn, vr;
         for (int r = 0; r < rounds; ++r) {
-            vn.push_back(ns_per_call([&] { op->compute(output, ins, {}, nullptr); }));
+            vn.push_back(ns_per_call([&] { op->compute(output, ins, {}); }));
             vr.push_back(ns_per_call([&] {
-                cpu::reference::matmul_ref(attrs, output, ins, nnops::test::bench_context(), nullptr);
+                cpu::reference::matmul_ref(attrs, output, ins, nnops::test::bench_context());
             }));
         }
 
@@ -1720,9 +1721,9 @@ void bench_gemv_dtype(const char* tag) {
         MatMulAttributes attrs_packed{};
         attrs_packed.transpose_a = true;
         attrs_packed.transpose_b = true;
-        auto op_direct = MatMul::create(attrs_direct, Backend::CPU);
-        auto op_tb = MatMul::create(attrs_tb, Backend::CPU);
-        auto op_packed = MatMul::create(attrs_packed, Backend::CPU);
+        auto op_direct = MatMulOp::create(attrs_direct, Backend::CPU);
+        auto op_tb = MatMulOp::create(attrs_tb, Backend::CPU);
+        auto op_packed = MatMulOp::create(attrs_packed, Backend::CPU);
 
         const TensorDesc descs_in[] = {a.desc(), b.desc()};
         auto descs = op_direct->getOutputTensorDesc(descs_in);
@@ -1743,11 +1744,11 @@ void bench_gemv_dtype(const char* tag) {
         std::vector<double> vd, vt, vp;
         for (int r = 0; r < rounds; ++r) {
             vd.push_back(ns_per_call(
-                [&] { op_direct->compute(output, ins_direct, nnops::test::bench_context(), nullptr); }));
+                [&] { op_direct->compute(output, ins_direct, nnops::test::bench_context()); }));
             vt.push_back(ns_per_call(
-                [&] { op_tb->compute(output, ins_tb, nnops::test::bench_context(), nullptr); }));
+                [&] { op_tb->compute(output, ins_tb, nnops::test::bench_context()); }));
             vp.push_back(ns_per_call(
-                [&] { op_packed->compute(output, ins_packed, nnops::test::bench_context(), nullptr); }));
+                [&] { op_packed->compute(output, ins_packed, nnops::test::bench_context()); }));
         }
 
         const double md = median(vd), mt = median(vt), mp = median(vp);
@@ -1768,7 +1769,7 @@ void bench_gemv_dtype(const char* tag) {
             ctx.cpu = pool.cpu;
             const ComputeContext& use_ctx = (nt > 1) ? ctx : serial;
             const double ns = ns_per_call([&] {
-                op_direct->compute(output, ins_direct, use_ctx, nullptr);
+                op_direct->compute(output, ins_direct, use_ctx);
             });
             std::printf("  %dT %6.1f", nt, flops / ns);
         }
@@ -2336,7 +2337,7 @@ GeMMReport run_geMM_dq(DqCase<T>& dc, const char* name,
     MatMulAttributes attrs{};
     attrs.transpose_b = dc.tb;
     attrs.act_quant_dtype = dc.act_dt;
-    auto op = MatMul::create(attrs, Backend::CPU);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
 
     // The backend plans off the compact A_q desc, so the reported tiles are the
     // ones that actually run.
@@ -2366,12 +2367,12 @@ GeMMReport run_geMM_dq(DqCase<T>& dc, const char* name,
         const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
 
         for (int i = 0; i < 2; ++i) {
-            op->compute(dc.c, dc.ins, use_ctx, nullptr);
+            op->compute(dc.c, dc.ins, use_ctx);
         }
 
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < iters; ++i) {
-            op->compute(dc.c, dc.ins, use_ctx, nullptr);
+            op->compute(dc.c, dc.ins, use_ctx);
         }
         auto end = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -2417,7 +2418,7 @@ void sweep_dq(const char* tag, const std::vector<SweepShape>& shapes,
         MatMulAttributes attrs{};
         attrs.transpose_b = tb;
         attrs.act_quant_dtype = DataType::s8;
-        auto op = MatMul::create(attrs, Backend::CPU);
+        auto op = MatMulOp::create(attrs, Backend::CPU);
         // Plan off the A_q desc, as matmul_cpu does — see run_geMM_dq.
         const cpu::MatMulPlan plan =
             cpu::get_matmul_plan(attrs, dc.aq.desc(), dc.b.desc(), meta_threads);
@@ -2430,7 +2431,7 @@ void sweep_dq(const char* tag, const std::vector<SweepShape>& shapes,
             ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             g.push_back(time_budget_gflops(
-                [&] { op->compute(dc.c, dc.ins, ctx, nullptr); }, flops, target_ms));
+                [&] { op->compute(dc.c, dc.ins, ctx); }, flops, target_ms));
         }
         print_sweep_row(s, plan.split_n ? "NKM" : "MKN",
                         static_cast<int>(plan.mc), static_cast<int>(plan.nc),
@@ -2453,8 +2454,8 @@ void bench_dq_vs_fp_ab(int64_t M, int64_t K, int64_t N, bool tb = false,
     MatMulAttributes attrs_fp{};
     attrs_fp.transpose_b = tb;
 
-    auto op_dq = MatMul::create(attrs_dq, Backend::CPU);
-    auto op_fp = MatMul::create(attrs_fp, Backend::CPU);
+    auto op_dq = MatMulOp::create(attrs_dq, Backend::CPU);
+    auto op_fp = MatMulOp::create(attrs_fp, Backend::CPU);
 
     BenchPool pool(nt);
     ComputeContext ctx = nnops::test::bench_context();
@@ -2465,11 +2466,11 @@ void bench_dq_vs_fp_ab(int64_t M, int64_t K, int64_t N, bool tb = false,
                        * static_cast<double>(K);
     auto time_dq = [&] {
         return time_budget_gflops(
-            [&] { op_dq->compute(dc.c, dc.ins, use_ctx, nullptr); }, flops, budget_ms);
+            [&] { op_dq->compute(dc.c, dc.ins, use_ctx); }, flops, budget_ms);
     };
     auto time_fp = [&] {
         return time_budget_gflops(
-            [&] { op_fp->compute(dc.c_fp, dc.ins_fp, use_ctx, nullptr); }, flops, budget_ms);
+            [&] { op_fp->compute(dc.c_fp, dc.ins_fp, use_ctx); }, flops, budget_ms);
     };
 
     std::printf("  dq vs dense  %s%s  %lldx%lldx%lld  %dT  rounds=%d  "
@@ -2513,18 +2514,18 @@ void bench_dq_granularity_ab(int64_t M, int64_t K, int64_t N,
 
     MatMulAttributes attrs{};
     attrs.act_quant_dtype = DataType::s8;
-    auto op_tok = MatMul::create(attrs, Backend::CPU);
-    auto op_ten = MatMul::create(attrs, Backend::CPU);
+    auto op_tok = MatMulOp::create(attrs, Backend::CPU);
+    auto op_ten = MatMulOp::create(attrs, Backend::CPU);
 
     const double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N)
                        * static_cast<double>(K);
     auto time_tok = [&] {
         return time_budget_gflops(
-            [&] { op_tok->compute(dc_tok.c, dc_tok.ins, {}, nullptr); }, flops, budget_ms);
+            [&] { op_tok->compute(dc_tok.c, dc_tok.ins, {}); }, flops, budget_ms);
     };
     auto time_ten = [&] {
         return time_budget_gflops(
-            [&] { op_ten->compute(dc_ten.c, dc_ten.ins, {}, nullptr); }, flops, budget_ms);
+            [&] { op_ten->compute(dc_ten.c, dc_ten.ins, {}); }, flops, budget_ms);
     };
 
     std::printf("  dq granularity  %lldx%lldx%lld  1T  rounds=%d\n",
@@ -2637,8 +2638,8 @@ void bench_dq_weight_zp_ab(int64_t M, int64_t K, int64_t N, bool tb, int nt,
     MatMulAttributes attrs{};
     attrs.transpose_b = tb;
     attrs.act_quant_dtype = act_dt;
-    auto op_sym = MatMul::create(attrs, Backend::CPU);
-    auto op_fold = MatMul::create(attrs, Backend::CPU);
+    auto op_sym = MatMulOp::create(attrs, Backend::CPU);
+    auto op_fold = MatMulOp::create(attrs, Backend::CPU);
 
     BenchPool pool(nt);
     ComputeContext ctx = nnops::test::bench_context();
@@ -2649,11 +2650,11 @@ void bench_dq_weight_zp_ab(int64_t M, int64_t K, int64_t N, bool tb, int nt,
                        * static_cast<double>(K);
     auto time_sym = [&] {
         return time_budget_gflops(
-            [&] { op_sym->compute(sym.c, sym.ins, use_ctx, nullptr); }, flops, budget_ms);
+            [&] { op_sym->compute(sym.c, sym.ins, use_ctx); }, flops, budget_ms);
     };
     auto time_fold = [&] {
         return time_budget_gflops(
-            [&] { op_fold->compute(fold.c, fold.ins, use_ctx, nullptr); }, flops, budget_ms);
+            [&] { op_fold->compute(fold.c, fold.ins, use_ctx); }, flops, budget_ms);
     };
 
     std::printf("  dq weight zp  %s  %lldx%lldx%lld  %dT  act=%s  zp_b=%d%s  rounds=%d\n",
@@ -2737,8 +2738,8 @@ NNOPS_BENCH(matmul_dq_vs_fp_sweep) {
         DqCase<float> dc(S, S, S, /*tb=*/false, QuantGranularity::PerToken, DataType::s8);
         MatMulAttributes a_dq{};
         a_dq.act_quant_dtype = DataType::s8;
-        auto op_dq = MatMul::create(a_dq, Backend::CPU);
-        auto op_fp = MatMul::create(MatMulAttributes{}, Backend::CPU);
+        auto op_dq = MatMulOp::create(a_dq, Backend::CPU);
+        auto op_fp = MatMulOp::create(MatMulAttributes{}, Backend::CPU);
         const double flops = 2.0 * static_cast<double>(S) * static_cast<double>(S)
                            * static_cast<double>(S);
 
@@ -2748,9 +2749,9 @@ NNOPS_BENCH(matmul_dq_vs_fp_sweep) {
             ComputeContext ctx = nnops::test::bench_context();
             if (nt > 1) { ctx.cpu = pool.cpu; }
             const double g_dq = time_budget_gflops(
-                [&] { op_dq->compute(dc.c, dc.ins, ctx, nullptr); }, flops, 100.0);
+                [&] { op_dq->compute(dc.c, dc.ins, ctx); }, flops, 100.0);
             const double g_fp = time_budget_gflops(
-                [&] { op_fp->compute(dc.c_fp, dc.ins_fp, ctx, nullptr); }, flops, 100.0);
+                [&] { op_fp->compute(dc.c_fp, dc.ins_fp, ctx); }, flops, 100.0);
             std::printf(" %9.1f %9.1f %7.2f |", g_dq, g_fp, g_dq / g_fp);
         }
         std::printf("\n");
@@ -2823,8 +2824,8 @@ NNOPS_BENCH(matmul_dq_quantize_only) {
     DqCase<float> dc(M, K, N, /*tb=*/false, QuantGranularity::PerToken, DataType::s8);
     MatMulAttributes attrs{};
     attrs.act_quant_dtype = DataType::s8;
-    auto op = MatMul::create(attrs, Backend::CPU);
-    const double op_ms = time_budget_ms([&] { op->compute(dc.c, dc.ins, {}, nullptr); }, 200.0);
+    auto op = MatMulOp::create(attrs, Backend::CPU);
+    const double op_ms = time_budget_ms([&] { op->compute(dc.c, dc.ins, {}); }, 200.0);
 
     std::printf("  dq quantize pass  %lldx%lld  1T : %.3f ms  = %.2f Gvalues/s, %.2f GB/s\n",
                 static_cast<long long>(M), static_cast<long long>(K), pass_ms,
@@ -3047,7 +3048,7 @@ NNOPS_BENCH(matmul_q8_0_decode_rate) { bench_q4_decode_rate(DataType::q8_0); }
 
 template <typename T>
 struct BiasAB {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     struct Variant {
         const char* label;
@@ -3085,7 +3086,7 @@ struct BiasAB {
         auto add = [&](const char* label, const MatMulAttributes& attrs, bool with_bias) {
             Variant v;
             v.label = label;
-            v.op = MatMul::create(attrs, Backend::CPU);
+            v.op = MatMulOp::create(attrs, Backend::CPU);
             v.ins.push_back(a);
             v.ins.push_back(b);
             if (with_bias) { v.ins.push_back(bias); }
@@ -3103,9 +3104,9 @@ struct BiasAB {
     }
 
     double time(Variant& v, int iters) {
-        for (int i = 0; i < 2; ++i) { v.op->compute(out, v.ins, {}, nullptr); }
+        for (int i = 0; i < 2; ++i) { v.op->compute(out, v.ins, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { v.op->compute(out, v.ins, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { v.op->compute(out, v.ins, {}); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return 2.0 * static_cast<double>(M) * static_cast<double>(N)
@@ -3158,7 +3159,7 @@ void bench_bias_ab(const char* tag, int64_t M, int64_t K, int64_t N,
 
 template <typename T>
 struct AlphaAB {
-    using OpPtr = decltype(MatMul::create(std::declval<MatMulAttributes>(), Backend::CPU));
+    using OpPtr = decltype(MatMulOp::create(std::declval<MatMulAttributes>(), Backend::CPU));
 
     struct Variant {
         const char* label;
@@ -3187,7 +3188,7 @@ struct AlphaAB {
             MatMulAttributes attrs{};
             attrs.transpose_b = transpose_b;
             attrs.alpha = alpha;
-            variants.push_back({label, MatMul::create(attrs, Backend::CPU)});
+            variants.push_back({label, MatMulOp::create(attrs, Backend::CPU)});
         };
         add("plain", 1.0f);
         add("a=2", 2.0f);
@@ -3200,9 +3201,9 @@ struct AlphaAB {
     }
 
     double time(Variant& v, int iters) {
-        for (int i = 0; i < 2; ++i) { v.op->compute(out, ins, {}, nullptr); }
+        for (int i = 0; i < 2; ++i) { v.op->compute(out, ins, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { v.op->compute(out, ins, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { v.op->compute(out, ins, {}); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return 2.0 * static_cast<double>(M) * static_cast<double>(N)

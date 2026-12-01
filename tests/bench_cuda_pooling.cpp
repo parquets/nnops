@@ -85,10 +85,9 @@ double measure(const PoolBenchCase& c)
     HostTensor in = make_host_random(std::vector<int64_t>{c.n, c.ih, c.iw, c.c},
                                      c.dtype, false, 23, -1.0f, 1.0f, layout);
 
-    auto op = Pooling::create(attrs, Backend::CUDA);
     const TensorDesc in_desc = in.view.desc();
-    const std::vector<TensorDesc> ods = op->getOutputTensorDesc({&in_desc, 1});
-    const TensorDesc od = ods.front();
+    TensorDesc od;
+    (void)pooling_output_desc(attrs, {&in_desc, 1}, od);
 
     HostTensor out = make_host_zeroed(od.dims, c.dtype, false, layout);
     DeviceTensor din = to_device(in);
@@ -96,7 +95,13 @@ double measure(const PoolBenchCase& c)
 
     const TensorView ins[] = {din.view};
     TensorView o = dout.view;
-    auto launch = [&] { cuda_launch(*op, o, ins); };
+    auto launch = [&] {
+        cuda_launch_fn([attrs](TensorView& ov, std::span<const TensorView> iv,
+                               const ComputeContext& ctx) {
+                           return pooling(attrs, ov, iv[0], ctx);
+                       },
+                       o, ins);
+    };
     return cuda_median_ms(launch);
 }
 

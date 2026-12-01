@@ -5,12 +5,11 @@
 /// Dense and spatial layouts, f32/f16 input. Two outputs: Values (same dtype,
 /// axis dim replaced by k) and Indices (int64, same shape as Values).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -34,43 +33,15 @@ struct TopKAttributes {
     bool sorted = true;
 };
 
-class TopK : public OpBase {
-public:
-    static std::unique_ptr<TopK> create(const TopKAttributes& attrs = {},
-                                         Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<TopK> create(Backend backend) {
-        return create(TopKAttributes{}, backend);
-    }
+/// Both output descriptors in one query: Values carry the input dtype with the
+/// axis dim replaced by k, Indices are s64 in the same shape.
+Status topk_output_desc(const TopKAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& values, TensorDesc& indices);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::TopK; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const TopKAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in topk.cpp
-    ~TopK();
-
-private:
-    TopK(const TopKAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    TopKAttributes attrs_;
-    Backend backend_;
-};
+/// Execute; the two outputs are listed directly.
+Status topk(const TopKAttributes& attrs, TensorView& values, TensorView& indices,
+            TensorView input, const ComputeContext& ctx = {});
 
 }  // namespace nnops

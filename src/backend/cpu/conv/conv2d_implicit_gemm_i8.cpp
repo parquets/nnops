@@ -412,7 +412,7 @@ template <class TAct, class TOut> void pack_i8_sme_filter_shared(I8ConvCtx<TAct,
 template <class TAct, class TOut>
 void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                 const Conv2DGemmPlan& plan, void* workspace)
+                 const Conv2DGemmPlan& plan, void* scratch)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
@@ -509,7 +509,7 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
 
     // ---- the activation as s8 bytes ---------------------------------------
     c.sc = gemm_scratch_layout(plan, 1);
-    c.base = static_cast<char*>(workspace);
+    c.base = static_cast<char*>(scratch);
     c.plane = plan.quant_size > 0;
     c.xr = c.u8a ? uint8_t{0x80} : uint8_t{0};
 
@@ -1208,13 +1208,13 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
 template <class TAct, class TOut>
 void conv2d_int8_impl(const Conv2DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx,
-                      const Conv2DGemmPlan& plan, void* workspace)
+                      const Conv2DGemmPlan& plan, void* scratch)
 {
     if (try_stem_i8<TAct, TOut>(attrs, output, inputs, ctx)) {
         return;
     }
     I8ConvCtx<TAct, TOut> c;
-    init_i8_ctx(c, attrs, output, inputs, ctx, plan, workspace);
+    init_i8_ctx(c, attrs, output, inputs, ctx, plan, scratch);
     ctx.cpu.run(0, c.total, [&](int64_t t) { run_i8_task(c, t); });
 }
 
@@ -1223,23 +1223,23 @@ void conv2d_int8_impl(const Conv2DAttributes& attrs, TensorView& output,
 /// The quantized ladder: the output dtype, then the activation's.
 Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx,
-                         const Conv2DGemmPlan& plan, void* workspace)
+                         const Conv2DGemmPlan& plan, void* scratch)
 {
     const auto out = output.data_type();
     switch (inputs[0].data_type()) {
     case DataType::f32:
         switch (out) {
         case DataType::f32:
-            conv2d_int8_impl<float, float>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<float, float>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::f16:
-            conv2d_int8_impl<float, half>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<float, half>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::s8:
-            conv2d_int8_impl<float, int8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<float, int8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::u8:
-            conv2d_int8_impl<float, uint8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<float, uint8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         default:
             return Status::unsupported;
@@ -1247,16 +1247,16 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
     case DataType::f16:
         switch (out) {
         case DataType::f32:
-            conv2d_int8_impl<half, float>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<half, float>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::f16:
-            conv2d_int8_impl<half, half>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<half, half>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::s8:
-            conv2d_int8_impl<half, int8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<half, int8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::u8:
-            conv2d_int8_impl<half, uint8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<half, uint8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         default:
             return Status::unsupported;
@@ -1264,16 +1264,16 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
     case DataType::u8:
         switch (out) {
         case DataType::f32:
-            conv2d_int8_impl<uint8_t, float>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<uint8_t, float>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::f16:
-            conv2d_int8_impl<uint8_t, half>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<uint8_t, half>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::s8:
-            conv2d_int8_impl<uint8_t, int8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<uint8_t, int8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::u8:
-            conv2d_int8_impl<uint8_t, uint8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<uint8_t, uint8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         default:
             return Status::unsupported;
@@ -1281,16 +1281,16 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
     case DataType::s8:
         switch (out) {
         case DataType::f32:
-            conv2d_int8_impl<int8_t, float>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<int8_t, float>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::f16:
-            conv2d_int8_impl<int8_t, half>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<int8_t, half>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::s8:
-            conv2d_int8_impl<int8_t, int8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<int8_t, int8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         case DataType::u8:
-            conv2d_int8_impl<int8_t, uint8_t>(attrs, output, inputs, ctx, plan, workspace);
+            conv2d_int8_impl<int8_t, uint8_t>(attrs, output, inputs, ctx, plan, scratch);
             return Status::ok;
         default:
             return Status::unsupported;

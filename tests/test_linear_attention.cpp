@@ -21,6 +21,7 @@
 /// past order 1 therefore needs a looser atol.
 
 #include "nnops/ops/linear_attention.hpp"
+#include "ops/validate_api.hpp"
 #include "detail/bench_knobs.hpp"
 #include "common/test_harness.hpp"
 #include "common/cpu_pool.hpp"
@@ -38,13 +39,45 @@
 
 using namespace nnops;
 
+namespace {
+
+LinearAttentionInputs la_inputs(std::span<const TensorView> in)
+{
+    LinearAttentionInputs l;
+    if (in.size() > 0) { l.query = in[0]; }
+    if (in.size() > 1) { l.key = in[1]; }
+    if (in.size() > 2) { l.value = in[2]; }
+    if (in.size() > 3) { l.gate = in[3]; }
+    if (in.size() > 4) { l.conv_weight = in[4]; }
+    if (in.size() > 5) { l.beta = in[5]; }
+    return l;
+}
+
+std::vector<TensorDesc> la_desc(const LinearAttentionAttributes& attrs,
+                                std::span<const TensorDesc> inputs)
+{
+    TensorDesc out, state;
+    if (!is_ok(linear_attention_output_desc(attrs, inputs, out, state))) {
+        return {};
+    }
+    return {out, state};
+}
+
+Status la_run(const LinearAttentionAttributes& attrs, std::span<TensorView> outs,
+              std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return linear_attention(attrs, outs[0], outs[1], la_inputs(inputs), ctx);
+}
+
+}  // namespace
+
+
 // Test-local declaration; the reference is defined in its own translation unit.
 namespace nnops::backend::cpu::reference {
 void linear_attention_ref(const LinearAttentionAttributes& attrs,
                           std::span<TensorView> outputs,
                           std::span<const TensorView> inputs,
-                          const ComputeContext& ctx,
-                          void* workspace);
+                          const ComputeContext& ctx);
 }
 
 // Minimal fixed-size pool exposing a CpuBackend; items in [begin, end) are
@@ -210,10 +243,9 @@ Result run(Problem& p, bool use_reference, const ComputeContext& ctx = {})
     }
 
     if (use_reference) {
-        nnops::backend::cpu::reference::linear_attention_ref(p.attrs, outputs, ins, ctx, nullptr);
+        nnops::backend::cpu::reference::linear_attention_ref(p.attrs, outputs, ins, ctx);
     } else {
-        auto op = LinearAttention::create(p.attrs, Backend::CPU);
-        op->compute(outputs, ins, ctx, nullptr);
+        la_run(p.attrs, outputs, ins, ctx);
     }
     return r;
 }
@@ -254,14 +286,6 @@ void expect_kernel_matches_reference(Problem& p, const ComputeContext& ctx = {},
 // Operator creation and attributes
 // ============================================================
 
-NNOPS_TEST(linear_attention_create) {
-    auto op = LinearAttention::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()),
-                    static_cast<int>(OpType::LinearAttention));
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getBackend()),
-                    static_cast<int>(Backend::CPU));
-}
-
 NNOPS_TEST(linear_attention_default_attrs) {
     LinearAttentionAttributes attrs;
     NNOPS_EXPECT_EQ(attrs.head_dim, int64_t(64));
@@ -269,22 +293,6 @@ NNOPS_TEST(linear_attention_default_attrs) {
     NNOPS_EXPECT_EQ(attrs.num_kv_heads, int64_t(0));
     NNOPS_EXPECT_NEAR(attrs.scale, 0.0f, 1e-6f);
     NNOPS_EXPECT_EQ(attrs.conv_kernel_size, int64_t(4));
-}
-
-NNOPS_TEST(linear_attention_custom_attrs) {
-    LinearAttentionAttributes attrs;
-    attrs.head_dim = 128;
-    attrs.num_heads = 32;
-    attrs.num_kv_heads = 8;
-    attrs.scale = 0.1f;
-    attrs.conv_kernel_size = 3;
-
-    auto op = LinearAttention::create(attrs, Backend::CPU);
-    NNOPS_EXPECT_EQ(op->attributes().head_dim, int64_t(128));
-    NNOPS_EXPECT_EQ(op->attributes().num_heads, int64_t(32));
-    NNOPS_EXPECT_EQ(op->attributes().num_kv_heads, int64_t(8));
-    NNOPS_EXPECT_NEAR(op->attributes().scale, 0.1f, 1e-6f);
-    NNOPS_EXPECT_EQ(op->attributes().conv_kernel_size, int64_t(3));
 }
 
 // ============================================================
@@ -296,7 +304,6 @@ NNOPS_TEST(linear_attention_shape_inference) {
     attrs.head_dim = 64;
     attrs.num_heads = 4;
     attrs.num_kv_heads = 2;
-    auto op = LinearAttention::create(attrs, Backend::CPU);
 
     // Q: [B=1, H=4, S=1, D=64]
     TensorDesc q_desc;
@@ -322,7 +329,7 @@ NNOPS_TEST(linear_attention_shape_inference) {
 
     // 4 inputs: Q, K, V, Gate (State is in outputs, not inputs)
     const TensorDesc desc_arr[] = {q_desc, k_desc, v_desc, g_desc};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = la_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), size_t(2));
 
@@ -537,8 +544,7 @@ NNOPS_TEST(linear_attention_incremental_decode_matches_full_sequence) {
         // Empty conv_w slot: this problem has beta but no conv, and the slots
         // are positional.
         std::vector<TensorView> ins = {q, k, v, g, TensorView{}, b};
-        auto op = LinearAttention::create(a, Backend::CPU);
-        op->compute(outputs, ins, {}, nullptr);
+        la_run(a, outputs, ins, {});
     }
 
     NNOPS_EXPECT_EQ(got_out.size(), full.out.size());
@@ -763,8 +769,7 @@ NNOPS_TEST(linear_attention_f16_matches_reference) {
 
         std::vector<TensorView> outputs = {o, st};
 
-        auto op = LinearAttention::create(a, Backend::CPU);
-        const Status sts = op->compute(outputs, ins, {}, nullptr);
+        const Status sts = la_run(a, outputs, ins, {});
         NNOPS_EXPECT_TRUE(sts == Status::ok);
 
         float worst_out = 0.0f, worst_st = 0.0f;
@@ -897,7 +902,6 @@ NNOPS_TEST(linear_attention_validate_value_geometry) {
     LinearAttentionAttributes a;
     a.head_dim = 16; a.num_heads = 4; a.num_kv_heads = 2;
     a.conv_kernel_size = 3;
-    auto op = LinearAttention::create(a, Backend::CPU);
 
     const TensorDesc q  = td({1, 4, 5, 16});
     const TensorDesc k  = td({1, 2, 5, 16});
@@ -909,12 +913,12 @@ NNOPS_TEST(linear_attention_validate_value_geometry) {
     {
         const TensorDesc ins[] = {q, k, v, g};
         const TensorDesc outs[] = {o, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::ok);
     }
     {
         // The inferred descriptors agree with the ones validate accepts.
         const TensorDesc ins[] = {q, k, v, g};
-        auto descs = op->getOutputTensorDesc(ins);
+        auto descs = la_desc(a, ins);
         NNOPS_EXPECT_EQ(descs.size(), size_t(2));
         NNOPS_EXPECT_EQ(descs[0].dims[3], int64_t(8));
         NNOPS_EXPECT_EQ(descs[1].dims[1], int64_t(4));
@@ -926,14 +930,14 @@ NNOPS_TEST(linear_attention_validate_value_geometry) {
         const TensorDesc g_bad = td({1, 4, 5, 8});
         const TensorDesc ins[] = {q, k, v, g_bad};
         const TensorDesc outs[] = {o, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // V's head count must be a multiple of the key heads'.
         const TensorDesc v_bad = td({1, 3, 5, 8});
         const TensorDesc ins[] = {q, k, v_bad, g};
         const TensorDesc outs[] = {o, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // 6 query heads over 4 value heads neither expand nor follow the keys.
@@ -941,25 +945,25 @@ NNOPS_TEST(linear_attention_validate_value_geometry) {
         const TensorDesc o_bad = td({1, 6, 5, 8});
         const TensorDesc ins[] = {q_bad, k, v, g};
         const TensorDesc outs[] = {o_bad, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // The state is [B, H_v, Dk, Dv]; the last two axes cannot be swapped.
         const TensorDesc st_bad = td({1, 4, 8, 16});
         const TensorDesc ins[] = {q, k, v, g};
         const TensorDesc outs[] = {o, st_bad};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::invalid_argument);
     }
     {
         // Conv channels pack Q | K | V at their own widths: 4*16 + 2*16 + 4*8 = 128.
         const TensorDesc w     = td({128, 1, 3});
         const TensorDesc ins[] = {q, k, v, g, w};
         const TensorDesc outs[] = {o, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::ok);
 
         const TensorDesc w_bad = td({120, 1, 3});   // Dv taken for Dk
         const TensorDesc ins_bad[] = {q, k, v, g, w_bad};
-        NNOPS_EXPECT_TRUE(op->validate(ins_bad, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins_bad, outs) == Status::invalid_argument);
     }
     {
         // beta: [B, H_v, S].
@@ -967,11 +971,11 @@ NNOPS_TEST(linear_attention_validate_value_geometry) {
         const TensorDesc beta  = td({1, 4, 5});
         const TensorDesc ins[] = {q, k, v, g, w, beta};
         const TensorDesc outs[] = {o, st};
-        NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::ok);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins, outs) == Status::ok);
 
         const TensorDesc b_bad = td({1, 2, 5});   // key heads, not value heads
         const TensorDesc ins_bad[] = {q, k, v, g, w, b_bad};
-        NNOPS_EXPECT_TRUE(op->validate(ins_bad, outs) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(linear_attention_validate(a, ins_bad, outs) == Status::invalid_argument);
     }
 }
 
@@ -1136,8 +1140,7 @@ NNOPS_TEST(linear_attention_chunked_f16) {
 
     std::vector<TensorView> outs = {o, st};
     const TensorView ins[] = {q, k, v, g, cw, bt};
-    auto op = LinearAttention::create(p.attrs, Backend::CPU);
-    NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(la_run(p.attrs, outs, ins) == Status::ok);
 
     const auto got_o = test::f16_to_f32(out16);
     const auto got_s = test::f16_to_f32(st16);

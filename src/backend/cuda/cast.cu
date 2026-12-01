@@ -201,7 +201,7 @@ Status cast_from(DataType dst, const TensorView& in, TensorView& out, const Cast
 } // anonymous namespace
 
 Status cast_cuda(const CastAttributes& attrs, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     CastGeom g;

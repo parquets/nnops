@@ -29,6 +29,80 @@ using namespace nnops::test;
 
 namespace {
 
+/// Positional inputs -> NormInputs (the kernel's documented slot order).
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+/// The fn-based twin of cuda_run/cpu_run.
+auto norm_call(const NormAttributes& attrs)
+{
+    return [attrs](TensorView& out, std::span<const TensorView> in,
+                   const ComputeContext& ctx) {
+        return norm(attrs, out, norm_inputs(attrs, in), ctx);
+    };
+}
+
+/// The BackendOp shape run_op_close/run_quant_op take.
+BackendOp norm_op(const NormAttributes& attrs)
+{
+    return {[attrs](std::span<const TensorDesc> d, Backend) {
+                TensorDesc o;
+                return is_ok(norm_output_desc(attrs, d, o)) ? std::vector<TensorDesc>{o}
+                                                           : std::vector<TensorDesc>{};
+            },
+            [attrs](Backend be, std::span<TensorView> o, std::span<const TensorView> i) {
+                return norm(attrs, o[0], norm_inputs(attrs, i),
+                            be == Backend::CUDA ? cuda_context() : cpu_context());
+            }};
+}
+
+}  // namespace
+
+
+namespace {
+
 struct NormCase {
     NormType type = NormType::LayerNorm;
     std::vector<int64_t> shape;
@@ -166,9 +240,7 @@ void run_case(const NormCase& c, const char* what)
     in_descs.reserve(ins.size());
     for (const auto& v : ins) { in_descs.push_back(v.desc()); }
 
-    auto op_cpu = Norm::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs =
-        op_cpu->getOutputTensorDesc(in_descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, norm_output_desc, in_descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_TRUE(od.layout == c.layout);
@@ -183,9 +255,8 @@ void run_case(const NormCase& c, const char* what)
     HostTensor out_ref = seed(41);
     HostTensor out_dev = seed(41);
 
-    cpu_run(*op_cpu, out_ref.view, ins);
+    cpu_run_fn(norm_call(attrs), out_ref.view, ins);
 
-    auto op_dev = Norm::create(attrs, Backend::CUDA);
     DeviceTensor din = to_device(x);
     std::vector<DeviceTensor> daux;
     daux.reserve(aux.size());
@@ -195,7 +266,7 @@ void run_case(const NormCase& c, const char* what)
     std::vector<TensorView> dev_ins;
     dev_ins.push_back(din.view);
     for (auto& d : daux) { dev_ins.push_back(d.view); }
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(norm_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const auto [tol_abs, tol_rel] = tolerance(c.dtype);
@@ -447,7 +518,7 @@ NNOPS_TEST(cuda_norm_one_plus_weight) {
         HostTensor w = make_host_random(std::vector<int64_t>{8}, DataType::f32, false,
                                         seeds[1], -1.0f, 1.0f);
         const HostTensor ins[] = {x, w};
-        run_op_close([&](Backend be) { return Norm::create(attrs, be); }, ins, 2e-4f, 2e-4f,
+        run_op_close(norm_op(attrs), ins, 2e-4f, 2e-4f,
                      type == NormType::RMSNorm ? "rmsnorm one_plus_weight"
                                                : "layernorm one_plus_weight");
     }
@@ -477,7 +548,7 @@ NNOPS_TEST(cuda_norm_gate) {
             own.push_back(std::move(g));
             std::vector<TensorView> ins;
             for (auto& t : own) { ins.push_back(t.view); }
-            run_op_close([&](Backend be) { return Norm::create(attrs, be); },
+            run_op_close(norm_op(attrs),
                          std::span<const HostTensor>(own.data(), own.size()), 2e-4f, 2e-4f,
                          residual ? "rmsnorm gated + residual" : "rmsnorm gated");
         }
@@ -538,7 +609,7 @@ NNOPS_TEST(cuda_layer_norm_quant_input) {
     attrs.type = NormType::LayerNorm;
     attrs.axis = -1;
     attrs.output_dtype = DataType::s8;
-    run_quant_op([&](Backend b) { return Norm::create(attrs, b); },
+    run_quant_op(norm_op(attrs),
                  std::span<const TensorView>(ins, 3),
                  std::span<const HostTensor* const>(owners, 3), yq, 1.0f,
                  "layer_norm quant s8 per-tensor");
@@ -568,7 +639,7 @@ NNOPS_TEST(cuda_layer_norm_quant_per_token_u8_out) {
     attrs.type = NormType::LayerNorm;
     attrs.axis = -1;
     attrs.output_dtype = DataType::u8;
-    run_quant_op([&](Backend b) { return Norm::create(attrs, b); },
+    run_quant_op(norm_op(attrs),
                  std::span<const TensorView>(ins, 3),
                  std::span<const HostTensor* const>(owners, 3), yq, 1.0f,
                  "layer_norm quant per-token u8");
@@ -595,7 +666,7 @@ NNOPS_TEST(cuda_rms_norm_quant_dequantized_output) {
     attrs.type = NormType::RMSNorm;
     attrs.axis = -1;
     attrs.output_dtype = DataType::f32;
-    run_quant_op([&](Backend b) { return Norm::create(attrs, b); },
+    run_quant_op(norm_op(attrs),
                  std::span<const TensorView>(ins, 2),
                  std::span<const HostTensor* const>(owners, 2), QuantParams{}, 1e-3f,
                  "rms_norm quant per-token f32 out");
@@ -613,7 +684,7 @@ NNOPS_TEST(cuda_l2_norm_quant) {
     attrs.type = NormType::L2Norm;
     attrs.axis = -1;
     attrs.output_dtype = DataType::f32;
-    run_quant_op([&](Backend b) { return Norm::create(attrs, b); },
+    run_quant_op(norm_op(attrs),
                  std::span<const TensorView>(ins, 1),
                  std::span<const HostTensor* const>(owners, 1), QuantParams{}, 1e-4f,
                  "l2_norm quant");

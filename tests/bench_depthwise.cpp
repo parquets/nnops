@@ -143,17 +143,15 @@ void run_case(const DepthwiseCase& c, const std::vector<int>& threads, int iters
     TensorView w_cl(std::span<const int64_t>(w_cl_shape, 4), DataType::f32,
                     w_cl_vec.data(), TensorLayout::HWCM);
 
-    auto op = DepthwiseConv::create(attrs, Backend::CPU);
-    const TensorView ins[] = {in_cl, w_cl, b_v};
     const TensorDesc descs[] = {in_cl.desc(), w_cl.desc(), b_v.desc()};
-    auto out_desc = op->getOutputTensorDesc(descs)[0];
+    TensorDesc out_desc;
+    nnops::test::check_ok(depthwise_conv_output_desc(attrs, descs, out_desc), "descriptor");
     const int64_t OH = out_desc.dims[1];
     const int64_t OW = out_desc.dims[2];
     std::vector<float> out_buf(static_cast<size_t>(out_desc.numel()));
     auto out = test::make_channel_first(out_desc, out_buf.data());
     const auto call = [&](const ComputeContext& ctx) {
-        TensorView outs[] = {out};
-        op->compute(outs, ins, ctx);
+        depthwise_conv(attrs, out, in_cl, w_cl, b_v, ctx);
     };
 
     const double flops = 2.0 * static_cast<double>(c.C) * OH * OW * c.KH * c.KW;

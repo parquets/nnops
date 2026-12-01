@@ -12,6 +12,7 @@
 #include "common/test_helpers.hpp"
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <cmath>
 #include <limits>
@@ -30,17 +31,16 @@ std::vector<T> run_cast(DataType from, DataType to, const void* src, int64_t n)
 
     CastAttributes attrs;
     attrs.to = to;
-    auto op = Cast::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dtype, to);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], n);
+    TensorDesc desc0;
+    cast_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dtype, to);
+    NNOPS_EXPECT_EQ(desc0.dims[0], n);
 
-    std::vector<T> out(static_cast<size_t>(descs[0].storage_bytes() / sizeof(T)));
-    TensorView output = test::make_channel_first(descs[0], out.data());
-    const TensorView ins[] = {input};
-    op->compute(output, ins);
+    std::vector<T> out(static_cast<size_t>(desc0.storage_bytes() / sizeof(T)));
+    TensorView output = test::make_channel_first(desc0, out.data());
+    cast(attrs, output, input);
     return out;
 }
 
@@ -113,18 +113,17 @@ NNOPS_TEST(cast_preserves_rank2_shape) {
 
     CastAttributes attrs;
     attrs.to = DataType::s8;
-    auto op = Cast::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 4);
+    TensorDesc desc0;
+    cast_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 4);
 
     std::vector<int8_t> out(12);
-    TensorView output = test::make_channel_first(descs[0], out.data());
-    const TensorView ins[] = {input};
-    op->compute(output, ins);
+    TensorView output = test::make_channel_first(desc0, out.data());
+    cast(attrs, output, input);
     for (int i = 0; i < 12; ++i) {
         NNOPS_EXPECT_EQ(out[static_cast<size_t>(i)], static_cast<int8_t>(i - 5));
     }
@@ -240,17 +239,16 @@ NNOPS_TEST(cast_rejects_wrong_output_dtype) {
 
     CastAttributes attrs;
     attrs.to = DataType::s32;
-    auto op = Cast::create(attrs, Backend::CPU);
 
     const TensorDesc in = input.desc();
     TensorDesc good = in;
     good.dtype = DataType::s32;
     TensorDesc bad = in;
     bad.dtype = DataType::f16;
-    NNOPS_EXPECT_EQ(op->validate(std::span<const TensorDesc>(&in, 1),
+    NNOPS_EXPECT_EQ(cast_validate(attrs, std::span<const TensorDesc>(&in, 1),
                                  std::span<const TensorDesc>(&good, 1)),
                     Status::ok);
-    NNOPS_EXPECT_EQ(op->validate(std::span<const TensorDesc>(&in, 1),
+    NNOPS_EXPECT_EQ(cast_validate(attrs, std::span<const TensorDesc>(&in, 1),
                                  std::span<const TensorDesc>(&bad, 1)),
                     Status::invalid_argument);
 }

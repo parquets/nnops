@@ -11,12 +11,11 @@
 /// the slope second: a [C] vector (the channel is the last logical axis) or a
 /// [1] scalar shared by every channel. PRelu is float-only.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -60,46 +59,21 @@ struct ActivationAttributes {
     bool add_to = false;
 };
 
-class Activation : public OpBase {
-public:
-    static std::unique_ptr<Activation> create(const ActivationAttributes& attrs,
-                                              Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Activation> create(Backend backend = Backend::CPU) {
-        return create(ActivationAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status activation_output_desc(const ActivationAttributes& attrs,
+                              std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute. `slope` is the PRelu second input ([C] or [1]); every other type
+/// takes none and the caller passes an empty view, which is also left out of
+/// the input list validate() sees.
+Status activation(const ActivationAttributes& attrs, TensorView& out, TensorView input,
+                  TensorView slope, const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Activation; }
-    Backend getBackend() const override { return backend_; }
-
-    const ActivationAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in activation.cpp (Pimpl pattern)
-    ~Activation();
-
-private:
-    Activation(const ActivationAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    ActivationAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store, so `out` may take
+/// the storage of an input with the same element geometry.
+bool activation_supports_inplace(std::span<const TensorDesc> inputs,
+                                 std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

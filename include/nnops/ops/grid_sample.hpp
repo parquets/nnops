@@ -12,12 +12,11 @@
 ///
 /// Reference: ONNX GridSample operator (since opset 16).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -49,45 +48,14 @@ struct GridSampleAttributes {
     }
 };
 
-class GridSample : public OpBase {
-public:
-    static std::unique_ptr<GridSample> create(const GridSampleAttributes& attrs,
-                                                Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<GridSample> create(Backend backend = Backend::CPU) {
-        return create(GridSampleAttributes{}, backend);
-    }
+/// Output descriptor: the input's shape with the grid's spatial axes.
+Status grid_sample_output_desc(const GridSampleAttributes& attrs,
+                               std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::GridSample; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const GridSampleAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~GridSample();
-
-private:
-    GridSample(const GridSampleAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    GridSampleAttributes attrs_;
-    Backend backend_;
-};
+/// Execute; inputs are {image, grid}.
+Status grid_sample(const GridSampleAttributes& attrs, TensorView& out, TensorView input,
+                   TensorView grid, const ComputeContext& ctx = {});
 
 }  // namespace nnops

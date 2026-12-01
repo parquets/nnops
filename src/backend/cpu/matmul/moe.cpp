@@ -146,7 +146,7 @@ void expert_gemm(const T* a, int64_t lda, int64_t M, int64_t K, const void* b, i
         const int64_t bias_shape[] = {N};
         ins[2] = TensorView(bias_shape, dt, const_cast<T*>(bias));
     }
-    matmul_cpu(mm, c_view, std::span<const TensorView>(ins, bias != nullptr ? 3 : 2), ctx, nullptr);
+    matmul_cpu(mm, c_view, std::span<const TensorView>(ins, bias != nullptr ? 3 : 2), ctx);
 }
 
 template <typename T>
@@ -560,7 +560,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status moe_cpu(const MoEAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-               const ComputeContext& ctx, void* workspace)
+               const ComputeContext& ctx)
 {
     // Sigmoid scores sit in (0, 1) and do not sum to 1 (sqrt-softplus scores
     // are unbounded and likewise do not sum to 1), so leaving them unnormalized

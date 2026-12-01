@@ -143,8 +143,7 @@ void cumsum_cuda_impl(const CumSumAttributes& attrs, TensorView& output,
 // ============================================================
 
 Status cumsum_cuda(const CumSumAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     switch (dtype) {

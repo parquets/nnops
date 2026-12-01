@@ -7,13 +7,12 @@
 /// arrays are [D, H, W]; a rank-4 (2D) input reads only the H/W entries, a
 /// rank-5 (3D) input all three.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -74,47 +73,16 @@ struct PoolingAttributes {
     }
 };
 
-/// 2D: [N, IH, IW, C] → [N, OH, OW, C]; 3D adds a D axis; global → [N, 1, ..., C].
-class Pooling : public OpBase {
-public:
-    static std::unique_ptr<Pooling> create(const PoolingAttributes& attrs,
-                                           Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Pooling> create(Backend backend = Backend::CPU) {
-        return create(PoolingAttributes{}, backend);
-    }
+/// Output descriptor for the fixed window / global / adaptive forms; 2D:
+/// [N, IH, IW, C] -> [N, OH, OW, C], 3D adds a D axis, global -> [N, 1, ..., C].
+Status pooling_output_desc(const PoolingAttributes& attrs,
+                           std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Pooling; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const PoolingAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in pooling.cpp
-    ~Pooling();
-
-private:
-    Pooling(const PoolingAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    PoolingAttributes attrs_;
-    Backend backend_;
-};
+/// Execute. auto_pad is resolved into explicit leading padding here, before the
+/// kernel sees the attributes.
+Status pooling(const PoolingAttributes& attrs, TensorView& out, TensorView input,
+               const ComputeContext& ctx = {});
 
 }  // namespace nnops

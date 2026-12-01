@@ -17,10 +17,10 @@ Four reference projects were studied before designing nnops. Their key patterns 
 **Location:** `D:\git\onnxruntime`
 
 Key patterns adopted:
-- **OpKernel base class** → our `OpBase` (flat virtual base)
+- **OpKernel base class** → adopted early, then dropped: the operator surface is free functions now
 - **Attributes struct** per operator (e.g. `ConvAttributes`, `PoolAttributes`) → our `Conv2DAttributes`, `PoolingAttributes`
-- **Registration macros** at bottom of .cc files — we simplified this to `create()` factory methods
-- **Compute method** pattern: get inputs, validate, allocate output, run kernel
+- **Registration macros** at bottom of .cc files — not adopted; naming the function is the registration
+- **Compute method** pattern: get inputs, validate, run kernel — the caller allocates
 - **Element-wise ops** use functors with `operator()(first, last)` for parallelization
 
 ## TensorRT
@@ -39,10 +39,10 @@ Key patterns noted:
 
 Key patterns adopted:
 - **ITensorInfo / ITensor separation** (metadata vs data) → our `TensorView` is non-owning (like ITensorInfo + buffer pointer)
-- **IOperator → INEOperator → ICpuOperator** hierarchy → simplified to our flat `OpBase`
-- **Strategy pattern** for Conv2d (Winograd/GEMM/Direct dispatch) → we have `switch(backend_)` with future optimized-CPU dispatch
+- **IOperator → INEOperator → ICpuOperator** hierarchy → not adopted; the dispatch is a backend switch inside each free function
+- **Strategy pattern** for Conv2d (Winograd/GEMM/Direct dispatch) → our `ConvAlgorithm` is the caller's explicit choice
 - **ISA dispatch** (SVE2 > SVE > NEON) via heuristics → our planned optimized CPU kernels will follow this pattern
-- **Workspace memory** returned via `workspace()` method → our `getWorkspace()`
+- **Workspace memory** returned via `workspace()` method → not adopted; scratch comes from the caller's `ScratchAllocator`
 - **ITensorPack** mapping slot IDs to tensors → we use `std::span<const TensorView>` for simpler interface
 
 ## OpenCV

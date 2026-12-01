@@ -6,9 +6,12 @@
 /// channel-lane kernel already reads a vector at a time, so there is no
 /// prepack. The channel lane also covers the quantized s8/u8 pairs. Spatial
 /// rank follows the input rank (4→2D, 5→3D).
+///
+/// The CPU kernel folds the residual into the accumulate before the epilogue;
+/// the CUDA kernel adds it after, so the pre-activation order is refused on
+/// CUDA here, in the call, where the backend is known.
 
 #include "nnops/ops/depthwise_conv.hpp"
-#include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
 
@@ -19,45 +22,85 @@ namespace nnops {
 NNOPS_DECLARE_CPU(DepthwiseConvAttributes, depthwise_conv_cpu)
 NNOPS_DECLARE_CUDA(DepthwiseConvAttributes, depthwise_conv_cuda)
 
-NNOPS_OP_BOILERPLATE(DepthwiseConv, DepthwiseConvAttributes, backend::cpu::depthwise_conv_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::depthwise_conv_cuda), nullptr)
+// ---- shape inference and validation ----------------------------------------
 
-std::vector<TensorDesc> DepthwiseConv::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status depthwise_conv_output_desc(const DepthwiseConvAttributes& attrs,
+                                  std::span<const TensorDesc> inputs, TensorDesc& out)
 {
-    return {depthwise_conv_output_shape(attrs_.kernel_size, attrs_.stride, attrs_.dilation,
-                                        attrs_.padding, 0 /* NOTSET */, inputs)};
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    const std::vector<TensorDesc> outs =
+        depthwise_conv_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation,
+                                    attrs.padding, 0 /* NOTSET */, inputs);
+    if (outs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = outs[0];
+    return Status::ok;
 }
 
-Status DepthwiseConv::validate(std::span<const TensorDesc> inputs,
-                               std::span<const TensorDesc> outputs) const
+Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs,
+                               std::span<const TensorDesc> inputs,
+                               std::span<const TensorDesc> outputs)
 {
+    (void)attrs;
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
     const auto& in = inputs[0];
-    // The CPU kernels fold the residual into the accumulate before the epilogue;
-    // the CUDA kernel adds it after, so refusing beats applying it on the wrong side.
-    if (attrs_.add_to && attrs_.residual_pre_activation && backend_ != Backend::CPU) {
-        return Status::unsupported;
-    }
     // The channel lane loads a tap's channels as one vector, so the filter must
     // be the per-tap HWCM order.
     if (!is_channel_last(in.layout) || inputs[1].layout != TensorLayout::HWCM) {
         return Status::unsupported;
     }
-    return detail::require(
-        detail::dtype_in<DataType::f32, DataType::f16, DataType::s8, DataType::u8>(backend_,
-                                                                                   in.dtype));
-}
-
-Status DepthwiseConv::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                              const ComputeContext& ctx, void* workspace)
-{
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 3, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    // f32/f16/s8/u8, plus bf16 where the build carries it — the per-backend
+    // bf16 gate is check_views(), which runs before this in depthwise_conv().
+    const DataType dt = in.dtype;
+    if (dt != DataType::f32 && dt != DataType::f16 && dt != DataType::bf16 &&
+        dt != DataType::s8 && dt != DataType::u8) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    return Status::ok;
+}
+
+// ---- execution -------------------------------------------------------------
+
+Status depthwise_conv(const DepthwiseConvAttributes& attrs, TensorView& out,
+                      TensorView input, TensorView weight, TensorView bias,
+                      const ComputeContext& ctx)
+{
+    const TensorView ins[] = {input, weight, bias};
+    const size_t n = bias.is_empty() ? 2u : 3u;
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::check_views(ctx.backend, std::span<TensorView>(outs, 1),
+                                  std::span<const TensorView>(ins, n), 2, 3, 1));
+
+    detail::SmallVector<TensorDesc, 3> in_d;
+    for (size_t i = 0; i < n; ++i) {
+        in_d.push_back(ins[i].desc());
+    }
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(depthwise_conv_validate(attrs,
+                                      std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                                      std::span<const TensorDesc>(&out_d, 1)));
+
+    // The CPU kernel folds the residual before the epilogue; the CUDA kernel
+    // adds it after, so the pre-activation order is refused rather than applied
+    // on the wrong side.
+    if (ctx.backend != Backend::CPU && attrs.add_to && attrs.residual_pre_activation) {
+        return Status::unsupported;
+    }
+
+    const std::span<const TensorView> view_in(ins, n);
+    if (ctx.backend == Backend::CPU) {
+        return backend::cpu::depthwise_conv_cpu(attrs, out, view_in, ctx);
+    }
+#if defined(NNOPS_HAS_CUDA)
+    if (ctx.backend == Backend::CUDA) {
+        return backend::cuda::depthwise_conv_cuda(attrs, out, view_in, ctx);
+    }
+#endif
+    return Status::unsupported;
 }
 
 } // namespace nnops

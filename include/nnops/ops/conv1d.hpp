@@ -24,7 +24,7 @@
 /// channel runs the depthwise kernels on the raw filter, either layout).
 /// Not offered: Winograd (its square tile has no 1-wide analogue) and
 /// prepacked weights (the filter already is the [OC][IC/G·K] matrix the GEMM
-/// wants, so prepackWeights() answers nothing).
+/// wants, so there is no prepack query).
 ///
 /// Parallelism: the 2D plan splits over (batch, group, output-row chunk, filter
 /// chunk) and a 1D tensor has exactly one output row, so on a wide pool a 1D
@@ -35,13 +35,12 @@
 /// filter, so the result is bit-exact whatever the split. See
 /// src/backend/cpu/conv/conv1d.cpp for the rule.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -96,52 +95,16 @@ struct Conv1DAttributes {
     DataType act_quant_dtype = DataType::s8;
 };
 
-/// [N, L, IC] → [N, OL, OC], channel-last.
-class Conv1D : public OpBase {
-public:
-    static std::unique_ptr<Conv1D> create(const Conv1DAttributes& attrs,
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Conv1D> create(Backend backend = Backend::CPU) {
-        return create(Conv1DAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status conv1d_output_desc(const Conv1DAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
-
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// Always 0 — the CPU kernels pool their scratch internally.
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
-
-    /// inputs: [0] input, [1] weight (raw filter), [2] optional bias [OC].
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Conv1D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const Conv1DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in conv1d.cpp
-    ~Conv1D();
-
-private:
-    Conv1D(const Conv1DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    Conv1DAttributes attrs_;
-    Backend backend_;
-};
+/// Execute: every buffer is the caller's; bias may be an empty view. The filter
+/// is the raw HWIO tensor — there is no packed form, because the filter already
+/// is the [OC][IC/G·K] matrix the GEMM reads.
+Status conv1d(const Conv1DAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
 }  // namespace nnops

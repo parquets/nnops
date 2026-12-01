@@ -12,7 +12,7 @@
 #include "nnops/detail/validate.hpp"
 
 #include "nnops/ops/activation.hpp"
-#include "nnops/ops/group_query_attention.hpp"
+#include "nnops/ops/attention.hpp"
 #include "nnops/ops/concat.hpp"
 #include "nnops/ops/conv2d.hpp"
 #include "nnops/ops/eltwise.hpp"
@@ -23,6 +23,7 @@
 #include "nnops/ops/slice.hpp"
 #include "nnops/ops/softmax.hpp"
 #include "nnops/ops/topk.hpp"
+#include "ops/validate_api.hpp"
 
 #include "common/test_harness.hpp"
 
@@ -139,17 +140,18 @@ NNOPS_TEST(status_validate_descriptors_only) {
 
     // MatMul with mismatched inner dimensions.
     {
-        auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
         const TensorDesc in[] = {desc_of({4, 8}), desc_of({16, 32})};
         const TensorDesc out[] = {desc_of({4, 32})};
-        NNOPS_EXPECT_TRUE(op->validate(in, out) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(matmul_validate(MatMulAttributes{}, in, out) ==
+                          Status::invalid_argument);
 
         const TensorDesc ok_in[] = {desc_of({4, 8}), desc_of({8, 32})};
-        NNOPS_EXPECT_TRUE(op->validate(ok_in, out) == Status::ok);
+        NNOPS_EXPECT_TRUE(matmul_validate(MatMulAttributes{}, ok_in, out) == Status::ok);
 
         // A rank-1 operand has no inner dimension to multiply.
         const TensorDesc vec_in[] = {desc_of({8}), desc_of({8, 32})};
-        NNOPS_EXPECT_TRUE(op->validate(vec_in, out) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(matmul_validate(MatMulAttributes{}, vec_in, out) ==
+                          Status::invalid_argument);
     }
 
     // Permute: one entry per axis, and the output is the permuted input shape.
@@ -157,21 +159,19 @@ NNOPS_TEST(status_validate_descriptors_only) {
         const int64_t p_short[] = {2, 1};   // the input below has rank 3
         PermuteAttributes attrs;
         attrs.perm = std::span<const int64_t>(p_short, 2);
-        auto op = Permute::create(attrs, Backend::CPU);
         const TensorDesc in[] = {desc_of({2, 3, 4})};
         const TensorDesc out[] = {desc_of({3, 2, 4})};
-        NNOPS_EXPECT_TRUE(op->validate(in, out) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(permute_validate(attrs, in, out) == Status::invalid_argument);
     }
     {
         const int64_t p[] = {2, 0, 1};
         PermuteAttributes attrs;
         attrs.perm = std::span<const int64_t>(p, 3);
-        auto op = Permute::create(attrs, Backend::CPU);
         const TensorDesc in[] = {desc_of({2, 3, 4})};
         const TensorDesc good[] = {desc_of({4, 2, 3})};
         const TensorDesc bad[] = {desc_of({4, 3, 2})};
-        NNOPS_EXPECT_TRUE(op->validate(in, good) == Status::ok);
-        NNOPS_EXPECT_TRUE(op->validate(in, bad) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(permute_validate(attrs, in, good) == Status::ok);
+        NNOPS_EXPECT_TRUE(permute_validate(attrs, in, bad) == Status::invalid_argument);
     }
 
     // Slice: starts/ends/axes must be the same length, and the declared output
@@ -182,59 +182,55 @@ NNOPS_TEST(status_validate_descriptors_only) {
         attrs.starts = {1};
         attrs.ends = {3};
         attrs.steps = {1, 2};   // one step too many
-        auto op = Slice::create(attrs, Backend::CPU);
         const TensorDesc in[] = {desc_of({2, 6})};
         const TensorDesc out[] = {desc_of({2, 2})};
-        NNOPS_EXPECT_TRUE(op->validate(in, out) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(slice_validate(attrs, in, out) == Status::invalid_argument);
     }
     {
         SliceAttributes attrs;
         attrs.axes = {1};
         attrs.starts = {1};
         attrs.ends = {3};
-        auto op = Slice::create(attrs, Backend::CPU);
         const TensorDesc in[] = {desc_of({2, 6})};
         const TensorDesc good[] = {desc_of({2, 2})};
         const TensorDesc bad[] = {desc_of({2, 3})};
-        NNOPS_EXPECT_TRUE(op->validate(in, good) == Status::ok);
-        NNOPS_EXPECT_TRUE(op->validate(in, bad) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(slice_validate(attrs, in, good) == Status::ok);
+        NNOPS_EXPECT_TRUE(slice_validate(attrs, in, bad) == Status::invalid_argument);
     }
 
     // Embed: non-integer indices are malformed; an unknown weight dtype is unsupported.
     {
-        auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
         const TensorDesc bad_idx[] = {desc_of({8, 4}), desc_of({2}, DataType::f32)};
         const TensorDesc out[] = {desc_of({2, 4})};
-        NNOPS_EXPECT_TRUE(op->validate(bad_idx, out) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(embed_validate(EmbedAttributes{}, bad_idx, out) == Status::invalid_argument);
 
         const TensorDesc s32_idx[] = {desc_of({8, 4}), desc_of({2}, DataType::s32)};
-        NNOPS_EXPECT_TRUE(op->validate(s32_idx, out) == Status::ok);
+        NNOPS_EXPECT_TRUE(embed_validate(EmbedAttributes{}, s32_idx, out) == Status::ok);
 
         const TensorDesc odd_w[] = {desc_of({8, 4}, DataType::s32), desc_of({2}, DataType::s64)};
-        NNOPS_EXPECT_TRUE(op->validate(odd_w, out) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(embed_validate(EmbedAttributes{}, odd_w, out) == Status::unsupported);
     }
 
     // Softmax runs on either regular layout — the walk is stride-driven — but
     // not on a weight tag, and a quantized input has no route at all.
     {
-        auto op = Softmax::create(SoftmaxAttributes{}, Backend::CPU);
         const TensorDesc dense[] = {desc_of({2, 8}, DataType::f32)};
         const TensorDesc dense_out[] = {desc_of({2, 8}, DataType::f32)};
-        NNOPS_EXPECT_TRUE(op->validate(dense, dense_out) == Status::ok);
+        NNOPS_EXPECT_TRUE(softmax_validate(SoftmaxAttributes{}, dense, dense_out) == Status::ok);
 
         const TensorDesc cl[] = {desc_of({2, 8}, DataType::f32, TensorLayout::NHWC)};
         const TensorDesc cl_out[] = {desc_of({2, 8}, DataType::f32, TensorLayout::NHWC)};
-        NNOPS_EXPECT_TRUE(op->validate(cl, cl_out) == Status::ok);
+        NNOPS_EXPECT_TRUE(softmax_validate(SoftmaxAttributes{}, cl, cl_out) == Status::ok);
 
         const TensorDesc wt[] = {desc_of({2, 8}, DataType::f32, TensorLayout::HWIO)};
         const TensorDesc wt_out[] = {desc_of({2, 8}, DataType::f32, TensorLayout::HWIO)};
-        NNOPS_EXPECT_TRUE(op->validate(wt, wt_out) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(softmax_validate(SoftmaxAttributes{}, wt, wt_out) == Status::unsupported);
 
         // Note that a descriptor has no quant parameters — they live on the
         // view — so this rule keys off the dtype alone.
         const TensorDesc q[] = {desc_of({2, 8}, DataType::s8, TensorLayout::NHWC)};
         const TensorDesc q_out[] = {desc_of({2, 8}, DataType::f32, TensorLayout::NHWC)};
-        NNOPS_EXPECT_TRUE(op->validate(q, q_out) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(softmax_validate(SoftmaxAttributes{}, q, q_out) == Status::unsupported);
     }
 }
 
@@ -255,56 +251,56 @@ NNOPS_TEST(status_input_count) {
                                none, none, none, none};
     const std::span<TensorView> one_out(out, 1);
 
-    // Fixed arity for Activation (1) and Eltwise (2); MatMul and Conv2D also
-    // take an optional bias.
+    // Fixed arity is the signature's now; a missing operand is an empty view,
+    // which the view gate refuses before any kernel sees it.
     {
-        auto op = Activation::create(ActivationAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in2)) ==
+        TensorView out0 = none;
+        NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, out0, none, {}) ==
+                          Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(eltwise(EltwiseAttributes{}, out0, none, {}) ==
                           Status::invalid_argument);
     }
     {
-        auto op = Eltwise::create(EltwiseAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in1)) ==
+        // The fixed-arity call has no "too few operands": a missing operand is
+        // an empty view, which the view gate refuses before any kernel sees it.
+        TensorView out0 = none;
+        NNOPS_EXPECT_TRUE(matmul(MatMulAttributes{}, out0, in1[0], {}, {}) ==
                           Status::invalid_argument);
     }
     {
-        auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in1)) ==
-                          Status::invalid_argument);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in4)) ==
-                          Status::invalid_argument);
-    }
-    {
-        auto op = Conv2D::create(Conv2DAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in1)) ==
-                          Status::invalid_argument);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in4)) ==
+        // A fixed-arity call — input, weight, optional bias — so the count is
+        // the signature's. An empty operand is caught by the view check.
+        TensorView out0 = none;
+        NNOPS_EXPECT_TRUE(conv2d(Conv2DAttributes{}, out0, none, none, {}, {}) ==
                           Status::invalid_argument);
     }
+    (void)in4;
     {
         // Concat is variadic but needs at least two.
-        auto op = Concat::create(ConcatAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in1)) ==
+        TensorView out0 = none;
+        NNOPS_EXPECT_TRUE(concat(ConcatAttributes{}, out0,
+                                 std::span<const TensorView>(in1)) ==
                           Status::invalid_argument);
     }
     {
-        // TopK writes values and indices: one output is short.
-        auto op = TopK::create(TopKAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in1)) ==
+        // TopK writes values and indices: with a fixed arity the "short list"
+        // is gone, and an empty output view is what the gate refuses.
+        TensorView values = none;
+        TensorView indices = none;
+        NNOPS_EXPECT_TRUE(topk(TopKAttributes{}, values, indices, in1[0]) ==
                           Status::invalid_argument);
     }
     {
-        // GroupQueryAttention: Q, K, V [, mask].
-        auto op = GroupQueryAttention::create(GroupQueryAttentionAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in2)) ==
+        // attention(): query, key and value are mandatory slots; naming none of
+        // them is refused before any kernel sees the call.
+        NNOPS_EXPECT_TRUE(attention(AttentionAttributes{}, one_out[0], AttentionInputs{}) ==
                           Status::invalid_argument);
     }
     {
-        // MoE: at least the five core inputs.
-        auto op = MoE::create(MoEAttributes{}, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in4)) ==
-                          Status::invalid_argument);
-        NNOPS_EXPECT_TRUE(op->compute(one_out, std::span<const TensorView>(in9)) ==
+        // MoE: the required slots are checked by name; a missing one is an
+        // empty view. An all-empty call fails whichever slot is looked at first.
+        TensorView out0 = none;
+        NNOPS_EXPECT_TRUE(moe(MoEAttributes{}, out0, MoEInputs{}) ==
                           Status::invalid_argument);
     }
 }
@@ -317,22 +313,20 @@ NNOPS_TEST(status_empty_view) {
     TensorView live(shape, DataType::f32, buf);
     TensorView empty;
 
-    auto op = Activation::create(ActivationAttributes{}, Backend::CPU);
     TensorView out[1] = {live};
     const TensorView in_empty[1] = {empty};
     const TensorView in_live[1] = {live};
     const std::span<TensorView> outs(out, 1);
 
-    NNOPS_EXPECT_TRUE(op->compute(outs, std::span<const TensorView>(in_empty)) ==
+    NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, out[0], in_empty[0], {}) ==
                       Status::invalid_argument);
 
     TensorView empty_out[1] = {empty};
-    const std::span<TensorView> empty_outs(empty_out, 1);
-    NNOPS_EXPECT_TRUE(op->compute(empty_outs, std::span<const TensorView>(in_live)) ==
+    NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, empty_out[0], in_live[0], {}) ==
                       Status::invalid_argument);
 
     // The same shapes with data on both sides run.
-    NNOPS_EXPECT_TRUE(op->compute(outs, std::span<const TensorView>(in_live)) ==
+    NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, out[0], in_live[0], {}) ==
                       Status::ok);
 }
 
@@ -344,30 +338,29 @@ NNOPS_TEST(status_topk_rules) {
 
     TopKAttributes attrs;
     attrs.k = 0;
-    NNOPS_EXPECT_TRUE(TopK::create(attrs, Backend::CPU)->validate(in, out) ==
+    NNOPS_EXPECT_TRUE(topk_validate(attrs, in, out) ==
                       Status::invalid_argument);
 
     attrs.k = 6;   // the last axis holds 5
-    NNOPS_EXPECT_TRUE(TopK::create(attrs, Backend::CPU)->validate(in, out) ==
+    NNOPS_EXPECT_TRUE(topk_validate(attrs, in, out) ==
                       Status::invalid_argument);
 
     attrs.k = 5;
     attrs.axis = 2;   // rank is 2
-    NNOPS_EXPECT_TRUE(TopK::create(attrs, Backend::CPU)->validate(in, out) ==
+    NNOPS_EXPECT_TRUE(topk_validate(attrs, in, out) ==
                       Status::invalid_argument);
 
     attrs.axis = -1;   // wraps to axis 1
     attrs.k = 3;
     // The indices output is always s64: the kernel writes int64 slots.
     const TensorDesc out3[] = {desc_of({2, 3}), desc_of({2, 3}, DataType::s64)};
-    NNOPS_EXPECT_TRUE(TopK::create(attrs, Backend::CPU)->validate(in, out3) ==
+    NNOPS_EXPECT_TRUE(topk_validate(attrs, in, out3) ==
                       Status::ok);
 }
 
 NNOPS_TEST(status_unsupported_dtype) {
     // A well-formed call with no kernel is "unsupported", not malformed.
     {
-        auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
         // A is f32 and B is s32: the fp route wants B in A's type (or a block
         // type), and the int8 route wants A in int8. Neither applies.
         const int64_t a_shape[] = {4, 8};
@@ -379,13 +372,11 @@ NNOPS_TEST(status_unsupported_dtype) {
         TensorView a_v(a_shape, DataType::f32, a);
         TensorView b_v(b_shape, DataType::s32, b.data());
         TensorView out_v(o_shape, DataType::f32, out_buf);
-        const TensorView in[] = {a_v, b_v};
-        NNOPS_EXPECT_TRUE(op->compute(out_v, std::span<const TensorView>(in)) ==
+        NNOPS_EXPECT_TRUE(matmul(MatMulAttributes{}, out_v, a_v, b_v, {}) ==
                           Status::unsupported);
     }
     {
         // Embed with an s32 weight: valid shape, no kernel.
-        auto op = Embed::create(EmbedAttributes{}, Backend::CPU);
         const int64_t w_shape[] = {8, 4};
         const int64_t i_shape[] = {2};
         const int64_t o_shape[] = {2, 4};
@@ -395,9 +386,7 @@ NNOPS_TEST(status_unsupported_dtype) {
         TensorView w_v(w_shape, DataType::s32, w.data());
         TensorView i_v(i_shape, DataType::s64, idx);
         TensorView o_v(o_shape, DataType::f32, out_buf);
-        const TensorView in[] = {w_v, i_v};
-        NNOPS_EXPECT_TRUE(op->compute(o_v, std::span<const TensorView>(in)) ==
-                          Status::unsupported);
+        NNOPS_EXPECT_TRUE(embed(EmbedAttributes{}, o_v, w_v, i_v) == Status::unsupported);
     }
 }
 
@@ -408,22 +397,18 @@ NNOPS_TEST(status_missing_backend_kernel) {
     float buf[4] = {};
     TensorView live(shape, DataType::f32, buf);
 
-    auto vulkan_op = Activation::create(ActivationAttributes{}, Backend::Vulkan);
-    NNOPS_EXPECT_EQ(vulkan_op->getBackend(), Backend::Vulkan);
-    const TensorView in[1] = {live};
-    NNOPS_EXPECT_TRUE(vulkan_op->compute(live, std::span<const TensorView>(in)) ==
+    ComputeContext vulkan_ctx;
+    vulkan_ctx.backend = Backend::Vulkan;
+    NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, live, live, {}, vulkan_ctx) ==
                       Status::unsupported);
 
-    // The CPU instance of the same op runs.
-    auto cpu_op = Activation::create(ActivationAttributes{}, Backend::CPU);
-    NNOPS_EXPECT_TRUE(cpu_op->compute(live, std::span<const TensorView>(in)) ==
-                      Status::ok);
+    // The CPU route of the same op runs.
+    NNOPS_EXPECT_TRUE(activation(ActivationAttributes{}, live, live, {}) == Status::ok);
 }
 
 NNOPS_TEST(status_output_untouched_on_error) {
     // A rejected call leaves the output exactly as it found it, so a caller can
     // retry with a corrected call without re-zeroing the destination.
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
     const int64_t a_shape[] = {4, 8};
     const int64_t b_shape[] = {16, 32};   // K mismatch: 8 vs 16
     const int64_t o_shape[] = {4, 32};
@@ -437,9 +422,7 @@ NNOPS_TEST(status_output_untouched_on_error) {
     TensorView a_v(a_shape, DataType::f32, a);
     TensorView b_v(b_shape, DataType::f32, b);
     TensorView out_v(o_shape, DataType::f32, out_buf);
-    const TensorView in[] = {a_v, b_v};
-
-    NNOPS_EXPECT_TRUE(op->compute(out_v, std::span<const TensorView>(in)) ==
+    NNOPS_EXPECT_TRUE(matmul(MatMulAttributes{}, out_v, a_v, b_v, {}) ==
                       Status::invalid_argument);
     for (float v : out_buf) { NNOPS_EXPECT_EQ(v, -7.0f); }
 }
@@ -448,7 +431,6 @@ NNOPS_TEST(status_valid_calls_return_ok) {
     // The happy path of the ops whose checks are more than a count: the same
     // descriptors that validate() accepted must run clean.
     {
-        auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
         const int64_t a_shape[] = {4, 8};
         const int64_t b_shape[] = {8, 16};
         const int64_t o_shape[] = {4, 16};
@@ -459,9 +441,7 @@ NNOPS_TEST(status_valid_calls_return_ok) {
         TensorView a_v(a_shape, DataType::f32, a);
         TensorView b_v(b_shape, DataType::f32, b);
         TensorView o_v(o_shape, DataType::f32, o);
-        const TensorView in[] = {a_v, b_v};
-        NNOPS_EXPECT_TRUE(op->compute(o_v, std::span<const TensorView>(in)) ==
-                          Status::ok);
+        NNOPS_EXPECT_TRUE(matmul(MatMulAttributes{}, o_v, a_v, b_v, {}) == Status::ok);
         for (float v : o) { NNOPS_EXPECT_NEAR(v, 8.0f, 1e-5f); }
     }
     {
@@ -469,16 +449,13 @@ NNOPS_TEST(status_valid_calls_return_ok) {
         attrs.axes = {1};
         attrs.starts = {1};
         attrs.ends = {3};
-        auto op = Slice::create(attrs, Backend::CPU);
         const int64_t in_shape[] = {2, 6};
         const int64_t o_shape[] = {2, 2};
         float x[12], o[4];
         for (int i = 0; i < 12; ++i) { x[i] = static_cast<float>(i); }
         TensorView x_v(in_shape, DataType::f32, x);
         TensorView o_v(o_shape, DataType::f32, o);
-        const TensorView in[] = {x_v};
-        NNOPS_EXPECT_TRUE(op->compute(o_v, std::span<const TensorView>(in)) ==
-                          Status::ok);
+        NNOPS_EXPECT_TRUE(slice(attrs, o_v, x_v) == Status::ok);
         NNOPS_EXPECT_EQ(o[0], 1.0f);
         NNOPS_EXPECT_EQ(o[1], 2.0f);
         NNOPS_EXPECT_EQ(o[2], 7.0f);
@@ -489,16 +466,13 @@ NNOPS_TEST(status_valid_calls_return_ok) {
         const int64_t p[] = {1, 0};
         PermuteAttributes attrs;
         attrs.perm = std::span<const int64_t>(p, 2);
-        auto op = Permute::create(attrs, Backend::CPU);
         const int64_t in_shape[] = {2, 3};
         const int64_t o_shape[] = {3, 2};
         float x[6] = {0, 1, 2, 3, 4, 5};
         float o[6] = {};
         TensorView x_v(in_shape, DataType::f32, x);
         TensorView o_v(o_shape, DataType::f32, o);
-        const TensorView in[] = {x_v};
-        NNOPS_EXPECT_TRUE(op->compute(o_v, std::span<const TensorView>(in)) ==
-                          Status::ok);
+        NNOPS_EXPECT_TRUE(permute(attrs, o_v, x_v) == Status::ok);
         const float expected[6] = {0, 3, 1, 4, 2, 5};
         for (int i = 0; i < 6; ++i) { NNOPS_EXPECT_EQ(o[i], expected[i]); }
     }

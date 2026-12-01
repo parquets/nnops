@@ -221,8 +221,7 @@ void depthwise_transpose_conv_int8_ref_act(
 void depthwise_transpose_conv_int8_ref(const DepthwiseTransposeConv2DAttributes& attrs,
                                        TensorView& output,
                                        std::span<const TensorView> inputs,
-                                       const ComputeContext& ctx,
-                                       void* /*workspace*/)
+                                       const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::u8:  depthwise_transpose_conv_int8_ref_act<uint8_t>(attrs, output, inputs, ctx); break;

@@ -11,24 +11,18 @@ namespace nnops {
 NNOPS_DECLARE_CPU(EmbedAttributes, embed_cpu)
 NNOPS_DECLARE_CUDA(EmbedAttributes, embed_cuda)
 
-NNOPS_OP_BOILERPLATE(Embed, EmbedAttributes, backend::cpu::embed_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::embed_cuda), nullptr)
-
-std::vector<TensorDesc> Embed::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status embed_output_desc(const EmbedAttributes&, std::span<const TensorDesc> inputs,
+                         TensorDesc& out)
 {
-    return embed_output_shape(inputs);
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
+    out = embed_output_shape(inputs)[0];
+    return Status::ok;
 }
 
-size_t Embed::getWorkspaceSize(std::span<const TensorDesc> /*inputs*/,
-                               std::span<const TensorDesc> /*outputs*/) const
-{
-    // No workspace required: int8/uint8 weight is dequantized directly into the
-    // f32 or f16 output (f16 via the fused half-output kernel — no staging).
-    return 0;
-}
-
-Status Embed::validate(std::span<const TensorDesc> inputs,
-                       std::span<const TensorDesc> outputs) const
+Status embed_validate(const EmbedAttributes&, std::span<const TensorDesc> inputs,
+                      std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
 
@@ -36,7 +30,7 @@ Status Embed::validate(std::span<const TensorDesc> inputs,
     const auto& indices = inputs[1];
     const auto& out = outputs[0];
 
-    if (!detail::dtype_in<DataType::s64, DataType::s32>(backend_, indices.dtype)) {
+    if (!detail::dtype_admitted<DataType::s64, DataType::s32>(indices.dtype)) {
         return Status::invalid_argument;
     }
     if (weight.rank < 2) {
@@ -47,31 +41,44 @@ Status Embed::validate(std::span<const TensorDesc> inputs,
         return Status::invalid_argument;
     }
 
-    if (detail::dtype_in<DataType::f32, DataType::f16>(backend_, weight.dtype)) {
+    if (detail::dtype_admitted<DataType::f32, DataType::f16>(weight.dtype)) {
         return detail::require(out.dtype == weight.dtype);
     }
-    if (detail::dtype_in<DataType::s8, DataType::u8>(backend_, weight.dtype)) {
+    if (detail::dtype_admitted<DataType::s8, DataType::u8>(weight.dtype)) {
         // The output of a quantized weight is always float; the dequant params
         // themselves live on the view and are checked in compute().
-        return detail::require(detail::dtype_in<DataType::f32, DataType::f16>(backend_, out.dtype));
+        return detail::require(
+            detail::dtype_admitted<DataType::f32, DataType::f16>(out.dtype));
     }
     return Status::unsupported;
 }
 
-Status Embed::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                      const ComputeContext& ctx, void* workspace)
+Status embed(const EmbedAttributes& attrs, TensorView& out, TensorView weight,
+             TensorView indices, const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
+    const TensorView ins[] = {weight, indices};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return embed_validate(attrs, i, o);
+        }));
     // An int8 weight must carry its dequantization parameters.
-    if (detail::dtype_in<DataType::s8, DataType::u8>(backend_, inputs[0].data_type()) &&
-        !inputs[0].is_quantized()) {
+    if ((weight.data_type() == DataType::s8 || weight.data_type() == DataType::u8) &&
+        !weight.is_quantized()) {
         return Status::invalid_argument;
     }
-    if (!impl_->kernel_fn) {
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::embed_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::embed_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

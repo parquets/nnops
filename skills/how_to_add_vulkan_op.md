@@ -485,8 +485,8 @@ NNOPS_TEST(eltwise_vulkan_add_1d) {
     ctx.vulkan_cmd_buffer = cmd;
 
     // 6. 执行算子
-    auto op = Eltwise::create(attrs, Backend::Vulkan);
-    op->compute(output_view, input_views, ctx);
+    ctx.backend = Backend::Vulkan;
+    eltwise(attrs, output_view, input_views[0], input_views[1], ctx);
 
     // 7. 提交并等待
     env.submit_and_wait();

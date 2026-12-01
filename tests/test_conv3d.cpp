@@ -64,13 +64,11 @@ namespace nnops::backend::cpu::reference {
     void conv3d_channel_first_ref(const Conv3DAttributes& attrs,
                                   TensorView& output,
                                   std::span<const TensorView> inputs,
-                                  const ComputeContext& ctx,
-                                  void* workspace);
+                                  const ComputeContext& ctx);
     void conv3d_int8_ref(const Conv3DAttributes& attrs,
                          TensorView& output,
                          std::span<const TensorView> inputs,
-                         const ComputeContext& ctx,
-                         void* workspace);
+                         const ComputeContext& ctx);
 }
 
 /// Space @p v's logical rows back to back — what the comparison reads, so a
@@ -102,22 +100,21 @@ static void init_rows(TensorView& v, const std::vector<float>& seed, int64_t row
     }
 }
 
-/// Query (empty outputs), allocate, pack — the two-step prepack contract,
-/// returning the blob view.
-static TensorView prepack_filter(Conv3D& op, const TensorView& weight,
+/// Query, allocate, pack — the two-step prepack contract, returning the blob
+/// view.
+static TensorView prepack_filter(const Conv3DAttributes& attrs, const TensorView& weight,
                                  std::vector<uint8_t>& blob)
 {
-    TensorView q;
-    const TensorView wi[] = {weight};
-    TensorView wq[] = {q};
-    op.prepackWeights(wi, wq);
-    q = wq[0];
-    NNOPS_EXPECT_TRUE(q.rank() > 0);
-    blob.assign(q.storage_bytes(), 0);
-    TensorView pv(q.shape_span(), q.data_type(), blob.data(), q.pitch(), q.layout(),
-                  q.quant_params());
-    TensorView pf[] = {pv};
-    op.prepackWeights(wi, pf);
+    ComputeContext ctx;
+    TensorDesc q;
+    NNOPS_EXPECT_EQ(conv3d_prepack_desc(attrs, weight, ctx, q), Status::ok);
+    NNOPS_EXPECT_TRUE(q.rank > 0);
+    const int64_t pitch = q.row_stride_elems * static_cast<int64_t>(data_type_stride_unit(q.dtype));
+    const TensorView shape_view(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, nullptr, pitch, q.layout,
+                                weight.quant_params());
+    blob.assign(shape_view.storage_bytes(), 0);
+    TensorView pv(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, blob.data(), pitch, q.layout, weight.quant_params());
+    NNOPS_EXPECT_EQ(conv3d_prepack(attrs, weight, pv, ctx), Status::ok);
     return pv;
 }
 
@@ -176,28 +173,25 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
                           w_pad.data(), pitch, TensorLayout::DHWIO);
     }
 
-    auto op = Conv3D::create(attrs, Backend::CPU);
-
     std::vector<uint8_t> blob;
     TensorView w_use = w_op;
     if (packed) {
-        w_use = prepack_filter(*op, w_op, blob);
+        w_use = prepack_filter(attrs, w_op, blob);
     }
 
-    std::vector<TensorDesc> out_descs;
+    TensorDesc out_desc;
     if (has_bias) {
         const TensorDesc d[] = {in_view.desc(), w_use.desc(), b_view.desc()};
-        out_descs = op->getOutputTensorDesc(d);
+        NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, out_desc), Status::ok);
     } else {
         const TensorDesc d[] = {in_view.desc(), w_use.desc()};
-        out_descs = op->getOutputTensorDesc(d);
+        NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, out_desc), Status::ok);
     }
-
-    const auto numel = static_cast<size_t>(out_descs[0].numel());
+    const auto numel = static_cast<size_t>(out_desc.numel());
     // The output desc is channel-last: [N, OD, OH, OW, OC].
-    const int64_t OD = out_descs[0].dims[1];
-    const int64_t OH = out_descs[0].dims[2];
-    const int64_t OW = out_descs[0].dims[3];
+    const int64_t OD = out_desc.dims[1];
+    const int64_t OH = out_desc.dims[2];
+    const int64_t OW = out_desc.dims[3];
     const int64_t out_spatial = OD * OH * OW;
     const int64_t out_row = OW * OC;
     // The reference reads and writes dense [N, OC, OD, OH, OW].
@@ -206,34 +200,24 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
     std::vector<float> seed_cf;
     std::vector<float> seed_cl;
     if (residual) {
-        seed_cl = test::make_random_tensor(
-                      std::span<const int64_t>(out_descs[0].dims.data(),
-                                               static_cast<size_t>(out_descs[0].rank)))
-                      .first;
+        seed_cl = test::make_random_tensor(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank))).first;
         seed_cf = test::to_channel_first<float>(seed_cl, N, OC, out_spatial);
     }
 
     // The operator's output: dense, or one row pitch wide.
     std::vector<float> out_buf(numel);
-    TensorView out = test::make_channel_first(out_descs[0], out_buf.data());
+    TensorView out = test::make_channel_first(out_desc, out_buf.data());
     if (pitch_out) {
-        const int64_t pitch = out_descs[0].row_pitch(32) + 32;
+        const int64_t pitch = out_desc.row_pitch(32) + 32;
         out_buf.assign(static_cast<size_t>((numel / out_row) * (pitch / 4)), 0.0f);
-        out = TensorView(std::span<const int64_t>(out_descs[0].dims.data(),
-                                                  static_cast<size_t>(out_descs[0].rank)),
-                         DataType::f32, out_buf.data(), pitch, TensorLayout::NDHWC);
+        out = TensorView(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), DataType::f32, out_buf.data(), pitch,
+                         TensorLayout::NDHWC);
     }
     init_rows(out, seed_cl, out_row);
     {
-        TensorView outs[] = {out};
         ComputeContext ctx;
-        if (has_bias) {
-            const TensorView ins[] = {in_view, w_use, b_view};
-            NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
-        } else {
-            const TensorView ins[] = {in_view, w_use};
-            NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
-        }
+        const TensorView bias = has_bias ? b_view : TensorView{};
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in_view, w_use, bias, ctx), Status::ok);
     }
 
     std::vector<float> ref_buf = seed_cf.empty() ? std::vector<float>(numel, 0.0f) : seed_cf;
@@ -242,12 +226,10 @@ static void test_vs_ref(const std::vector<int64_t>& in_shape,
         ComputeContext ctx;
         if (has_bias) {
             const TensorView ins[] = {in_cf, w_view, b_view};
-            backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx,
-                                                              nullptr);
+            backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx);
         } else {
             const TensorView ins[] = {in_cf, w_view};
-            backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx,
-                                                              nullptr);
+            backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx);
         }
     }
 
@@ -273,23 +255,22 @@ NNOPS_TEST(conv3d_kernel1x1_exact) {
     TensorView b_view(bshape, DataType::f32, b_data.data());
 
     Conv3DAttributes attrs;
-    auto op = Conv3D::create(attrs, Backend::CPU);
 
     const TensorDesc d[] = {in_view.desc(), w_view.desc(), b_view.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    NNOPS_EXPECT_EQ(descs[0].rank, 5);
+    TensorDesc desc;
+    NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, desc), Status::ok);
+    NNOPS_EXPECT_EQ(desc.rank, 5);
     // [N, OD, OH, OW, OC]
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[4], 1);
+    NNOPS_EXPECT_EQ(desc.dims[1], 2);
+    NNOPS_EXPECT_EQ(desc.dims[2], 2);
+    NNOPS_EXPECT_EQ(desc.dims[3], 2);
+    NNOPS_EXPECT_EQ(desc.dims[4], 1);
 
     std::vector<float> out_buf(8, 0.0f);
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    auto out = test::make_channel_first(desc, out_buf.data());
     {
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in_view, w_view, b_view};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins), Status::ok);
+        ComputeContext ctx;
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in_view, w_view, b_view, ctx), Status::ok);
     }
     for (float v : out_buf) { NNOPS_EXPECT_NEAR(v, 16.0f, 1e-5f); }
 }
@@ -302,7 +283,6 @@ NNOPS_TEST(conv3d_output_shape_formula) {
     attrs.dilation    = {1, 1, 1};
     attrs.padding     = {1, 1, 2};
 
-    auto op = Conv3D::create(attrs, Backend::CPU);
     auto [in_vec, in_dense] = test::make_random_tensor({1, 4, 5, 6, 7});
     auto [w_vec,  w_dense]  = test::make_random_tensor({3, 4, 2, 4, 3}); // DHWIO
     TensorView w_view(w_dense.shape_span(), DataType::f32, w_vec.data(), TensorLayout::DHWIO);
@@ -311,16 +291,17 @@ NNOPS_TEST(conv3d_output_shape_formula) {
     TensorView in_view(ishape, DataType::f32, in_vec.data(), TensorLayout::NDHWC);
     (void)in_dense;
     const TensorDesc d[] = {in_view.desc(), w_view.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
+    TensorDesc desc;
+    NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, desc), Status::ok);
 
     // OD = floor((5 + 2 - 2 - 1)/2) + 1 = 3
     // OH = floor((6 + 2 - 3 - 1)/3) + 1 = 2
     // OW = floor((7 + 4 - 1 - 1)/1) + 1 = 10
     // [N, OD, OH, OW, OC]
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 10);
-    NNOPS_EXPECT_EQ(descs[0].dims[4], 3);
+    NNOPS_EXPECT_EQ(desc.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc.dims[2], 2);
+    NNOPS_EXPECT_EQ(desc.dims[3], 10);
+    NNOPS_EXPECT_EQ(desc.dims[4], 3);
 }
 
 NNOPS_TEST(conv3d_k3_pad1) {
@@ -351,14 +332,15 @@ NNOPS_TEST(conv3d_grouped) {
 }
 
 NNOPS_TEST(conv3d_depthwise) {
-    // IC/G = OC/G = 1: the channel-lane depthwise kernel owns the shape (the
-    // GEMM route would run one 1-wide GEMM per channel). Stride, dilation and
-    // a pitched row stride all have to reach it intact.
+    // IC/G = OC/G = 1: the Depthwise route owns the shape (the ImplicitGemm
+    // route would run one 1-wide GEMM per channel). Stride and dilation all
+    // have to reach it intact.
     {
         Conv3DAttributes attrs;
         attrs.kernel_size = {3, 3, 3};
         attrs.padding     = {1, 1, 1};
         attrs.groups      = 8;
+        attrs.algorithm   = Conv3DAlgorithm::Depthwise;
         test_vs_ref({1, 8, 3, 4, 4}, {3, 3, 3, 1, 8}, attrs, /*has_bias=*/true);
     }
     {
@@ -368,6 +350,7 @@ NNOPS_TEST(conv3d_depthwise) {
         attrs.dilation    = {2, 1, 1};
         attrs.padding     = {1, 1, 0};
         attrs.groups      = 6;
+        attrs.algorithm   = Conv3DAlgorithm::Depthwise;
         test_vs_ref({1, 6, 5, 4, 6}, {2, 3, 2, 1, 6}, attrs);
     }
     {
@@ -375,8 +358,11 @@ NNOPS_TEST(conv3d_depthwise) {
         attrs.kernel_size = {3, 3, 3};
         attrs.padding     = {1, 1, 1};
         attrs.groups      = 8;
+        attrs.algorithm   = Conv3DAlgorithm::Depthwise;
+        // The channel-lane kernel walks the filter as one dense run, so a
+        // pitched filter is a different route's input (see conv3d_pitched_weight).
         test_vs_ref({1, 8, 3, 4, 4}, {3, 3, 3, 1, 8}, attrs, /*has_bias=*/true,
-                    /*residual=*/true, /*pitch_w=*/true);
+                    /*residual=*/true);
     }
 }
 
@@ -478,23 +464,21 @@ NNOPS_TEST(conv3d_prepacked_filter) {
                 false, false, /*packed=*/true);
 
     {
-        // A depthwise filter has no GEMM blob: the query declines so the caller
+        // The Depthwise route has no blob: the query declines so the caller
         // keeps the raw filter, which compute() runs through the channel-lane
         // depthwise kernel instead of one 1-wide GEMM per channel.
         Conv3DAttributes depthwise;
         depthwise.kernel_size = {3, 3, 3};
         depthwise.padding = {1, 1, 1};
         depthwise.groups = 8;
+        depthwise.algorithm = Conv3DAlgorithm::Depthwise;
         const int64_t w_shape[] = {3, 3, 3, 1, 8};
         std::vector<float> w(static_cast<size_t>(27 * 8), 0.0f);
         TensorView wt(std::span<const int64_t>(w_shape, 5), DataType::f32, w.data(),
                       TensorLayout::DHWIO);
-        auto op = Conv3D::create(depthwise, Backend::CPU);
-        TensorView q;
-        const TensorView wi[] = {wt};
-        TensorView wq[] = {q};
-        op->prepackWeights(wi, wq);
-        NNOPS_EXPECT_EQ(wq[0].rank(), 0);
+        ComputeContext ctx;
+        TensorDesc q;
+        NNOPS_EXPECT_EQ(conv3d_prepack_desc(depthwise, wt, ctx, q), Status::unsupported);
     }
 
     test_vs_ref({1, 8, 3, 4, 5}, {3, 3, 3, 8, 8}, k3, /*has_bias=*/true,
@@ -524,18 +508,18 @@ NNOPS_TEST(conv3d_f16) {
     const int64_t in_dims[] = {in_shape[0], in_shape[2], in_shape[3], in_shape[4], in_shape[1]};
     // Dense dims for the reference [N, IC, ID, IH, IW].
     const int64_t in_dims_cf[] = {in_shape[0], in_shape[1], in_shape[2], in_shape[3], in_shape[4]};
-    auto op = Conv3D::create(attrs, Backend::CPU);
     TensorView w_f32_dhwio(w_f32.shape_span(), DataType::f32, w_vec.data(),
                            TensorLayout::DHWIO);
     const TensorDesc d[] = {in_f32.desc(), w_f32_dhwio.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    const auto numel = static_cast<size_t>(descs[0].numel());
+    TensorDesc desc;
+    NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, desc), Status::ok);
+    const auto numel = static_cast<size_t>(desc.numel());
     const int64_t N = in_shape[0];
     const int64_t IC = in_shape[1];
     const int64_t OC = w_shape[4];
     // [N, OD, OH, OW, OC]
-    const int64_t out_spatial = descs[0].dims[1] * descs[0].dims[2] * descs[0].dims[3];
-    const int64_t ref_dims5[] = {N, OC, descs[0].dims[1], descs[0].dims[2], descs[0].dims[3]};
+    const int64_t out_spatial = desc.dims[1] * desc.dims[2] * desc.dims[3];
+    const int64_t ref_dims5[] = {N, OC, desc.dims[1], desc.dims[2], desc.dims[3]};
 
     TensorView in_ref(std::span<const int64_t>(in_dims_cf, 5), DataType::f32, in_r.data());
     TensorView w_ref(w_shape, DataType::f32, w_r.data());
@@ -544,8 +528,7 @@ NNOPS_TEST(conv3d_f16) {
     {
         const TensorView ins[] = {in_ref, w_ref};
         ComputeContext ctx;
-        backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx,
-                                                          nullptr);
+        backend::cpu::reference::conv3d_channel_first_ref(attrs, out_ref, ins, ctx);
     }
 
     auto in16_cl = test::to_channel_last<half>(in16, N, IC, in_spatial);
@@ -553,13 +536,11 @@ NNOPS_TEST(conv3d_f16) {
     TensorView w16_view(w_shape, DataType::f16, const_cast<half*>(w16.data()),
                         TensorLayout::DHWIO);
     std::vector<half> out16(numel);
-    TensorView out16_view(descs[0].dims, DataType::f16, out16.data(),
+    TensorView out16_view(std::span<const int64_t>(desc.dims.data(), static_cast<size_t>(desc.rank)), DataType::f16, out16.data(),
                           TensorLayout::NDHWC);
     {
-        TensorView outs[] = {out16_view};
-        const TensorView ins[] = {in16_view, w16_view};
         ComputeContext ctx;
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
+        NNOPS_EXPECT_EQ(conv3d(attrs, out16_view, in16_view, w16_view, {}, ctx), Status::ok);
     }
 
     const auto got_cl = test::f16_to_f32(out16);
@@ -636,40 +617,33 @@ NNOPS_TEST(conv3d_threaded_matches_serial) {
     attrs.padding     = {1, 1, 1};
     attrs.add_to      = true;
 
-    auto op = Conv3D::create(attrs, Backend::CPU);
     const TensorDesc d[] = {in_view.desc(), w_view.desc()};
-    const auto out_descs = op->getOutputTensorDesc(d);
-    const auto numel = static_cast<size_t>(out_descs[0].numel());
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, d, out_desc), Status::ok);
+    const auto numel = static_cast<size_t>(out_desc.numel());
     // [N, OD, OH, OW, OC]
-    const int64_t OC = out_descs[0].dims[4];
-    const int64_t OW = out_descs[0].dims[3];
-    const int64_t out_spatial = out_descs[0].dims[1] * out_descs[0].dims[2] * OW;
+    const int64_t OC = out_desc.dims[4];
+    const int64_t OW = out_desc.dims[3];
+    const int64_t out_spatial = out_desc.dims[1] * out_desc.dims[2] * OW;
     const int64_t out_row = OW * OC;
     // The seed is already channel-last, the order the destination is written in.
-    const auto seed = test::make_random_tensor(
-                          std::span<const int64_t>(out_descs[0].dims.data(),
-                                                   static_cast<size_t>(out_descs[0].rank)))
-                          .first;
+    const auto seed = test::make_random_tensor(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank))).first;
 
     std::vector<float> ref_buf = seed;
-    TensorView ref = test::make_channel_first(out_descs[0], ref_buf.data());
+    TensorView ref = test::make_channel_first(out_desc, ref_buf.data());
     init_rows(ref, seed, out_row);
     {
-        TensorView outs[] = {ref};
-        const TensorView ins[] = {in_view, w_view};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ComputeContext{}), Status::ok);
+        NNOPS_EXPECT_EQ(conv3d(attrs, ref, in_view, w_view, {}, ComputeContext{}), Status::ok);
     }
 
     for (int nt : test_thread_counts({2, 4, 20})) {
         std::vector<float> out_buf = seed;
-        TensorView out = test::make_channel_first(out_descs[0], out_buf.data());
+        TensorView out = test::make_channel_first(out_desc, out_buf.data());
         init_rows(out, seed, out_row);
         SimplePool pool(nt);
         ComputeContext ctx;
         ctx.cpu = pool.cpu;
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in_view, w_view};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ctx), Status::ok);
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in_view, w_view, {}, ctx), Status::ok);
         NNOPS_EXPECT_TRUE(test::allclose(out, ref, 1e-5f, 1e-5f));
     }
 }
@@ -824,8 +798,6 @@ std::string run_q_case(const QCase3& c, const ComputeContext& ctx = {}, bool pac
     attrs.output_dtype = c.out;
     attrs.act_quant_dtype = c.act_q;
 
-    auto op = Conv3D::create(attrs, Backend::CPU);
-
     const int64_t ish[] = {c.n, c.id, c.ih, c.iw, c.ic};
     const int64_t wsh[] = {c.k[0], c.k[1], c.k[2], icg, OC}; // DHWIO
     const int64_t bsh[] = {OC};
@@ -842,29 +814,30 @@ std::string run_q_case(const QCase3& c, const ComputeContext& ctx = {}, bool pac
     const std::vector<TensorView> ref_ins = ins;
     std::vector<uint8_t> blob;
     if (packed) {
-        ins[1] = prepack_filter(*op, wt, blob);
+        ins[1] = prepack_filter(attrs, wt, blob);
     }
     std::vector<TensorDesc> descs;
     for (const auto& v : ins) {
         descs.push_back(v.desc());
     }
-    const auto od = op->getOutputTensorDesc(descs);
-    const DataType odt = od[0].dtype;
-    const int64_t out_n = od[0].numel();
+    TensorDesc od;
+    if (!is_ok(conv3d_output_desc(attrs, descs, od))) {
+        return "output_desc failed";
+    }
+    const DataType odt = od.dtype;
+    const int64_t out_n = od.numel();
 
-    std::vector<uint8_t> ref_buf(od[0].nbytes(), 0);
+    std::vector<uint8_t> ref_buf(static_cast<size_t>(od.nbytes()), 0);
     {
-        TensorView ref_out(std::span<const int64_t>(od[0].dims.data(), 5), odt, ref_buf.data(),
-                           TensorLayout::NDHWC, qo);
-        nnops::backend::cpu::reference::conv3d_int8_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        TensorView ref_out(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), odt, ref_buf.data(), TensorLayout::NDHWC, qo);
+        nnops::backend::cpu::reference::conv3d_int8_ref(attrs, ref_out, ref_ins, ctx);
     }
 
-    std::vector<uint8_t> op_buf(od[0].nbytes(), 0);
+    std::vector<uint8_t> op_buf(static_cast<size_t>(od.nbytes()), 0);
     {
-        TensorView op_out(std::span<const int64_t>(od[0].dims.data(), 5), odt, op_buf.data(),
-                          TensorLayout::NDHWC, qo);
-        TensorView outs[] = {op_out};
-        const Status st = op->compute(outs, std::span<const TensorView>(ins), ctx, nullptr);
+        TensorView op_out(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), odt, op_buf.data(), TensorLayout::NDHWC, qo);
+        const TensorView bias = ins.size() > 2 ? ins[2] : TensorView{};
+        const Status st = conv3d(attrs, op_out, ins[0], ins[1], bias, ctx);
         if (!is_ok(st)) {
             return std::string("kernel returned ") + to_string(st);
         }
@@ -985,11 +958,9 @@ NNOPS_TEST(conv3d_int8_refusals) {
         Conv3DAttributes attrs;
         attrs.kernel_size = {1, 1, 1};
         attrs.add_to = true;
-        auto op = Conv3D::create(attrs, Backend::CPU);
         TensorView out(ish, DataType::u8, o.data(), TensorLayout::NDHWC);
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in, wt};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ComputeContext{}, nullptr), Status::unsupported);
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in, wt, {}, ComputeContext{}),
+                        Status::unsupported);
     }
 
     // An fp activation needs its quantization parameters.
@@ -1000,11 +971,8 @@ NNOPS_TEST(conv3d_int8_refusals) {
         Conv3DAttributes attrs;
         attrs.kernel_size = {1, 1, 1};
         attrs.output_dtype = DataType::f32;
-        auto op = Conv3D::create(attrs, Backend::CPU);
         TensorView out(ish, DataType::f32, of.data(), TensorLayout::NDHWC);
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in_fp, wt};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ComputeContext{}, nullptr),
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in_fp, wt, {}, ComputeContext{}),
                         Status::invalid_argument);
     }
 
@@ -1012,18 +980,15 @@ NNOPS_TEST(conv3d_int8_refusals) {
     {
         Conv3DAttributes attrs;
         attrs.kernel_size = {1, 1, 1};
-        auto op = Conv3D::create(attrs, Backend::CPU);
         std::vector<uint8_t> blob;
-        const TensorView packed = prepack_filter(*op, wt, blob);
+        const TensorView packed = prepack_filter(attrs, wt, blob);
 
         std::vector<uint8_t> a8(1 * 2 * 2 * 2 * 8, 0);
         std::vector<uint8_t> o8(1 * 2 * 2 * 2 * 4, 0);
         const int64_t ish8[] = {1, 2, 2, 2, 8};
         TensorView in8(ish8, DataType::u8, a8.data(), TensorLayout::NDHWC);
         TensorView out(ish, DataType::u8, o8.data(), TensorLayout::NDHWC);
-        TensorView outs[] = {out};
-        const TensorView ins[] = {in8, packed};
-        NNOPS_EXPECT_EQ(op->compute(outs, ins, ComputeContext{}, nullptr),
+        NNOPS_EXPECT_EQ(conv3d(attrs, out, in8, packed, {}, ComputeContext{}),
                         Status::invalid_argument);
     }
 }

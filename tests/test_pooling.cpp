@@ -9,6 +9,7 @@
 /// trailing half of a SAME pad being implicit.
 
 #include "nnops/ops/pooling.hpp"
+#include "ops/validate_api.hpp"
 
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
@@ -25,13 +26,40 @@
 
 using namespace nnops;
 
+namespace {
+
+/// The two calls every case makes: the descriptor query, then the run
+/// keeps the one-element list the test bodies index.
+std::vector<TensorDesc> pooling_desc(const PoolingAttributes& attrs,
+                                     std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(pooling_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status pooling_run(const PoolingAttributes& attrs, TensorView& out,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pooling(attrs, out, inputs[0], ctx);
+}
+
+Status pooling_run(const PoolingAttributes& attrs, std::span<TensorView> outs,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return pooling(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
+
 // Forward declare the reference pooling kernel (scalar, dense order, ground truth).
 namespace nnops::backend::cpu::reference {
     void pooling_ref(const PoolingAttributes& attrs,
                      TensorView& output,
                      std::span<const TensorView> inputs,
-                     const ComputeContext& ctx,
-                     void* workspace);
+                     const ComputeContext& ctx);
 }
 
 // ============================================================
@@ -110,13 +138,11 @@ static void test_vs_ref(const std::vector<int64_t>& shape,
 
     auto [in_vec, in_channel_first] = test::make_random_tensor(shape);
 
-    auto op = Pooling::create(attrs, Backend::CPU);
-
     // ---- Reference, in dense order ----------------------------------------------
     // Shape inference speaks channel-last whatever the storage, so the query
     // uses the NHWC dims while the reference keeps the dense tensor.
     const TensorDesc ref_in[] = {pool_cl_desc(in_channel_first.desc(), shape)};
-    auto ref_descs = op->getOutputTensorDesc(ref_in);
+    auto ref_descs = pooling_desc(attrs, ref_in);
     const int64_t rank = static_cast<int64_t>(shape.size());
     const int64_t outS = ref_descs[0].numel() / (N * C);
     const int64_t out_n = N * C * outS;
@@ -138,7 +164,7 @@ static void test_vs_ref(const std::vector<int64_t>& shape,
     {
         ComputeContext ctx;
         const TensorView r[] = {in_channel_first};
-        backend::cpu::reference::pooling_ref(attrs, ref, r, ctx, nullptr);
+        backend::cpu::reference::pooling_ref(attrs, ref, r, ctx);
     }
 
     // ---- The same values, in NHWC order ----------------------------------
@@ -150,7 +176,7 @@ static void test_vs_ref(const std::vector<int64_t>& shape,
     pool_cl_dims(shape, in_shape_cl);
     TensorView in_v(std::span<const int64_t>(in_shape_cl, shape.size()), dt, in_cl.data(), cl);
     const TensorDesc cl_in[] = {in_v.desc()};
-    auto out_descs = op->getOutputTensorDesc(cl_in);
+    auto out_descs = pooling_desc(attrs, cl_in);
     NNOPS_EXPECT_TRUE(out_descs[0].layout == cl);
     NNOPS_EXPECT_EQ(out_descs[0].numel(), out_n);
 
@@ -161,7 +187,7 @@ static void test_vs_ref(const std::vector<int64_t>& shape,
                      dt, out_buf.data(), cl);
 
     const TensorView ins[] = {in_v};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(pooling_run(attrs, out_v, ins)));
 
     // ---- Back to dense order for the comparison ---------------------------------
     const auto got = test::to_channel_first<T>(out_buf, N, C, outS);
@@ -316,12 +342,10 @@ static void pooling_q_test(const std::vector<int64_t>& shape,
     TensorView in_channel_first(std::span<const int64_t>(shape), in_dt, in_data.data(),
                        TensorLayout::Dense, in_qp);
 
-    auto op = Pooling::create(attrs, Backend::CPU);
-
     // ---- Reference (dense order, ground truth) ----
     // Shape inference speaks channel-last whatever the storage.
     const TensorDesc ref_in[] = {pool_cl_desc(in_channel_first.desc(), shape)};
-    const TensorDesc cl_out = op->getOutputTensorDesc(ref_in)[0];
+    const TensorDesc cl_out = pooling_desc(attrs, ref_in)[0];
     const int64_t rank = static_cast<int64_t>(shape.size());
     const int64_t outS = cl_out.numel() / (N * C);
     int64_t ref_dims[8] = {};
@@ -334,7 +358,7 @@ static void pooling_q_test(const std::vector<int64_t>& shape,
     {
         ComputeContext ctx;
         const TensorView ins[] = {in_channel_first};
-        backend::cpu::reference::pooling_ref(attrs, ref_out, ins, ctx, nullptr);
+        backend::cpu::reference::pooling_ref(attrs, ref_out, ins, ctx);
     }
 
     // ---- The run under test ------------------------------------------------
@@ -347,7 +371,7 @@ static void pooling_q_test(const std::vector<int64_t>& shape,
                     cl, in_qp);
 
     const TensorDesc cl_in[] = {in_v.desc()};
-    auto out_desc = op->getOutputTensorDesc(cl_in)[0];
+    auto out_desc = pooling_desc(attrs, cl_in)[0];
     NNOPS_EXPECT_TRUE(out_desc.layout == cl);
 
     std::vector<OutT> out_buf(static_cast<size_t>(N * C * outS));
@@ -355,7 +379,7 @@ static void pooling_q_test(const std::vector<int64_t>& shape,
                                               static_cast<size_t>(out_desc.rank)),
                      out_dt, out_buf.data(), cl, out_qp);
     const TensorView ins[] = {in_v};
-    NNOPS_EXPECT_TRUE(is_ok(op->compute(out_v, ins)));
+    NNOPS_EXPECT_TRUE(is_ok(pooling_run(attrs, out_v, ins)));
 
     // ---- Compare dequantized, within one output step ----------------------
     const auto got = test::to_channel_first<OutT>(out_buf, N, C, outS);
@@ -494,8 +518,7 @@ NNOPS_TEST(pooling_adaptive_rejects_quantized) {
     PoolingAttributes attrs;
     attrs.output_size = {0, 3, 3};
 
-    auto op = Pooling::create(attrs);
     const TensorDesc ins[] = {in};
     const TensorDesc outs[] = {out};
-    NNOPS_EXPECT_TRUE(op->validate(ins, outs) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(pooling_validate(attrs, ins, outs) == Status::unsupported);
 }

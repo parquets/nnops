@@ -15,10 +15,10 @@
 /// with the output's QuantParams) follows `output_dtype`, not the operand dtype,
 /// and takes an int32 [N] bias.
 ///
-/// prepackWeights is the query-then-pack contract: an empty output view is the
-/// query, answering with layout PackedB (rank 2, N leading; empty for a dtype
-/// with no packed form, a u8 weight among them) and a numel the caller sizes the
-/// buffer from. The float blob is the GEMM's nr-wide panels over the whole K, so
+/// The prepack pair is linear_prepack_desc / linear_prepack: the query answers
+/// with layout PackedB (rank 2, N leading; unsupported for a dtype with no
+/// packed form, a u8 weight among them) and a numel the caller sizes the buffer
+/// from. The float blob is the GEMM's nr-wide panels over the whole K, so
 /// it removes the per-call RHS pack and nothing else: where the raw weight also
 /// takes the tiled GEMM the two outputs must be bit-identical. Below the
 /// small-product thresholds (M ≤ 4 or M·N·K < 1024) the raw weight runs the
@@ -45,6 +45,57 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+/// The descriptor query as the one-element vector the call sites index.
+std::vector<TensorDesc> linear_out_desc(const LinearAttributes& attrs,
+                                      std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(linear_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional trailing bias.
+Status linear_run(const LinearAttributes& attrs, TensorView& out,
+                std::span<const TensorView> in, const ComputeContext& ctx = {})
+{
+    return linear(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+}  // namespace
+
+namespace {
+
+/// The prepack pair as one query-then-fill: an empty outputs[0] receives the
+/// descriptor view (no data), a populated one receives the packed data. A
+/// weight with no packed form leaves the query answer untouched, which is what
+/// a caller tests with linear_prepack_desc's status.
+void prepack_weight_into(const LinearAttributes& attrs, std::span<const TensorView> in,
+                         std::span<TensorView> out, const ComputeContext& ctx = {})
+{
+    if (in.empty() || out.empty()) {
+        return;
+    }
+    if (out[0].is_empty()) {
+        TensorDesc d;
+        if (!is_ok(linear_prepack_desc(attrs, in[0], ctx, d))) {
+            return;
+        }
+        const std::vector<int64_t> shape(d.dims.begin(), d.dims.begin() + d.rank);
+        const int64_t unit = static_cast<int64_t>(data_type_size(d.dtype));
+        out[0] = TensorView(shape, d.dtype, nullptr, d.row_stride_elems * unit, d.layout,
+                            in[0].quant_params());
+        return;
+    }
+    NNOPS_EXPECT_TRUE(is_ok(linear_prepack(attrs, in[0], out[0], ctx)));
+}
+
+}  // namespace
+
 using nnops::backend::cpu::half;
 using nnops::backend::cpu::half_to_float;
 using nnops::backend::cpu::float_to_half;
@@ -56,8 +107,7 @@ namespace nnops::backend::cpu::reference {
 void linear_ref(const LinearAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* workspace);
+                const ComputeContext& ctx);
 }
 
 namespace {
@@ -87,8 +137,7 @@ void check_linear(const LinearAttributes& attrs,
     descs.reserve(ins.size());
     for (const auto& t : ins) { descs.push_back(t.desc()); }
 
-    auto op = Linear::create(attrs, Backend::CPU);
-    auto odescs = op->getOutputTensorDesc(descs);
+    auto odescs = linear_out_desc(attrs, descs);
     const TensorDesc& od = odescs[0];
 
     if constexpr (std::is_same_v<OutT, float>) {
@@ -109,8 +158,8 @@ void check_linear(const LinearAttributes& attrs,
     TensorView og(shape, od.dtype, got.data());
     TensorView ow(shape, od.dtype, want.data());
 
-    op->compute(og, ins);
-    nnops::backend::cpu::reference::linear_ref(attrs, ow, ins, {}, nullptr);
+    linear_run(attrs, og, ins);
+    nnops::backend::cpu::reference::linear_ref(attrs, ow, ins, {});
 
     for (size_t i = 0; i < got.size(); ++i) {
         const float g = to_f(got[i]);
@@ -182,9 +231,8 @@ NNOPS_TEST(linear_basic) {
     auto di = input.desc();
     auto dw = weight.desc();
 
-    auto op = Linear::create(Backend::CPU);
     const TensorDesc desc_arr[] = {di, dw};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = linear_out_desc(LinearAttributes{}, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -200,7 +248,7 @@ NNOPS_TEST(linear_basic) {
     auto out = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input, weight};
-    op->compute(out, ins);
+    linear_run(LinearAttributes{}, out, ins);
 
     // Row 0: dot({1,2,3}, w[i])
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-6f);   // 1*1 + 2*0 + 3*0
@@ -231,9 +279,8 @@ NNOPS_TEST(linear_with_bias) {
     auto di = input.desc();
     auto dw = weight.desc();
 
-    auto op = Linear::create(Backend::CPU);
     const TensorDesc desc_arr[] = {di, dw};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = linear_out_desc(LinearAttributes{}, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
@@ -249,7 +296,7 @@ NNOPS_TEST(linear_with_bias) {
     auto out = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input, weight, bias};
-    op->compute(out, ins);
+    linear_run(LinearAttributes{}, out, ins);
 
     // dot({1,2}, {1,0}) + 0.5 = 1 + 0.5 = 1.5
     NNOPS_EXPECT_NEAR(out_buf[0], 1.5f, 1e-6f);
@@ -363,13 +410,13 @@ NNOPS_TEST(linear_gated_geglu) {
     // A type outside the gate menu is refused, not silently treated as Silu.
     LinearAttributes bad = gelu;
     bad.gate_activation = EpilogueActivateType::LeakyRelu;
-    auto op = Linear::create(bad, Backend::CPU);
     const TensorView ins[] = {x, w};
     std::vector<float> obuf(static_cast<size_t>(M * N), 0.0f);
     const int64_t os[] = {M, N};
     TensorView out(os, DataType::f32, obuf.data());
     TensorView outs[] = {out};
-    NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(linear(bad, outs[0], ins[0], ins[1], {}) ==
+                          Status::unsupported);
 }
 
 NNOPS_TEST(linear_gated_shape_and_reject) {
@@ -382,28 +429,26 @@ NNOPS_TEST(linear_gated_shape_and_reject) {
 
     LinearAttributes attrs;
     attrs.gated = true;
-    auto op = Linear::create(attrs, Backend::CPU);
     const TensorDesc desc_arr[] = {x.desc(), w.desc()};
-    const auto outs = op->getOutputTensorDesc(desc_arr);
+    const auto outs = linear_out_desc(attrs, desc_arr);
     NNOPS_EXPECT_EQ(outs[0].dims[1], int64_t(5));   // 11 / 2
 
     std::vector<float> out_buf(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y = test::make_channel_first(outs[0], out_buf.data());
     const TensorView ins[] = {x, w};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(linear_run(attrs, y, ins) == Status::invalid_argument);
 
     // int8 has no gated route.
     LinearAttributes q = attrs;
     std::vector<int8_t> xi(16), wi(88);
     TensorView xq(ishape, DataType::s8, xi.data());
     TensorView wq(wshape, DataType::s8, wi.data());
-    auto qop = Linear::create(q, Backend::CPU);
     const TensorDesc qd[] = {xq.desc(), wq.desc()};
-    const auto qouts = qop->getOutputTensorDesc(qd);
+    const auto qouts = linear_out_desc(q, qd);
     std::vector<float> qbuf(static_cast<size_t>(qouts[0].numel()), 0.0f);
     auto qy = test::make_channel_first(qouts[0], qbuf.data());
     const TensorView qins[] = {xq, wq};
-    NNOPS_EXPECT_TRUE(qop->compute(qy, qins) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(linear_run(q, qy, qins) == Status::unsupported);
 }
 
 NNOPS_TEST(linear_batched) {
@@ -624,23 +669,20 @@ NNOPS_TEST(linear_quant_output_dtype) {
         make_desc({6, 8}, DataType::s8),
     };
 
-    auto f32_op = Linear::create(LinearAttributes{}, Backend::CPU);
-    auto f32_out = f32_op->getOutputTensorDesc(desc_arr);
+    auto f32_out = linear_out_desc(LinearAttributes{}, desc_arr);
     NNOPS_EXPECT_EQ(f32_out[0].dtype, DataType::f32);
     NNOPS_EXPECT_EQ(f32_out[0].dims[0], int64_t(4));
     NNOPS_EXPECT_EQ(f32_out[0].dims[1], int64_t(6));
 
     LinearAttributes attrs;
     attrs.output_dtype = DataType::f16;
-    auto f16_op = Linear::create(attrs, Backend::CPU);
-    auto f16_out = f16_op->getOutputTensorDesc(desc_arr);
+    auto f16_out = linear_out_desc(attrs, desc_arr);
     NNOPS_EXPECT_EQ(f16_out[0].dtype, DataType::f16);
 
     for (DataType odt : {DataType::s32, DataType::s8, DataType::u8}) {
         LinearAttributes iattrs;
         iattrs.output_dtype = odt;
-        auto op = Linear::create(iattrs, Backend::CPU);
-        NNOPS_EXPECT_EQ(op->getOutputTensorDesc(desc_arr)[0].dtype, odt);
+        NNOPS_EXPECT_EQ(linear_out_desc(iattrs, desc_arr)[0].dtype, odt);
     }
 }
 
@@ -686,9 +728,8 @@ NNOPS_TEST(linear_int8_output_matches_ref) {
         attrs.output_dtype = odt;
         attrs.epilogue.type = EpilogueActivateType::Relu;
 
-        auto op = Linear::create(attrs, Backend::CPU);
         const TensorDesc descs[] = {x.desc(), w.desc()};
-        const TensorDesc od = op->getOutputTensorDesc(descs)[0];
+        const TensorDesc od = linear_out_desc(attrs, descs)[0];
         NNOPS_EXPECT_EQ(od.dtype, odt);
 
         // 1024 is a power of two: the requant scale adds no rounding of its own.
@@ -701,14 +742,14 @@ NNOPS_TEST(linear_int8_output_matches_ref) {
         TensorView ow(shape, odt, want.data(), TensorLayout::Dense, oq);
 
         const TensorView ins[] = {x, w, b};
-        op->compute(og, ins);
-        nnops::backend::cpu::reference::linear_ref(attrs, ow, ins, {}, nullptr);
+        linear_run(attrs, og, ins);
+        nnops::backend::cpu::reference::linear_ref(attrs, ow, ins, {});
 
         NNOPS_EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size()), 0);
     }
 }
 
-// ---- The prepacked weight — Linear::prepackWeights ----
+// ---- The prepacked weight — linear_prepack_desc / linear_prepack ----
 
 namespace {
 
@@ -752,13 +793,12 @@ void check_prepacked_weight(const PrepackShape& c, uint64_t seed,
 
     LinearAttributes attrs;
     if (c.relu) { attrs.epilogue.type = EpilogueActivateType::Relu; }
-    auto op = Linear::create(attrs, Backend::CPU);
 
     std::vector<TensorView> ins = {x, weight};
     if (c.bias) { ins.push_back(bias); }
     std::vector<TensorDesc> descs;
     for (const auto& t : ins) { descs.push_back(t.desc()); }
-    const TensorDesc od = op->getOutputTensorDesc(descs)[0];
+    const TensorDesc od = linear_out_desc(attrs, descs)[0];
 
     std::vector<T> got(static_cast<size_t>(od.numel()));
     std::vector<T> want(static_cast<size_t>(od.numel()));
@@ -767,13 +807,13 @@ void check_prepacked_weight(const PrepackShape& c, uint64_t seed,
     TensorView og(oshape, od.dtype, got.data());
     TensorView ow(oshape, od.dtype, want.data());
 
-    NNOPS_EXPECT_EQ(op->compute(og, ins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(attrs, og, ins, {}), Status::ok);
 
     // ---- two-step contract: query the packed descriptor, allocate, fill
     TensorView q;
     const TensorView wq[] = {weight};
     TensorView oq[] = {q};
-    op->prepackWeights(wq, oq);
+    prepack_weight_into(attrs, wq, oq);
     q = oq[0];
     // A query answer carries no storage: rank 2 is what separates it from
     // "this weight has no packed form".
@@ -790,11 +830,11 @@ void check_prepacked_weight(const PrepackShape& c, uint64_t seed,
                       q.layout());
     const TensorView wp[] = {weight};
     TensorView opk[] = {packed};
-    op->prepackWeights(wp, opk);
+    prepack_weight_into(attrs, wp, opk);
 
     std::vector<TensorView> pins = ins;
     pins[1] = packed;
-    NNOPS_EXPECT_EQ(op->compute(ow, pins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(attrs, ow, pins, {}), Status::ok);
 
     if (bitwise) {
         NNOPS_EXPECT_TRUE(std::memcmp(got.data(), want.data(),
@@ -849,11 +889,10 @@ NNOPS_TEST(linear_prepacked_weight_wrong_k) {
     const int64_t wshape[] = {16, 37};
     auto [wv, weight] = test::make_random_tensor({16, 37}, -1.0f, 1.0f, 41);
 
-    auto op = Linear::create(Backend::CPU);
     TensorView q;
     const TensorView wq[] = {weight};
     TensorView oq[] = {q};
-    op->prepackWeights(wq, oq);
+    prepack_weight_into(LinearAttributes{}, wq, oq);
     q = oq[0];
 
     std::vector<float> blob(static_cast<size_t>(q.desc().numel()));
@@ -861,7 +900,7 @@ NNOPS_TEST(linear_prepacked_weight_wrong_k) {
                       q.layout());
     const TensorView wp[] = {weight};
     TensorView opk[] = {packed};
-    op->prepackWeights(wp, opk);
+    prepack_weight_into(LinearAttributes{}, wp, opk);
 
     auto [xv, x] = test::make_random_tensor({4, 32}, -1.0f, 1.0f, 42);  // K = 32, not 37
     const int64_t oshape[] = {4, 16};
@@ -869,7 +908,7 @@ NNOPS_TEST(linear_prepacked_weight_wrong_k) {
     TensorView out(oshape, DataType::f32, obuf.data());
 
     const TensorView ins[] = {x, packed};
-    NNOPS_EXPECT_EQ(op->compute(out, ins, {}, nullptr),
+    NNOPS_EXPECT_EQ(linear_run(LinearAttributes{}, out, ins, {}),
                     Status::invalid_argument);
 }
 
@@ -912,10 +951,9 @@ void check_prepacked_s8(int64_t M, int64_t K, int64_t N, bool asym,
 
     LinearAttributes attrs;
     attrs.output_dtype = odt;
-    auto op = Linear::create(attrs, Backend::CPU);
 
     const TensorDesc descs[] = {x.desc(), weight.desc()};
-    const TensorDesc od = op->getOutputTensorDesc(descs)[0];
+    const TensorDesc od = linear_out_desc(attrs, descs)[0];
     const auto oshape = std::span<const int64_t>(od.dims.data(),
                                                  static_cast<size_t>(od.rank));
     std::vector<std::byte> raw_buf(static_cast<size_t>(od.numel()) *
@@ -925,14 +963,14 @@ void check_prepacked_s8(int64_t M, int64_t K, int64_t N, bool asym,
     TensorView pk(oshape, od.dtype, pk_buf.data());
 
     const TensorView ins[] = {x, weight};
-    NNOPS_EXPECT_EQ(op->compute(raw, ins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(attrs, raw, ins, {}), Status::ok);
 
     // Query, allocate, fill. The blob carries the weight's quantization — the
     // output pass reads the per-channel scales off the view it is handed.
     TensorView q;
     TensorView oq[] = {q};
     const TensorView wq_in[] = {weight};
-    op->prepackWeights(wq_in, oq);
+    prepack_weight_into(attrs, wq_in, oq);
     q = oq[0];
     NNOPS_EXPECT_EQ(q.rank(), int64_t(2));
     // The segmented panels on a non-SME path; the ZA blob when SME is on and
@@ -947,10 +985,10 @@ void check_prepacked_s8(int64_t M, int64_t K, int64_t N, bool asym,
                       q.layout(), weight.quant_params());
     const TensorView wp[] = {weight};
     TensorView opk[] = {packed};
-    op->prepackWeights(wp, opk);
+    prepack_weight_into(attrs, wp, opk);
 
     const TensorView pins[] = {x, packed};
-    NNOPS_EXPECT_EQ(op->compute(pk, pins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(attrs, pk, pins, {}), Status::ok);
     NNOPS_EXPECT_TRUE(std::memcmp(raw_buf.data(), pk_buf.data(),
                                   raw_buf.size()) == 0);
 }
@@ -997,13 +1035,10 @@ NNOPS_TEST(linear_prepacked_weight_quantized_has_no_blob) {
     std::vector<uint8_t> wv(static_cast<size_t>(8 * 16), 3);
     TensorView weight(wshape, DataType::u8, wv.data());
 
-    auto op = Linear::create(Backend::CPU);
-    TensorView q;
-    const TensorView wq[] = {weight};
-    TensorView oq[] = {q};
-    op->prepackWeights(wq, oq);
-    NNOPS_EXPECT_TRUE(oq[0].is_empty());
-    NNOPS_EXPECT_EQ(oq[0].rank(), int64_t(0));
+    TensorDesc q;
+    NNOPS_EXPECT_TRUE(
+        !is_ok(linear_prepack_desc(LinearAttributes{}, weight, {}, q)));
+    NNOPS_EXPECT_EQ(q.rank, int64_t(0));
 }
 
 // ---- Q4_1 weights ----------------------------------------------------------
@@ -1117,11 +1152,10 @@ void check_linear_q4(int64_t M, int64_t K, int64_t N, bool with_bias, EpilogueAc
     attrs.epilogue.type = act;
     attrs.add_to = pre_act;
     attrs.residual_pre_activation = pre_act;
-    auto op = Linear::create(attrs, Backend::CPU);
 
     std::vector<TensorDesc> descs = {a.desc(), wv.desc()};
     if (with_bias) { descs.push_back(bv.desc()); }
-    const TensorDesc od = op->getOutputTensorDesc(descs)[0];
+    const TensorDesc od = linear_out_desc(attrs, descs)[0];
     NNOPS_EXPECT_EQ(od.dtype, a.data_type());
     NNOPS_EXPECT_EQ(od.dims[0], M);
     NNOPS_EXPECT_EQ(od.dims[1], N);
@@ -1137,7 +1171,7 @@ void check_linear_q4(int64_t M, int64_t K, int64_t N, bool with_bias, EpilogueAc
                   od.dtype, out.data());
     const std::vector<TensorView> ins = with_bias
         ? std::vector<TensorView>{a, wv, bv} : std::vector<TensorView>{a, wv};
-    NNOPS_EXPECT_EQ(op->compute(ov, ins), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(attrs, ov, ins), Status::ok);
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
@@ -1242,9 +1276,8 @@ NNOPS_TEST(linear_q4_1_rank1_and_batch) {
     std::vector<float> out(static_cast<size_t>(N), 0.0f);
     TensorView ov(oshape, DataType::f32, out.data());
 
-    auto op = Linear::create(Backend::CPU);
     const TensorView in_a[] = {xv, wv};
-    NNOPS_EXPECT_EQ(op->compute(ov, in_a), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(LinearAttributes{}, ov, in_a), Status::ok);
     for (int64_t n = 0; n < N; ++n) {
         float acc = 0.0f;
         for (int64_t k = 0; k < K; ++k) {
@@ -1263,7 +1296,7 @@ NNOPS_TEST(linear_q4_1_rank1_and_batch) {
     TensorView obv(obshape, DataType::f32, outb.data());
 
     const TensorView in_b[] = {xbv, wv};
-    NNOPS_EXPECT_EQ(op->compute(obv, in_b), Status::ok);
+    NNOPS_EXPECT_EQ(linear_run(LinearAttributes{}, obv, in_b), Status::ok);
     for (int64_t b = 0; b < B; ++b) {
         for (int64_t n = 0; n < N; ++n) {
             float acc = 0.0f;
@@ -1284,11 +1317,8 @@ NNOPS_TEST(linear_q4_1_has_no_packed_blob) {
     const int64_t wshape[] = {8, 64};
     TensorView wv(wshape, DataType::q4_1, w.bytes.data());
 
-    auto op = Linear::create(Backend::CPU);
-    TensorView q;
-    const TensorView wq[] = {wv};
-    TensorView oq[] = {q};
-    op->prepackWeights(wq, oq);
-    NNOPS_EXPECT_TRUE(oq[0].is_empty());
-    NNOPS_EXPECT_EQ(oq[0].rank(), int64_t(0));
+    TensorDesc q;
+    NNOPS_EXPECT_TRUE(
+        !is_ok(linear_prepack_desc(LinearAttributes{}, wv, {}, q)));
+    NNOPS_EXPECT_EQ(q.rank, int64_t(0));
 }

@@ -144,7 +144,7 @@ void run_layout_case(const LayoutCase& c, const std::vector<int>& threads,
 
     struct Arm {
         TensorView in;
-        std::unique_ptr<Pooling> op;
+        PoolingAttributes attrs;
         std::vector<T> buf;
         TensorView out;
     };
@@ -152,10 +152,12 @@ void run_layout_case(const LayoutCase& c, const std::vector<int>& threads,
     auto make_mode = [&](const PoolingAttributes& attrs) {
         Arm arm;
         arm.in = in_cl;
-        arm.op = Pooling::create(attrs, Backend::CPU);
+        arm.attrs = attrs;
         TensorDesc d = in_cl.desc();
         const TensorDesc ad[] = {d};
-        auto od = arm.op->getOutputTensorDesc(ad);
+        TensorDesc od0;
+        (void)pooling_output_desc(arm.attrs, ad, od0);
+        const std::vector<TensorDesc> od = {od0};
         const int64_t storage = od[0].storage_bytes() / static_cast<int64_t>(sizeof(T));
         arm.buf.assign(static_cast<size_t>(std::max(od[0].numel(), storage)), T{});
         arm.out = test::make_channel_first(od[0], arm.buf.data());
@@ -232,7 +234,7 @@ void run_layout_case(const LayoutCase& c, const std::vector<int>& threads,
             auto run = [&] {
                 TensorView o[] = {arm.out};
                 const TensorView x[] = {arm.in};
-                return arm.op->compute(o, x, use, nullptr);
+                return pooling(arm.attrs, o[0], x[0], use);
             };
 
             const bool ok = is_ok(run());
@@ -327,10 +329,12 @@ void run_window_case(const WindowCase& c, const std::vector<int>& threads,
         attrs.kernel_shape = {1, 3, 3};
         attrs.stride = {1, m.stride, m.stride};
         attrs.padding = {0, 1, 1};
-        auto op = Pooling::create(attrs, Backend::CPU);
+
         const TensorDesc d = in_cl.desc();
         const TensorDesc ad[] = {d};
-        auto od = op->getOutputTensorDesc(ad);
+        TensorDesc od0;
+        (void)pooling_output_desc(attrs, ad, od0);
+        const std::vector<TensorDesc> od = {od0};
         const int64_t elems = std::max<int64_t>(
             od[0].numel(), static_cast<int64_t>(od[0].storage_bytes() / sizeof(T)));
         std::vector<T> a_buf(static_cast<size_t>(elems)), b_buf(static_cast<size_t>(elems));
@@ -349,9 +353,9 @@ void run_window_case(const WindowCase& c, const std::vector<int>& threads,
             const ComputeContext& use = (nt > 1) ? ctx : nnops::test::bench_context();
 
             set_pool_route(false);
-            const Status sa = op->compute(oa, x, use, nullptr);
+            const Status sa = pooling(attrs, oa[0], x[0], use);
             set_pool_route(true);
-            const Status sb = op->compute(ob, x, use, nullptr);
+            const Status sb = pooling(attrs, ob[0], x[0], use);
             set_pool_route(false);
 
             if (!is_ok(sa) || !is_ok(sb)) {
@@ -378,9 +382,9 @@ void run_window_case(const WindowCase& c, const std::vector<int>& threads,
             std::vector<double> ta, tb;
             for (int r = 0; r < rounds; ++r) {
                 set_pool_route(false);
-                ta.push_back(time_us(iters, [&] { op->compute(oa, x, use, nullptr); }));
+                ta.push_back(time_us(iters, [&] { pooling(attrs, oa[0], x[0], use); }));
                 set_pool_route(true);
-                tb.push_back(time_us(iters, [&] { op->compute(ob, x, use, nullptr); }));
+                tb.push_back(time_us(iters, [&] { pooling(attrs, ob[0], x[0], use); }));
             }
             set_pool_route(false);
             const double tn = median(ta), tr = median(tb);

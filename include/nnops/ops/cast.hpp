@@ -22,12 +22,11 @@
 /// bf16 follows the backend gate: an x86-64 CPU build has no bf16 kernel, so a
 /// bf16 operand there returns Status::unsupported (see dtype_in).
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -38,50 +37,19 @@ struct CastAttributes {
     DataType to = DataType::f32;
 };
 
-class Cast : public OpBase {
-public:
-    static std::unique_ptr<Cast> create(const CastAttributes& attrs,
-                                        Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Cast> create(Backend backend = Backend::CPU) {
-        return create(CastAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read. The output
+/// takes attrs.to, so the caller allocates with that dtype.
+Status cast_output_desc(const CastAttributes& attrs, std::span<const TensorDesc> inputs,
+                        TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute; the backend is ctx.backend.
+Status cast(const CastAttributes& attrs, TensorView& out, TensorView input,
+            const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Cast; }
-    Backend getBackend() const override { return backend_; }
-
-    LayoutSupport getLayoutSupport() const noexcept override {
-        return LayoutSupport::Any;
-    }
-
-    const CastAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in cast.cpp
-    ~Cast();
-
-private:
-    Cast(const CastAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    CastAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store.
+bool cast_supports_inplace(std::span<const TensorDesc> inputs,
+                           std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

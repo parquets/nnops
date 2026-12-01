@@ -245,7 +245,7 @@ Status cast_from(DataType to, const TensorView& in, TensorView& out, const Compu
 } // anonymous namespace
 
 Status cast_cpu(const CastAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const TensorView& in = inputs[0];
     switch (in.data_type()) {

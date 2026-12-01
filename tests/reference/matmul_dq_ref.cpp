@@ -249,8 +249,7 @@ void matmul_dq_ref_dispatch(const MatMulAttributes& attrs,
 void matmul_dq_ref(const MatMulAttributes& attrs,
                    TensorView& output,
                    std::span<const TensorView> inputs,
-                   const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   const ComputeContext& ctx)
 {
     if (inputs[0].data_type() == DataType::f16) {
         matmul_dq_ref_dispatch<half>(attrs, output, inputs, ctx);

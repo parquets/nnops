@@ -22,6 +22,7 @@
 #include "common/random_tensor.hpp"
 #include "common/compare.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -32,13 +33,92 @@
 
 using namespace nnops;
 
+namespace {
+
+/// Positional inputs -> the named slots. The tests were written against the
+/// kernel's positional list; this splits it with the rule the header documents
+/// (type slots, then residual, gate, and the modulation trio).
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++];
+        n.bias = in[i++];
+        n.mean = in[i++];
+        n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    case NormType::L2Norm:
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+std::vector<TensorDesc> norm_desc(const NormAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(norm_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status norm_run(const NormAttributes& attrs, TensorView& out,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, out, norm_inputs(attrs, inputs), ctx);
+}
+
+Status norm_run(const NormAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, outs[0], norm_inputs(attrs, inputs), ctx);
+}
+
+}  // namespace
+
 // The layout-aware scalar norm reference (dense or NHWC).
 namespace nnops::backend::cpu::reference {
 void norm_ref(const NormAttributes& attrs,
               TensorView& output,
               std::span<const TensorView> inputs,
-              const ComputeContext& ctx,
-              void* workspace);
+              const ComputeContext& ctx);
 }
 
 // ============================================================
@@ -68,7 +148,6 @@ NNOPS_TEST(norm_batchnorm_spatial) {
     NormAttributes attrs;
     attrs.type = NormType::BatchNorm;
     attrs.spatial = true;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     // Golden: the layout-aware scalar reference on the dense input.
     auto dx = in_channel_first.desc();
@@ -77,14 +156,14 @@ NNOPS_TEST(norm_batchnorm_spatial) {
     auto dm = m.desc();
     auto dv = v.desc();
     const TensorDesc desc_arr[] = {dx, ds, db, dm, dv};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     std::vector<float> ref_buf(static_cast<size_t>(descs[0].numel()));
     auto ref_out = test::make_channel_first(descs[0], ref_buf.data());
     const TensorView ref_ins[] = {in_channel_first, s, b, m, v};
     {
         ComputeContext ctx;
-        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx);
     }
 
     // NHWC: convert in, normalize, convert back.
@@ -98,7 +177,7 @@ NNOPS_TEST(norm_batchnorm_spatial) {
                     TensorLayout::NHWC);
 
     const TensorDesc cl_norm_desc[] = {x_cl.desc(), ds, db, dm, dv};
-    auto cl_out_desc = op->getOutputTensorDesc(cl_norm_desc);
+    auto cl_out_desc = norm_desc(attrs, cl_norm_desc);
     NNOPS_EXPECT_EQ(cl_out_desc[0].layout, TensorLayout::NHWC);
 
     std::vector<float> cl_out_buf(static_cast<size_t>(cl_out_desc[0].numel()));
@@ -107,7 +186,7 @@ NNOPS_TEST(norm_batchnorm_spatial) {
                       DataType::f32, cl_out_buf.data(), TensorLayout::NHWC);
     const TensorView cl_ins[] = {x_cl, s, b, m, v};
     TensorView cl_outs[] = {out_cl};
-    op->compute(cl_outs, cl_ins);
+    norm_run(attrs, cl_outs, cl_ins);
 
     std::vector<float> back_buf = test::to_channel_first(
         std::span<const float>(out_cl.ptr<float>(), static_cast<size_t>(out_cl.numel())),
@@ -133,12 +212,11 @@ NNOPS_TEST(norm_layernorm_simple_last_axis) {
 
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     auto ds = s.desc();
     const TensorDesc desc_arr[] = {dx, ds};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(outs[0].rank, 1);
     NNOPS_EXPECT_EQ(outs[0].dims[0], int64_t{4});
@@ -149,7 +227,7 @@ NNOPS_TEST(norm_layernorm_simple_last_axis) {
     auto out = test::make_channel_first(outs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(out, ins);
+    norm_run(attrs, out, ins);
 
     float mean = 2.5f;
     float var = 1.25f;
@@ -175,13 +253,12 @@ NNOPS_TEST(norm_layernorm_with_bias) {
 
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     auto ds = s.desc();
     auto db = b.desc();
     const TensorDesc desc_arr[] = {dx, ds, db};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(outs[0].rank, 1);
     NNOPS_EXPECT_EQ(outs[0].dims[0], int64_t{2});
@@ -192,7 +269,7 @@ NNOPS_TEST(norm_layernorm_with_bias) {
     auto out = test::make_channel_first(outs[0], out_buf.data());
 
     const TensorView ins[] = {x, s, b};
-    op->compute(out, ins);
+    norm_run(attrs, out, ins);
 
     float mean = 1.0f;
     float var = 1.0f;
@@ -217,12 +294,11 @@ NNOPS_TEST(norm_layernorm_2d_axis_1) {
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
     attrs.axis = 1;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     auto ds = s.desc();
     const TensorDesc desc_arr[] = {dx, ds};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(outs[0].rank, 2);
     NNOPS_EXPECT_EQ(outs[0].dims[0], int64_t{2});
@@ -234,7 +310,7 @@ NNOPS_TEST(norm_layernorm_2d_axis_1) {
     auto out = test::make_channel_first(outs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(out, ins);
+    norm_run(attrs, out, ins);
 
     float var = (1.0f + 0.0f + 1.0f) / 3.0f;
     float inv_std = 1.0f / std::sqrt(var + 1e-5f);
@@ -256,12 +332,11 @@ NNOPS_TEST(norm_layernorm_random) {
 
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto di = input.desc();
     auto ds = s.desc();
     const TensorDesc desc_arr[] = {di, ds};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(outs[0].rank, 2);
     NNOPS_EXPECT_EQ(outs[0].dims[0], int64_t{4});
@@ -273,7 +348,7 @@ NNOPS_TEST(norm_layernorm_random) {
     auto out = test::make_channel_first(outs[0], out_buf.data());
 
     const TensorView ins[] = {input, s};
-    op->compute(out, ins);
+    norm_run(attrs, out, ins);
 
     for (int r = 0; r < 4; ++r) {
         float row_mean = 0.0f;
@@ -308,13 +383,12 @@ NNOPS_TEST(norm_layernorm_random_f16) {
 
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     auto ds = s.desc();
     auto db = b.desc();
     const TensorDesc desc_arr[] = {dx, ds, db};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(outs[0].dtype, DataType::f16);
 
@@ -322,7 +396,7 @@ NNOPS_TEST(norm_layernorm_random_f16) {
     auto out = test::make_channel_first(outs[0], out_buf.data());
 
     const TensorView ins[] = {x, s, b};
-    op->compute(out, ins);
+    norm_run(attrs, out, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         float v = simd::s_load(&out_buf[i]);
@@ -347,12 +421,11 @@ NNOPS_TEST(norm_rmsnorm_simple_last_axis) {
 
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     auto d_s = s.desc();
     const TensorDesc desc_arr[] = {d_x, d_s};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
@@ -364,7 +437,7 @@ NNOPS_TEST(norm_rmsnorm_simple_last_axis) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     float sum_sq = 1.0f + 4.0f + 9.0f + 16.0f;
     float rms = std::sqrt(sum_sq / 4.0f + 1e-5f);
@@ -386,12 +459,11 @@ NNOPS_TEST(norm_rmsnorm_with_scale) {
 
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     auto d_s = s.desc();
     const TensorDesc desc_arr[] = {d_x, d_s};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
@@ -403,7 +475,7 @@ NNOPS_TEST(norm_rmsnorm_with_scale) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     float rms = std::sqrt(10.0f + 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[0], 2.0f / rms * 0.5f, 1e-3f);
@@ -423,12 +495,11 @@ NNOPS_TEST(norm_rmsnorm_2d_axis_1) {
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
     attrs.axis = 1;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     auto d_s = s.desc();
     const TensorDesc desc_arr[] = {d_x, d_s};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
@@ -441,7 +512,7 @@ NNOPS_TEST(norm_rmsnorm_2d_axis_1) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     float rms0 = std::sqrt(1.0f + 1e-5f);
     float rms1 = std::sqrt(2.0f + 1e-5f);
@@ -460,12 +531,11 @@ NNOPS_TEST(norm_rmsnorm_random) {
 
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto d_x = input.desc();
     auto d_s = s.desc();
     const TensorDesc desc_arr[] = {d_x, d_s};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
@@ -478,7 +548,7 @@ NNOPS_TEST(norm_rmsnorm_random) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input, s};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     for (int r = 0; r < 3; ++r) {
         float sum_sq = 0.0f;
@@ -504,12 +574,11 @@ NNOPS_TEST(norm_rmsnorm_random_f16) {
 
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     auto d_s = s.desc();
     const TensorDesc desc_arr[] = {d_x, d_s};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
@@ -517,7 +586,7 @@ NNOPS_TEST(norm_rmsnorm_random_f16) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x, s};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     for (int r = 0; r < 3; ++r) {
         float sum_sq = 0.0f;
@@ -553,14 +622,13 @@ NNOPS_TEST(norm_one_plus_weight_rmsnorm_hand) {
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
     attrs.one_plus_weight = true;
-    auto op = Norm::create(attrs, Backend::CPU);
 
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     std::vector<float> got(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y = test::make_channel_first(outs[0], got.data());
 
     const TensorView ins[] = {x, w};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     for (int row = 0; row < 2; ++row) {
         float sum_sq = 0.0f;
@@ -578,10 +646,9 @@ NNOPS_TEST(norm_one_plus_weight_rmsnorm_hand) {
     // Same weight, plain attributes: the scale is w itself.
     NormAttributes plain;
     plain.type = NormType::RMSNorm;
-    auto op_plain = Norm::create(plain, Backend::CPU);
     std::vector<float> plain_buf(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y_plain = test::make_channel_first(outs[0], plain_buf.data());
-    NNOPS_EXPECT_TRUE(op_plain->compute(y_plain, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(plain, y_plain, ins) == Status::ok);
 
     // The flag has to be observable: every input is non-zero, so no column can
     // come out the same (w = 0 scales the plain form to zero).
@@ -606,15 +673,14 @@ NNOPS_TEST(norm_one_plus_weight_layernorm_with_bias) {
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
     attrs.one_plus_weight = true;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc desc_arr[] = {x.desc(), w.desc(), b.desc()};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     std::vector<float> got(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y = test::make_channel_first(outs[0], got.data());
 
     const TensorView ins[] = {x, w, b};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     const float mean = 3.0f;
     const float var = (4.0f + 1.0f + 9.0f) / 3.0f;
@@ -683,18 +749,16 @@ NNOPS_TEST(norm_one_plus_weight_matches_shifted_weight) {
                 for (const auto& t : ins_on) { d_on.push_back(t.desc()); }
                 for (const auto& t : ins_off) { d_off.push_back(t.desc()); }
 
-                auto op_on = Norm::create(on, Backend::CPU);
-                auto op_off = Norm::create(off, Backend::CPU);
-                auto out_on = op_on->getOutputTensorDesc(d_on);
-                auto out_off = op_off->getOutputTensorDesc(d_off);
+                auto out_on = norm_desc(on, d_on);
+                auto out_off = norm_desc(off, d_off);
 
                 std::vector<float> buf_on(static_cast<size_t>(out_on[0].numel()), 0.0f);
                 std::vector<float> buf_off(static_cast<size_t>(out_off[0].numel()), 0.0f);
                 auto y_on = test::make_channel_first(out_on[0], buf_on.data());
                 auto y_off = test::make_channel_first(out_off[0], buf_off.data());
 
-                NNOPS_EXPECT_TRUE(op_on->compute(y_on, ins_on) == Status::ok);
-                NNOPS_EXPECT_TRUE(op_off->compute(y_off, ins_off) == Status::ok);
+                NNOPS_EXPECT_TRUE(norm_run(on, y_on, ins_on) == Status::ok);
+                NNOPS_EXPECT_TRUE(norm_run(off, y_off, ins_off) == Status::ok);
                 NNOPS_EXPECT_TRUE(test::allclose(y_on, y_off, kEpsF32, kEpsF32));
             }
         }
@@ -716,12 +780,10 @@ NNOPS_TEST(norm_one_plus_weight_matches_shifted_weight) {
         NormAttributes off = on;
         off.one_plus_weight = false;
 
-        auto op_on = Norm::create(on, Backend::CPU);
-        auto op_off = Norm::create(off, Backend::CPU);
         const TensorDesc d_on[] = {x.desc(), wa.desc()};
         const TensorDesc d_off[] = {x.desc(), wb.desc()};
-        auto out_on = op_on->getOutputTensorDesc(d_on);
-        auto out_off = op_off->getOutputTensorDesc(d_off);
+        auto out_on = norm_desc(on, d_on);
+        auto out_off = norm_desc(off, d_off);
 
         std::vector<float> buf_on(static_cast<size_t>(out_on[0].numel()), 0.0f);
         std::vector<float> buf_off(static_cast<size_t>(out_off[0].numel()), 0.0f);
@@ -730,8 +792,8 @@ NNOPS_TEST(norm_one_plus_weight_matches_shifted_weight) {
 
         const TensorView ins_on[] = {x, wa};
         const TensorView ins_off[] = {x, wb};
-        NNOPS_EXPECT_TRUE(op_on->compute(y_on, ins_on) == Status::ok);
-        NNOPS_EXPECT_TRUE(op_off->compute(y_off, ins_off) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(on, y_on, ins_on) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(off, y_off, ins_off) == Status::ok);
         NNOPS_EXPECT_TRUE(test::allclose(y_on, y_off, kEpsF32, kEpsF32));
     }
 }
@@ -755,16 +817,15 @@ NNOPS_TEST(norm_one_plus_weight_f16) {
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
     attrs.one_plus_weight = true;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc desc_arr[] = {x.desc(), w.desc()};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     NNOPS_EXPECT_EQ(static_cast<int>(outs[0].dtype), static_cast<int>(DataType::f16));
 
     std::vector<nnops::backend::cpu::half> got(static_cast<size_t>(outs[0].numel()));
     auto y = test::make_channel_first(outs[0], got.data());
     const TensorView ins[] = {x, w};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     // Golden from the f16 values widened to f32.
     for (int row = 0; row < 2; ++row) {
@@ -802,8 +863,7 @@ NNOPS_TEST(norm_one_plus_weight_rejected_types) {
         NormAttributes attrs;
         attrs.type = type;
         attrs.one_plus_weight = true;
-        auto op = Norm::create(attrs, Backend::CPU);
-        NNOPS_EXPECT_TRUE(op->validate(ins, std::span<const TensorDesc>(out_desc, 1)) ==
+        NNOPS_EXPECT_TRUE(norm_validate(attrs, ins, std::span<const TensorDesc>(out_desc, 1)) ==
                           Status::unsupported);
     };
 
@@ -819,9 +879,8 @@ NNOPS_TEST(norm_one_plus_weight_rejected_types) {
         NormAttributes attrs;
         attrs.type = type;
         attrs.one_plus_weight = true;
-        auto op = Norm::create(attrs, Backend::CPU);
         const TensorDesc desc[] = {x.desc(), one.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(desc, 2),
+        NNOPS_EXPECT_TRUE(norm_validate(attrs, std::span<const TensorDesc>(desc, 2),
                                        std::span<const TensorDesc>(out_desc, 1)) ==
                           Status::ok);
     }
@@ -867,15 +926,14 @@ NNOPS_TEST(norm_rmsnorm_gated_hand) {
     attrs.type = NormType::RMSNorm;
     attrs.one_plus_weight = true;
     attrs.gate_activation = EpilogueActivateType::Silu;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc desc_arr[] = {x.desc(), w.desc(), g.desc()};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     std::vector<float> got(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y = test::make_channel_first(outs[0], got.data());
 
     const TensorView ins[] = {x, w, g};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     for (int row = 0; row < 2; ++row) {
         float sum_sq = 0.0f;
@@ -909,15 +967,14 @@ NNOPS_TEST(norm_rmsnorm_gated_activations) {
         NormAttributes attrs;
         attrs.type = NormType::RMSNorm;
         attrs.gate_activation = act;
-        auto op = Norm::create(attrs, Backend::CPU);
 
         const TensorDesc desc_arr[] = {x.desc(), w.desc(), g.desc()};
-        auto outs = op->getOutputTensorDesc(desc_arr);
+        auto outs = norm_desc(attrs, desc_arr);
         std::vector<float> got(static_cast<size_t>(outs[0].numel()), 0.0f);
         auto y = test::make_channel_first(outs[0], got.data());
 
         const TensorView ins[] = {x, w, g};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
         for (int row = 0; row < 3; ++row) {
             float sum_sq = 0.0f;
@@ -955,15 +1012,14 @@ NNOPS_TEST(norm_rmsnorm_gated_residual) {
     attrs.type = NormType::RMSNorm;
     attrs.add_residual = true;
     attrs.gate_activation = EpilogueActivateType::Silu;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc desc_arr[] = {x.desc(), w.desc(), r.desc(), g.desc()};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     std::vector<float> got(static_cast<size_t>(outs[0].numel()), 0.0f);
     auto y = test::make_channel_first(outs[0], got.data());
 
     const TensorView ins[] = {x, w, r, g};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     float sum_sq = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -999,16 +1055,15 @@ NNOPS_TEST(norm_rmsnorm_gated_f16) {
     NormAttributes attrs;
     attrs.type = NormType::RMSNorm;
     attrs.gate_activation = EpilogueActivateType::Silu;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     const TensorDesc desc_arr[] = {x.desc(), w.desc(), g.desc()};
-    auto outs = op->getOutputTensorDesc(desc_arr);
+    auto outs = norm_desc(attrs, desc_arr);
     NNOPS_EXPECT_EQ(static_cast<int>(outs[0].dtype), static_cast<int>(DataType::f16));
 
     std::vector<nnops::backend::cpu::half> got(static_cast<size_t>(outs[0].numel()));
     auto y = test::make_channel_first(outs[0], got.data());
     const TensorView ins[] = {x, w, g};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
     for (int row = 0; row < 2; ++row) {
         float sum_sq = 0.0f;
@@ -1043,51 +1098,47 @@ NNOPS_TEST(norm_gated_validate_rules) {
         attrs.type = type;
         attrs.gate_activation = act;
         attrs.axis = axis;
-        return Norm::create(attrs, Backend::CPU);
+        return attrs;
     };
 
     // RMSNorm is the one gated form.
     {
         const TensorDesc ins[] = {x.desc(), s.desc(), g.desc()};
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(ins, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::Silu),
+                          std::span<const TensorDesc>(ins, 3), outs) ==
                           Status::ok);
         // Without the gate the third slot would be read as nothing at all.
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(ins, 2), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::Silu),
+                          std::span<const TensorDesc>(ins, 2), outs) ==
                           Status::invalid_argument);
         // Only the contiguous tail has a per-element gate row.
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::Silu, 0)
-                              ->validate(std::span<const TensorDesc>(ins, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::Silu, 0), std::span<const TensorDesc>(ins, 3), outs) ==
                           Status::unsupported);
         // A gate element per X element is what the row kernel reads.
         const int64_t narrow[] = {2, 2};
         TensorView g_narrow(narrow, DataType::f32, buf.data());
         const TensorDesc bad[] = {x.desc(), s.desc(), g_narrow.desc()};
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(bad, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::Silu),
+                          std::span<const TensorDesc>(bad, 3), outs) ==
                           Status::invalid_argument);
         // The gated form has no quantized route.
         TensorView x_q(shape, DataType::s8, buf.data());
         const TensorDesc q[] = {x_q.desc(), s.desc(), g.desc()};
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(q, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::Silu),
+                          std::span<const TensorDesc>(q, 3), outs) ==
                           Status::unsupported);
         // LeakyRelu is not in the row kernel's set.
-        NNOPS_EXPECT_TRUE(make(NormType::RMSNorm, EpilogueActivateType::LeakyRelu)
-                              ->validate(std::span<const TensorDesc>(ins, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::RMSNorm, EpilogueActivateType::LeakyRelu), std::span<const TensorDesc>(ins, 3), outs) ==
                           Status::unsupported);
     }
 
     // The other types have no gated consumer.
     {
         const TensorDesc ln[] = {x.desc(), s.desc(), g.desc()};
-        NNOPS_EXPECT_TRUE(make(NormType::LayerNorm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(ln, 3), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::LayerNorm, EpilogueActivateType::Silu), std::span<const TensorDesc>(ln, 3), outs) ==
                           Status::unsupported);
         const TensorDesc l2[] = {x.desc(), g.desc()};
-        NNOPS_EXPECT_TRUE(make(NormType::L2Norm, EpilogueActivateType::Silu)
-                              ->validate(std::span<const TensorDesc>(l2, 2), outs) ==
+        NNOPS_EXPECT_TRUE(norm_validate(make(NormType::L2Norm, EpilogueActivateType::Silu), std::span<const TensorDesc>(l2, 2), outs) ==
                           Status::unsupported);
     }
 }
@@ -1105,11 +1156,10 @@ NNOPS_TEST(norm_l2norm_simple_last_axis) {
 
     NormAttributes attrs;
     attrs.type = NormType::L2Norm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc desc_arr[] = {dx};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(1));
@@ -1121,7 +1171,7 @@ NNOPS_TEST(norm_l2norm_simple_last_axis) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     // norm = sqrt(9 + 16 + eps) ≈ 5
     float norm_val = std::sqrt(25.0f + 1e-5f);
@@ -1139,11 +1189,10 @@ NNOPS_TEST(norm_l2norm_2d_axis_1) {
     NormAttributes attrs;
     attrs.type = NormType::L2Norm;
     attrs.axis = 1;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc desc_arr[] = {dx};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
@@ -1153,7 +1202,7 @@ NNOPS_TEST(norm_l2norm_2d_axis_1) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     float n0 = std::sqrt(25.0f + 1e-5f);
     float n1 = std::sqrt(25.0f + 1e-5f);
@@ -1168,11 +1217,10 @@ NNOPS_TEST(norm_l2norm_random) {
 
     NormAttributes attrs;
     attrs.type = NormType::L2Norm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = input.desc();
     const TensorDesc desc_arr[] = {dx};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(4));
@@ -1182,7 +1230,7 @@ NNOPS_TEST(norm_l2norm_random) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {input};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     // A normalized row has sum of squares ≈ 1
     for (int r = 0; r < 4; ++r) {
@@ -1204,17 +1252,16 @@ NNOPS_TEST(norm_l2norm_add_to) {
     NormAttributes attrs;
     attrs.type = NormType::L2Norm;
     attrs.add_to = true;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc desc_arr[] = {dx};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 10.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     float norm_val = std::sqrt(25.0f + 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[0], 10.0f + 3.0f / norm_val, 1e-3f);
@@ -1230,11 +1277,10 @@ NNOPS_TEST(norm_l2norm_random_f16) {
 
     NormAttributes attrs;
     attrs.type = NormType::L2Norm;
-    auto op = Norm::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc desc_arr[] = {dx};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = norm_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
@@ -1242,7 +1288,7 @@ NNOPS_TEST(norm_l2norm_random_f16) {
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    norm_run(attrs, y, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         float v = simd::s_load(&out_buf[i]);
@@ -1276,15 +1322,14 @@ NNOPS_TEST(norm_residual_pre_add) {
         NormAttributes attrs;
         attrs.type = NormType::LayerNorm;
         attrs.add_residual = true;
-        auto op = Norm::create(attrs, Backend::CPU);
 
         const TensorDesc desc_arr[] = {x.desc(), s.desc(), b.desc(), r.desc()};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        auto descs = norm_desc(attrs, desc_arr);
         std::vector<float> got(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto y = test::make_channel_first(descs[0], got.data());
 
         const TensorView ins[] = {x, s, b, r};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
         for (int row = 0; row < 2; ++row) {
             float sum = x_data[4 * row + 0] + r_data[4 * row + 0] +
@@ -1312,15 +1357,14 @@ NNOPS_TEST(norm_residual_pre_add) {
         NormAttributes attrs;
         attrs.type = NormType::RMSNorm;
         attrs.add_residual = true;
-        auto op = Norm::create(attrs, Backend::CPU);
 
         const TensorDesc desc_arr[] = {x.desc(), s.desc(), r.desc()};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        auto descs = norm_desc(attrs, desc_arr);
         std::vector<float> got(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto y = test::make_channel_first(descs[0], got.data());
 
         const TensorView ins[] = {x, s, r};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
         for (int row = 0; row < 2; ++row) {
             float sum_sq = 0.0f;
@@ -1342,15 +1386,14 @@ NNOPS_TEST(norm_residual_pre_add) {
         NormAttributes attrs;
         attrs.type = NormType::L2Norm;
         attrs.add_residual = true;
-        auto op = Norm::create(attrs, Backend::CPU);
 
         const TensorDesc desc_arr[] = {x.desc(), r.desc()};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        auto descs = norm_desc(attrs, desc_arr);
         std::vector<float> got(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto y = test::make_channel_first(descs[0], got.data());
 
         const TensorView ins[] = {x, r};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::ok);
 
         for (int row = 0; row < 2; ++row) {
             float sum_sq = 0.0f;
@@ -1372,14 +1415,13 @@ NNOPS_TEST(norm_residual_pre_add) {
         attrs.type = NormType::LayerNorm;
         attrs.axis = 0;
         attrs.add_residual = true;
-        auto op = Norm::create(attrs, Backend::CPU);
 
         const TensorDesc desc_arr[] = {x.desc(), s.desc(), b.desc(), r.desc()};
-        auto descs = op->getOutputTensorDesc(desc_arr);
+        auto descs = norm_desc(attrs, desc_arr);
         std::vector<float> got(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto y = test::make_channel_first(descs[0], got.data());
         const TensorView ins[] = {x, s, b, r};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::unsupported);
+        NNOPS_EXPECT_TRUE(norm_run(attrs, y, ins) == Status::unsupported);
     }
 }
 
@@ -1391,8 +1433,7 @@ namespace nnops::backend::cpu::reference {
 void norm_ref(const NormAttributes& attrs,
               TensorView& output,
               std::span<const TensorView> inputs,
-              const ComputeContext& ctx,
-              void* workspace);
+              const ComputeContext& ctx);
 }
 
 namespace {
@@ -1540,14 +1581,12 @@ void expect_quant_norm(const NormAttributes& attrs,
     std::vector<float> want(static_cast<size_t>(num_rows * n));
     TensorView want_view(shape, DataType::f32, want.data(), x_q.layout());
     nnops::backend::cpu::reference::norm_ref(
-        attrs, want_view, std::span<const TensorView>(ref_ins), {}, nullptr);
-
-    auto op = Norm::create(attrs, Backend::CPU);
+        attrs, want_view, std::span<const TensorView>(ref_ins), {});
 
     std::vector<TensorDesc> in_descs;
     in_descs.push_back(x_q.desc());
     for (const auto& t : extra_inputs) { in_descs.push_back(t.desc()); }
-    const auto out_desc = op->getOutputTensorDesc(std::span<const TensorDesc>(in_descs));
+    const auto out_desc = norm_desc(attrs, std::span<const TensorDesc>(in_descs));
     NNOPS_EXPECT_EQ(static_cast<int>(out_desc[0].dtype), static_cast<int>(y_dt));
 
     const size_t numel = static_cast<size_t>(num_rows * n);
@@ -1565,7 +1604,7 @@ void expect_quant_norm(const NormAttributes& attrs,
     std::vector<TensorView> ins;
     ins.push_back(x_q);
     for (const auto& t : extra_inputs) { ins.push_back(t); }
-    op->compute(out, std::span<const TensorView>(ins), ctx);
+    norm_run(attrs, out, std::span<const TensorView>(ins), ctx);
 
     if (y_dt == DataType::f32) {
         for (size_t i = 0; i < numel; ++i) {
@@ -1759,39 +1798,28 @@ NNOPS_TEST(norm_quant_output_desc_follows_output_dtype) {
 
     NormAttributes attrs;
     attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOutputTensorDesc(in_descs)[0].dtype),
+    NNOPS_EXPECT_EQ(static_cast<int>(norm_desc(attrs, in_descs)[0].dtype),
                     static_cast<int>(DataType::f32));  // default
 
     attrs.output_dtype = DataType::s8;
-    auto op_s8 = Norm::create(attrs, Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op_s8->getOutputTensorDesc(in_descs)[0].dtype),
+    NNOPS_EXPECT_EQ(static_cast<int>(norm_desc(attrs, in_descs)[0].dtype),
                     static_cast<int>(DataType::s8));
 
     attrs.output_dtype = DataType::f16;
-    auto op_f16 = Norm::create(attrs, Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op_f16->getOutputTensorDesc(in_descs)[0].dtype),
+    NNOPS_EXPECT_EQ(static_cast<int>(norm_desc(attrs, in_descs)[0].dtype),
                     static_cast<int>(DataType::f16));
 
     // Float X is unaffected by output_dtype.
     float x_f32[8] = {};
     TensorView x_float(shape, DataType::f32, x_f32);
     const TensorDesc f_descs[] = {x_float.desc(), s.desc()};
-    NNOPS_EXPECT_EQ(static_cast<int>(op_s8->getOutputTensorDesc(f_descs)[0].dtype),
+    NNOPS_EXPECT_EQ(static_cast<int>(norm_desc(attrs, f_descs)[0].dtype),
                     static_cast<int>(DataType::f32));
 }
 
 // ============================================================
-// OpType / Backend / default-attributes checks
+// Default-attributes checks
 // ============================================================
-
-NNOPS_TEST(norm_create_optype_backend) {
-    NormAttributes attrs;
-    attrs.type = NormType::LayerNorm;
-    auto op = Norm::create(attrs, Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::Norm));
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getBackend()), static_cast<int>(Backend::CPU));
-}
 
 NNOPS_TEST(norm_default_attrs) {
     NormAttributes attrs;
@@ -1816,8 +1844,7 @@ void expect_norm_matches_reference(const NormAttributes& attrs,
                                    std::span<const TensorDesc> descs,
                                    float tol = 2e-4f)
 {
-    auto op = Norm::create(attrs, Backend::CPU);
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = norm_desc(attrs, descs);
 
     std::vector<float> got(static_cast<size_t>(outs[0].numel()));
     auto out = test::make_channel_first(outs[0], got.data());
@@ -1826,11 +1853,11 @@ void expect_norm_matches_reference(const NormAttributes& attrs,
     auto ref_out = test::make_channel_first(outs[0], want.data());
     {
         ComputeContext ctx;
-        backend::cpu::reference::norm_ref(attrs, ref_out, ins, ctx, nullptr);
+        backend::cpu::reference::norm_ref(attrs, ref_out, ins, ctx);
     }
 
     TensorView outs_v[] = {out};
-    NNOPS_EXPECT_TRUE(op->compute(outs_v, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, outs_v, ins) == Status::ok);
     for (size_t i = 0; i < got.size(); ++i) {
         NNOPS_EXPECT_NEAR(got[i], want[i], tol);
     }
@@ -1968,14 +1995,13 @@ NNOPS_TEST(norm_groupnorm_film_per_channel) {
     // Reference reads the dense [N, C, H, W] copy.
     const TensorView ref_ins[] = {x_dense, s, b, ms, mt};
     const TensorDesc ref_descs[] = {x_dense.desc(), s.desc(), b.desc(), ms.desc(), mt.desc()};
-    auto op = Norm::create(attrs, Backend::CPU);
-    auto outs = op->getOutputTensorDesc(ref_descs);
+    auto outs = norm_desc(attrs, ref_descs);
 
     std::vector<float> want(static_cast<size_t>(outs[0].numel()));
     auto ref_out = test::make_channel_first(outs[0], want.data());
     {
         ComputeContext ctx;
-        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx);
     }
 
     // The operator reads NHWC.
@@ -1985,7 +2011,7 @@ NNOPS_TEST(norm_groupnorm_film_per_channel) {
     TensorView x_cl(shp, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
 
     const TensorDesc op_descs[] = {x_cl.desc(), s.desc(), b.desc(), ms.desc(), mt.desc()};
-    auto op_outs = op->getOutputTensorDesc(op_descs);
+    auto op_outs = norm_desc(attrs, op_descs);
     NNOPS_EXPECT_EQ(op_outs[0].layout, TensorLayout::NHWC);
 
     std::vector<float> got(static_cast<size_t>(op_outs[0].numel()));
@@ -1995,7 +2021,7 @@ NNOPS_TEST(norm_groupnorm_film_per_channel) {
 
     const TensorView ins[] = {x_cl, s, b, ms, mt};
     TensorView outs_v[] = {out_cl};
-    NNOPS_EXPECT_TRUE(op->compute(outs_v, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, outs_v, ins) == Status::ok);
 
     std::vector<float> got_dense = test::to_channel_first(
         std::span<const float>(got.data(), got.size()), N, C, H * W);
@@ -2020,14 +2046,13 @@ NNOPS_TEST(norm_groupnorm_film_per_sample) {
 
     const TensorView ref_ins[] = {x_dense, s, ms, mt};
     const TensorDesc ref_descs[] = {x_dense.desc(), s.desc(), ms.desc(), mt.desc()};
-    auto op = Norm::create(attrs, Backend::CPU);
-    auto outs = op->getOutputTensorDesc(ref_descs);
+    auto outs = norm_desc(attrs, ref_descs);
 
     std::vector<float> want(static_cast<size_t>(outs[0].numel()));
     auto ref_out = test::make_channel_first(outs[0], want.data());
     {
         ComputeContext ctx;
-        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx);
     }
 
     std::vector<float> cl_buf = test::to_channel_last(
@@ -2036,7 +2061,7 @@ NNOPS_TEST(norm_groupnorm_film_per_sample) {
     TensorView x_cl(shp, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
 
     const TensorDesc op_descs[] = {x_cl.desc(), s.desc(), ms.desc(), mt.desc()};
-    auto op_outs = op->getOutputTensorDesc(op_descs);
+    auto op_outs = norm_desc(attrs, op_descs);
     NNOPS_EXPECT_EQ(op_outs[0].layout, TensorLayout::NHWC);
 
     std::vector<float> got(static_cast<size_t>(op_outs[0].numel()));
@@ -2046,7 +2071,7 @@ NNOPS_TEST(norm_groupnorm_film_per_sample) {
 
     const TensorView ins[] = {x_cl, s, ms, mt};
     TensorView outs_v[] = {out_cl};
-    NNOPS_EXPECT_TRUE(op->compute(outs_v, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, outs_v, ins) == Status::ok);
 
     std::vector<float> got_dense = test::to_channel_first(
         std::span<const float>(got.data(), got.size()), N, C, H * W);
@@ -2081,14 +2106,13 @@ NNOPS_TEST(norm_layernorm_adaln_f16) {
     const TensorView ins[] = {x, empty, ms, mt};
     const TensorDesc descs[] = {x.desc(), empty.desc(), ms.desc(), mt.desc()};
 
-    auto op = Norm::create(attrs, Backend::CPU);
-    auto outs = op->getOutputTensorDesc(descs);
+    auto outs = norm_desc(attrs, descs);
     std::vector<nnops::backend::cpu::half> got(static_cast<size_t>(outs[0].numel()));
     TensorView out(std::span<const int64_t>(outs[0].dims.data(),
                                             static_cast<size_t>(outs[0].rank)),
                    DataType::f16, got.data());
     TensorView outs_v[] = {out};
-    NNOPS_EXPECT_TRUE(op->compute(outs_v, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(norm_run(attrs, outs_v, ins) == Status::ok);
 
     // Reference on the values as f16 stored them.
     auto x_back = test::f16_to_f32(x_h);
@@ -2099,12 +2123,12 @@ NNOPS_TEST(norm_layernorm_adaln_f16) {
     TensorView mtf(ms_shape, DataType::f32, mt_back.data());
     const TensorView ref_ins[] = {xf, empty, msf, mtf};
     const TensorDesc ref_descs[] = {xf.desc(), empty.desc(), msf.desc(), mtf.desc()};
-    auto ref_outs = op->getOutputTensorDesc(ref_descs);
+    auto ref_outs = norm_desc(attrs, ref_descs);
     std::vector<float> want(static_cast<size_t>(ref_outs[0].numel()));
     auto ref_out = test::make_channel_first(ref_outs[0], want.data());
     {
         ComputeContext ctx;
-        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx, nullptr);
+        backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx);
     }
     auto got_f32 = test::f16_to_f32(got);
     for (size_t i = 0; i < got_f32.size(); ++i) {
@@ -2123,8 +2147,7 @@ NNOPS_TEST(norm_modulation_rejects) {
 
     const TensorDesc out_desc[] = {x.desc()};
     const auto check = [&](const NormAttributes& attrs, std::span<const TensorDesc> ins) {
-        auto op = Norm::create(attrs, Backend::CPU);
-        return op->validate(ins, std::span<const TensorDesc>(out_desc, 1));
+        return norm_validate(attrs, ins, std::span<const TensorDesc>(out_desc, 1));
     };
 
     // BatchNorm has no row to modulate.
@@ -2182,16 +2205,18 @@ NNOPS_TEST(norm_modulation_rejects) {
         NNOPS_EXPECT_TRUE(check(a, std::span<const TensorDesc>(ins, 4)) ==
                           Status::unsupported);
     }
-    // CPU only.
+    // CPU only: the descriptor rules admit the call, the compute entry does
+    // not (the modulated row kernel is the CPU's).
     {
         NormAttributes a;
         a.type = NormType::LayerNorm;
         a.modulate = true;
-        auto op = Norm::create(a, Backend::CUDA);
-        const TensorDesc ins[] = {x.desc(), empty.desc(), m.desc(), m.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 4),
-                                       std::span<const TensorDesc>(out_desc, 1)) ==
-                          Status::unsupported);
+        std::vector<float> y_buf(8, 0.0f);
+        TensorView y(shape, DataType::f32, y_buf.data());
+        const TensorView ins[] = {x, empty, m, m};
+        ComputeContext ctx;
+        ctx.backend = Backend::CUDA;
+        NNOPS_EXPECT_TRUE(norm_run(a, y, ins, ctx) == Status::unsupported);
     }
     // FiLM's AdaLN-Zero gate is per channel like the other two slots.
     {
@@ -2209,10 +2234,9 @@ NNOPS_TEST(norm_modulation_rejects) {
         a.type = NormType::GroupNorm;
         a.modulate = true;
         a.modulation_gate = true;
-        auto op = Norm::create(a, Backend::CPU);
         const TensorDesc ins[] = {x4.desc(), c.desc(), c.desc(), c.desc(), badc.desc()};
         const TensorDesc out_g[] = {x4.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(std::span<const TensorDesc>(ins, 5),
+        NNOPS_EXPECT_TRUE(norm_validate(a, std::span<const TensorDesc>(ins, 5),
                                        std::span<const TensorDesc>(out_g, 1)) ==
                           Status::invalid_argument);
     }

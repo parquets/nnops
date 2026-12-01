@@ -9,12 +9,11 @@
 /// quantized — no float/int mixing — share one PerTensor or PerToken
 /// granularity, and have the same shape: the fused tile path has no broadcast.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -37,46 +36,18 @@ struct EltwiseAttributes {
     bool add_to = false;
 };
 
-class Eltwise : public OpBase {
-public:
-    static std::unique_ptr<Eltwise> create(const EltwiseAttributes& attrs = {},
-                                            Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Eltwise> create(Backend backend) {
-        return create(EltwiseAttributes{}, backend);
-    }
+/// Output descriptor: the NumPy broadcast of the two input shapes.
+Status eltwise_output_desc(const EltwiseAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute; the backend is ctx.backend.
+Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Eltwise; }
-    Backend getBackend() const override { return backend_; }
-
-    const EltwiseAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~Eltwise();
-
-private:
-    Eltwise(const EltwiseAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    EltwiseAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store.
+bool eltwise_supports_inplace(std::span<const TensorDesc> inputs,
+                              std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

@@ -27,23 +27,23 @@ nnops is a C++23 multi-backend neural network operator library with zero third-p
 
 | Decision | Choice |
 |---|---|
-| OpBase hierarchy | Flat virtual base (pure virtual) |
+| Operator surface | Free functions only: `<op>()`, `<op>_output_desc()`, optional `<op>_prepack*`; no base class, no handle |
 | TensorView storage | `SmallVector<int64_t, 8>` for shape (zero heap for <= 8D); `int64_t pitch_` for row pitch in bytes |
 | TensorView data access | `ptr<T>()` / `ptr<T>(row_id)` (typed, OpenCV-style) — replaces old `data()` and `data_as<T>()`; `is_empty()` for null checks |
-| Backend dispatch | `switch(backend_)` in compute() |
+| Backend dispatch | `switch(ctx.backend)` at the top of each `<op>()` |
 | CPU parallelism | `CpuBackend` struct (parallel_for / num_threads / thread_id `std::function`s) embedded as `ComputeContext::cpu` |
-| Memory | User owns all buffers; workspace passed as `void*` |
-| Functional API | Free function wrapping create+compute |
+| Memory | User owns all buffers; scratch comes from `ComputeContext::scratch` |
+| Validation | Done once, inside the `<op>()` entry; `<op>_output_desc()` is the descriptor-only query |
 | Build | Modern CMake, C++23, explicit source files, no `file(GLOB)` |
 | Tests | Self-contained harness, XorShift128 RNG, `allclose()` comparison |
 
 ## Directory Structure
 
 ```
-include/nnops/core/     — DataType, TensorView, OpBase, Backend, ComputeContext, Epilogue
-include/nnops/ops/      — Operator headers (Conv2D, Conv3D, DepthwiseConv2D, Eltwise, Unary, Activation, Pooling, Linear, MatMul, Attention, BatchNorm, LayerNorm, RMSNorm, Softmax, CumSum)
+include/nnops/core/     — DataType, TensorView, Backend, ComputeContext, Epilogue, Status
+include/nnops/ops/      — Operator headers, one per op (attributes + free functions)
 include/nnops/detail/   — SmallVector, SIMD abstraction layer, assertions
-src/ops/                — Operator dispatch (one .cpp per op)
+src/ops/                — Operator entries (one .cpp per op): contract check, prepack, backend switch
 src/detail/             — CPU feature detection implementation
 src/backend/cpu/
   ├── common/           — Shared CPU utilities (restrict.hpp, half.hpp)

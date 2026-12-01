@@ -39,13 +39,13 @@ NNOPS_TEST(quantize_linear_i8_basic) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::s8);
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
+    TensorDesc desc0;
+    quantize_linear_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::s8);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
 
     std::vector<int8_t> out_buf(3);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -57,7 +57,7 @@ NNOPS_TEST(quantize_linear_i8_basic) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 1);
@@ -71,7 +71,6 @@ NNOPS_TEST(quantize_linear_i8_scale) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(3);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -83,7 +82,7 @@ NNOPS_TEST(quantize_linear_i8_scale) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 1);
@@ -97,7 +96,6 @@ NNOPS_TEST(quantize_linear_i8_zero_point) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(3);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -109,7 +107,7 @@ NNOPS_TEST(quantize_linear_i8_zero_point) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 100);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 101);
@@ -123,7 +121,6 @@ NNOPS_TEST(quantize_linear_i8_clamp) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(3);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -135,7 +132,7 @@ NNOPS_TEST(quantize_linear_i8_clamp) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 127);
@@ -149,7 +146,6 @@ NNOPS_TEST(quantize_linear_u8_basic) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::u8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<uint8_t> out_buf(4);
     TensorView output(shape, DataType::u8, out_buf.data());
@@ -161,7 +157,7 @@ NNOPS_TEST(quantize_linear_u8_basic) {
     TensorView zp(s_shape, DataType::u8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 0);
@@ -176,7 +172,6 @@ NNOPS_TEST(quantize_linear_u8_zp) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::u8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<uint8_t> out_buf(3);
     TensorView output(shape, DataType::u8, out_buf.data());
@@ -188,7 +183,7 @@ NNOPS_TEST(quantize_linear_u8_zp) {
     TensorView zp(s_shape, DataType::u8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 128);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[1]), 129);
@@ -203,7 +198,6 @@ NNOPS_TEST(quantize_linear_2d_per_channel) {
     QuantLinearAttributes attrs;
     attrs.axis = 1;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(6);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -215,7 +209,7 @@ NNOPS_TEST(quantize_linear_2d_per_channel) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[3]), 10);
@@ -233,7 +227,6 @@ NNOPS_TEST(quantize_linear_2d_per_token) {
     QuantLinearAttributes attrs;
     attrs.axis = -1;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(6);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -245,7 +238,7 @@ NNOPS_TEST(quantize_linear_2d_per_token) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     // Row 0 (scale=1): 0,1,2
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
@@ -265,7 +258,6 @@ NNOPS_TEST(quantize_linear_3d_per_token) {
     QuantLinearAttributes attrs;
     attrs.axis = -1;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(8);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -277,7 +269,7 @@ NNOPS_TEST(quantize_linear_3d_per_token) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     // Row 0 (scale=1): 0,1
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
@@ -301,7 +293,6 @@ NNOPS_TEST(quantize_linear_per_channel_axis0_weights) {
     QuantLinearAttributes attrs;
     attrs.axis = 0;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(8);
     TensorView output(shape, DataType::s8, out_buf.data());
@@ -313,7 +304,7 @@ NNOPS_TEST(quantize_linear_per_channel_axis0_weights) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     // Channel 0 (scale=1): 0,1,2,3
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 0);
@@ -332,7 +323,6 @@ NNOPS_TEST(quantize_linear_random) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::s8;
-    auto op = QuantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<int8_t> out_buf(32);
     const int64_t shape[] = {4, 8};
@@ -345,7 +335,7 @@ NNOPS_TEST(quantize_linear_random) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     for (int i = 0; i < 32; ++i) {
         int32_t expected = static_cast<int32_t>(std::lround(in_vec[i] / 0.5f));
@@ -365,7 +355,6 @@ NNOPS_TEST(dequantize_linear_i8_basic) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(3);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -377,7 +366,7 @@ NNOPS_TEST(dequantize_linear_i8_basic) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 1.0f, 1e-5f);
@@ -391,7 +380,6 @@ NNOPS_TEST(dequantize_linear_i8_scale_zp) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(3);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -403,7 +391,7 @@ NNOPS_TEST(dequantize_linear_i8_scale_zp) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 2.0f, 1e-5f);
@@ -417,7 +405,6 @@ NNOPS_TEST(dequantize_linear_u8_basic) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(3);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -429,7 +416,7 @@ NNOPS_TEST(dequantize_linear_u8_basic) {
     TensorView zp(s_shape, DataType::u8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.5f, 1e-5f);
@@ -444,7 +431,6 @@ NNOPS_TEST(dequantize_linear_2d_per_channel) {
     QuantLinearAttributes attrs;
     attrs.axis = 1;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(6);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -456,7 +442,7 @@ NNOPS_TEST(dequantize_linear_2d_per_channel) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_buf[3], 10.0f, 1e-5f);
@@ -474,7 +460,6 @@ NNOPS_TEST(dequantize_linear_2d_per_token) {
     QuantLinearAttributes attrs;
     attrs.axis = -1;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(6);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -486,7 +471,7 @@ NNOPS_TEST(dequantize_linear_2d_per_token) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     // Row 0 (scale=0.5): 0.5, 1.0, 1.5
     NNOPS_EXPECT_NEAR(out_buf[0], 0.5f, 1e-5f);
@@ -511,7 +496,6 @@ NNOPS_TEST(dequantize_linear_random) {
 
     QuantLinearAttributes attrs;
     attrs.output_dtype = DataType::f32;
-    auto op = DequantizeLinear::create(attrs, Backend::CPU);
 
     std::vector<float> out_buf(32);
     TensorView output(shape, DataType::f32, out_buf.data());
@@ -523,7 +507,7 @@ NNOPS_TEST(dequantize_linear_random) {
     TensorView zp(s_shape, DataType::s8, zp_data);
 
     const TensorView ins[] = {input, scale, zp};
-    op->compute(output, ins);
+    dequantize_linear(attrs, output, ins[0], ins[1], ins[2]);
 
     for (int i = 0; i < 32; ++i) {
         float expected = (static_cast<float>(in_buf[i]) - static_cast<float>(-3)) * 1.5f;
@@ -539,7 +523,6 @@ NNOPS_TEST(quant_dequant_roundtrip_i8) {
 
     QuantLinearAttributes q_attrs;
     q_attrs.output_dtype = DataType::s8;
-    auto q_op = QuantizeLinear::create(q_attrs, Backend::CPU);
 
     std::vector<int8_t> q_buf(32);
     const int64_t shape[] = {4, 8};
@@ -551,16 +534,15 @@ NNOPS_TEST(quant_dequant_roundtrip_i8) {
     TensorView q_scale(s_shape, DataType::f32, q_scale_data);
     TensorView q_zp(s_shape, DataType::s8, q_zp_data);
     const TensorView q_ins[] = {input, q_scale, q_zp};
-    q_op->compute(q_out, q_ins);
+    quantize_linear(q_attrs, q_out, q_ins[0], q_ins[1], q_ins[2]);
 
     QuantLinearAttributes dq_attrs;
     dq_attrs.output_dtype = DataType::f32;
-    auto dq_op = DequantizeLinear::create(dq_attrs, Backend::CPU);
 
     std::vector<float> dq_buf(32);
     TensorView dq_out(shape, DataType::f32, dq_buf.data());
     const TensorView dq_ins[] = {q_out, q_scale, q_zp};
-    dq_op->compute(dq_out, dq_ins);
+    dequantize_linear(dq_attrs, dq_out, dq_ins[0], dq_ins[1], dq_ins[2]);
 
     for (int i = 0; i < 32; ++i) {
         float err = std::abs(dq_buf[i] - in_vec[i]);
@@ -568,12 +550,3 @@ NNOPS_TEST(quant_dequant_roundtrip_i8) {
     }
 }
 
-NNOPS_TEST(quant_linear_op_type) {
-    auto q_op = QuantizeLinear::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(q_op->getOpType(), OpType::QuantizeLinear);
-    NNOPS_EXPECT_EQ(q_op->getBackend(), Backend::CPU);
-
-    auto dq_op = DequantizeLinear::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(dq_op->getOpType(), OpType::DequantizeLinear);
-    NNOPS_EXPECT_EQ(dq_op->getBackend(), Backend::CPU);
-}

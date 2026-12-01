@@ -12,28 +12,62 @@
 
 namespace nnops {
 
-NNOPS_DECLARE_CPU(RoPEAttributes, rope_cpu)
-NNOPS_DECLARE_CUDA(RoPEAttributes, rope_cuda)
+namespace {
 
-NNOPS_OP_BOILERPLATE(RoPE, RoPEAttributes, backend::cpu::rope_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::rope_cuda), nullptr)
+constexpr size_t kSlots = 6;
 
-std::vector<TensorDesc> RoPE::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+/// The named inputs back to the positional list the kernel reads, trailing
+/// empty slots dropped.
+size_t flatten(const RoPEInputs& in, TensorView* slots)
 {
-    return identity_output_shape(inputs);
+    slots[0] = in.input;
+    slots[1] = in.scale;
+    slots[2] = in.bias;
+    slots[3] = in.cos;
+    slots[4] = in.sin;
+    slots[5] = in.position_ids;
+    size_t n = kSlots;
+    while (n > 0 && slots[n - 1].is_empty()) {
+        --n;
+    }
+    return n;
 }
 
-Status RoPE::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
+} // anonymous namespace
+
+namespace backend::cpu {
+Status rope_cpu(const RoPEAttributes& attrs, TensorView& out, std::span<const TensorView> inputs,
+                const ComputeContext& ctx);
+}
+
+#if defined(NNOPS_HAS_CUDA)
+namespace backend::cuda {
+Status rope_cuda(const RoPEAttributes& attrs, TensorView& out, std::span<const TensorView> inputs,
+                 const ComputeContext& ctx);
+}
+#endif
+
+Status rope_output_desc(std::span<const TensorDesc> inputs, TensorDesc& out)
+{
+    if (inputs.empty() || inputs[0].rank < 1) {
+        return Status::invalid_argument;
+    }
+    out = identity_output_shape(inputs)[0];
+    return Status::ok;
+}
+
+Status rope_validate(const RoPEAttributes& attrs, std::span<const TensorDesc> inputs,
+                     std::span<const TensorDesc> outputs)
 {
     // [0] x; [1] optional RMSNorm scale, [2] its optional bias; [3]/[4] an
     // optional precomputed cos/sin table; [5] optional int64 [B]
     // position_ids. An omitted slot is a rank-0 desc, so the table pair does
     // not force a dummy scale and bias.
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 6, 1));
+    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, kSlots, 1));
 
     const auto& x = inputs[0];
     NNOPS_TRY(detail::check_rank(x.rank, 2));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, x.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(x.dtype)) {
         return Status::unsupported;
     }
     const int64_t head_dim = x.dims[static_cast<size_t>(x.rank - 1)];
@@ -41,7 +75,7 @@ Status RoPE::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
         return Status::invalid_argument;
     }
 
-    const int64_t rotary_dim = attrs_.rotary_dim > 0 ? attrs_.rotary_dim : head_dim;
+    const int64_t rotary_dim = attrs.rotary_dim > 0 ? attrs.rotary_dim : head_dim;
     if (rotary_dim < 2 || rotary_dim % 2 != 0 || rotary_dim > head_dim) {
         return Status::invalid_argument;
     }
@@ -86,63 +120,95 @@ Status RoPE::validate(std::span<const TensorDesc> inputs, std::span<const Tensor
         }
     }
 
-    if (!(attrs_.norm_epsilon > 0.0f) || !std::isfinite(attrs_.norm_epsilon)) {
+    if (!(attrs.norm_epsilon > 0.0f) || !std::isfinite(attrs.norm_epsilon)) {
         return Status::invalid_argument;
     }
 
-    if (!attrs_.mrope_section_dims.empty()) {
+    if (!attrs.mrope_section_dims.empty()) {
         int64_t total = 0;
-        for (auto d : attrs_.mrope_section_dims) {
+        for (auto d : attrs.mrope_section_dims) {
             total += d;
         }
         if (total != rotary_dim) {
             return Status::invalid_argument;
         }
-        if (!attrs_.mrope_section_bases.empty() &&
-            attrs_.mrope_section_bases.size() != attrs_.mrope_section_dims.size()) {
+        if (!attrs.mrope_section_bases.empty() &&
+            attrs.mrope_section_bases.size() != attrs.mrope_section_dims.size()) {
             return Status::invalid_argument;
         }
     }
 
-    if (attrs_.position_offset < 0) {
+    if (attrs.position_offset < 0) {
         return Status::invalid_argument;
     }
-    if (attrs_.attention_factor < 0.0f) {
+    if (attrs.attention_factor < 0.0f) {
         return Status::invalid_argument;
     }
-    if (attrs_.scaling_type != RoPEScalingType::None) {
-        if (!std::isfinite(attrs_.scaling_factor) || attrs_.scaling_factor <= 0.0f) {
+    if (attrs.scaling_type != RoPEScalingType::None) {
+        if (!std::isfinite(attrs.scaling_factor) || attrs.scaling_factor <= 0.0f) {
             return Status::invalid_argument;
         }
         // Every type but Linear pivots on the pretraining context length.
-        if (attrs_.scaling_type != RoPEScalingType::Linear && attrs_.original_max_position <= 0) {
+        if (attrs.scaling_type != RoPEScalingType::Linear && attrs.original_max_position <= 0) {
             return Status::invalid_argument;
         }
-        if (attrs_.scaling_type == RoPEScalingType::Llama3 &&
-            (attrs_.llama3_low_freq_factor <= 0.0f ||
-             attrs_.llama3_high_freq_factor <= attrs_.llama3_low_freq_factor)) {
+        if (attrs.scaling_type == RoPEScalingType::Llama3 &&
+            (attrs.llama3_low_freq_factor <= 0.0f ||
+             attrs.llama3_high_freq_factor <= attrs.llama3_low_freq_factor)) {
             return Status::invalid_argument;
         }
     }
     return Status::ok;
 }
 
-Status RoPE::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                     const ComputeContext& ctx, void* workspace)
+Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inputs,
+            const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 6, 1));
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, flatten(inputs, slots));
+    TensorView outs[] = {out};
+
     // Only the activation is mandatory; before the table pair existed the
     // optional slots could simply be dropped, and that has to keep working.
-    if (inputs[0].is_empty() || outputs[0].is_empty()) {
+    if (in[0].is_empty() || out.is_empty()) {
         return Status::invalid_argument;
     }
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    // Empty optional slots are legal, so the bf16 gate is applied per present
+    // view instead of through check_views().
+    const bool bf16_ok = detail::backend_has_bf16(ctx.backend);
+    if (!bf16_ok && out.data_type() == DataType::bf16) {
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
+    for (const auto& v : in) {
+        if (!v.is_empty() && !bf16_ok && v.data_type() == DataType::bf16) {
+            return Status::unsupported;
+        }
+    }
+
+    detail::SmallVector<TensorDesc, kSlots> in_d;
+    for (const auto& v : in) {
+        in_d.push_back(v.desc());
+    }
+    const TensorDesc out_d = out.desc();
+    NNOPS_TRY(rope_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                            std::span<const TensorDesc>(&out_d, 1)));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::rope_cpu(attrs, out, in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::rope_cuda(attrs, out, in, ctx);
+#endif
+    default:
+        return Status::unsupported;
+    }
 }
 
-NNOPS_INPLACE_ELEMENTWISE(RoPE)
+bool rope_supports_inplace(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs,
+                           Backend backend) noexcept
+{
+    return backend == Backend::CPU && detail::may_alias_any_input(inputs, outputs);
+}
 
 } // namespace nnops

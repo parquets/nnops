@@ -34,7 +34,7 @@
 namespace nnops {
 
 /// Lightweight tensor metadata (no data pointer, no ownership): the descriptor
-/// getWorkspaceSize() receives, analogous to TensorRT's PluginTensorDesc.
+/// the plan-time queries receive, analogous to TensorRT's PluginTensorDesc.
 struct TensorDesc {
     static constexpr int64_t kMaxRank = 8;
 

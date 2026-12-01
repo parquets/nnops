@@ -132,8 +132,7 @@ Status cumsum_impl(const CumSumAttributes& attrs, TensorView& output,
 }
 
 Status cumsum_cpu(const CumSumAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "cumsum_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

@@ -55,41 +55,6 @@ namespace {
 
 
 
-/// Depthwise. One channel per group means group g's input channel
-/// is output channel g, so the vector axis is the channel itself: an output
-/// pixel accumulates the whole C-wide tap vector at once, and the "col" the
-/// scatter reads is the input plane. The skeleton — the repack to [KH·KW][C],
-/// the row scratch, the merge — is transpose_conv_common.h's; only the walk is 2-D.
-template <typename T>
-bool tconv2d_depthwise(const ConvChannels& gm, TensorView& output,
-                                    std::span<const TensorView> inputs, const ComputeContext& ctx)
-{
-    if (gm.IC_per_G != 1 || gm.OC_per_G != 1) {
-        return false;
-    }
-
-    const auto& input = inputs[0];
-    const auto& weight = inputs[1];
-
-    if (weight.row_stride_elems() != gm.KW) {
-        return false;
-    }
-    if (input.row_stride_elems() != gm.IW * gm.IC) {
-        return false;
-    }
-
-    const Tconv2dColGeom cg = gm.col_geom();
-    return tconv_depthwise<T>(
-        gm, output, inputs, ctx, gm.OH, gm.KH * gm.KW, gm.IC,
-        [cg](const T* src, T* row, int64_t oh, const T* wd, int64_t m, int64_t nc) {
-            // The tap indexes the repacked filter, not a source stride.
-            tconv2d_col2im_pixel_major<T>(cg, src, m, nc, 0, row, oh,
-                                          [wd, nc](T* dst, const T* s, int64_t len, int64_t tap) {
-                                              row_fma(dst, s, wd + tap * nc, len);
-                                          });
-        });
-}
-
 /// NHWC through a col matrix — onnxruntime's NHWC structure,
 /// and what MNN's NC4HW4 deconvolution does: one GEMM per (batch, group) does
 /// the channel reduction for the whole input plane, so the filter is walked
@@ -192,11 +157,11 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
     // four pixels, which pays only when the filter stays resident between
     // tiles and few taps land on each output pixel; past that it re-reads the
     // filter from DRAM. Both other cases go through a col matrix, which walks
-    // the filter once per (n, group) whatever the geometry. Depthwise fits
-    // neither — its channels, not its pixels, are the vector axis.
-    if (tconv2d_depthwise<T>(gm, output, inputs, ctx)) {
-        return;
-    }
+    // the filter once per (n, group) whatever the geometry.
+    //
+    // A depthwise geometry is the caller's Depthwise route, which reaches the
+    // depthwise entry directly (src/ops/transpose_conv2d.cpp) and never lands
+    // here.
 
     // In f16 every vector FMA is a convert pair, so the pixel kernel's
     // broadcast-and-reuse does not pay for itself the way it does in f32; the
@@ -435,8 +400,7 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
 } // anonymous namespace
 
 Status transpose_conv2d_cpu(const TransposeConv2DAttributes& attrs, TensorView& output,
-                            std::span<const TensorView> inputs, const ComputeContext& ctx,
-                            void* /*workspace*/)
+                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];

@@ -301,8 +301,7 @@ void moe_ref_impl(const MoEAttributes& attrs,
 void moe_ref(const MoEAttributes& attrs,
              TensorView& output,
              std::span<const TensorView> inputs,
-             const ComputeContext& /*ctx*/,
-             void* /*workspace*/)
+             const ComputeContext& /*ctx*/)
 {
     switch (inputs[0].data_type()) {
     case DataType::f32: moe_ref_impl<float>(attrs, output, inputs); return;

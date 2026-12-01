@@ -177,7 +177,6 @@ void run_case(const Case& c, int64_t n, const std::vector<int>& threads) {
 
     CastAttributes attrs;
     attrs.to = c.to;
-    auto op = Cast::create(attrs, Backend::CPU);
 
     const TensorView ins[] = {in};
     const double bytes = static_cast<double>(n) *
@@ -197,7 +196,7 @@ void run_case(const Case& c, int64_t n, const std::vector<int>& threads) {
 
         std::vector<double> times;
         for (int round = 0; round < 3; ++round) {
-            times.push_back(time_ms([&] { op->compute(out, ins, use_ctx, nullptr); }, iters));
+            times.push_back(time_ms([&] { cast(attrs, out, ins[0], use_ctx); }, iters));
         }
         const double ms = median_of(times);
         const double gbs = bytes / (ms * 1.0e6);

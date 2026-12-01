@@ -15,7 +15,7 @@
 /// it is the default for layout-agnostic operators, GEMM operands, scratch and
 /// artifact buffers.
 ///
-/// The packed weight tags describe filter blobs produced by prepackWeights,
+/// The packed weight tags describe filter blobs produced by <op>_prepack(),
 /// never activations.
 
 #include <cstddef>
@@ -47,7 +47,7 @@ enum class TensorLayout : uint8_t {
     HWCM = 7,  ///< [KH][KW][C] (3D: [KD][KH][KW][C]) — TF depthwise filter with
                ///< multiplier 1 (OC == IC); one tap's 8 channels load as a vector.
 
-    // ---- Prepacked conv weight (Conv2D::prepackWeights, im2col route) ----
+    // ---- Prepacked conv weight (conv2d_prepack, im2col route) ----
     //
     // PackedHWIO — the HWIO filter: the filter is the B operand (one
     // k-major panel of nr OC per k block). Opaque outside the im2col kernel: the
@@ -70,7 +70,7 @@ enum class TensorLayout : uint8_t {
     // PackedHWIO, and refused by every route but that one.
     PackedHWIOCuda = 14,
 
-    // PackedDHWIO — the 3-D filter for Conv3D::prepackWeights: one sub-blob per
+    // PackedDHWIO — the 3-D filter for conv3d_prepack: one sub-blob per
     // group, each that group's [IC/G·KD·KH·KW][OC/G] B matrix. An fp filter is
     // stored as MatMul's whole-K PackedB panels; an s8 one as the group's dense
     // k-major matrix (a u8 or fp activation reads it too, which MatMul's
@@ -86,7 +86,7 @@ enum class TensorLayout : uint8_t {
     // ZA plan. Opaque, like PackedDHWIO.
     PackedDHWIOSme = 18,
 
-    // ---- Prepacked matmul RHS (MatMul / Linear ::prepackWeights) ----
+    // ---- Prepacked matmul RHS (matmul / linear prepack) ----
     //
     // The GEMM's B operand, packed over its *whole* K once at load time instead of
     // into pooled scratch every call: ceil(N / nr) panels of nr columns, each
@@ -108,10 +108,10 @@ enum class TensorLayout : uint8_t {
     // per-call RHS pack. Small M reads the fp forms too — inside one 64-column
     // block the f32 blob is a plain [K][64] row-major matrix, which is exactly
     // what the GEMV wants (ldb = 64, one call per block). The s8 blob is only
-    // produced for an integral destination (see MatMul::prepackWeights).
+    // produced for an integral destination (see matmul_prepack_desc).
     PackedBSme = 11,
 
-    // ---- Prepacked recurrent weights (Rnn / Gru / Lstm ::prepackWeights) ----
+    // ---- Prepacked recurrent weights (rnn / gru / lstm prepack) ----
     //
     // Everything the step loop would otherwise rebuild on every call, for every
     // direction: W and R interleaved into the gate-block order and packed into

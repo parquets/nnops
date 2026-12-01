@@ -692,8 +692,7 @@ void reduce_impl(const ReduceAttributes& attrs, TensorView& output,
 }
 
 Status reduce_cpu(const ReduceAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "reduce_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

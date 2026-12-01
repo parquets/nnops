@@ -75,10 +75,14 @@ void run_case(const C1Bench& c, const char* tag)
     DeviceTensor dwgt = to_device(wgt);
     DeviceTensor dout = to_device(out);
 
-    auto op = Conv1D::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view, dwgt.view};
     TensorView o = dout.view;
-    const double ms = cuda_median_ms([&] { cuda_launch(*op, o, ins); }, 3, 11);
+    const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        const TensorView b = i.size() > 2 ? i[2] : TensorView{};
+        return conv1d(attrs, out, i[0], i[1], b, cctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, o, ins); }, 3, 11);
     print_cuda_row(tag, c1_geometry(c), ms, cuda_gflops(ms, c.flops()));
 }
 

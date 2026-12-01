@@ -18,6 +18,7 @@
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 
@@ -36,6 +37,8 @@
 #include <vector>
 
 using namespace nnops;
+using nnops::test::MatMulOp;
+using nnops::test::MoEOp;
 using half = nnops::backend::cpu::half;
 
 namespace {
@@ -233,7 +236,7 @@ struct Layer {
         attrs.normalize_routing_weights = c.normalize;
         attrs.routed_scaling_factor = c.scale;
         attrs.swiglu_layout = c.layout;
-        op = MoE::create(attrs, Backend::CPU);
+        op = MoEOp::create(attrs, Backend::CPU);
 
         ins = {in_v, router_v, fc1w_v, fc1b_v, fc2w_v, fc2b_v,
                fc3w_v, fc3b_v, TensorView{}};
@@ -246,12 +249,12 @@ struct Layer {
 
     void run(const ComputeContext& ctx) {
         TensorView outs[] = {out_v};
-        op->compute(outs, ins, ctx, nullptr);
+        op->compute(outs, ins, ctx);
     }
 
     Shape s;
     MoEAttributes attrs{};
-    std::unique_ptr<MoE> op;
+    std::unique_ptr<MoEOp> op;
     std::vector<T> input, router, fc1w, fc1b, fc2w, fc2b, fc3w, fc3b;
     std::vector<T> out_buf;
     TensorView in_v, router_v, fc1w_v, fc1b_v, fc2w_v, fc2b_v, fc3w_v, fc3b_v, out_v;
@@ -354,7 +357,7 @@ void bench_pack_ab(const char* tag, const std::vector<int>& threads, int rounds)
 
         MatMulAttributes mm{};
         mm.transpose_b = true;
-        auto op = MatMul::create(mm, Backend::CPU);
+        auto op = MatMulOp::create(mm, Backend::CPU);
 
         // Pack once, outside every timer. 64-byte aligned like a pool buffer: a
         // panel starting 16 bytes into a line splits half its vector loads.
@@ -384,7 +387,7 @@ void bench_pack_ab(const char* tag, const std::vector<int>& threads, int rounds)
             const int iters = (c.M <= 1 || nt == 1) ? 8 : 3;
             auto arm = [&](const TensorView* ins) {
                 const std::span<const TensorView> in(ins, 2);
-                return time_ms([&] { op->compute(o, in, ctx, nullptr); }, iters);
+                return time_ms([&] { op->compute(o, in, ctx); }, iters);
             };
             std::fill(o_v.begin(), o_v.end(), T{});
             arm(ins_raw);

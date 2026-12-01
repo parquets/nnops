@@ -222,8 +222,7 @@ void transpose_conv2d_int8_ref_act(const TransposeConv2DAttributes& attrs,
 void transpose_conv2d_int8_ref(const TransposeConv2DAttributes& attrs,
                                TensorView& output,
                                std::span<const TensorView> inputs,
-                               const ComputeContext& ctx,
-                               void* /*workspace*/)
+                               const ComputeContext& ctx)
 {
     switch (inputs[0].data_type()) {
     case DataType::u8:  transpose_conv2d_int8_ref_act<uint8_t>(attrs, output, inputs, ctx); break;

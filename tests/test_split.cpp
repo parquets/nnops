@@ -10,6 +10,7 @@
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <vector>
 
@@ -23,10 +24,10 @@ NNOPS_TEST(split_explicit_lengths) {
     SplitAttributes attrs;
     attrs.axis = 1;
     attrs.split = {1, 3};
-    auto op = Split::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    std::vector<TensorDesc> descs(static_cast<size_t>(attrs.output_count()));
+    NNOPS_EXPECT_TRUE(is_ok(split_output_desc(attrs, in_arr, descs)));
     NNOPS_EXPECT_EQ(descs.size(), 2u);
     NNOPS_EXPECT_EQ(descs[0].dims[1], 1);
     NNOPS_EXPECT_EQ(descs[1].dims[1], 3);
@@ -36,7 +37,7 @@ NNOPS_TEST(split_explicit_lengths) {
     TensorView outs[] = {test::make_channel_first(descs[0], b0.data()),
                          test::make_channel_first(descs[1], b1.data())};
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(std::span<TensorView>(outs), ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(split(attrs, std::span<TensorView>(outs), ins[0]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(b0[0], 0.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(b0[1], 4.0f, 1e-6f);
@@ -52,10 +53,10 @@ NNOPS_TEST(split_even_and_negative_axis) {
     SplitAttributes attrs;
     attrs.axis = -1;
     attrs.num_outputs = 3;
-    auto op = Split::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    std::vector<TensorDesc> descs(static_cast<size_t>(attrs.output_count()));
+    NNOPS_EXPECT_TRUE(is_ok(split_output_desc(attrs, in_arr, descs)));
     NNOPS_EXPECT_EQ(descs.size(), 3u);
     for (const auto& d : descs) { NNOPS_EXPECT_EQ(d.dims[1], 1); }
 
@@ -66,7 +67,7 @@ NNOPS_TEST(split_even_and_negative_axis) {
         outs[j] = test::make_channel_first(descs[j], b[j].data());
     }
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(std::span<TensorView>(outs, 3), ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(split(attrs, std::span<TensorView>(outs, 3), ins[0]) == Status::ok);
 
     const float want[3][2] = {{0, 3}, {1, 4}, {2, 5}};
     for (int j = 0; j < 3; ++j) {
@@ -89,16 +90,16 @@ NNOPS_TEST(split_f16_exact) {
     SplitAttributes attrs;
     attrs.axis = 0;
     attrs.split = {2, 2};
-    auto op = Split::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    std::vector<TensorDesc> descs(static_cast<size_t>(attrs.output_count()));
+    NNOPS_EXPECT_TRUE(is_ok(split_output_desc(attrs, in_arr, descs)));
 
     half b0[2], b1[2];
     TensorView outs[] = {test::make_channel_first(descs[0], b0),
                          test::make_channel_first(descs[1], b1)};
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(std::span<TensorView>(outs), ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(split(attrs, std::span<TensorView>(outs), ins[0]) == Status::ok);
 
     NNOPS_EXPECT_EQ(half_to_bits(b0[0]), half_to_bits(data[0]));
     NNOPS_EXPECT_EQ(half_to_bits(b0[1]), half_to_bits(data[1]));
@@ -116,16 +117,16 @@ NNOPS_TEST(split_rejects_bad_lengths) {
         SplitAttributes attrs;
         attrs.axis = 1;
         attrs.split = {1, 1};  // sums to 2, the axis is 3
-        auto op = Split::create(attrs);
-        auto descs = op->getOutputTensorDesc(in_arr);
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, descs) == Status::invalid_argument);
+            std::vector<TensorDesc> descs(static_cast<size_t>(attrs.output_count()));
+    NNOPS_EXPECT_TRUE(is_ok(split_output_desc(attrs, in_arr, descs)));
+        NNOPS_EXPECT_TRUE(split_validate(attrs, in_arr, descs) == Status::invalid_argument);
     }
     {
         SplitAttributes attrs;
         attrs.axis = 1;
         attrs.num_outputs = 2;  // 3 does not divide evenly
-        auto op = Split::create(attrs);
-        auto descs = op->getOutputTensorDesc(in_arr);
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, descs) == Status::invalid_argument);
+            std::vector<TensorDesc> descs(static_cast<size_t>(attrs.output_count()));
+    NNOPS_EXPECT_TRUE(is_ok(split_output_desc(attrs, in_arr, descs)));
+        NNOPS_EXPECT_TRUE(split_validate(attrs, in_arr, descs) == Status::invalid_argument);
     }
 }

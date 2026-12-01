@@ -10,6 +10,7 @@
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <vector>
 
@@ -22,16 +23,16 @@ NNOPS_TEST(tile_1d) {
 
     TileAttributes attrs;
     attrs.repeats = {3};
-    auto op = Tile::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 6);
+    TensorDesc desc0;
+    tile_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 6);
 
     float out[6] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(tile(attrs, ov, ins[0]) == Status::ok);
 
     const float want[6] = {1, 2, 1, 2, 1, 2};
     for (int i = 0; i < 6; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -44,17 +45,17 @@ NNOPS_TEST(tile_2d) {
 
     TileAttributes attrs;
     attrs.repeats = {2, 2};
-    auto op = Tile::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 4);
+    TensorDesc desc0;
+    tile_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 4);
 
     float out[16] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(tile(attrs, ov, ins[0]) == Status::ok);
 
     const float want[16] = {
         1, 2, 1, 2,
@@ -72,15 +73,15 @@ NNOPS_TEST(tile_int64_exact) {
 
     TileAttributes attrs;
     attrs.repeats = {2};
-    auto op = Tile::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    tile_output_desc(attrs, in_arr, desc0);
 
     int64_t out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(tile(attrs, ov, ins[0]) == Status::ok);
 
     NNOPS_EXPECT_EQ(out[0], data[0]);
     NNOPS_EXPECT_EQ(out[1], data[1]);
@@ -95,17 +96,17 @@ NNOPS_TEST(expand_row_broadcast) {
 
     ExpandAttributes attrs;
     attrs.shape = {2, 3};
-    auto op = Expand::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    TensorDesc desc0;
+    expand_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
     float out[6] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(expand(attrs, ov, ins[0]) == Status::ok);
 
     const float want[6] = {1, 2, 3, 1, 2, 3};
     for (int i = 0; i < 6; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -118,19 +119,19 @@ NNOPS_TEST(expand_rank_increase) {
 
     ExpandAttributes attrs;
     attrs.shape = {2, 2, 3};
-    auto op = Expand::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 3);
+    TensorDesc desc0;
+    expand_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 3);
 
     float out[12] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(expand(attrs, ov, ins[0]) == Status::ok);
 
     for (int i = 0; i < 12; ++i) {
         NNOPS_EXPECT_NEAR(out[i], data[i % 3], 1e-6f);
@@ -144,17 +145,17 @@ NNOPS_TEST(expand_minus_one_keeps_axis) {
 
     ExpandAttributes attrs;
     attrs.shape = {4, -1};
-    auto op = Expand::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
+    TensorDesc desc0;
+    expand_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
 
     float out[12] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(expand(attrs, ov, ins[0]) == Status::ok);
 
     for (int i = 0; i < 12; ++i) {
         NNOPS_EXPECT_NEAR(out[i], data[i % 3], 1e-6f);
@@ -170,15 +171,15 @@ NNOPS_TEST(tile_expand_reject_bad_attrs) {
     {
         TileAttributes attrs;
         attrs.repeats = {2};  // needs one per axis
-        auto op = Tile::create(attrs);
         const TensorDesc out_arr[] = {in.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, out_arr) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(tile_validate(attrs, in_arr, out_arr) == Status::invalid_argument);
     }
     {
         ExpandAttributes attrs;
         attrs.shape = {4, 3};  // 2 does not broadcast to 4
-        auto op = Expand::create(attrs);
-        auto descs = op->getOutputTensorDesc(in_arr);
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, descs) == Status::invalid_argument);
+        TensorDesc desc0;
+        expand_output_desc(attrs, in_arr, desc0);
+        NNOPS_EXPECT_TRUE(expand_validate(attrs, in_arr, std::span<const TensorDesc>(&desc0, 1)) ==
+                          Status::invalid_argument);
     }
 }

@@ -181,7 +181,7 @@ Status pad_entry(const PadAttributes& attrs, TensorView& output, const TensorVie
 } // anonymous namespace
 
 Status pad_cuda(const PadAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {

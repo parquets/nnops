@@ -972,8 +972,7 @@ void pooling_dispatch(const PoolingAttributes& attrs, TensorView& output,
 }
 
 Status pooling_cuda(const PoolingAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx,
-                    void* /*workspace*/)
+                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const DataType dtype = inputs[0].data_type();
     const bool in_int = dtype == DataType::s8 || dtype == DataType::u8;
@@ -1025,7 +1024,7 @@ TensorView lift_wide(const TensorView& v)
 /// and the translate is a slot shift. auto_pad is resolved here because the
 /// kernel only sees an explicit pad.
 Status pool1d_cuda(const Pool1DAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const TensorView& input = inputs[0];
     PoolingAttributes a{};
@@ -1049,7 +1048,7 @@ Status pool1d_cuda(const Pool1DAttributes& attrs, TensorView& output,
     TensorView out4 = lift_wide(output);
     TensorView in4 = lift_wide(input);
     const TensorView ins[1] = {in4};
-    return pooling_cuda(a, out4, std::span<const TensorView>(ins, 1), ctx, workspace);
+    return pooling_cuda(a, out4, std::span<const TensorView>(ins, 1), ctx);
 }
 
 } // namespace nnops::backend::cuda

@@ -44,6 +44,143 @@ using namespace nnops;
 
 namespace {
 
+std::vector<TensorDesc> resize_desc(const ResizeAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(resize_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status resize_run(const ResizeAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, out, inputs[0], ctx);
+}
+
+Status resize_run(const ResizeAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return resize(attrs, outs[0], inputs[0], ctx);
+}
+
+std::vector<TensorDesc> grid_sample_desc(const GridSampleAttributes& attrs,
+                                         std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(grid_sample_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, TensorView& out,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, out, inputs[0], inputs[1], ctx);
+}
+
+Status grid_sample_run(const GridSampleAttributes& attrs, std::span<TensorView> outs,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return grid_sample(attrs, outs[0], inputs[0], inputs[1], ctx);
+}
+
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+std::vector<TensorDesc> norm_desc(const NormAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(norm_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status norm_run(const NormAttributes& attrs, TensorView& out,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, out, norm_inputs(attrs, inputs), ctx);
+}
+
+Status norm_run(const NormAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return norm(attrs, outs[0], norm_inputs(attrs, inputs), ctx);
+}
+
+std::vector<TensorDesc> argmax_desc(const ArgMinMaxAttributes& attrs,
+                                    std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(argminmax_output_desc(attrs, inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, TensorView& out,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, out, inputs[0], ctx);
+}
+
+Status argmax_run(const ArgMinMaxAttributes& attrs, std::span<TensorView> outs,
+                  std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return argmax(attrs, outs[0], inputs[0], ctx);
+}
+
+}  // namespace
+
+namespace {
+
 /// A four-worker pool over the operator's own hooks.
 ComputeContext par_ctx(int nthreads = 4) {
     ComputeContext ctx;
@@ -117,7 +254,6 @@ NNOPS_TEST(parallel_concat_matches_serial) {
     const int64_t oshape[] = {N, H, W, 2 * C};
     ConcatAttributes attrs;
     attrs.axis = -1;
-    auto op = Concat::create(attrs, Backend::CPU);
 
     {
         TensorView va = nhwc(a, N, H, W, C);
@@ -125,7 +261,7 @@ NNOPS_TEST(parallel_concat_matches_serial) {
         TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, s.data(),
                       TensorLayout::NHWC);
         const TensorView ins[] = {va, vb};
-        op->compute(vo, ins);
+        concat(attrs, vo, ins);
     }
     {
         TensorView va = nhwc(a, N, H, W, C);
@@ -133,7 +269,7 @@ NNOPS_TEST(parallel_concat_matches_serial) {
         TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, p.data(),
                       TensorLayout::NHWC);
         const TensorView ins[] = {va, vb};
-        op->compute(vo, ins, par_ctx());
+        concat(attrs, vo, ins, par_ctx());
     }
     NNOPS_EXPECT_TRUE(same_f32(s, p));
 }
@@ -149,7 +285,6 @@ NNOPS_TEST(parallel_split_matches_serial) {
     SplitAttributes attrs;
     attrs.axis = -1;
     attrs.split = {C / 3, C / 3, C / 3};
-    auto op = Split::create(attrs, Backend::CPU);
 
     const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
         TensorView va = nhwc(a, N, H, W, C);
@@ -162,7 +297,7 @@ NNOPS_TEST(parallel_split_matches_serial) {
                       TensorLayout::NHWC);
         const TensorView ins[] = {va};
         TensorView outs[] = {v0, v1, v2};
-        op->compute(outs, ins, ctx);
+        split(attrs, outs, ins[0], ctx);
     };
     run(s, ComputeContext{});
     run(p, par_ctx());
@@ -179,12 +314,11 @@ NNOPS_TEST(parallel_expand_and_pad_match_serial) {
         std::vector<float> s(static_cast<size_t>(N * Hh * S * C), -7.0f);
         std::vector<float> p(s.size(), -7.0f);
         ExpandAttributes attrs;
-        auto op = Expand::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView va(std::span<const int64_t>(ishape, 4), DataType::f32, a.data());
             TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, dst.data());
             const TensorView ins[] = {va};
-            op->compute(vo, ins, ctx);
+            expand(attrs, vo, ins[0], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -201,13 +335,12 @@ NNOPS_TEST(parallel_expand_and_pad_match_serial) {
     attrs.pads = {0, 1, 1, 0, 0, 1, 1, 0};
     attrs.mode = PadAttributes::Mode::Constant;
     attrs.constant_value = 0.25f;
-    auto op = Pad::create(attrs, Backend::CPU);
     const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
         TensorView vx = nhwc(x, N, H, W, Cc);
         TensorView vo(std::span<const int64_t>(pshape, 4), DataType::f32, dst.data(),
                       TensorLayout::NHWC);
         const TensorView ins[] = {vx};
-        op->compute(vo, ins, ctx);
+        pad(attrs, vo, ins[0], ctx);
     };
     run(s2, ComputeContext{});
     run(p2, par_ctx());
@@ -231,13 +364,12 @@ NNOPS_TEST(parallel_gather_scatter_flatten_match_serial) {
         std::vector<float> p(s.size(), -7.0f);
         GatherAttributes attrs;
         attrs.axis = 0;
-        auto op = Gather::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vw(std::span<const int64_t>(wshape, 2), DataType::f32, w.data());
             TensorView vi(std::span<const int64_t>(ishape, 1), DataType::s32, idx.data());
             TensorView vo(std::span<const int64_t>(oshape, 2), DataType::f32, dst.data());
             const TensorView ins[] = {vw, vi};
-            op->compute(vo, ins, ctx);
+            gather(attrs, vo, ins[0], ins[1], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -259,14 +391,13 @@ NNOPS_TEST(parallel_gather_scatter_flatten_match_serial) {
         std::vector<float> s(static_cast<size_t>(R * Dr), -7.0f);
         std::vector<float> p(s.size(), -7.0f);
         ScatterNDAttributes attrs;
-        auto op = ScatterND::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vd(std::span<const int64_t>(dshape, 2), DataType::f32, data.data());
             TensorView vi(std::span<const int64_t>(ishape, 2), DataType::s64, sidx.data());
             TensorView vu(std::span<const int64_t>(ushape, 2), DataType::f32, upd.data());
             TensorView vo(std::span<const int64_t>(dshape, 2), DataType::f32, dst.data());
             const TensorView ins[] = {vd, vi, vu};
-            op->compute(vo, ins, ctx);
+            scatter_nd(attrs, vo, ins[0], ins[1], ins[2], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -281,12 +412,11 @@ NNOPS_TEST(parallel_gather_scatter_flatten_match_serial) {
         std::vector<float> s(static_cast<size_t>(N * H * W * Cc), -7.0f);
         std::vector<float> p(s.size(), -7.0f);
         FlattenAttributes attrs;
-        auto op = Flatten::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vx = nhwc(x, N, H, W, Cc);
             TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, dst.data());
             const TensorView ins[] = {vx};
-            op->compute(vo, ins, ctx);
+            flatten(attrs, vo, ins[0], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -307,13 +437,12 @@ NNOPS_TEST(parallel_broadcast_ops_match_serial) {
         std::vector<float> p(s.size(), -7.0f);
         EltwiseAttributes attrs;
         attrs.type = EltwiseType::Add;
-        auto op = Eltwise::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView va(std::span<const int64_t>(ashape, 2), DataType::f32, a.data());
             TensorView vb(std::span<const int64_t>(bshape, 1), DataType::f32, b.data());
             TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, dst.data());
             const TensorView ins[] = {va, vb};
-            op->compute(vo, ins, ctx);
+            eltwise(attrs, vo, ins[0], ins[1], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -331,14 +460,13 @@ NNOPS_TEST(parallel_broadcast_ops_match_serial) {
         std::vector<float> s(static_cast<size_t>(M * Nn), -7.0f);
         std::vector<float> p(s.size(), -7.0f);
         WhereAttributes attrs;
-        auto op = Where::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vm(std::span<const int64_t>(mshape, 2), DataType::u8, mask.data());
             TensorView vx(std::span<const int64_t>(ashape, 2), DataType::f32, a.data());
             TensorView vy(std::span<const int64_t>(ashape, 2), DataType::f32, y.data());
             TensorView vo(std::span<const int64_t>(ashape, 2), DataType::f32, dst.data());
             const TensorView ins[] = {vm, vx, vy};
-            op->compute(vo, ins, ctx);
+            where(attrs, vo, ins[0], ins[1], ins[2], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -352,13 +480,12 @@ NNOPS_TEST(parallel_broadcast_ops_match_serial) {
         std::vector<uint8_t> p(s.size(), 9);
         CompareAttributes attrs;
         attrs.type = CompareType::Greater;
-        auto op = Compare::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<uint8_t>& dst, const ComputeContext& ctx) {
             TensorView va(std::span<const int64_t>(ashape, 2), DataType::f32, a.data());
             TensorView vb(std::span<const int64_t>(bshape2, 2), DataType::f32, b.data());
             TensorView vo(std::span<const int64_t>(ashape, 2), DataType::u8, dst.data());
             const TensorView ins[] = {va, vb};
-            op->compute(vo, ins, ctx);
+            compare(attrs, vo, ins[0], ins[1], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -377,13 +504,12 @@ NNOPS_TEST(parallel_spatial_ops_match_serial) {
         ResizeAttributes attrs;
         attrs.mode = ResizeMode::Linear;
         attrs.coord_mode = CoordinateTransformMode::HalfPixel;
-        auto op = Resize::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView va = nhwc(a, N, H, W, C);
             TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, dst.data(),
                           TensorLayout::NHWC);
             const TensorView ins[] = {va};
-            op->compute(vo, ins, ctx);
+            resize_run(attrs, vo, ins, ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -405,14 +531,13 @@ NNOPS_TEST(parallel_spatial_ops_match_serial) {
         attrs.mode = GridSampleMode::Bilinear;
         attrs.padding_mode = GridSamplePaddingMode::Zeros;
         attrs.align_corners = false;
-        auto op = GridSample::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView va = nhwc(a, N, H, W, C);
             TensorView vg(std::span<const int64_t>(gshape, 4), DataType::f32, grid.data());
             TensorView vo(std::span<const int64_t>(oshape, 4), DataType::f32, dst.data(),
                           TensorLayout::NHWC);
             const TensorView ins[] = {va, vg};
-            op->compute(vo, ins, ctx);
+            grid_sample_run(attrs, vo, ins, ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -435,7 +560,6 @@ NNOPS_TEST(parallel_spatial_ops_match_serial) {
         NormAttributes attrs;
         attrs.type = NormType::BatchNorm;
         attrs.spatial = true;
-        auto op = Norm::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vx = nhwc(a, N, H, W, C);
             TensorView vo(std::span<const int64_t>(vx.shape_span().data(), 4), DataType::f32,
@@ -445,7 +569,7 @@ NNOPS_TEST(parallel_spatial_ops_match_serial) {
             TensorView vm(std::span<const int64_t>(cshape, 1), DataType::f32, me.data());
             TensorView vv(std::span<const int64_t>(cshape, 1), DataType::f32, va.data());
             const TensorView ins[] = {vx, vs, vb, vm, vv};
-            op->compute(vo, ins, ctx);
+            norm_run(attrs, vo, ins, ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -467,12 +591,12 @@ NNOPS_TEST(parallel_rope_matches_serial) {
         attrs.rotary_dim = D;
         attrs.interleaved = interleaved;
         attrs.base = 10000.0f;
-        auto op = RoPE::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView va(std::span<const int64_t>(shape, 4), DataType::f32, a.data());
             TensorView vo(std::span<const int64_t>(shape, 4), DataType::f32, dst.data());
-            const TensorView ins[] = {va};
-            op->compute(vo, ins, ctx);
+            RoPEInputs in;
+            in.input = va;
+            rope(attrs, vo, in, ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -492,12 +616,11 @@ NNOPS_TEST(parallel_reductions_match_serial) {
         ArgMinMaxAttributes attrs;
         attrs.type = ArgMinMaxType::Max;
         attrs.axis = -1;
-        auto op = ArgMax::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<int64_t>& dst, const ComputeContext& ctx) {
             TensorView va(std::span<const int64_t>(ashape, 4), DataType::f32, a.data());
             TensorView vo(std::span<const int64_t>(oshape, 3), DataType::s64, dst.data());
             const TensorView ins[] = {va};
-            op->compute(vo, ins, ctx);
+            argmax_run(attrs, vo, ins, ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());
@@ -519,14 +642,13 @@ NNOPS_TEST(parallel_reductions_match_serial) {
         std::vector<float> p(s.size(), -7.0f);
         QuantLinearAttributes attrs;
         attrs.axis = -1;
-        auto op = DequantizeLinear::create(attrs, Backend::CPU);
         const auto run = [&](std::vector<float>& dst, const ComputeContext& ctx) {
             TensorView vq(std::span<const int64_t>(qshape, 2), DataType::s8, q.data());
             TensorView vs(std::span<const int64_t>(sshape, 1), DataType::f32, sc.data());
             TensorView vz(std::span<const int64_t>(sshape, 1), DataType::s8, zp.data());
             TensorView vo(std::span<const int64_t>(qshape, 2), DataType::f32, dst.data());
             const TensorView ins[] = {vq, vs, vz};
-            op->compute(vo, ins, ctx);
+            dequantize_linear(attrs, vo, ins[0], ins[1], ins[2], ctx);
         };
         run(s, ComputeContext{});
         run(p, par_ctx());

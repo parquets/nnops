@@ -133,8 +133,10 @@ inline bool recurrent_activation_ok(RnnActivation a) noexcept
 
 /// Descriptor-only twin of recurrent_run's checks: every rule the ONNX schema
 /// states about the shapes, plus the ones this library adds (peepholes
-/// unsupported). An absent optional is a rank-0 descriptor.
-inline Status recurrent_check(Backend be, const RecurrentSpec& s,
+/// unsupported). An absent optional is a rank-0 descriptor. Backend-free: the
+/// float dtype set is the one some backend in this build carries, and the
+/// per-backend half (bf16) is the compute entry's recurrent_bf16_gate.
+inline Status recurrent_check(const RecurrentSpec& s,
                               std::span<const TensorDesc> inputs,
                               std::span<const TensorDesc> outputs, bool with_cell)
 {
@@ -154,8 +156,8 @@ inline Status recurrent_check(Backend be, const RecurrentSpec& s,
     NNOPS_TRY(check_rank(w.rank, w_packed ? 1 : 3));
     NNOPS_TRY(check_rank(r.rank, 3));
 
-    if (!dtype_in<DataType::f32, DataType::f16, DataType::s8>(be, x.dtype) ||
-        !dtype_in<DataType::f32, DataType::f16, DataType::s8>(be, w.dtype)) {
+    if (!dtype_admitted<DataType::f32, DataType::f16, DataType::s8>(x.dtype) ||
+        !dtype_admitted<DataType::f32, DataType::f16, DataType::s8>(w.dtype)) {
         return Status::unsupported;
     }
     const int64_t G = recurrent_gates(s.mode);
@@ -349,6 +351,87 @@ inline void recurrent_prepack(Backend backend, const RecurrentSpec& s,
     const Status packed = backend::cpu::recurrent_pack_weights(p, w, r, bias, outputs[0], ctx);
     NNOPS_ASSERT(is_ok(packed));
     (void)packed;
+}
+
+/// The named inputs back to the positional list the kernel reads, trailing
+/// empty slots dropped. The eight slots are ONNX's input order.
+inline size_t recurrent_flatten(const RecurrentInputs& in, TensorView* slots) noexcept
+{
+    slots[0] = in.x;
+    slots[1] = in.w;
+    slots[2] = in.r;
+    slots[3] = in.b;
+    slots[4] = in.sequence_lens;
+    slots[5] = in.initial_h;
+    slots[6] = in.initial_c;
+    slots[7] = in.p;
+    size_t n = 8;
+    while (n > 0 && slots[n - 1].is_empty()) {
+        --n;
+    }
+    return n;
+}
+
+/// The per-backend bf16 gate over a call whose optional views may be empty —
+/// check_views() would reject an empty slot, so the scan is done here instead.
+inline Status recurrent_bf16_gate(Backend be, std::span<TensorView> outputs,
+                                  std::span<const TensorView> inputs) noexcept
+{
+    const bool ok = backend_has_bf16(be);
+    if (ok) {
+        return Status::ok;
+    }
+    for (const auto& v : inputs) {
+        if (!v.is_empty() && v.data_type() == DataType::bf16) {
+            return Status::unsupported;
+        }
+    }
+    for (const auto& v : outputs) {
+        if (!v.is_empty() && v.data_type() == DataType::bf16) {
+            return Status::unsupported;
+        }
+    }
+    return Status::ok;
+}
+
+/// The free prepack pair's query: run the pack against an empty destination and
+/// hand back what it asked for. An unpacksable weight leaves it empty, which is
+/// the documented "no packed form" answer.
+inline Status recurrent_prepack_query(Backend be, const RecurrentSpec& s,
+                                      std::span<const TensorView> inputs,
+                                      const ComputeContext& ctx, TensorDesc& out)
+{
+    if (inputs.size() < 3) {
+        return Status::invalid_argument;
+    }
+    TensorView dst{};
+    TensorView q[1] = {dst};
+    recurrent_prepack(be, s, inputs, q, ctx);
+    // The answer carries no storage — rank separates it from "no packed form",
+    // not is_empty(), which is the question that was asked.
+    if (q[0].rank() < 1) {
+        return Status::unsupported;
+    }
+    out = q[0].desc();
+    return Status::ok;
+}
+
+/// The free prepack pair's fill: the query first (so an unpacksable weight is
+/// reported as unsupported rather than silently skipped), then the caller's
+/// buffer must hold the shape the query named.
+inline Status recurrent_prepack_fill(Backend be, const RecurrentSpec& s,
+                                     std::span<const TensorView> inputs, TensorView& dst,
+                                     const ComputeContext& ctx)
+{
+    TensorDesc need;
+    NNOPS_TRY(recurrent_prepack_query(be, s, inputs, ctx, need));
+    if (dst.is_empty() || dst.layout() != need.layout || dst.data_type() != need.dtype ||
+        dst.numel() < need.numel()) {
+        return Status::invalid_argument;
+    }
+    TensorView d[1] = {dst};
+    recurrent_prepack(be, s, inputs, d, ctx);
+    return Status::ok;
 }
 
 /// The quantized route's checks that need the views rather than the descriptors:

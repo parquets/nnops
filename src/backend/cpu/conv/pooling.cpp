@@ -355,8 +355,7 @@ inline PoolingAttributes full_extent_window(PoolingAttributes attrs, const Tenso
 } // anonymous namespace
 
 Status pooling_cpu(const PoolingAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
     const auto odtype = output.data_type();
@@ -420,7 +419,7 @@ Status pooling_cpu(const PoolingAttributes& attrs, TensorView& output,
 /// because the kernel only sees an explicit pad; quantized pooling stays
 /// NHWC and has no adaptive form, both inherited from the 2D kernel.
 Status pool1d_cpu(const Pool1DAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void* workspace)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
 
@@ -446,7 +445,7 @@ Status pool1d_cpu(const Pool1DAttributes& attrs, TensorView& output,
     TensorView out4 = lift_wide(output);
     TensorView in4 = lift_wide(input);
     const TensorView ins[1] = {in4};
-    return pooling_cpu(a, out4, std::span<const TensorView>(ins, 1), ctx, workspace);
+    return pooling_cpu(a, out4, std::span<const TensorView>(ins, 1), ctx);
 }
 
 } // namespace nnops::backend::cpu

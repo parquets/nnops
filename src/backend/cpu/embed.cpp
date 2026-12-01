@@ -155,7 +155,7 @@ void embed_int8_dequant_impl(const EmbedAttributes& /*attrs*/, TensorView& outpu
 } // anonymous namespace
 
 Status embed_cpu(const EmbedAttributes& attrs, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto w_dtype = inputs[0].data_type();
     const auto o_dtype = output.data_type();

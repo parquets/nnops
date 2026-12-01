@@ -43,8 +43,7 @@ namespace nnops::backend::cpu::reference {
     void conv3d_channel_first_ref(const Conv3DAttributes& attrs,
                                   TensorView& output,
                                   std::span<const TensorView> inputs,
-                                  const ComputeContext& ctx,
-                                  void* workspace);
+                                  const ComputeContext& ctx);
 }
 
 namespace {
@@ -167,16 +166,16 @@ void run_one(const Case& c, int nt, int rounds)
     TensorView in_cl(std::span<const int64_t>(in_cl_dims, 5), DataType::f32,
                      const_cast<float*>(in_cl_vec.data()), TensorLayout::NDHWC);
 
-    auto op = Conv3D::create(c.attrs, Backend::CPU);
     const TensorDesc d[] = {in_cl.desc(), w_view.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    const auto numel = static_cast<size_t>(descs[0].numel());
+    TensorDesc out_desc;
+    nnops::test::check_ok(conv3d_output_desc(c.attrs, d, out_desc), "descriptor");
+    const auto numel = static_cast<size_t>(out_desc.numel());
 
     // Channel-last output for the operator, dense for the reference.
-    const int64_t ref_dims[] = {c.in_shape[0], OC, descs[0].dims[1],
-                                descs[0].dims[2], descs[0].dims[3]};
+    const int64_t ref_dims[] = {c.in_shape[0], OC, out_desc.dims[1],
+                                out_desc.dims[2], out_desc.dims[3]};
     std::vector<float> out_buf(numel, 0.0f);
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    auto out = test::make_channel_first(out_desc, out_buf.data());
     std::vector<float> ref_buf(numel, 0.0f);
     TensorView ref_out(std::span<const int64_t>(ref_dims, 5), DataType::f32,
                        ref_buf.data(), TensorLayout::Dense);
@@ -189,11 +188,11 @@ void run_one(const Case& c, int nt, int rounds)
     const TensorView ins[] = {in_cl, w_view};
     TensorView outs[] = {out};
 
-    auto arm_op = [&]() { op->compute(outs, ins, use_ctx); };
+    auto arm_op = [&]() { conv3d(c.attrs, outs[0], ins[0], ins[1], {}, use_ctx); };
     auto arm_ref = [&]() {
         const TensorView ref_ins[] = {in_view, w_view};
         backend::cpu::reference::conv3d_channel_first_ref(c.attrs, ref_out, ref_ins,
-                                                          use_ctx, nullptr);
+                                                          use_ctx);
     };
 
     // The operator arm is sub-millisecond on the smaller rows, where a single
@@ -218,9 +217,9 @@ void run_one(const Case& c, int nt, int rounds)
     const double ref_t = median_of(ref_ms);
     const double null_pct_med = median_of(null_pct);
 
-    const int64_t OD = descs[0].dims[1];
-    const int64_t OH = descs[0].dims[2];
-    const int64_t OW = descs[0].dims[3];
+    const int64_t OD = out_desc.dims[1];
+    const int64_t OH = out_desc.dims[2];
+    const int64_t OW = out_desc.dims[3];
     const double flops = 2.0 * static_cast<double>(N) * static_cast<double>(OC) *
                          static_cast<double>(IC_per_G) *
                          static_cast<double>(OD * OH * OW) *
@@ -273,11 +272,12 @@ void run_one_i8(const Case& c, int nt, int rounds)
                   TensorLayout::NDHWC, qa);
     TensorView wt(std::span<const int64_t>(w_dims, 5), DataType::s8, w.data(),
                   TensorLayout::DHWIO);
-    auto op = Conv3D::create(attrs, Backend::CPU);
     const TensorDesc d[] = {in.desc(), wt.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    std::vector<uint8_t> out_buf(descs[0].nbytes(), 0);
-    TensorView out(descs[0].dims, DataType::u8, out_buf.data(), TensorLayout::NDHWC);
+    TensorDesc out_desc;
+    nnops::test::check_ok(conv3d_output_desc(attrs, d, out_desc), "descriptor");
+    std::vector<uint8_t> out_buf(static_cast<size_t>(out_desc.nbytes()), 0);
+    TensorView out(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), DataType::u8, out_buf.data(),
+                   TensorLayout::NDHWC);
 
     BenchPool pool(nt);
     ComputeContext ctx = nnops::test::bench_context();
@@ -285,14 +285,14 @@ void run_one_i8(const Case& c, int nt, int rounds)
     const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
     const TensorView ins[] = {in, wt};
     TensorView outs[] = {out};
-    auto arm = [&]() { op->compute(outs, ins, use_ctx); };
+    auto arm = [&]() { conv3d(attrs, outs[0], ins[0], ins[1], {}, use_ctx); };
     arm();
 
     std::vector<double> ms;
     for (int r = 0; r < rounds; ++r) { ms.push_back(time_ms(arm, 20)); }
     const double t = median_of(ms);
 
-    const int64_t OD = descs[0].dims[1], OH = descs[0].dims[2], OW = descs[0].dims[3];
+    const int64_t OD = out_desc.dims[1], OH = out_desc.dims[2], OW = out_desc.dims[3];
     const double gops = 2.0 * static_cast<double>(N) * static_cast<double>(OC) *
                         static_cast<double>(IC_per_G) *
                         static_cast<double>(OD * OH * OW) * static_cast<double>(karea) / 1e9;
@@ -300,7 +300,7 @@ void run_one_i8(const Case& c, int nt, int rounds)
 }
 
 /// The prepacked filter against the raw one on the same values — what
-/// Conv3D::prepackWeights buys, since the raw route re-packs B inside MatMul on
+/// conv3d_prepack buys, since the raw route re-packs B inside MatMul on
 /// every call.
 void run_one_prepack(const Case& c, int nt, int rounds)
 {
@@ -319,30 +319,32 @@ void run_one_prepack(const Case& c, int nt, int rounds)
     TensorView in_cl(std::span<const int64_t>(in_cl_dims, 5), DataType::f32,
                      const_cast<float*>(in_cl_vec.data()), TensorLayout::NDHWC);
 
-    auto op = Conv3D::create(c.attrs, Backend::CPU);
     std::vector<uint8_t> blob;
     TensorView wpacked;
     {
-        TensorView q;
-        const TensorView wi[] = {w};
-        TensorView wq[] = {q};
-        op->prepackWeights(wi, wq);
-        q = wq[0];
-        if (q.rank() == 0) {
+        ComputeContext qctx = nnops::test::bench_context();
+        TensorDesc q;
+        if (!is_ok(conv3d_prepack_desc(c.attrs, w, qctx, q)) || q.rank == 0) {
             std::printf("    %-36s | no packed form\n", c.name);
             return;
         }
-        blob.assign(q.storage_bytes(), 0);
-        wpacked = TensorView(q.shape_span(), q.data_type(), blob.data(), q.pitch(), q.layout(),
-                             q.quant_params());
-        TensorView wf[] = {wpacked};
-        op->prepackWeights(wi, wf);
+        const int64_t pitch =
+            q.row_stride_elems * static_cast<int64_t>(data_type_stride_unit(q.dtype));
+        const TensorView qv(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, nullptr, pitch, q.layout);
+        blob.assign(qv.storage_bytes(), 0);
+        wpacked = TensorView(std::span<const int64_t>(q.dims.data(), static_cast<size_t>(q.rank)), q.dtype, blob.data(), pitch, q.layout,
+                             w.quant_params());
+        if (!is_ok(conv3d_prepack(c.attrs, w, wpacked, qctx))) {
+            std::printf("    %-36s | pack failed\n", c.name);
+            return;
+        }
     }
 
     const TensorDesc d[] = {in_cl.desc(), w.desc()};
-    const auto descs = op->getOutputTensorDesc(d);
-    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
-    auto out = test::make_channel_first(descs[0], out_buf.data());
+    TensorDesc out_desc;
+    nnops::test::check_ok(conv3d_output_desc(c.attrs, d, out_desc), "descriptor");
+    std::vector<float> out_buf(static_cast<size_t>(out_desc.numel()), 0.0f);
+    auto out = test::make_channel_first(out_desc, out_buf.data());
     TensorView outs[] = {out};
 
     BenchPool pool(nt);
@@ -352,8 +354,10 @@ void run_one_prepack(const Case& c, int nt, int rounds)
 
     const TensorView raw_ins[] = {in_cl, w};
     const TensorView packed_ins[] = {in_cl, wpacked};
-    auto arm_raw = [&]() { op->compute(outs, raw_ins, use_ctx); };
-    auto arm_packed = [&]() { op->compute(outs, packed_ins, use_ctx); };
+    auto arm_raw = [&]() { conv3d(c.attrs, outs[0], raw_ins[0], raw_ins[1], {}, use_ctx); };
+    auto arm_packed = [&]() {
+        conv3d(c.attrs, outs[0], packed_ins[0], packed_ins[1], {}, use_ctx);
+    };
     arm_raw();
     arm_packed();
 

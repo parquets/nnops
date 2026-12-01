@@ -106,7 +106,7 @@ Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group
                                              DataType weight_dtype, bool sme = false) noexcept;
 
 /// The blob the filter prepacks into — the query half of the two-step pack,
-/// what Conv3D::prepackWeights returns. Shape [OC, ⌈elems / OC⌉] with an
+/// what conv3d_prepack returns. Shape [OC, ⌈elems / OC⌉] with an
 /// explicit pitch, like the other conv blobs; rank 0 for a filter with no
 /// packed form.
 TensorDesc conv3d_packed_weight_desc(const Conv3DAttributes& attrs, const TensorDesc& weight);

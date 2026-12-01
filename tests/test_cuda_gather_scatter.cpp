@@ -83,7 +83,8 @@ NNOPS_TEST(cuda_gather_axis0) {
     HostTensor d = rnd({5, 3}, DataType::f32, true);
     HostTensor i = idxs({2}, DataType::s64, {1, -1});   // -1 wraps to row 4
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) { return Gather::create(GatherAttributes{0}, be); },
+    run_op_both(free_op(GatherAttributes{0}, gather_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                 std::span<const HostTensor>(in), "cuda_gather_axis0");
 }
 
@@ -91,7 +92,8 @@ NNOPS_TEST(cuda_gather_axis1_2d_indices) {
     HostTensor d = rnd({2, 3}, DataType::f32);
     HostTensor i = idxs({2, 2}, DataType::s32, {2, 0, -1, 1});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) { return Gather::create(GatherAttributes{1}, be); },
+    run_op_both(free_op(GatherAttributes{1}, gather_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                 std::span<const HostTensor>(in), "cuda_gather_axis1");
 }
 
@@ -99,7 +101,8 @@ NNOPS_TEST(cuda_gather_3d_mid_axis) {
     HostTensor d = rnd({2, 4, 3}, DataType::f16);
     HostTensor i = idxs({2, 2, 2}, DataType::s64, {0, 3, 2, 1, 3, 0, 1, 2});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) { return Gather::create(GatherAttributes{1}, be); },
+    run_op_both(free_op(GatherAttributes{1}, gather_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                 std::span<const HostTensor>(in), "cuda_gather_3d_mid");
 }
 
@@ -109,7 +112,8 @@ NNOPS_TEST(cuda_gather_rank1_data) {
     HostTensor d = raw({6}, DataType::s32);
     HostTensor i = idxs({4}, DataType::s32, {5, 0, 3, 2});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) { return Gather::create(GatherAttributes{0}, be); },
+    run_op_both(free_op(GatherAttributes{0}, gather_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                 std::span<const HostTensor>(in), "cuda_gather_rank1");
 }
 
@@ -117,7 +121,8 @@ NNOPS_TEST(cuda_gather_int_data) {
     HostTensor d = raw({3, 4}, DataType::s64);
     HostTensor i = idxs({2, 2}, DataType::s64, {0, 2, 1, 0});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) { return Gather::create(GatherAttributes{1}, be); },
+    run_op_both(free_op(GatherAttributes{1}, gather_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
                 std::span<const HostTensor>(in), "cuda_gather_s64");
 }
 
@@ -130,9 +135,8 @@ NNOPS_TEST(cuda_gather_elements_axis0) {
     HostTensor i = idxs({3, 4}, DataType::s64,
                         {0, 1, 2, 0, 2, 0, 1, 2, 1, 2, 0, -1});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) {
-        return GatherElements::create(GatherElementsAttributes{0}, be);
-    }, std::span<const HostTensor>(in), "cuda_gather_elements_axis0");
+    run_op_both(free_op(GatherElementsAttributes{0}, gather_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_elements_axis0");
 }
 
 NNOPS_TEST(cuda_gather_elements_axis1) {
@@ -141,9 +145,8 @@ NNOPS_TEST(cuda_gather_elements_axis1) {
                         {0, 1, 2, 3, 3, 2, 1, 0, -1, 0, 1, 2,
                          3, 0, 2, 1, 1, 1, 1, 1, 0, 3, 2, 1});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) {
-        return GatherElements::create(GatherElementsAttributes{2}, be);
-    }, std::span<const HostTensor>(in), "cuda_gather_elements_axis2");
+    run_op_both(free_op(GatherElementsAttributes{2}, gather_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_elements_axis2");
 }
 
 // ============================================================
@@ -156,9 +159,8 @@ NNOPS_TEST(cuda_gather_nd_slice) {
     HostTensor d = rnd({2, 3, 4}, DataType::f32, true);
     HostTensor i = idxs({2, 2}, DataType::s64, {0, 1, 1, -1});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) {
-        return GatherND::create(GatherNDAttributes{0}, be);
-    }, std::span<const HostTensor>(in), "cuda_gather_nd_slice");
+    run_op_both(free_op(GatherNDAttributes{0}, gather_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_slice");
 }
 
 NNOPS_TEST(cuda_gather_nd_scalar) {
@@ -167,18 +169,16 @@ NNOPS_TEST(cuda_gather_nd_scalar) {
     HostTensor d = raw({3, 2, 4}, DataType::s8);
     HostTensor i = idxs({2, 3}, DataType::s32, {2, 1, -1, 0, 0, 3});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) {
-        return GatherND::create(GatherNDAttributes{0}, be);
-    }, std::span<const HostTensor>(in), "cuda_gather_nd_scalar");
+    run_op_both(free_op(GatherNDAttributes{0}, gather_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_scalar");
 }
 
 NNOPS_TEST(cuda_gather_nd_batch) {
     HostTensor d = rnd({2, 3, 4}, DataType::f16);
     HostTensor i = idxs({2, 1, 2}, DataType::s64, {2, 3, 0, 1});
     const HostTensor in[] = {std::move(d), std::move(i)};
-    run_op_both([](Backend be) {
-        return GatherND::create(GatherNDAttributes{1}, be);
-    }, std::span<const HostTensor>(in), "cuda_gather_nd_batch");
+    run_op_both(free_op(GatherNDAttributes{1}, gather_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_batch");
 }
 
 // ============================================================
@@ -191,9 +191,8 @@ NNOPS_TEST(cuda_scatter_elements_none) {
         HostTensor i = idxs({1, 3}, DataType::s64, {1, 0, -1});
         HostTensor u = rnd({1, 3}, dt, false, 41);
         const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-        run_op_both([](Backend be) {
-            return ScatterElements::create(ScatterElementsAttributes{0}, be);
-        }, std::span<const HostTensor>(in), "cuda_scatter_elements_none");
+        run_op_both(free_op(ScatterElementsAttributes{0}, scatter_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_elements_none");
     }
 }
 
@@ -202,9 +201,8 @@ NNOPS_TEST(cuda_scatter_elements_axis1) {
     HostTensor i = idxs({2, 2}, DataType::s32, {3, 0, 1, 2});
     HostTensor u = rnd({2, 2}, DataType::f32, false, 43);
     const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-    run_op_both([](Backend be) {
-        return ScatterElements::create(ScatterElementsAttributes{1}, be);
-    }, std::span<const HostTensor>(in), "cuda_scatter_elements_axis1");
+    run_op_both(free_op(ScatterElementsAttributes{1}, scatter_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_elements_axis1");
 }
 
 NNOPS_TEST(cuda_scatter_elements_add) {
@@ -214,10 +212,8 @@ NNOPS_TEST(cuda_scatter_elements_add) {
     HostTensor i = idxs({3, 2}, DataType::s64, {0, 1, 2, 3, 1, 0});
     HostTensor u = rnd({3, 2}, DataType::f32, false, 47);
     const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-    run_op_both([](Backend be) {
-        return ScatterElements::create(
-            ScatterElementsAttributes{1, ScatterReduction::Add}, be);
-    }, std::span<const HostTensor>(in), "cuda_scatter_elements_add");
+    run_op_both(free_op(ScatterElementsAttributes{1, ScatterReduction::Add}, scatter_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_elements_add");
 }
 
 NNOPS_TEST(cuda_scatter_elements_int_add_repeats) {
@@ -225,10 +221,8 @@ NNOPS_TEST(cuda_scatter_elements_int_add_repeats) {
     HostTensor i = idxs({3, 2}, DataType::s32, {0, 0, 1, 1, 0, 0});
     HostTensor u = raw({3, 2}, DataType::s32);
     const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-    run_op_both([](Backend be) {
-        return ScatterElements::create(
-            ScatterElementsAttributes{1, ScatterReduction::Add}, be);
-    }, std::span<const HostTensor>(in), "cuda_scatter_elements_int_add");
+    run_op_both(free_op(ScatterElementsAttributes{1, ScatterReduction::Add}, scatter_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_elements_int_add");
 }
 
 NNOPS_TEST(cuda_scatter_elements_mul) {
@@ -236,10 +230,8 @@ NNOPS_TEST(cuda_scatter_elements_mul) {
     HostTensor i = idxs({2, 2}, DataType::s64, {4, 0, 2, 3});
     HostTensor u = rnd({2, 2}, DataType::f32, false, 53);
     const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-    run_op_both([](Backend be) {
-        return ScatterElements::create(
-            ScatterElementsAttributes{1, ScatterReduction::Mul}, be);
-    }, std::span<const HostTensor>(in), "cuda_scatter_elements_mul");
+    run_op_both(free_op(ScatterElementsAttributes{1, ScatterReduction::Mul}, scatter_elements_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_elements_mul");
 }
 
 // ============================================================
@@ -252,9 +244,8 @@ NNOPS_TEST(cuda_scatter_nd_none) {
     HostTensor i = idxs({2, 2}, DataType::s64, {0, 1, -1, 0});
     HostTensor u = rnd({2, 4}, DataType::f32, false, 59);
     const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-    run_op_both([](Backend be) {
-        return ScatterND::create(ScatterNDAttributes{ScatterReduction::None}, be);
-    }, std::span<const HostTensor>(in), "cuda_scatter_nd_none");
+    run_op_both(free_op(ScatterNDAttributes{ScatterReduction::None}, scatter_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_nd(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_nd_none");
 }
 
 NNOPS_TEST(cuda_scatter_nd_add_and_f16) {
@@ -263,18 +254,16 @@ NNOPS_TEST(cuda_scatter_nd_add_and_f16) {
         HostTensor i = idxs({2, 1}, DataType::s32, {1, 3});
         HostTensor u = rnd({2, 3}, DataType::f32, false, 61);
         const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-        run_op_both([](Backend be) {
-            return ScatterND::create(ScatterNDAttributes{ScatterReduction::Add}, be);
-        }, std::span<const HostTensor>(in), "cuda_scatter_nd_add");
+        run_op_both(free_op(ScatterNDAttributes{ScatterReduction::Add}, scatter_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_nd(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_nd_add");
     }
     {
         HostTensor d = rnd({2, 3, 2}, DataType::f16);
         HostTensor i = idxs({2, 2}, DataType::s64, {0, 2, 1, 0});
         HostTensor u = rnd({2, 2}, DataType::f16, false, 67);
         const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
-        run_op_both([](Backend be) {
-            return ScatterND::create(ScatterNDAttributes{ScatterReduction::None}, be);
-        }, std::span<const HostTensor>(in), "cuda_scatter_nd_f16");
+        run_op_both(free_op(ScatterNDAttributes{ScatterReduction::None}, scatter_nd_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return scatter_nd(a, o[0], i[0], i[1], i[2], c); }), std::span<const HostTensor>(in), "cuda_scatter_nd_f16");
     }
 }
 

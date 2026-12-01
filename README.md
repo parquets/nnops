@@ -7,7 +7,7 @@ A self-contained, **zero-dependency** C++23 operator library for neural-network 
 ## Highlights
 
 - **Zero third-party dependencies** on the CPU path (only the C++ standard library).
-- **Multi-backend dispatch** — `Backend::CPU` (x86_64 / aarch64), `Backend::CUDA`, `Backend::Vulkan` — selected per operator at creation.
+- **Multi-backend dispatch** — `Backend::CPU` (x86_64 / aarch64), `Backend::CUDA`, `Backend::Vulkan` — selected per call through `ComputeContext::backend`.
 - **SIMD kernels** for the hot path: AVX2 + FMA + F16C + AVX-VNNI on x86_64, NEON (with native fp16) on aarch64, with a scalar fallback and naive *reference* kernels kept as a correctness baseline.
 - **Fusion-friendly** — an `Epilogue` (activation / quantization) fused into Conv/MatMul/Linear write-back, and an `add_to` flag that turns every elementwise-ish op into a residual accumulate.
 - **Explicit memory model** — a non-owning `TensorView` with a pitch (row-stride) layout, so padded/aligned buffers are first-class.
@@ -64,7 +64,8 @@ cmake --install build --config Release --prefix <prefix>
 
 ## Quick start
 
-Operators use a class API: `Op::create(attrs, backend)` → `getOutputTensorDesc(...)` → `compute(...)`.
+Operators are **free functions**: one call per operator, every buffer the
+caller's. Shape inference is a separate descriptor-only query.
 
 ```cpp
 #include "nnops/nnops.hpp"
@@ -85,34 +86,41 @@ int main() {
     TensorView b(bshape, DataType::f32, b_data);
     TensorView c(cshape, DataType::f32, c_data);
 
-    auto op = MatMul::create(/*attrs=*/{}, Backend::CPU);
-    const TensorView inputs[] = {a, b};
-    op->compute(c, inputs);
+    const Status st = matmul(MatMulAttributes{}, c, a, b, /*bias=*/{}, ComputeContext{});
 
     // c_data = [[4, 5], [10, 11]]
 }
 ```
 
+Every operator family follows the same three-part shape:
+
+| Function | Purpose |
+|---|---|
+| `<op>(attrs, out, ins..., ctx)` | Execute. Returns a `Status`; writes nothing on failure. |
+| `<op>_output_desc(attrs, in_descs, out)` | Shape inference from descriptors only — no data, no allocation. |
+| `<op>_prepack_desc(...)` / `<op>_prepack(...)` | Optional weight prepack, two-step: what to allocate, then fill it. |
+
 Two patterns worth knowing:
 
 - **Injected parallelism** — pass your own `parallel_for` (and optional `num_threads`/`thread_id` for per-worker scratch) via `ComputeContext::cpu`. If omitted, operators run single-threaded.
-- **Workspace** — operators that need scratch report their requirement through `getWorkspaceSize(inputs, outputs)`; you allocate the buffer and pass it as `compute`'s `workspace` argument. Allocation never happens inside the library.
+- **Scratch** — an operator that needs temporary space takes it from `ComputeContext::scratch` (a caller-supplied `ScratchAllocator`); with none installed it falls back to aligned new/delete. There is no workspace size to compute or pass.
 
 ## Operators
 
 | Category | Operators |
 |---|---|
-| Convolution | `Conv2D`, `Conv3D`, `DepthwiseConv2D`, `TransposeConv2D` |
-| Matrix / linear | `MatMul` (f32 / f16 / s8×s8), `Linear`, `QuantLinear` |
-| Attention | `GroupQueryAttention` (covers ordinary MHA at H_kv == H), `MultiLatentAttention`, `LinearAttention` |
-| Normalization | `Norm` (`LayerNorm`, `RMSNorm`, `BatchNorm`, `GroupNorm`, `L2Norm`), with AdaLN / AdaLN-Zero / FiLM modulation, `Softmax` (softmax & log-softmax) |
-| Element-wise | `Eltwise` (add/sub/mul/div, NumPy broadcast), `Unary` (exp/log family, trig, hyperbolic, erfc, …), `Activation` (relu/leaky_relu/sigmoid/tanh/gelu variants/silu/hard_swish/hard_sigmoid/elu/selu/softplus/mish/prelu/quick_gelu), `Clamp` |
-| Selection / predicate | `Where`, `Compare` (equal/greater/less/…), `Logical` (and/or/xor/not) |
-| Indexing | `Gather`, `GatherElements`, `GatherND`, `ScatterElements`, `ScatterND`, `Pad`, `Split`, `Tile`, `Expand` |
-| Reduction | `Reduce` (sum/mean/max/min), `ArgMinMax`, `TopK`, `CumSum` |
-| Shape / layout | `Concat`, `Slice`, `Permute`, `Flatten`, `Embed`, `Resize`, `GridSample`, `SpaceToDepth`, `PixelShuffle` (DepthToSpace, DCR/CRD) |
-| Detection / ROI | `RoiAlign` (bilinear, 2D), `NonMaxSuppression` (greedy IoU with fused TopK) |
-| Positional | `RoPE` (rotary position embeddings) |
+| Convolution | `conv1d`, `conv2d`, `conv3d`, `depthwise_conv`, `transpose_conv2d`, `transpose_conv3d`, `depthwise_transpose_conv2d` |
+| Matrix / linear | `matmul` (f32 / f16 / s8×s8), `linear`, `quant_linear`, `moe` |
+| Attention | `attention` (explicit key/value; covers MHA at H_kv == H, cross-attention), `causal_attention` (KV cache), `multi_latent_attention`, `linear_attention` |
+| Recurrent | `rnn`, `lstm`, `gru` |
+| Normalization | `norm` (`LayerNorm`, `RMSNorm`, `BatchNorm`, `GroupNorm`, `L2Norm`), with AdaLN / AdaLN-Zero / FiLM modulation, `softmax` (softmax & log-softmax) |
+| Element-wise | `eltwise` (add/sub/mul/div, NumPy broadcast), `unary` (exp/log family, trig, hyperbolic, erfc, …), `activation` (relu/leaky_relu/sigmoid/tanh/gelu variants/silu/hard_swish/hard_sigmoid/elu/selu/softplus/mish/prelu/quick_gelu), `clamp`, `cast`, `cumsum` |
+| Selection / predicate | `where`, `compare` (equal/greater/less/…), `logical` (and/or/xor/not) |
+| Indexing | `gather`, `gather_elements`, `gather_nd`, `scatter_elements`, `scatter_nd`, `pad`, `split`, `tile`, `expand` |
+| Reduction | `reduce` (sum/mean/max/min), `argmax` / `argmin`, `topk` |
+| Shape / layout | `concat`, `slice`, `permute`, `flatten`, `embed`, `resize`, `grid_sample`, `space_to_depth`, `pixel_shuffle` (DepthToSpace, DCR/CRD) |
+| Detection / ROI | `roi_align` (bilinear, 2D), `non_max_suppression` (greedy IoU with fused TopK) |
+| Positional | `rope` (rotary position embeddings) |
 
 ### Fusion and accumulation
 
@@ -121,14 +129,13 @@ Two patterns worth knowing:
 
 ## Error handling
 
-`compute()` returns a `Status` — never throws, never aborts on a bad call. Ignoring
-the result still compiles, so code written before the contract existed keeps
-working unchanged.
+The operator functions return a `Status` — never throw, never abort on a bad
+call. Ignoring the result still compiles, so adopting the contract is opt-in.
 
 ```cpp
 #include "nnops/core/status.hpp"
 
-const Status st = op->compute(output, inputs, ctx, workspace);
+const Status st = matmul(attrs, output, a, b, /*bias=*/{}, ctx);
 if (is_error(st)) {
     // to_string(st) -> "invalid_argument", "unsupported", ...
     return st;
@@ -140,21 +147,20 @@ if (is_error(st)) {
 | `ok` | Success (the zero value). |
 | `invalid_argument` | Malformed call: wrong tensor count, empty view, rank/dtype/layout, bad attribute. |
 | `unsupported` | Well-formed but no kernel for it: dtype, layout, granularity, an `add_to` on a path without it, or a backend with no kernel for this op. |
-| `not_initialized` | Missing workspace or unpacked weights. |
+| `not_initialized` | A prerequisite the caller must supply is absent (carried for callers that model one; no operator returns it today). |
 | `out_of_memory` | A scratch allocation failed. |
 | `internal` | Library bug. |
 
-The checks run at two levels:
+Every operator function runs its whole contract at the top of the call: the
+tensor count, the descriptor rules (shape, dtype, layout, attributes), whether
+each required view holds data, the quant parameters, and whether the selected
+backend has a kernel. There is no separate check for a caller to invoke and no
+call that can succeed half-validated — a malformed call returns a `Status` and
+writes nothing.
 
-- **`validate(inputs, outputs)`** takes `TensorDesc`s only — no data is read or
-  written. Graph engines run it over every node before allocating buffers, so a
-  malformed graph fails at plan time. `getOutputTensorDesc` plus `validate` is
-  enough to accept or reject a graph without any tensor data.
-- **`compute(...)`** runs the same descriptor rules (they live in one place) plus
-  the view-level ones: whether there is data behind each descriptor, the quant
-  parameters, and whether the resolved kernel exists. `create()` never fails —
-  a backend with no kernel for an operator still constructs, and `compute()`
-  reports `unsupported`.
+Planning without data is `<op>_output_desc(attrs, in_descs, out)`: it reads
+descriptors only, so a graph engine can size every buffer before any tensor
+exists.
 
 A rejected call writes nothing to the outputs, so the caller can correct the call
 and retry without re-initializing the destination. `NNOPS_ASSERT` remains for
@@ -165,9 +171,9 @@ build.
 ## Design overview
 
 ```
-include/nnops/core/     DataType, TensorView, OpBase, Backend, ComputeContext, Epilogue, Status
-include/nnops/ops/      Operator headers (one per op)
-src/ops/                Dispatch layer — create() factory + backend switch
+include/nnops/core/     DataType, TensorView, Backend, ComputeContext, Epilogue, Status
+include/nnops/ops/      Operator headers (one per op): attributes + free functions
+src/ops/                Per-operator entry — contract check, prepack, backend switch
 src/backend/cpu/        SIMD kernels, reference kernels, tiled GEMM/Conv/Attention
   ├── x86_64/           AVX2/FMA/F16C/VNNI micro-kernels (pack, transpose, MMA)
   ├── aarch64/          NEON micro-kernels
@@ -180,7 +186,7 @@ tests/                  Standalone test demos (one executable per file)
 Key design choices:
 
 - `TensorView` is a **non-owning view** — shape stored inline (zero heap for rank ≤ 8), with a byte `pitch` between rows (OpenCV `cv::Mat::step` style). Activations are `NHWC`/`NDHWC` or dense row-major (`Dense`); padded rows are supported.
-- Backend kernels keep a `TensorView&` and are dispatched through `switch (backend_)`.
+- Backend kernels keep a `TensorView&` and are dispatched through `switch (ctx.backend)` in the operator's free function; an unbuilt backend reports `unsupported` instead of aborting.
 - The CPU SIMD abstraction (`v_load` / `v_store` / `v_fmadd` / `v_reduce_sum` …) lets a single templated kernel target f32 and f16 across SSE/AVX2/NEON/scalar.
 
 ## Testing

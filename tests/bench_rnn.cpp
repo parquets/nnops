@@ -21,6 +21,7 @@
 #include "nnops/ops/lstm.hpp"
 #include "nnops/ops/rnn.hpp"
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
@@ -122,7 +123,7 @@ struct PackedBlob {
     TensorView view;
 };
 
-inline PackedBlob prepack(OpBase& op, std::span<const TensorView> ins) {
+inline PackedBlob prepack(test::BenchOp& op, std::span<const TensorView> ins) {
     PackedBlob b;
     TensorView query{};
     op.prepackWeights(ins, std::span<TensorView>(&query, 1), {});
@@ -237,23 +238,23 @@ void run_recurrent(const RecurrentCase& c, const std::vector<int>& threads, int 
         outs.push_back(TensorView(std::span<const int64_t>(hshape, 3), dt, yc_buf.data()));
     }
 
-    std::unique_ptr<OpBase> op;
+    std::unique_ptr<test::BenchOp> op;
     if (c.mode == RecurrentMode::Lstm) {
         LstmAttributes a;
         a.hidden_size = c.H;
         a.direction = c.dir;
-        op = Lstm::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else if (c.mode == RecurrentMode::Gru) {
         GruAttributes a;
         a.hidden_size = c.H;
         a.direction = c.dir;
         a.linear_before_reset = c.lbr;
-        op = Gru::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else {
         RnnAttributes a;
         a.hidden_size = c.H;
         a.direction = c.dir;
-        op = Rnn::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     }
     const PackedBlob blob = prepack(*op, ins);
     ins[1] = blob.view;
@@ -269,7 +270,7 @@ void run_recurrent(const RecurrentCase& c, const std::vector<int>& threads, int 
                 (long long)G, (long long)D, c.bf16 ? "bf16" : c.f16 ? "f16" : "f32",
                 c.q8 ? " W8A8" : "");
 
-    auto compute = [&](const ComputeContext& ctx) { op->compute(outs, ins, ctx, nullptr); };
+    auto compute = [&](const ComputeContext& ctx) { op->compute(outs, ins, ctx); };
 
     std::vector<double> gflops, ms_per_step;
     for (int nt : threads) {
@@ -427,8 +428,8 @@ void ab_gru_lbr(int64_t steps, int64_t B, int64_t I, int64_t H,
     merged.linear_before_reset = true;
     GruAttributes split;
     split.hidden_size = H;
-    auto op_merged = Gru::create(merged, Backend::CPU);
-    auto op_split = Gru::create(split, Backend::CPU);
+    auto op_merged = test::RecurrentOp::create(merged, Backend::CPU);
+    auto op_split = test::RecurrentOp::create(split, Backend::CPU);
 
     std::printf("  gru lbr vs 2-pass  T=%lld B=%lld I=%lld H=%lld\n",
                 (long long)steps, (long long)B, (long long)I, (long long)H);
@@ -437,9 +438,9 @@ void ab_gru_lbr(int64_t steps, int64_t B, int64_t I, int64_t H,
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
     };
-    auto time_it = [&](OpBase& op, const ComputeContext& ctx) {
+    auto time_it = [&](test::BenchOp& op, const ComputeContext& ctx) {
         auto start = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op.compute(outs, ins, ctx, nullptr); }
+        for (int i = 0; i < iters; ++i) { op.compute(outs, ins, ctx); }
         auto end = std::chrono::high_resolution_clock::now();
         return std::chrono::duration<double, std::milli>(end - start).count() /
                static_cast<double>(iters);
@@ -563,19 +564,19 @@ void ab_rnn_prepack(RecurrentMode mode, int64_t steps, int64_t B, int64_t I,
         outs.push_back(TensorView(std::span<const int64_t>(hshape, 3), dt, yc_buf.data()));
     }
 
-    std::unique_ptr<OpBase> op;
+    std::unique_ptr<test::BenchOp> op;
     if (mode == RecurrentMode::Lstm) {
         LstmAttributes a;
         a.hidden_size = H;
-        op = Lstm::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else if (mode == RecurrentMode::Gru) {
         GruAttributes a;
         a.hidden_size = H;
-        op = Gru::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else {
         RnnAttributes a;
         a.hidden_size = H;
-        op = Rnn::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     }
 
     // One pack, outside every timing loop: that is the whole contract.
@@ -602,7 +603,7 @@ void ab_rnn_prepack(RecurrentMode mode, int64_t steps, int64_t B, int64_t I,
     };
     auto time_it = [&](std::span<const TensorView> in, const ComputeContext& ctx) {
         auto start = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op->compute(outs, in, ctx, nullptr); }
+        for (int i = 0; i < iters; ++i) { op->compute(outs, in, ctx); }
         auto end = std::chrono::high_resolution_clock::now();
         return std::chrono::duration<double, std::milli>(end - start).count() /
                static_cast<double>(iters);
@@ -745,19 +746,19 @@ void ab_rnn_q8(RecurrentMode mode, int64_t steps, int64_t B, int64_t I, int64_t 
         outs.push_back(TensorView(std::span<const int64_t>(hshape, 3), dt, yc_buf.data()));
     }
 
-    std::unique_ptr<OpBase> op;
+    std::unique_ptr<test::BenchOp> op;
     if (mode == RecurrentMode::Lstm) {
         LstmAttributes a;
         a.hidden_size = H;
-        op = Lstm::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else if (mode == RecurrentMode::Gru) {
         GruAttributes a;
         a.hidden_size = H;
-        op = Gru::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     } else {
         RnnAttributes a;
         a.hidden_size = H;
-        op = Rnn::create(a, Backend::CPU);
+        op = test::RecurrentOp::create(a, Backend::CPU);
     }
 
     const char* name = mode == RecurrentMode::Lstm ? "lstm"
@@ -777,7 +778,7 @@ void ab_rnn_q8(RecurrentMode mode, int64_t steps, int64_t B, int64_t I, int64_t 
     };
     auto time_it = [&](std::span<const TensorView> in, const ComputeContext& ctx) {
         auto start = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op->compute(outs, in, ctx, nullptr); }
+        for (int i = 0; i < iters; ++i) { op->compute(outs, in, ctx); }
         auto end = std::chrono::high_resolution_clock::now();
         return std::chrono::duration<double, std::milli>(end - start).count() /
                static_cast<double>(iters);

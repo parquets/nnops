@@ -25,18 +25,19 @@ NNOPS_TEST(gather_axis0) {
     const int64_t i_shape[] = {1};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = Gather::create(GatherAttributes{0});
+    GatherAttributes attrs{0};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
 
     float out[2] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather(attrs, ov, ins[0], ins[1]) == Status::ok);
     NNOPS_EXPECT_NEAR(out[0], 2.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out[1], 3.0f, 1e-6f);
 }
@@ -50,19 +51,20 @@ NNOPS_TEST(gather_axis1_2d_indices) {
     const int64_t i_shape[] = {2, 2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = Gather::create(GatherAttributes{1});
+    GatherAttributes attrs{1};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 2);
 
     float out[8] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     // out[n, i, j] = data[n, idx[i, j]] — the index shape replaces the axis
     const float want[8] = {2, 0, 1, 1, 5, 3, 4, 4};
@@ -78,14 +80,15 @@ NNOPS_TEST(gather_negative_and_s32) {
     const int64_t i_shape[] = {3};
     TensorView indices(i_shape, DataType::s32, idx);
 
-    auto op = Gather::create(GatherAttributes{0});
+    GatherAttributes attrs{0};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_output_desc(attrs, in_arr, desc0);
 
     float out[3] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(out[0], 40.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out[1], 10.0f, 1e-6f);
@@ -106,14 +109,15 @@ NNOPS_TEST(gather_f16_exact) {
     const int64_t i_shape[] = {2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = Gather::create(GatherAttributes{0});
+    GatherAttributes attrs{0};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_output_desc(attrs, in_arr, desc0);
 
     half out[2];
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     NNOPS_EXPECT_EQ(half_to_bits(out[0]), half_to_bits(data[3]));
     NNOPS_EXPECT_EQ(half_to_bits(out[1]), half_to_bits(data[1]));
@@ -128,14 +132,15 @@ NNOPS_TEST(gather_rejects_out_of_range) {
     const int64_t i_shape[] = {1};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = Gather::create(GatherAttributes{0});
+    GatherAttributes attrs{0};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_output_desc(attrs, in_arr, desc0);
 
     float out[1] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(gather(attrs, ov, ins[0], ins[1]) == Status::invalid_argument);
 }
 
 NNOPS_TEST(gather_elements_axis1) {
@@ -147,16 +152,17 @@ NNOPS_TEST(gather_elements_axis1) {
     const int64_t i_shape[] = {2, 2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = GatherElements::create(GatherElementsAttributes{1});
+    GatherElementsAttributes attrs{1};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
+    TensorDesc desc0;
+    gather_elements_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather_elements(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     const float want[4] = {3, 1, 4, 5};
     for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -171,14 +177,15 @@ NNOPS_TEST(gather_elements_negative) {
     const int64_t i_shape[] = {2, 2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = GatherElements::create(GatherElementsAttributes{1});
+    GatherElementsAttributes attrs{1};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_elements_output_desc(attrs, in_arr, desc0);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather_elements(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     // 2, 1 for row 0 and 0, 2 for row 1
     const float want[4] = {3, 2, 4, 6};
@@ -194,17 +201,18 @@ NNOPS_TEST(gather_nd_basic) {
     const int64_t i_shape[] = {2, 2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = GatherND::create(GatherNDAttributes{});
+    GatherNDAttributes attrs{};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
+    TensorDesc desc0;
+    gather_nd_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather_nd(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     const float want[4] = {0, 1, 6, 7};
     for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -219,17 +227,18 @@ NNOPS_TEST(gather_nd_batch_dims) {
     const int64_t i_shape[] = {2, 1};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = GatherND::create(GatherNDAttributes{1});
+    GatherNDAttributes attrs{1};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
+    TensorDesc desc0;
+    gather_nd_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(gather_nd(attrs, ov, ins[0], ins[1]) == Status::ok);
 
     // batch 0 tuple 0 → data[0][0]; batch 1 tuple 1 → data[1][1]
     const float want[4] = {0, 1, 6, 7};
@@ -245,12 +254,13 @@ NNOPS_TEST(gather_nd_rejects_out_of_range) {
     const int64_t i_shape[] = {1, 2};
     TensorView indices(i_shape, DataType::s64, idx);
 
-    auto op = GatherND::create(GatherNDAttributes{});
+    GatherNDAttributes attrs{};
     const TensorDesc in_arr[] = {d.desc(), indices.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    gather_nd_output_desc(attrs, in_arr, desc0);
 
     float out[1] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {d, indices};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(gather_nd(attrs, ov, ins[0], ins[1]) == Status::invalid_argument);
 }

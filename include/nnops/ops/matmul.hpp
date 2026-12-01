@@ -20,14 +20,25 @@
 /// numpy-style broadcasting on the leading dims. alpha rides the RHS pack on the
 /// fp routes; the integer routes ignore it, since requantization belongs in the
 /// output QuantParams.
+///
+/// prepack is a caller-driven pair: matmul_prepack_desc() answers the blob that
+/// sizes the buffer (unsupported when this B has no packed form), and
+/// matmul_prepack() fills the caller's storage. A float blob holds the whole K,
+/// which is what makes it independent of the per-call plan -- and why alpha,
+/// which otherwise rides the RHS pack, must be 1. The segmented int8 blob has
+/// its panel correction block read at the call's kc, so the plan pins kc to one
+/// segment instead, and only an s8 activation can read it. On an SME machine an
+/// s8 weight prepacked for an integral output takes the ZA blob instead: raw B,
+/// whole K, s8 and u8 activations both, and an fp output decodes it once. A
+/// packed B carries N but no K: the check takes K from A, and the
+/// backend's numel check catches a blob packed against another K.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -87,53 +98,25 @@ inline bool is_fp_quant_matmul(DataType a, DataType b, const QuantParams& a_qp) 
     return (a == DataType::f32 || a == DataType::f16) && b == DataType::s8 && a_qp.is_active();
 }
 
-class MatMul : public OpBase {
-public:
-    static std::unique_ptr<MatMul> create(const MatMulAttributes& attrs = {},
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status matmul_output_desc(const MatMulAttributes& attrs,
+                          std::span<const TensorDesc> inputs, TensorDesc& out);
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
+/// Execute: every buffer is the caller's; bias may be an empty view.
+Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
+              TensorView b, TensorView bias, const ComputeContext& ctx = {});
 
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
+/// Prepack query: the blob to allocate for this B, or unsupported when the
+/// route has no packed form (a non-CPU backend, or a dtype with none).
+Status matmul_prepack_desc(const MatMulAttributes& attrs, const TensorView& weight,
+                           const ComputeContext& ctx, TensorDesc& out);
 
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    /// Pack the B operand once for compute() to read in place — the two-step
-    /// contract Conv2D and Linear use (empty outputs[0] = query, filled =
-    /// pack, the buffer stays the caller's). inputs[0] is the raw B, in the
-    /// order `attributes().transpose_b` says. The blob leads with N
-    /// ([N, ⌈elems / N⌉]), which is the number shape inference reads; the panel
-    /// geometry follows from N, K and the dtype. f32/f16 only (any other dtype
-    /// queries an empty view), and alpha must be 1.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::MatMul; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override { return LayoutSupport::Any; }
-
-    const MatMulAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;
-    ~MatMul();
-
-private:
-    MatMul(const MatMulAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    MatMulAttributes attrs_;
-    Backend backend_;
-};
+/// Fill the caller's buffer from the raw B, in the order
+/// `attrs.transpose_b` says. The buffer must be the blob the query described
+/// and, for a quantized B, carry the source weight's QuantParams.
+Status matmul_prepack(const MatMulAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

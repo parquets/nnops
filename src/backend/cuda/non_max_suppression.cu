@@ -373,7 +373,7 @@ Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_o
 
 Status nms_cuda(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
                 TensorView& num_selected, std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void*)
+                const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {

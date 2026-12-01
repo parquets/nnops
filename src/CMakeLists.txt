@@ -27,7 +27,7 @@ set(NNOPS_CPU_SOURCES
     ops/resize.cpp
     ops/grid_sample.cpp
     ops/linear_attention.cpp
-    ops/group_query_attention.cpp
+    ops/attention.cpp
     ops/multi_latent_attention.cpp
     ops/quant_linear.cpp
     ops/concat.cpp

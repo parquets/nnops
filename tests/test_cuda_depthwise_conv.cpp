@@ -85,8 +85,7 @@ void run_case(const DwCase& c, const char* what)
     std::vector<TensorDesc> descs = {in.view.desc(), w.view.desc()};
     if (c.bias) { descs.push_back(b.view.desc()); }
 
-    auto op_cpu = DepthwiseConv::create(attrs, Backend::CPU);
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, depthwise_conv_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_TRUE(od.layout == in_layout);
@@ -102,9 +101,14 @@ void run_case(const DwCase& c, const char* what)
 
     std::vector<TensorView> cpu_ins = {in.view, w.view};
     if (c.bias) { cpu_ins.push_back(b.view); }
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        const TensorView b = i.size() > 2 ? i[2] : TensorView{};
+        return depthwise_conv(attrs, o, i[0], i[1], b, cctx);
+    };
+    cpu_run_fn(call, out_ref.view, cpu_ins);
 
-    auto op_dev = DepthwiseConv::create(attrs, Backend::CUDA);
+
     DeviceTensor din = to_device(in);
     DeviceTensor dw = to_device(w);
     DeviceTensor db;
@@ -114,7 +118,7 @@ void run_case(const DwCase& c, const char* what)
         dev_ins.push_back(db.view);
     }
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(call, dout.view, dev_ins);
     from_device(dout, out_dev);
 
     const auto [tol_abs, tol_rel] = tolerance(c.dtype);

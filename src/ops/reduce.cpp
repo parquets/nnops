@@ -11,20 +11,22 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ReduceAttributes, reduce_cpu)
 NNOPS_DECLARE_CUDA(ReduceAttributes, reduce_cuda)
 
-NNOPS_OP_BOILERPLATE(Reduce, ReduceAttributes, backend::cpu::reduce_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::reduce_cuda), nullptr)
-
-std::vector<TensorDesc> Reduce::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status reduce_output_desc(const ReduceAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
 {
-    return reduce_output_shape(std::span<const int64_t>(attrs_.axes.data(), attrs_.axes.size()),
-                               attrs_.keepdims, attrs_.noop_with_empty_axes, inputs);
+    if (inputs.empty()) {
+        return Status::invalid_argument;
+    }
+    out = reduce_output_shape(std::span<const int64_t>(attrs.axes.data(), attrs.axes.size()),
+                              attrs.keepdims, attrs.noop_with_empty_axes, inputs)[0];
+    return Status::ok;
 }
 
-Status Reduce::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status reduce_validate(const ReduceAttributes& attrs, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
 
@@ -34,7 +36,7 @@ Status Reduce::validate(std::span<const TensorDesc> inputs,
     }
 
     bool seen[TensorDesc::kMaxRank] = {};
-    for (const int64_t a : attrs_.axes) {
+    for (const int64_t a : attrs.axes) {
         const int64_t ax = a < 0 ? a + rank : a;
         if (ax < 0 || ax >= rank || seen[ax]) {
             return Status::invalid_argument;
@@ -42,7 +44,8 @@ Status Reduce::validate(std::span<const TensorDesc> inputs,
         seen[ax] = true;
     }
 
-    const TensorDesc expected = getOutputTensorDesc(inputs)[0];
+    TensorDesc expected;
+    NNOPS_TRY(reduce_output_desc(attrs, inputs, expected));
     const TensorDesc& got = outputs[0];
     if (expected.rank != got.rank || expected.dtype != got.dtype) {
         return Status::invalid_argument;
@@ -55,15 +58,27 @@ Status Reduce::validate(std::span<const TensorDesc> inputs,
     return Status::ok;
 }
 
-Status Reduce::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
+Status reduce(const ReduceAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<2>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return reduce_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::reduce_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::reduce_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

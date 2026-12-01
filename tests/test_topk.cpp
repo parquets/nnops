@@ -19,6 +19,28 @@
 
 using namespace nnops;
 
+namespace {
+
+/// Two-output TopK over the free functions; the descriptor query returns the
+/// {values, indices} pair the test bodies index.
+std::vector<TensorDesc> topk_desc(const TopKAttributes& attrs,
+                                  std::span<const TensorDesc> inputs)
+{
+    TensorDesc values, indices;
+    if (!is_ok(topk_output_desc(attrs, inputs, values, indices))) {
+        return {};
+    }
+    return {values, indices};
+}
+
+Status topk_run(const TopKAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return topk(attrs, outs[0], outs[1], inputs[0], ctx);
+}
+
+}  // namespace
+
 // ============================================================
 // Hand-verified tests
 // ============================================================
@@ -36,11 +58,10 @@ NNOPS_TEST(topk_1d_max_basic) {
     attrs.axis = 0;
     attrs.k = 3;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     // Values output
     NNOPS_EXPECT_EQ(descs[0].rank, 1);
@@ -55,7 +76,7 @@ NNOPS_TEST(topk_1d_max_basic) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Sorted descending: 9, 7, 5
     NNOPS_EXPECT_NEAR(val_buf[0], 9.0f, 1e-6f);
@@ -79,17 +100,16 @@ NNOPS_TEST(topk_1d_min_basic) {
     attrs.axis = 0;
     attrs.k = 3;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     auto val_out = test::make_channel_first(descs[0], val_buf);
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Sorted ascending: 1, 2, 3
     NNOPS_EXPECT_NEAR(val_buf[0], 1.0f, 1e-6f);
@@ -113,17 +133,16 @@ NNOPS_TEST(topk_1d_unsorted) {
     attrs.axis = 0;
     attrs.k = 3;
     attrs.sorted = false;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     auto val_out = test::make_channel_first(descs[0], val_buf);
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Unsorted: top 3 values are 10, 8, 6 (any order)
     float found_vals[3] = {val_buf[0], val_buf[1], val_buf[2]};
@@ -165,11 +184,10 @@ NNOPS_TEST(topk_2d_last_axis) {
     attrs.axis = -1;
     attrs.k = 2;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -179,7 +197,7 @@ NNOPS_TEST(topk_2d_last_axis) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Row 0: values [3, 7, 1, 5] → top-2: 7 at idx 1, 5 at idx 3
     NNOPS_EXPECT_NEAR(val_buf[0], 7.0f, 1e-6f);
@@ -210,11 +228,10 @@ NNOPS_TEST(topk_2d_axis0) {
     attrs.axis = 0;
     attrs.k = 2;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);  // k=2
@@ -224,7 +241,7 @@ NNOPS_TEST(topk_2d_axis0) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // The output is a dense [k][inner] tensor, so it is read in row-major
     // order: rank j of every column first, then the next rank.
@@ -254,11 +271,10 @@ NNOPS_TEST(topk_k1_matches_argmax) {
     attrs.type = TopKType::Max;
     attrs.axis = -1;
     attrs.k = 1;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 2);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
@@ -268,7 +284,7 @@ NNOPS_TEST(topk_k1_matches_argmax) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Row 0: max is 8.0 at idx 1
     NNOPS_EXPECT_NEAR(val_buf[0], 8.0f, 1e-6f);
@@ -293,11 +309,10 @@ NNOPS_TEST(topk_4d_channel_first) {
     attrs.axis = -1;
     attrs.k = 2;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 4);
     NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
@@ -309,7 +324,7 @@ NNOPS_TEST(topk_4d_channel_first) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // C=0: [1, 9, 3, 7] → top-2: 9 at idx 1, 7 at idx 3
     NNOPS_EXPECT_NEAR(val_buf[0], 9.0f, 1e-6f);
@@ -339,11 +354,10 @@ NNOPS_TEST(topk_5d_ncdhw) {
     attrs.axis = -1;
     attrs.k = 2;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].rank, 5);
     NNOPS_EXPECT_EQ(descs[0].dims[4], 2);  // W dim replaced by k
@@ -352,7 +366,7 @@ NNOPS_TEST(topk_5d_ncdhw) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // D=0: [10, 2, 6] → top-2: 10 at idx 0, 6 at idx 2
     NNOPS_EXPECT_NEAR(val_buf[0], 10.0f, 1e-6f);
@@ -379,11 +393,10 @@ NNOPS_TEST(topk_random_vs_ref) {
     attrs.axis = -1;
     attrs.k = 5;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     std::vector<float> val_buf(25);
     std::vector<int64_t> idx_buf(25);
@@ -391,7 +404,7 @@ NNOPS_TEST(topk_random_vs_ref) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf.data());
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Verify each row's top-5 by brute force
     for (int64_t r = 0; r < 5; ++r) {
@@ -419,11 +432,10 @@ NNOPS_TEST(topk_random_min_vs_ref) {
     attrs.axis = -1;
     attrs.k = 4;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     std::vector<float> val_buf(12);
     std::vector<int64_t> idx_buf(12);
@@ -431,7 +443,7 @@ NNOPS_TEST(topk_random_min_vs_ref) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf.data());
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     for (int64_t r = 0; r < 3; ++r) {
         struct Pair { float v; int64_t i; };
@@ -468,17 +480,16 @@ NNOPS_TEST(topk_k_equals_axis_dim) {
     attrs.axis = 0;
     attrs.k = 4;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     auto val_out = test::make_channel_first(descs[0], val_buf);
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // Sorted descending: 4 at 2, 3 at 0, 2 at 3, 1 at 1
     NNOPS_EXPECT_NEAR(val_buf[0], 4.0f, 1e-6f);
@@ -507,11 +518,10 @@ NNOPS_TEST(topk_negative_axis) {
     attrs.axis = -3;  // C axis
     attrs.k = 2;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     NNOPS_EXPECT_EQ(descs[0].dims[1], 2);  // C dim replaced by k
 
@@ -519,7 +529,7 @@ NNOPS_TEST(topk_negative_axis) {
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView outs[] = {val_out, idx_out};
     const TensorView ins[] = {in};
-    op->compute(outs, ins);
+    topk_run(attrs, outs, ins);
 
     // The output is dense [1][k][1][2], so the two ranks come one after the
     // other: (j=0, w=0), (j=0, w=1), (j=1, w=0), (j=1, w=1).
@@ -553,17 +563,16 @@ NNOPS_TEST(topk_class_api) {
     attrs.k = 3;
     attrs.sorted = true;
 
-    auto op = TopK::create(attrs, Backend::CPU);
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     auto val_out = test::make_channel_first(descs[0], val_buf);
     auto idx_out = test::make_channel_first(descs[1], idx_buf);
     TensorView out_arr[] = {val_out, idx_out};
 
     const TensorView ins[] = {in};
-    op->compute(out_arr, ins);
+    topk_run(attrs, out_arr, ins);
 
     NNOPS_EXPECT_NEAR(val_buf[0], 8.0f, 1e-6f);
     NNOPS_EXPECT_EQ(idx_buf[0], 1);
@@ -637,11 +646,10 @@ NNOPS_TEST(topk_axis_split_matches_serial) {
     attrs.axis = 0;
     attrs.k = K;
     attrs.sorted = true;
-    auto op = TopK::create(attrs, Backend::CPU);
 
     auto d_in = in.desc();
     const TensorDesc desc_arr[] = {d_in};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = topk_desc(attrs, desc_arr);
 
     std::vector<float> v_serial(static_cast<size_t>(K));
     std::vector<int64_t> i_serial(static_cast<size_t>(K));
@@ -653,14 +661,14 @@ NNOPS_TEST(topk_axis_split_matches_serial) {
         auto io = test::make_channel_first(descs[1], i_serial.data());
         TensorView outs[] = {vo, io};
         const TensorView ins[] = {in};
-        op->compute(outs, ins);
+        topk_run(attrs, outs, ins);
     }
     {
         auto vo = test::make_channel_first(descs[0], v_par.data());
         auto io = test::make_channel_first(descs[1], i_par.data());
         TensorView outs[] = {vo, io};
         const TensorView ins[] = {in};
-        op->compute(outs, ins, make_parallel_context(4));
+        topk_run(attrs, outs, ins, make_parallel_context(4));
     }
 
     for (int64_t j = 0; j < K; ++j) {
@@ -684,7 +692,3 @@ NNOPS_TEST(topk_axis_split_matches_serial) {
     }
 }
 
-NNOPS_TEST(topk_op_type) {
-    auto op = TopK::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(static_cast<int>(op->getOpType()), static_cast<int>(OpType::TopK));
-}

@@ -192,7 +192,7 @@ void matmul_block(const MatMulAttributes& attrs, typename R::Acc* c_ptr, int ldc
 template <class R>
 Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx,
-                             const MatMulPlan& plan, void* workspace)
+                             const MatMulPlan& plan, void* scratch)
 {
     using Elem = typename R::Elem;
     using Acc = typename R::Acc;
@@ -225,7 +225,7 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
     // refused it, and the first pack would fault rather than report. A prepacked
     // RHS with no packed A has no scratch at all.
     if constexpr (R::is_fp) {
-        if (plan.workspace_size > 0 && workspace == nullptr) {
+        if (plan.workspace_size > 0 && scratch == nullptr) {
             return Status::out_of_memory;
         }
     }
@@ -282,8 +282,8 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
     const int np_full = static_cast<int>(plan.np_slice);
 
     // Workspace: packed-B panels, then packed A, then the compact accumulator.
-    Elem* pack_b_base = static_cast<Elem*>(workspace);
-    auto* pack_a_base = reinterpret_cast<Elem*>(static_cast<char*>(workspace) + plan.pack_a_offset);
+    Elem* pack_b_base = static_cast<Elem*>(scratch);
+    auto* pack_a_base = reinterpret_cast<Elem*>(static_cast<char*>(scratch) + plan.pack_a_offset);
     Acc* accum = nullptr;
     if constexpr (!R::is_fp) {
         if (compact_acc) {

@@ -37,20 +37,20 @@ NNOPS_TEST(permute_2d_transpose) {
     PermuteAttributes attrs;
     const int64_t p[] = {1, 0};
     attrs.perm = std::span<const int64_t>(p, 2);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
 
     std::vector<float> out_buf(12);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-5f);   // [0,0] ← in[0,0]
     NNOPS_EXPECT_NEAR(out_buf[1], 5.0f, 1e-5f);   // [0,1] ← in[1,0]
@@ -75,20 +75,20 @@ NNOPS_TEST(permute_3d_batch_transpose) {
     PermuteAttributes attrs;
     const int64_t p1[] = {1, 0, 2};
     attrs.perm = std::span<const int64_t>(p1, 3);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 4);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 4);
 
     std::vector<float> out_buf(24);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // Verify: output[s, b, d] == input[b, s, d]
     for (int64_t b = 0; b < 2; ++b) {
@@ -121,21 +121,21 @@ NNOPS_TEST(permute_4d_nchw_to_nhwc) {
     PermuteAttributes attrs;
     const int64_t p2[] = {0, 2, 3, 1};
     attrs.perm = std::span<const int64_t>(p2, 4);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 3);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 1);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[3], 3);
 
     std::vector<float> out_buf(12);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[n, h, w, c] == input[n, c, h, w]
     // For n=0, h=0, w=0: expects {1, 5, 9} (C dim)
@@ -155,20 +155,20 @@ NNOPS_TEST(permute_identity) {
     PermuteAttributes attrs;
     const int64_t p3[] = {0, 1, 2, 3};
     attrs.perm = std::span<const int64_t>(p3, 4);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
     for (int i = 0; i < 4; ++i) {
-        NNOPS_EXPECT_EQ(descs[0].dims[i], shape[i]);
+        NNOPS_EXPECT_EQ(desc0.dims[i], shape[i]);
     }
 
     std::vector<float> out_buf(in_vec.size());
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     for (size_t i = 0; i < in_vec.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], in_vec[i], 1e-5f);
@@ -184,18 +184,18 @@ NNOPS_TEST(permute_reverse) {
     PermuteAttributes attrs;
     const int64_t p4[] = {2, 1, 0};
     attrs.perm = std::span<const int64_t>(p4, 3);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 2);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 2);
 
     std::vector<float> out_buf(24);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[k, j, i] == input[i, j, k]
     for (int64_t i = 0; i < 2; ++i) {
@@ -222,21 +222,21 @@ NNOPS_TEST(permute_3d_last_two_swap) {
     PermuteAttributes attrs;
     const int64_t p[] = {0, 2, 1};
     attrs.perm = std::span<const int64_t>(p, 3);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], B);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], K);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], M);
+    NNOPS_EXPECT_EQ(desc0.rank, 3);
+    NNOPS_EXPECT_EQ(desc0.dims[0], B);
+    NNOPS_EXPECT_EQ(desc0.dims[1], K);
+    NNOPS_EXPECT_EQ(desc0.dims[2], M);
 
     size_t total = B * M * K;
     std::vector<float> out_buf(total);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[b, k, m] == input[b, m, k]
     for (int64_t b = 0; b < B; ++b) {
@@ -259,22 +259,22 @@ NNOPS_TEST(permute_4d_last_two_swap) {
     PermuteAttributes attrs;
     const int64_t p[] = {0, 1, 3, 2};
     attrs.perm = std::span<const int64_t>(p, 4);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], N);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], C);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], W);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], H);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_EQ(desc0.dims[0], N);
+    NNOPS_EXPECT_EQ(desc0.dims[1], C);
+    NNOPS_EXPECT_EQ(desc0.dims[2], W);
+    NNOPS_EXPECT_EQ(desc0.dims[3], H);
 
     size_t total = N * C * H * W;
     std::vector<float> out_buf(total);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[n, c, w, h] == input[n, c, h, w]
     for (int64_t n = 0; n < N; ++n) {
@@ -308,20 +308,20 @@ NNOPS_TEST(permute_last_two_swap_f16) {
     PermuteAttributes attrs;
     const int64_t p[] = {0, 2, 1};
     attrs.perm = std::span<const int64_t>(p, 3);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], B);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], K);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], M);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dims[0], B);
+    NNOPS_EXPECT_EQ(desc0.dims[1], K);
+    NNOPS_EXPECT_EQ(desc0.dims[2], M);
 
     std::vector<nnops::backend::cpu::half> out_buf(B * M * K);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     for (int64_t b = 0; b < B; ++b) {
         for (int64_t m = 0; m < M; ++m) {
@@ -344,17 +344,17 @@ NNOPS_TEST(permute_last_two_swap_partial_tile) {
     PermuteAttributes attrs;
     const int64_t p[] = {1, 0};
     attrs.perm = std::span<const int64_t>(p, 2);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], K);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], M);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], K);
+    NNOPS_EXPECT_EQ(desc0.dims[1], M);
 
     std::vector<float> out_buf(M * K);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t k = 0; k < K; ++k) {
@@ -376,21 +376,21 @@ NNOPS_TEST(permute_random_f32) {
     PermuteAttributes attrs;
     const int64_t p5[] = {0, 2, 3, 1};  // [N,C,H,W] -> NHWC
     attrs.perm = std::span<const int64_t>(p5, 4);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dims[0], N);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], H);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], W);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], C);
+    NNOPS_EXPECT_EQ(desc0.dims[0], N);
+    NNOPS_EXPECT_EQ(desc0.dims[1], H);
+    NNOPS_EXPECT_EQ(desc0.dims[2], W);
+    NNOPS_EXPECT_EQ(desc0.dims[3], C);
 
     size_t total = N * H * W * C;
     std::vector<float> out_buf(total);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[n, h, w, c] == input[n, c, h, w]
     for (int64_t n = 0; n < N; ++n) {
@@ -423,19 +423,19 @@ NNOPS_TEST(permute_random_f16) {
     PermuteAttributes attrs;
     const int64_t p6[] = {1, 0};  // 2D transpose
     attrs.perm = std::span<const int64_t>(p6, 2);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], K);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], M);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f16);
+    NNOPS_EXPECT_EQ(desc0.dims[0], K);
+    NNOPS_EXPECT_EQ(desc0.dims[1], M);
 
     std::vector<nnops::backend::cpu::half> out_buf(K * M);
-    TensorView output = test::make_channel_first(descs[0], out_buf.data());
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
     const TensorView ins[] = {input};
-    op->compute(output, ins);
+    permute(attrs, output, ins[0]);
 
     // output[k, m] == input[m, k]
     for (int64_t m = 0; m < M; ++m) {
@@ -455,22 +455,21 @@ NNOPS_TEST(permute_shape_inference) {
     PermuteAttributes attrs;
     const int64_t p7[] = {0, 3, 1, 2};  // [2, 3, 5, 7] → [2, 7, 3, 5]
     attrs.perm = std::span<const int64_t>(p7, 4);
-    auto op = Permute::create(attrs, Backend::CPU);
 
     const TensorDesc in_arr[] = {input.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
 
-    NNOPS_EXPECT_EQ(descs.size(), 1u);
-    NNOPS_EXPECT_EQ(descs[0].rank, 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 2);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 7);
-    NNOPS_EXPECT_EQ(descs[0].dims[2], 3);
-    NNOPS_EXPECT_EQ(descs[0].dims[3], 5);
-    NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
-    NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 7);
+    NNOPS_EXPECT_EQ(desc0.dims[2], 3);
+    NNOPS_EXPECT_EQ(desc0.dims[3], 5);
+    NNOPS_EXPECT_EQ(desc0.dtype, DataType::f32);
+    NNOPS_EXPECT_EQ(desc0.layout, TensorLayout::Dense);
 }
 
-NNOPS_TEST(permute_class_api) {
+NNOPS_TEST(permute_repeat_agrees) {
     float in_data[] = {
         1.0f, 2.0f, 3.0f,
         4.0f, 5.0f, 6.0f,
@@ -484,23 +483,23 @@ NNOPS_TEST(permute_class_api) {
 
     std::vector<float> out_class(6);
     {
-        auto op = Permute::create(attrs, Backend::CPU);
         const TensorDesc in_arr[] = {input.desc()};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_class.data());
+        TensorDesc desc0;
+        permute_output_desc(attrs, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_class.data());
         const TensorView ins[] = {input};
-        op->compute(output, ins);
+        permute(attrs, output, ins[0]);
     }
 
-    // Second instance: same input, same output.
+    // Second call: same input, same output.
     std::vector<float> out_func(6);
     {
-        auto op = Permute::create(attrs, Backend::CPU);
         const TensorDesc in_arr[] = {input.desc()};
-        auto descs = op->getOutputTensorDesc(in_arr);
-        TensorView output = test::make_channel_first(descs[0], out_func.data());
+        TensorDesc desc0;
+        permute_output_desc(attrs, in_arr, desc0);
+        TensorView output = test::make_channel_first(desc0, out_func.data());
         const TensorView ins[] = {input};
-        op->compute(output, ins);
+        permute(attrs, output, ins[0]);
     }
 
     for (size_t i = 0; i < 6; ++i) {

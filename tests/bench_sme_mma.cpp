@@ -10,6 +10,7 @@
 /// f32/f16 are benchmarked at route level in bench_matmul (matmul_sme_ab).
 
 #include "common/bench_harness.hpp"
+#include "common/free_bench_op.hpp"
 
 #if defined(NNOPS_ARCH_SME)
 
@@ -35,6 +36,7 @@
 namespace {
 
 using namespace nnops;
+using nnops::test::MatMulOp;
 using nnops::backend::cpu::half;
 using namespace nnops::backend::cpu::aarch64;
 
@@ -178,7 +180,7 @@ void bench_sme_fp(const char* tag, int M, int N, int K, int rounds = 5, int iter
 /// every call also packs A and, without a blob, B.
 struct I8Route {
     int64_t M, N, K;
-    std::unique_ptr<MatMul> op;
+    std::unique_ptr<MatMulOp> op;
     std::vector<int8_t> a_buf, b_buf;
     std::vector<int32_t> c_buf;
     TensorView a, b, c;
@@ -198,7 +200,7 @@ struct I8Route {
         fill_i8(b_buf, 0xC0FFEEu);
         a = TensorView(ashape, DataType::s8, a_buf.data());
         b = TensorView(bshape, DataType::s8, b_buf.data());
-        op = MatMul::create(MatMulAttributes{}, Backend::CPU);
+        op = MatMulOp::create(MatMulAttributes{}, Backend::CPU);
         const TensorDesc d[] = {a.desc(), b.desc()};
         const auto od = op->getOutputTensorDesc(d)[0];
         c_buf.assign(static_cast<size_t>(od.numel()), 0);
@@ -232,9 +234,9 @@ struct I8Route {
     double time(bool use_blob, int iters)
     {
         const TensorView* p = use_blob ? pins : ins;
-        for (int i = 0; i < 3; ++i) { op->compute(c, {p, p + 2}, {}, nullptr); }
+        for (int i = 0; i < 3; ++i) { op->compute(c, {p, p + 2}, {}); }
         const auto t0 = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < iters; ++i) { op->compute(c, {p, p + 2}, {}, nullptr); }
+        for (int i = 0; i < iters; ++i) { op->compute(c, {p, p + 2}, {}); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         const double s = std::chrono::duration<double>(t1 - t0).count();
         return 2.0 * static_cast<double>(M) * static_cast<double>(N) *

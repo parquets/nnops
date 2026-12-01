@@ -26,15 +26,9 @@
 
 namespace nnops {
 
-struct Gru::Impl {
-    using KernelFn = detail::RecurrentKernelFn;
-    KernelFn kernel_fn = nullptr;
-};
-Gru::~Gru() = default;
-
 namespace {
 
-auto resolve_gru_kernel(Backend backend) -> Gru::Impl::KernelFn
+auto resolve_gru_kernel(Backend backend) -> detail::RecurrentKernelFn
 {
     switch (backend) {
     case Backend::CPU:
@@ -69,47 +63,66 @@ detail::RecurrentSpec gru_spec(const GruAttributes& a)
     return s;
 }
 
+constexpr size_t kSlots = 8;
+
 } // anonymous namespace
 
-NNOPS_OP_CREATE(Gru, GruAttributes)
-
-Gru::Gru(const GruAttributes& attrs, Backend backend)
-    : impl_(std::make_unique<Impl>()), attrs_(attrs), backend_(backend)
-{
-    impl_->kernel_fn = resolve_gru_kernel(backend);
-}
-
-std::vector<TensorDesc> Gru::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status gru_output_desc(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
+                       TensorDesc& y, TensorDesc& y_h)
 {
     if (inputs.size() < 3) {
-        return {};
+        return Status::invalid_argument;
     }
-    return recurrent_output_shape(attrs_.hidden_size, rnn_num_directions(attrs_.direction),
-                                  /*with_cell=*/false, inputs);
+    const std::vector<TensorDesc> shape =
+        recurrent_output_shape(attrs.hidden_size, rnn_num_directions(attrs.direction),
+                               /*with_cell=*/false, inputs);
+    y = shape[0];
+    y_h = shape[1];
+    return Status::ok;
 }
 
-Status Gru::validate(std::span<const TensorDesc> inputs, std::span<const TensorDesc> outputs) const
+Status gru_validate(const GruAttributes& attrs, std::span<const TensorDesc> inputs,
+                    std::span<const TensorDesc> outputs)
 {
-    if (attrs_.layout != 0) {
+    if (attrs.layout != 0) {
         return Status::unsupported;
     }
-    return detail::recurrent_check(backend_, gru_spec(attrs_), inputs, outputs,
-                                   /*with_cell=*/false);
+    return detail::recurrent_check(gru_spec(attrs), inputs, outputs, /*with_cell=*/false);
 }
 
-Status Gru::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                    const ComputeContext& ctx, void* workspace)
+Status gru(const GruAttributes& attrs, TensorView& y, TensorView& y_h,
+           const RecurrentInputs& inputs, const ComputeContext& ctx)
 {
-    (void)workspace;
-    NNOPS_TRY(validate_views(outputs, inputs));
-    return detail::recurrent_run(backend_, gru_spec(attrs_), impl_->kernel_fn, outputs, inputs,
-                                 ctx);
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    TensorView outs[] = {y, y_h};
+
+    NNOPS_TRY(detail::recurrent_bf16_gate(ctx.backend, outs, in));
+    detail::SmallVector<TensorDesc, kSlots> in_d;
+    for (const auto& v : in) {
+        in_d.push_back(v.desc());
+    }
+    const TensorDesc out_d[2] = {y.desc(), y_h.desc()};
+    NNOPS_TRY(gru_validate(attrs, std::span<const TensorDesc>(in_d.data(), in_d.size()),
+                           std::span<const TensorDesc>(out_d, 2)));
+    return detail::recurrent_run(ctx.backend, gru_spec(attrs), resolve_gru_kernel(ctx.backend),
+                                 outs, in, ctx);
 }
 
-void Gru::prepackWeights(std::span<const TensorView> inputs, std::span<TensorView> outputs,
-                         const ComputeContext& ctx)
+Status gru_prepack_desc(const GruAttributes& attrs, const RecurrentInputs& inputs,
+                        const ComputeContext& ctx, TensorDesc& out)
 {
-    detail::recurrent_prepack(backend_, gru_spec(attrs_), inputs, outputs, ctx);
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    return detail::recurrent_prepack_query(ctx.backend, gru_spec(attrs), in, ctx, out);
+}
+
+Status gru_prepack(const GruAttributes& attrs, const RecurrentInputs& inputs, TensorView& dst,
+                   const ComputeContext& ctx)
+{
+    TensorView slots[kSlots];
+    const std::span<const TensorView> in(slots, detail::recurrent_flatten(inputs, slots));
+    return detail::recurrent_prepack_fill(ctx.backend, gru_spec(attrs), in, dst, ctx);
 }
 
 } // namespace nnops

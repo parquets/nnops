@@ -7,12 +7,11 @@
 /// dequantize/apply/requantize path (both sides quantized, PerTensor/PerToken
 /// only); Round/Ceil/Floor are float-meaning ops and reject quantized data.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <cstdint>
-#include <memory>
 #include <span>
 
 namespace nnops {
@@ -56,46 +55,19 @@ struct UnaryAttributes {
     bool add_to = false;
 };
 
-class Unary : public OpBase {
-public:
-    static std::unique_ptr<Unary> create(const UnaryAttributes& attrs = {},
-                                          Backend backend = Backend::CPU);
+/// ---- functional API -------------------------------------------------------
 
-    static std::unique_ptr<Unary> create(Backend backend) {
-        return create(UnaryAttributes{}, backend);
-    }
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status unary_output_desc(const UnaryAttributes& attrs, std::span<const TensorDesc> inputs,
+                         TensorDesc& out);
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// Execute; the backend is ctx.backend.
+Status unary(const UnaryAttributes& attrs, TensorView& out, TensorView input,
+             const ComputeContext& ctx = {});
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
-
-    /// In-place: outputs[0] may reuse an input buffer of the same geometry.
-    bool supports_inplace(std::span<const TensorDesc> inputs,
-                          std::span<const TensorDesc> outputs) const override;
-
-    using OpBase::compute;
-
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
-
-    OpType  getOpType()  const override { return OpType::Unary; }
-    Backend getBackend() const override { return backend_; }
-
-    const UnaryAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in unary.cpp
-    ~Unary();
-
-private:
-    Unary(const UnaryAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    UnaryAttributes attrs_;
-    Backend backend_;
-};
+/// In-place contract: the CPU kernels read before they store, so `out` may take
+/// the storage of an input with the same element geometry.
+bool unary_supports_inplace(std::span<const TensorDesc> inputs,
+                            std::span<const TensorDesc> outputs) noexcept;
 
 }  // namespace nnops

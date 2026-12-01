@@ -10,6 +10,7 @@
 /// row k of a run starting at 0).
 
 #include "nnops/ops/rope.hpp"
+#include "ops/validate_api.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -20,6 +21,44 @@
 #include <vector>
 
 using namespace nnops;
+
+namespace {
+
+RoPEInputs rope_inputs(std::span<const TensorView> in)
+{
+    RoPEInputs r;
+    if (in.size() > 0) { r.input = in[0]; }
+    if (in.size() > 1) { r.scale = in[1]; }
+    if (in.size() > 2) { r.bias = in[2]; }
+    if (in.size() > 3) { r.cos = in[3]; }
+    if (in.size() > 4) { r.sin = in[4]; }
+    if (in.size() > 5) { r.position_ids = in[5]; }
+    return r;
+}
+
+std::vector<TensorDesc> rope_desc(std::span<const TensorDesc> inputs)
+{
+    TensorDesc out;
+    if (!is_ok(rope_output_desc(inputs, out))) {
+        return {};
+    }
+    return {out};
+}
+
+Status rope_run(const RoPEAttributes& attrs, TensorView& out,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return rope(attrs, out, rope_inputs(inputs), ctx);
+}
+
+Status rope_run(const RoPEAttributes& attrs, std::span<TensorView> outs,
+                std::span<const TensorView> inputs, const ComputeContext& ctx = {})
+{
+    return rope_run(attrs, outs[0], inputs, ctx);
+}
+
+}  // namespace
+
 
 // ============================================================
 // Helper: scalar RoPE reference
@@ -212,11 +251,10 @@ NNOPS_TEST(rope_simple_interleaved) {
     RoPEAttributes attrs;
     attrs.base = 1.0f;
     attrs.interleaved = true;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     const TensorDesc desc_arr[] = {d_x};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = rope_desc(desc_arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
@@ -226,7 +264,7 @@ NNOPS_TEST(rope_simple_interleaved) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     // base=1.0, head_dim=4:
     //   pair 0: theta = pos / 1^(0/4) = pos
@@ -260,16 +298,15 @@ NNOPS_TEST(rope_simple_splithalf) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = false;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     const TensorDesc desc_arr[] = {d_x};
-    auto descs = op->getOutputTensorDesc(desc_arr);
+    auto descs = rope_desc(desc_arr);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     // head_dim=4, half=2
     // pair 0 (d=0↔d=2): theta = 0 / 10000^(0/4) = 0, cos=1, sin=0
@@ -296,16 +333,15 @@ NNOPS_TEST(rope_random_interleaved) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = true;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = in_view.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_view};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(N), 0.0f);
     compute_rope_ref(in_vec.data(), ref.data(), seq_len, head_dim,
@@ -327,16 +363,15 @@ NNOPS_TEST(rope_random_splithalf) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = false;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = in_view.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_view};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(N), 0.0f);
     compute_rope_ref(in_vec.data(), ref.data(), seq_len, head_dim,
@@ -358,11 +393,10 @@ NNOPS_TEST(rope_3d_batch) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = true;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = in_view.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(3));
@@ -371,7 +405,7 @@ NNOPS_TEST(rope_3d_batch) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_view};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     // Only a finiteness check here; the rotation itself is covered by the
     // reference tests.
@@ -392,11 +426,10 @@ NNOPS_TEST(rope_4d_multihead) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = false;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = in_view.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(4));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(4));
@@ -406,7 +439,7 @@ NNOPS_TEST(rope_4d_multihead) {
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_view};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(2 * 4 * 3 * 8), 0.0f);
     for (int b = 0; b < 2; ++b) {
@@ -433,24 +466,22 @@ NNOPS_TEST(rope_different_bases) {
     // base=1.0: theta = pos, rotate by pos radians
     RoPEAttributes attrs1;
     attrs1.base = 1.0f;
-    auto op1 = RoPE::create(attrs1, Backend::CPU);
     auto dx = x.desc();
     const TensorDesc da[] = {dx};
-    auto d = op1->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
 
     std::vector<float> out1(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y1 = test::make_channel_first(d[0], out1.data());
     const TensorView x_arr[] = {x};
-    op1->compute(y1, x_arr);
+    rope_run(attrs1, y1, x_arr);
 
     // base=1000000.0: pair 1's theta ≈ 0, so only that pair stays near-identity
     RoPEAttributes attrs2;
     attrs2.base = 1000000.0f;
-    auto op2 = RoPE::create(attrs2, Backend::CPU);
 
     std::vector<float> out2(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y2 = test::make_channel_first(d[0], out2.data());
-    op2->compute(y2, x_arr);
+    rope_run(attrs2, y2, x_arr);
 
     float diff = 0.0f;
     for (size_t i = 0; i < out1.size(); ++i) {
@@ -476,25 +507,23 @@ NNOPS_TEST(mrope_two_sections_same_base) {
     attrs.base = 10000.0f;
     attrs.interleaved = true;
     attrs.mrope_section_dims = {8};
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc da[] = {dx};
-    auto d = op->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y = test::make_channel_first(d[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     RoPEAttributes attrs_std;
     attrs_std.base = 10000.0f;
     attrs_std.interleaved = true;
-    auto op_std = RoPE::create(attrs_std, Backend::CPU);
 
     std::vector<float> out_std(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y_std = test::make_channel_first(d[0], out_std.data());
     const TensorView ins2[] = {x};
-    op_std->compute(y_std, ins2);
+    rope_run(attrs_std, y_std, ins2);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], out_std[i], 1e-5f);
@@ -513,15 +542,14 @@ NNOPS_TEST(mrope_different_bases) {
     attrs.interleaved = true;
     attrs.mrope_section_dims = {2, 2};
     attrs.mrope_section_bases = {1.0f, 1000000.0f};
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc da[] = {dx};
-    auto d = op->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y = test::make_channel_first(d[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     // pos=0: cos=1, sin=0 → identity
     NNOPS_EXPECT_NEAR(out_buf[0], 1.0f, 1e-5f);
@@ -545,11 +573,10 @@ static void check_rope_scaled(const RoPEAttributes& attrs,
                               const std::vector<float>* norm_scale = nullptr,
                               const std::vector<float>* norm_bias = nullptr) {
     auto [in_vec, in_view] = test::make_random_tensor(shape, -2.0f, 2.0f, seed);
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = in_view.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
 
     const int64_t seq_len = d_x.dims[static_cast<size_t>(d_x.rank) - 2];
     const int64_t head_dim = d_x.dims[static_cast<size_t>(d_x.rank) - 1];
@@ -572,7 +599,7 @@ static void check_rope_scaled(const RoPEAttributes& attrs,
 
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     const int64_t stride = seq_len * head_dim;
     const int64_t outer = static_cast<int64_t>(in_vec.size()) / stride;
@@ -612,9 +639,8 @@ NNOPS_TEST(rope_position_ids_per_batch) {
     attrs.position_offset = 1000;   // overridden by the input
     std::vector<int64_t> ids = {7, 0, 128};
 
-    auto op = RoPE::create(attrs, Backend::CPU);
     const TensorDesc da[] = {in_view.desc()};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
 
@@ -622,7 +648,7 @@ NNOPS_TEST(rope_position_ids_per_batch) {
     std::vector<TensorView> ins = {in_view};
     for (int i = 0; i < 4; ++i) { ins.push_back(TensorView{}); }   // [1]..[4]
     ins.push_back(pos_view);                                       // [5]
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
 
     std::vector<float> ref(out_buf.size(), 0.0f);
     const int64_t stride = S * D;
@@ -636,11 +662,10 @@ NNOPS_TEST(rope_position_ids_per_batch) {
     // Equal ids are the scalar path: the two calls agree element for element.
     RoPEAttributes scalar;
     scalar.position_offset = 42;
-    auto scalar_op = RoPE::create(scalar, Backend::CPU);
     std::vector<float> scalar_buf(out_buf.size(), 0.0f);
     auto sy = test::make_channel_first(descs[0], scalar_buf.data());
     const TensorView s_ins[] = {in_view};
-    NNOPS_EXPECT_TRUE(scalar_op->compute(sy, s_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(scalar, sy, s_ins) == Status::ok);
 
     std::vector<int64_t> same = {42, 42, 42};
     TensorView same_view(std::vector<int64_t>{B}, DataType::s64, same.data());
@@ -649,7 +674,7 @@ NNOPS_TEST(rope_position_ids_per_batch) {
     same_ins.push_back(same_view);
     std::vector<float> ids_buf(out_buf.size(), 0.0f);
     auto iy = test::make_channel_first(descs[0], ids_buf.data());
-    NNOPS_EXPECT_TRUE(op->compute(iy, same_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(attrs, iy, same_ins) == Status::ok);
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(ids_buf[i], scalar_buf[i], 1e-6f);
     }
@@ -663,12 +688,11 @@ NNOPS_TEST(rope_position_ids_per_batch) {
     for (int i = 0; i < 4; ++i) { f_ins.push_back(TensorView{}); }
     f_ins.push_back(one_view);
     RoPEAttributes f_attrs;
-    auto f_op = RoPE::create(f_attrs, Backend::CPU);
     const TensorDesc fda[] = {fview.desc()};
-    auto fdescs = f_op->getOutputTensorDesc(fda);
+    auto fdescs = rope_desc(fda);
     std::vector<float> f_buf(static_cast<size_t>(fdescs[0].numel()), 0.0f);
     auto fy = test::make_channel_first(fdescs[0], f_buf.data());
-    NNOPS_EXPECT_TRUE(f_op->compute(fy, f_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(f_attrs, fy, f_ins) == Status::ok);
     std::vector<float> f_ref(f_buf.size(), 0.0f);
     compute_rope_ref_scaled(fv.data(), f_ref.data(), 4, 8, f_attrs.base, f_attrs.interleaved,
                             9, RefScaling{});
@@ -681,14 +705,13 @@ NNOPS_TEST(rope_position_offset_row_shift) {
     auto [run_vec, run_view] = test::make_random_tensor(run_shape, -2.0f, 2.0f, 301);
 
     RoPEAttributes run_attrs;
-    auto run_op = RoPE::create(run_attrs, Backend::CPU);
     auto d_run = run_view.desc();
     const TensorDesc run_da[] = {d_run};
-    auto run_desc = run_op->getOutputTensorDesc(run_da);
+    auto run_desc = rope_desc(run_da);
     std::vector<float> run_out(static_cast<size_t>(run_desc[0].numel()), 0.0f);
     auto run_y = test::make_channel_first(run_desc[0], run_out.data());
     const TensorView run_ins[] = {run_view};
-    run_op->compute(run_y, run_ins);
+    rope_run(run_attrs, run_y, run_ins);
 
     const int64_t row_shape[] = {1, 8};
     const int64_t row = 6;
@@ -697,14 +720,13 @@ NNOPS_TEST(rope_position_offset_row_shift) {
     TensorView row_view(row_shape, DataType::f32, row_in.data());
     RoPEAttributes row_attrs;
     row_attrs.position_offset = row;
-    auto row_op = RoPE::create(row_attrs, Backend::CPU);
     auto d_row = row_view.desc();
     const TensorDesc row_da[] = {d_row};
-    auto row_desc = row_op->getOutputTensorDesc(row_da);
+    auto row_desc = rope_desc(row_da);
     std::vector<float> row_out(static_cast<size_t>(row_desc[0].numel()), 0.0f);
     auto row_y = test::make_channel_first(row_desc[0], row_out.data());
     const TensorView row_ins[] = {row_view};
-    row_op->compute(row_y, row_ins);
+    rope_run(row_attrs, row_y, row_ins);
 
     for (int64_t d = 0; d < 8; ++d) {
         NNOPS_EXPECT_NEAR(row_out[static_cast<size_t>(d)],
@@ -930,16 +952,15 @@ NNOPS_TEST(rope_fused_qk_norm_f16) {
     attrs.interleaved = false;
     attrs.rotary_dim = 16;
     attrs.norm_epsilon = 1e-6f;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
 
     std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(descs[0].numel()));
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {x, g, b};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(N), 0.0f);
     compute_rope_ref_scaled(f32_vec.data(), ref.data(), seq_len, head_dim,
@@ -964,12 +985,12 @@ NNOPS_TEST(rope_partial_rotary_validation) {
 
     RoPEAttributes odd_dim;
     odd_dim.rotary_dim = 7;
-    NNOPS_EXPECT_TRUE(RoPE::create(odd_dim, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(odd_dim, ins, outs)
                       == Status::invalid_argument);
 
     RoPEAttributes too_wide;
     too_wide.rotary_dim = 18;
-    NNOPS_EXPECT_TRUE(RoPE::create(too_wide, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(too_wide, ins, outs)
                       == Status::invalid_argument);
 
     // mRoPE sections partition rotary_dim, so a sum equal to head_dim is wrong
@@ -977,18 +998,17 @@ NNOPS_TEST(rope_partial_rotary_validation) {
     RoPEAttributes sections_overflow;
     sections_overflow.rotary_dim = 8;
     sections_overflow.mrope_section_dims = {16};
-    NNOPS_EXPECT_TRUE(RoPE::create(sections_overflow, Backend::CPU)
-                          ->validate(ins, outs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(rope_validate(sections_overflow, ins, outs) == Status::invalid_argument);
 
     RoPEAttributes sections_ok;
     sections_ok.rotary_dim = 8;
     sections_ok.mrope_section_dims = {4, 4};
-    NNOPS_EXPECT_TRUE(RoPE::create(sections_ok, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(sections_ok, ins, outs)
                       == Status::ok);
 
     RoPEAttributes bad_eps;
     bad_eps.norm_epsilon = 0.0f;
-    NNOPS_EXPECT_TRUE(RoPE::create(bad_eps, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(bad_eps, ins, outs)
                       == Status::invalid_argument);
 
     // The fused norm vectors are head_dim wide and share X's dtype.
@@ -997,16 +1017,14 @@ NNOPS_TEST(rope_partial_rotary_validation) {
     TensorView g_short(short_shape, DataType::f32, g_data);
     auto d_g = g_short.desc();
     const TensorDesc bad_ins[] = {d_x, d_g};
-    NNOPS_EXPECT_TRUE(RoPE::create(RoPEAttributes{}, Backend::CPU)
-                          ->validate(bad_ins, outs) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(rope_validate(RoPEAttributes{}, bad_ins, outs) == Status::invalid_argument);
 
     const int64_t full_shape[] = {16};
     float g_full[16] = {};
     TensorView g_full_view(full_shape, DataType::f32, g_full);
     auto d_gf = g_full_view.desc();
     const TensorDesc good_ins[] = {d_x, d_gf};
-    NNOPS_EXPECT_TRUE(RoPE::create(RoPEAttributes{}, Backend::CPU)
-                          ->validate(good_ins, outs) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_validate(RoPEAttributes{}, good_ins, outs) == Status::ok);
 }
 
 NNOPS_TEST(rope_scaling_validation) {
@@ -1019,18 +1037,18 @@ NNOPS_TEST(rope_scaling_validation) {
 
     RoPEAttributes dynamic_no_orig;
     dynamic_no_orig.scaling_type = RoPEScalingType::Dynamic;
-    NNOPS_EXPECT_TRUE(RoPE::create(dynamic_no_orig, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(dynamic_no_orig, ins, outs)
                       == Status::invalid_argument);
 
     RoPEAttributes zero_factor;
     zero_factor.scaling_type = RoPEScalingType::Linear;
     zero_factor.scaling_factor = 0.0f;
-    NNOPS_EXPECT_TRUE(RoPE::create(zero_factor, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(zero_factor, ins, outs)
                       == Status::invalid_argument);
 
     RoPEAttributes negative_offset;
     negative_offset.position_offset = -1;
-    NNOPS_EXPECT_TRUE(RoPE::create(negative_offset, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(negative_offset, ins, outs)
                       == Status::invalid_argument);
 
     RoPEAttributes inverted_bands;
@@ -1038,14 +1056,14 @@ NNOPS_TEST(rope_scaling_validation) {
     inverted_bands.original_max_position = 128;
     inverted_bands.llama3_low_freq_factor = 4.0f;
     inverted_bands.llama3_high_freq_factor = 4.0f;
-    NNOPS_EXPECT_TRUE(RoPE::create(inverted_bands, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(inverted_bands, ins, outs)
                       == Status::invalid_argument);
 
     RoPEAttributes valid_yarn;
     valid_yarn.scaling_type = RoPEScalingType::YaRN;
     valid_yarn.scaling_factor = 2.0f;
     valid_yarn.original_max_position = 128;
-    NNOPS_EXPECT_TRUE(RoPE::create(valid_yarn, Backend::CPU)->validate(ins, outs)
+    NNOPS_EXPECT_TRUE(rope_validate(valid_yarn, ins, outs)
                       == Status::ok);
 }
 
@@ -1060,15 +1078,14 @@ NNOPS_TEST(rope_zero_input) {
     TensorView x(shape, DataType::f32, x_data);
 
     RoPEAttributes attrs;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc da[] = {dx};
-    auto d = op->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y = test::make_channel_first(d[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(out_buf[i], 0.0f, 1e-6f);
@@ -1082,15 +1099,14 @@ NNOPS_TEST(rope_single_position) {
     TensorView x(shape, DataType::f32, x_data);
 
     RoPEAttributes attrs;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto dx = x.desc();
     const TensorDesc da[] = {dx};
-    auto d = op->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y = test::make_channel_first(d[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     // pos=0 → identity
     for (int i = 0; i < 8; ++i) {
@@ -1104,15 +1120,14 @@ NNOPS_TEST(rope_large_head_dim) {
 
     RoPEAttributes attrs;
     attrs.interleaved = false;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto dx = in_view.desc();
     const TensorDesc da[] = {dx};
-    auto d = op->getOutputTensorDesc(da);
+    auto d = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(d[0].numel()), 0.0f);
     auto y = test::make_channel_first(d[0], out_buf.data());
     const TensorView ins[] = {in_view};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(2 * 64), 0.0f);
     compute_rope_ref(in_vec.data(), ref.data(), 2, 64, 10000.0f, false);
@@ -1133,23 +1148,16 @@ NNOPS_TEST(rope_class_api) {
     RoPEAttributes attrs;
     attrs.base = 1.0f;
     ComputeContext ctx;
-    ctx.expected_backend = Backend::CPU;
+    ctx.backend = Backend::CPU;
 
-    auto op = RoPE::create(attrs, Backend::CPU);
     const TensorView ins[] = {x};
-    op->compute(y, ins, ctx);
+    rope_run(attrs, y, ins, ctx);
 
     // pos=0 → identity
     NNOPS_EXPECT_NEAR(out_data[0], 1.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_data[1], 0.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_data[2], 2.0f, 1e-5f);
     NNOPS_EXPECT_NEAR(out_data[3], 0.0f, 1e-5f);
-}
-
-NNOPS_TEST(rope_op_type) {
-    auto op = RoPE::create(Backend::CPU);
-    NNOPS_EXPECT_EQ(op->getOpType(), OpType::RoPE);
-    NNOPS_EXPECT_EQ(op->getBackend(), Backend::CPU);
 }
 
 NNOPS_TEST(rope_random_interleaved_f16) {
@@ -1166,18 +1174,17 @@ NNOPS_TEST(rope_random_interleaved_f16) {
     RoPEAttributes attrs;
     attrs.base = 10000.0f;
     attrs.interleaved = true;
-    auto op = RoPE::create(attrs, Backend::CPU);
 
     auto d_x = x.desc();
     const TensorDesc da[] = {d_x};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
 
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(static_cast<size_t>(descs[0].numel()));
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {x};
-    op->compute(y, ins);
+    rope_run(attrs, y, ins);
 
     std::vector<float> ref(static_cast<size_t>(N), 0.0f);
     compute_rope_ref(f32_vec.data(), ref.data(), seq_len, head_dim,
@@ -1286,14 +1293,13 @@ NNOPS_TEST(rope_precomputed_tables) {
         attrs.scaling_type = RoPEScalingType::Linear;
         attrs.scaling_factor = 8.0f;
 
-        auto op = RoPE::create(attrs, Backend::CPU);
         const TensorDesc da[] = {in_view.desc()};
-        auto descs = op->getOutputTensorDesc(da);
+        auto descs = rope_desc(da);
 
         std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto y = test::make_channel_first(descs[0], out_buf.data());
         const TensorView ins[] = {in_view, TensorView{}, TensorView{}, cosv, sinv};
-        NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+        NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
 
         std::vector<float> ref(out_buf.size(), 0.0f);
         rotate_with_tables(in_vec.data(), ref.data(), seq_len, outer,
@@ -1331,13 +1337,12 @@ NNOPS_TEST(rope_precomputed_tables_with_norm) {
     attrs.interleaved = false;
     attrs.norm_epsilon = 1e-6f;
 
-    auto op = RoPE::create(attrs, Backend::CPU);
     const TensorDesc da[] = {in_view.desc()};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {in_view, gammav, betav, cosv, sinv};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
 
     std::vector<float> ref(out_buf.size(), 0.0f);
     rotate_with_tables(in_vec.data(), ref.data(), seq_len, 1, head_dim,
@@ -1384,15 +1389,14 @@ NNOPS_TEST(rope_precomputed_tables_f16) {
     attrs.interleaved = true;
     attrs.norm_epsilon = 1e-6f;
 
-    auto op = RoPE::create(attrs, Backend::CPU);
     const TensorDesc da[] = {xv.desc()};
-    auto descs = op->getOutputTensorDesc(da);
+    auto descs = rope_desc(da);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
     std::vector<nnops::backend::cpu::half> out_buf(
         static_cast<size_t>(descs[0].numel()));
     auto y = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {xv, gammav, betav, cosv, sinv};
-    NNOPS_EXPECT_TRUE(op->compute(y, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
 
     const auto x_r = test::f16_to_f32(x16);
     const auto c_r = test::f16_to_f32(c16);
@@ -1423,13 +1427,12 @@ NNOPS_TEST(rope_precomputed_tables_reject) {
     std::vector<float> out(static_cast<size_t>(seq_len * head_dim), 0.0f);
     TensorView y(shape, DataType::f32, out.data());
 
-    auto op = RoPE::create(RoPEAttributes{}, Backend::CPU);
 
     // cos without sin.
     {
         const TensorView ins[] = {x, TensorView{}, TensorView{}, cosv};
         TensorView outs[] = {y};
-        NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(rope_run(RoPEAttributes{}, outs, ins) == Status::invalid_argument);
     }
     // Wrong table width.
     {
@@ -1437,7 +1440,7 @@ NNOPS_TEST(rope_precomputed_tables_reject) {
         TensorView bad_cos(bad_shape, DataType::f32, cosd.data());
         const TensorView ins[] = {x, TensorView{}, TensorView{}, bad_cos, sinv};
         TensorView outs[] = {y};
-        NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(rope_run(RoPEAttributes{}, outs, ins) == Status::invalid_argument);
     }
     // Wrong row count.
     {
@@ -1445,6 +1448,6 @@ NNOPS_TEST(rope_precomputed_tables_reject) {
         TensorView bad_cos(bad_shape, DataType::f32, cosd.data());
         const TensorView ins[] = {x, TensorView{}, TensorView{}, bad_cos, sinv};
         TensorView outs[] = {y};
-        NNOPS_EXPECT_TRUE(op->compute(outs, ins) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(rope_run(RoPEAttributes{}, outs, ins) == Status::invalid_argument);
     }
 }

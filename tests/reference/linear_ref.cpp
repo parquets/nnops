@@ -236,8 +236,7 @@ void linear_ref_out(const LinearAttributes& attrs,
 void linear_ref(const LinearAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     NNOPS_ASSERT(inputs.size() >= 2 && inputs.size() <= 3);
     NNOPS_ASSERT(!output.is_empty());

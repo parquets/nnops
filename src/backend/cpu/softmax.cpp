@@ -2,7 +2,7 @@
 /// @brief SIMD-optimized CPU implementation of softmax / log-softmax on NHWC.
 ///
 /// One templated implementation covers f32 and f16; the operator refuses the
-/// packed weight layouts (Softmax::validate). Two dispatch paths, chosen by
+/// packed weight layouts (softmax_validate). Two dispatch paths, chosen by
 /// where the normalization axis sits in memory:
 ///   - The axis is the innermost axis of the storage — NHWC's C (or the
 ///     last dim when C == 1) — *and* the view is compact, so every group is
@@ -235,8 +235,7 @@ void softmax_impl(const SoftmaxAttributes& attrs, TensorView& output,
 }
 
 Status softmax_cpu(const SoftmaxAttributes& attrs, TensorView& output,
-                   std::span<const TensorView> inputs, const ComputeContext& ctx,
-                   void* /*workspace*/)
+                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     if (!dispatch_f32_f16(inputs[0].data_type(), "softmax_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;

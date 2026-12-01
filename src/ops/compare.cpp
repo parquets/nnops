@@ -13,11 +13,6 @@ NNOPS_DECLARE_CUDA(CompareAttributes, compare_cuda)
 NNOPS_DECLARE_CPU(LogicalAttributes, logical_cpu)
 NNOPS_DECLARE_CUDA(LogicalAttributes, logical_cuda)
 
-NNOPS_OP_BOILERPLATE(Compare, CompareAttributes, backend::cpu::compare_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::compare_cuda), nullptr)
-NNOPS_OP_BOILERPLATE(Logical, LogicalAttributes, backend::cpu::logical_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::logical_cuda), nullptr)
-
 namespace {
 
 template <size_t N> bool all_channel_first(const TensorDesc* d)
@@ -30,10 +25,10 @@ template <size_t N> bool all_channel_first(const TensorDesc* d)
     return true;
 }
 
-std::vector<TensorDesc> broadcast_bool_shape(std::span<const TensorDesc> inputs)
+TensorDesc broadcast_bool_desc(std::span<const TensorDesc> inputs)
 {
-    auto out = broadcast_binary_output_shape(inputs);
-    out[0].dtype = DataType::u8;
+    TensorDesc out = broadcast_binary_output_shape(inputs)[0];
+    out.dtype = DataType::u8;
     return out;
 }
 
@@ -43,13 +38,18 @@ std::vector<TensorDesc> broadcast_bool_shape(std::span<const TensorDesc> inputs)
 // Compare
 // ---------------------------------------------------------------------------
 
-std::vector<TensorDesc> Compare::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status compare_output_desc(const CompareAttributes&, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
-    return broadcast_bool_shape(inputs);
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
+    out = broadcast_bool_desc(inputs);
+    return Status::ok;
 }
 
-Status Compare::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status compare_validate(const CompareAttributes&, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     const auto& a = inputs[0];
@@ -58,8 +58,8 @@ Status Compare::validate(std::span<const TensorDesc> inputs,
     if (a.dtype != b.dtype) {
         return Status::invalid_argument;
     }
-    if (!detail::dtype_in<DataType::f32, DataType::f16, DataType::s32, DataType::s64>(backend_,
-                                                                                      a.dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16, DataType::s32, DataType::s64>(
+            a.dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != DataType::u8) {
@@ -74,42 +74,62 @@ Status Compare::validate(std::span<const TensorDesc> inputs,
                              std::span<const int64_t>(b.dims.data(), static_cast<size_t>(b.rank))));
 }
 
-Status Compare::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status compare(const CompareAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 2, 2, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {a, b};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return compare_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::compare_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::compare_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 // ---------------------------------------------------------------------------
 // Logical
 // ---------------------------------------------------------------------------
 
-std::vector<TensorDesc> Logical::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status logical_output_desc(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
+                           TensorDesc& out)
 {
-    if (attrs_.type == LogicalType::Not) {
-        auto out = identity_output_shape(inputs);
-        out[0].dtype = DataType::u8;
-        return out;
+    if (inputs.empty()) {
+        return Status::invalid_argument;
     }
-    return broadcast_bool_shape(inputs);
+    if (attrs.type == LogicalType::Not) {
+        out = identity_output_shape(inputs)[0];
+        out.dtype = DataType::u8;
+        return Status::ok;
+    }
+    if (inputs.size() < 2) {
+        return Status::invalid_argument;
+    }
+    out = broadcast_bool_desc(inputs);
+    return Status::ok;
 }
 
-Status Logical::validate(std::span<const TensorDesc> inputs,
-                         std::span<const TensorDesc> outputs) const
+Status logical_validate(const LogicalAttributes& attrs, std::span<const TensorDesc> inputs,
+                        std::span<const TensorDesc> outputs)
 {
-    const bool unary = (attrs_.type == LogicalType::Not);
+    const bool unary = (attrs.type == LogicalType::Not);
     const size_t n_in = unary ? 1 : 2;
 
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), n_in, n_in, 1));
 
     for (size_t i = 0; i < n_in; ++i) {
-        if (!detail::dtype_in<DataType::s8, DataType::u8, DataType::s32, DataType::s64>(
-                backend_, inputs[i].dtype)) {
+        if (!detail::dtype_admitted<DataType::s8, DataType::u8, DataType::s32, DataType::s64>(
+                inputs[i].dtype)) {
             return Status::unsupported;
         }
         if (i > 0 && inputs[i].dtype != inputs[0].dtype) {
@@ -134,16 +154,32 @@ Status Logical::validate(std::span<const TensorDesc> inputs,
         std::span<const int64_t>(inputs[1].dims.data(), static_cast<size_t>(inputs[1].rank))));
 }
 
-Status Logical::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                        const ComputeContext& ctx, void* workspace)
+Status logical(const LogicalAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx)
 {
-    const size_t n_in = (attrs_.type == LogicalType::Not) ? 1 : 2;
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, n_in, n_in, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const bool unary = (attrs.type == LogicalType::Not);
+    const TensorView ins[] = {a, b};
+    TensorView outs[] = {out};
+    // Handing `b` to Not is a count mismatch, which validate() reports as one.
+    const size_t n = unary ? 1u : 2u;
+    const size_t have = (unary && b.is_empty()) ? 1u : 2u;
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, std::span<const TensorView>(ins, have), n, n, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return logical_validate(attrs, i, o);
+        }));
+
+    const std::span<const TensorView> view_in(ins, n);
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::logical_cpu(attrs, out, view_in, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::logical_cuda(attrs, out, view_in, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

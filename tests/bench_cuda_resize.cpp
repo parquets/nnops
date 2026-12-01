@@ -95,10 +95,15 @@ double measure(const RszBenchCase& c)
     DeviceTensor dact = to_device(act);
     DeviceTensor dout = to_device(out);
 
-    auto op = Resize::create(attrs, Backend::CUDA);
     const TensorView ins[] = {dact.view};
     TensorView o = dout.view;
-    auto launch = [&] { cuda_launch(*op, o, ins); };
+    auto launch = [&] {
+        cuda_launch_fn([attrs](TensorView& ov, std::span<const TensorView> iv,
+                               const ComputeContext& ctx) {
+                           return resize(attrs, ov, iv[0], ctx);
+                       },
+                       o, ins);
+    };
     return cuda_median_ms(launch);
 }
 

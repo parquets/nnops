@@ -32,6 +32,56 @@ using namespace nnops;
 
 namespace {
 
+/// Positional inputs -> NormInputs (the kernel's documented slot order).
+NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> in)
+{
+    NormInputs n;
+    if (in.empty()) {
+        return n;
+    }
+    const bool gated = attrs.gate_activation != EpilogueActivateType::None;
+    const size_t trailing =
+        (gated ? 1u : 0u) + (attrs.modulate ? (attrs.modulation_gate ? 3u : 2u) : 0u);
+    const size_t base = in.size() - trailing;
+    size_t i = 0;
+    n.input = in[i++];
+    switch (attrs.type) {
+    case NormType::BatchNorm:
+        n.scale = in[i++]; n.bias = in[i++]; n.mean = in[i++]; n.variance = in[i++];
+        break;
+    case NormType::LayerNorm:
+    case NormType::GroupNorm:
+        n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::RMSNorm:
+        n.scale = in[i++];
+        break;
+    default:
+        break;
+    }
+    if (attrs.add_residual) {
+        n.residual = in[i++];
+    }
+    if (gated) {
+        n.gate = in[i++];
+    }
+    if (attrs.modulate) {
+        n.mod_scale = in[i++];
+        n.mod_shift = in[i++];
+        if (attrs.modulation_gate) {
+            n.mod_gate = in[i++];
+        }
+    }
+    return n;
+}
+
+}  // namespace
+
+namespace {
+
 struct BenchPool {
     explicit BenchPool(int nthreads) : nthreads_(nthreads) {
         if (nnops::test::bench_use_openmp()) {
@@ -134,15 +184,12 @@ void run_shape(const Shape& s, DataType dt, const std::vector<int>& threads) {
 
     NormAttributes nattrs;
     nattrs.type = NormType::RMSNorm;
-    auto norm = Norm::create(nattrs, Backend::CPU);
 
     NormAttributes fattrs = nattrs;
     fattrs.add_residual = true;
-    auto fused = Norm::create(fattrs, Backend::CPU);
 
     EltwiseAttributes eattrs;
     eattrs.type = EltwiseType::Add;
-    auto add = Eltwise::create(eattrs, Backend::CPU);
 
     const TensorView norm_in[]  = {xv_, sv_};
     const TensorView fused_in[] = {xv_, sv_, rv_};
@@ -162,12 +209,16 @@ void run_shape(const Shape& s, DataType dt, const std::vector<int>& threads) {
 
         std::vector<double> vn, vc, vf;
         for (int round = 0; round < 3; ++round) {
-            vn.push_back(time_ms([&] { norm->compute(out, norm_in, use_ctx, nullptr); }, iters));
-            vc.push_back(time_ms([&] {
-                add->compute(tmp, add_in, use_ctx, nullptr);
-                norm->compute(out, tmp_in, use_ctx, nullptr);
+            vn.push_back(time_ms([&] {
+                norm(nattrs, out, norm_inputs(nattrs, norm_in), use_ctx);
             }, iters));
-            vf.push_back(time_ms([&] { fused->compute(out, fused_in, use_ctx, nullptr); }, iters));
+            vc.push_back(time_ms([&] {
+                eltwise(eattrs, tmp, add_in[0], add_in[1], use_ctx);
+                norm(nattrs, out, norm_inputs(nattrs, tmp_in), use_ctx);
+            }, iters));
+            vf.push_back(time_ms([&] {
+                norm(fattrs, out, norm_inputs(fattrs, fused_in), use_ctx);
+            }, iters));
         }
         const double tn = median_of(vn), tc = median_of(vc), tf = median_of(vf);
         std::printf("  %2dT chain %8.3f fused %8.3f = %.2fx |", nt, tc, tf,
@@ -230,16 +281,12 @@ void run_gated_shape(const Shape& s, DataType dt, const std::vector<int>& thread
 
     NormAttributes nattrs;
     nattrs.type = NormType::RMSNorm;
-    auto norm = Norm::create(nattrs, Backend::CPU);
     NormAttributes gattrs = nattrs;
     gattrs.gate_activation = EpilogueActivateType::Silu;
-    auto gnorm = Norm::create(gattrs, Backend::CPU);
     ActivationAttributes aattrs;
     aattrs.type = ActivationType::Silu;
-    auto silu = Activation::create(aattrs, Backend::CPU);
     EltwiseAttributes eattrs;
     eattrs.type = EltwiseType::Mul;
-    auto mul = Eltwise::create(eattrs, Backend::CPU);
 
     const TensorView norm_in[] = {x, sc};
     const TensorView gate_in[] = {x, sc, g};
@@ -260,12 +307,12 @@ void run_gated_shape(const Shape& s, DataType dt, const std::vector<int>& thread
         std::vector<double> chain, fused;
         for (int round = 0; round < 3; ++round) {
             chain.push_back(time_ms([&] {
-                norm->compute(tmp, norm_in, use_ctx, nullptr);
-                silu->compute(act, act_in, use_ctx, nullptr);
-                mul->compute(out, mul_in, use_ctx, nullptr);
+                norm(nattrs, tmp, norm_inputs(nattrs, norm_in), use_ctx);
+                activation(aattrs, act, act_in[0], {}, use_ctx);
+                eltwise(eattrs, out, mul_in[0], mul_in[1], use_ctx);
             }, iters));
             fused.push_back(time_ms([&] {
-                gnorm->compute(out, gate_in, use_ctx, nullptr);
+                norm(gattrs, out, norm_inputs(gattrs, gate_in), use_ctx);
             }, iters));
         }
         const double tc = median_of(chain), tf = median_of(fused);

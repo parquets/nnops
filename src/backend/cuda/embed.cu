@@ -201,7 +201,7 @@ Status embed_int(const TensorView& weight, const TensorView& indices, TensorView
 } // anonymous namespace
 
 Status embed_cuda(const EmbedAttributes&, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx, void*)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const TensorView& weight = inputs[0];

@@ -221,7 +221,6 @@ AttentionPlan get_attention_plan(const AttentionConfig& cfg, std::span<const Ten
 /// share one f32 or f16 dtype; a named cfg.output_gate whose slot is not
 /// exactly the output's geometry returns Status::invalid_argument.
 Status attention_cpu(const AttentionConfig& cfg, std::span<TensorView> outputs,
-                     std::span<const TensorView> inputs, const ComputeContext& ctx,
-                     void* workspace);
+                     std::span<const TensorView> inputs, const ComputeContext& ctx);
 
 } // namespace nnops::backend::cpu

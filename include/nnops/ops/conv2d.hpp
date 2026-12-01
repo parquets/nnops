@@ -14,19 +14,20 @@
 /// the output: [OC] in the output's fp dtype on an fp destination, [OC] int32
 /// (the raw accumulate, added before the activation, never scaled) on s8/u8.
 ///
-/// Algorithms: ImplicitGemm is the general tiled im2col + GEMM path and handles
-/// any geometry. Winograd is the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid
-/// only for k3s1 (dilation 1) and only when compute() is handed the
-/// transform-domain U from prepackWeights, not the raw filter. Auto follows the
-/// weight it is handed (U → Winograd, raw filter → im2col), so a caller that
-/// predates the enum needs no attribute; the prepack stays the caller's decision
-/// because it allocates U. Shape inference is unaffected: getOutputTensorDesc
-/// reads the raw filter, so the caller passes the raw weight there and U only to
-/// compute().
+/// Routes are explicit. ImplicitGemm is the general tiled im2col + GEMM path and
+/// handles any geometry, with a raw filter or its packed panels. Winograd is
+/// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 (dilation 1)
+/// and only when conv2d() is handed the transform-domain U from
+/// conv2d_prepack(), not the raw filter. Depthwise is the groups == OC == IC/G
+/// case and reads the raw [KH][KW][1][OC] filter. A weight that does not belong
+/// to the named route is refused at the call's entry, never silently rerouted.
+/// Shape inference is unaffected: conv2d_output_desc reads the raw filter, so
+/// the caller passes the raw weight there and U only to compute.
 ///
-/// winograd_applicable() is what a caller checks before prepacking. It requires
-/// algorithm != ImplicitGemm (the off switch), k3s1, at least 32 input channels
-/// per group, and a 7x7 plane floor. The transforms cost a fixed amount per tile
+/// winograd_applicable() is the library's recommendation, not a validity gate:
+/// a caller that wants Winograd anyway sets algorithm = Winograd. It requires
+/// k3s1, at least 32 input channels per group, and a 7x7 plane floor. The
+/// transforms cost a fixed amount per tile
 /// per channel, so the 2.25x multiply saving needs wide K to pay for them (a
 /// wash at 8 channels, ~1.2x at 32, 1.5-1.6x at 128-256). The spatial pose has
 /// no deinterleaving load, no strided column store and no 8-lane tile packing
@@ -35,23 +36,33 @@
 /// its time at 1 thread, and 2.2 ms of ResNet-18's 21.3 ms (7x7, 512->512) once
 /// the floor lets it in.
 
-#include "nnops/core/op_base.hpp"
+#include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include <array>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <span>
 
 namespace nnops {
 
-/// Convolution algorithm selection; Auto follows the weight handed to compute().
+/// Convolution route the caller asks for. There is no inference from the weight
+/// shape: the caller names the route, and validate() refuses a weight that does
+/// not belong to it.
 enum class ConvAlgorithm : uint8_t {
-    ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry)
-    Winograd,          ///< F(2×2, 3×3), k3s1 only, requires prepacked U
-    Auto,              ///< Winograd for a prepacked U, im2col otherwise (default)
+    ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry, raw or packed filter)
+    Winograd,          ///< F(2×2, 3×3) / F(4×4, 3×3), k3s1 only, requires prepacked U
+    Depthwise,         ///< groups == OC == IC/G == 1, raw [KH][KW][1][OC] filter
+};
+
+/// Winograd transform order (the output tile side). Recommend lets the prepack
+/// query choose from the activation plane and the team size.
+enum class WinogradOrder : uint8_t {
+    Recommend = 0,  ///< wino_pick_order() decides at prepack time
+    F23 = 2,        ///< F(2×2, 3×3): 16 transform positions, 4×4 window
+    F43 = 4,        ///< F(4×4, 3×3): 36 transform positions, 6×6 window
 };
 
 /// True when the weight dtype selects the quantized route; the CPU backend
@@ -121,92 +132,72 @@ struct Conv2DAttributes {
     /// convention. Only read when the activation is f32/f16.
     DataType act_quant_dtype = DataType::s8;
 
-    ConvAlgorithm algorithm = ConvAlgorithm::Auto;
+    /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
+    /// the default. `Winograd` requires a k3s1 fp filter and the U blob from
+    /// conv2d_prepack(); `Depthwise` requires groups == OC == IC/G == 1 and the
+    /// raw [KH][KW][1][OC] filter. A weight that does not belong to the named
+    /// route is refused at validate(), never silently rerouted.
+    ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
 
-    /// Winograd transform order as the output tile side: 2 pins F(2,3), 4 pins
-    /// F(4,3), 0 (the default) lets wino_pick_order() choose — F(4,3) from a
-    /// 28x28 plane up at any team size, and from 14x14 on four workers or fewer.
-    /// f16 picks between the two on the same rules; note that
-    /// its GEMM accumulates in f16 and F(4,3) amplifies that rounding ~8x, so
-    /// the error grows with the channel count (4% of full scale at 32 channels
-    /// per group, 8% at 128). Pin 2 on a layer that needs the accuracy, or 4 to
-    /// take F(4,3) past the fences. Any other value is refused at prepack. It
-    /// only selects which U prepackWeights() builds; compute() reads the order
-    /// back off the blob, so the two cannot disagree.
-    int64_t winograd_order = 0;
+    /// Winograd transform order. Recommend (the default) lets the prepack query
+    /// choose from the activation plane and the team size — F(4,3) from a 28x28
+    /// plane up at any team size, and from 14x14 on four workers or fewer. The
+    /// pinned values are the caller's override: F(4,3) rounds an f16 GEMM ~8x
+    /// the output, so a layer that needs the accuracy pins F23; small planes or
+    /// a benchmark may pin either. Only read when algorithm is Winograd; the
+    /// order is baked into the U blob, so the call cannot disagree with it.
+    WinogradOrder winograd_order = WinogradOrder::Recommend;
 };
 
-/// Policy a caller checks before prepackWeights(); see the file header.
+/// Recommendation, not a validity gate: true when Winograd is expected to pay
+/// on this geometry. A caller that wants it anyway sets algorithm = Winograd.
 inline bool winograd_applicable(const Conv2DAttributes& attrs,
                                 int64_t ic_per_group, int64_t ih, int64_t iw)
 {
     constexpr int64_t floor = 7;
-    return attrs.algorithm != ConvAlgorithm::ImplicitGemm &&
-           attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
+    return attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
            attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
            attrs.dilation[0] == 1 && attrs.dilation[1] == 1 &&
            ic_per_group >= 32 && ih >= floor && iw >= floor;
 }
 
-class Conv2D : public OpBase {
-public:
-    static std::unique_ptr<Conv2D> create(const Conv2DAttributes& attrs,
-                                          Backend backend = Backend::CPU);
+/// Recommendation, not a validity gate: true when the filter geometry is the
+/// depthwise one (groups == OC and IC/G == 1, channel-last).
+bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
-    static std::unique_ptr<Conv2D> create(Backend backend = Backend::CPU) {
-        return create(Conv2DAttributes{}, backend);
-    }
+/// The order a prepack would build for this output plane and team size. Pure:
+/// it depends on nothing else, and the chosen order is observable in the U
+/// descriptor's leading dimension (16 for F23, 36 for F43).
+WinogradOrder wino_pick_order(int64_t out_h, int64_t out_w, int num_workers) noexcept;
 
-    std::vector<TensorDesc> getOutputTensorDesc(
-        std::span<const TensorDesc> inputs) const override;
+/// The route the library would recommend: depthwise geometry first, Winograd
+/// where winograd_applicable(), else ImplicitGemm. Assigning the result keeps
+/// the decision in the caller's code while the policy stays in one place.
+ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& input,
+                               const TensorDesc& weight, const ComputeContext& ctx);
 
-    Status validate(std::span<const TensorDesc> inputs,
-                    std::span<const TensorDesc> outputs) const override;
+/// ---- functional API -------------------------------------------------------
 
-    /// Always 0 — the CPU kernels pool their scratch internally.
-    size_t getWorkspaceSize(std::span<const TensorDesc> inputs,
-                            std::span<const TensorDesc> outputs) const override;
+/// Output descriptor; descriptor-only, no allocation, no data read.
+Status conv2d_output_desc(const Conv2DAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out);
 
-    /// inputs: [0] input, [1] weight (raw filter, prepacked OIHW/HWIO, or Winograd U), [2] optional bias [OC].
-    using OpBase::compute;
+/// Execute: every buffer is the caller's; bias may be an empty view.
+Status conv2d(const Conv2DAttributes& attrs, TensorView& out, TensorView input,
+              TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
-    Status compute(std::span<TensorView> outputs,
-                 std::span<const TensorView> inputs,
-                 const ComputeContext& ctx = {},
-                 void* workspace = nullptr) override;
+/// Prepack query: the blob to allocate for this route, or unsupported when the
+/// route has no packed form (Depthwise). `activation` is optional and is read
+/// only to pick the Winograd order under WinogradOrder::Recommend; the query
+/// reads metadata only.
+Status conv2d_prepack_desc(const Conv2DAttributes& attrs, const TensorView& weight,
+                           std::optional<TensorDesc> activation, const ComputeContext& ctx,
+                           TensorDesc& out);
 
-    /// Winograd U = G·g·Gᵀ, two-step: an empty outputs[0] queries the packed
-    /// descriptor — [16, nb, G·jb, ldd]/PackedWinoWeightLast (pitch ldd ×
-    /// elem_size) — and a preallocated one receives U. Requires algorithm ==
-    /// Winograd and k3s1, asserted: a later compute() gets U and cannot fall
-    /// back to im2col.
-    ///
-    /// @p ctx is not optional in effect: its worker count is what the order
-    /// policy weighs (see winograd_order), and both U packers split the filter's
-    /// output channels across that team. Pass the same context compute() will
-    /// run with, or the order is chosen for a pool the call never sees.
-    void prepackWeights(std::span<const TensorView> inputs,
-                        std::span<TensorView> outputs,
-                        const ComputeContext& ctx = {}) override;
-
-    OpType  getOpType()  const override { return OpType::Conv2D; }
-    Backend getBackend() const override { return backend_; }
-    LayoutSupport getLayoutSupport() const noexcept override
-    {
-        return LayoutSupport::ChannelLastOnly;
-    }
-
-    const Conv2DAttributes& attributes() const noexcept { return attrs_; }
-
-    struct Impl;  // defined in conv2d.cpp (Pimpl pattern)
-    ~Conv2D();
-
-private:
-    Conv2D(const Conv2DAttributes& attrs, Backend backend);
-
-    std::unique_ptr<Impl> impl_;
-    Conv2DAttributes attrs_;
-    Backend backend_;
-};
+/// Fill the caller's buffer from the raw filter. The Winograd order is read
+/// back from `dst`'s leading dimension, so the query and the fill cannot
+/// disagree.
+Status conv2d_prepack(const Conv2DAttributes& attrs, const TensorView& weight,
+                      TensorView& dst, const ComputeContext& ctx);
 
 }  // namespace nnops

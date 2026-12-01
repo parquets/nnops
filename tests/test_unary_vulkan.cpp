@@ -52,7 +52,7 @@ static std::vector<float> run_unary_vulkan(
     }
 
     ComputeContext ctx;
-    ctx.expected_backend = Backend::Vulkan;
+    ctx.backend = Backend::Vulkan;
     ctx.vulkan_device = env.device();
     ctx.vulkan_descriptor_pool = env.descriptor_pool();
 
@@ -64,7 +64,6 @@ static std::vector<float> run_unary_vulkan(
     UnaryAttributes attrs;
     attrs.type = op_type;
     attrs.add_to = add_to;
-    auto op = Unary::create(attrs, Backend::Vulkan);
 
     VkCommandBuffer cmd = env.begin_cmd();
     ctx.vulkan_cmd_buffer = cmd;
@@ -76,7 +75,7 @@ static std::vector<float> run_unary_vulkan(
     TensorView out_view(shape, DataType::f32, nullptr);  // data ptr unused
 
     const TensorView ins[] = {in_view};
-    op->compute(out_view, ins, ctx, nullptr);
+    unary(attrs, out_view, in_view, ctx);
 
     env.submit_and_wait();
 
@@ -293,7 +292,7 @@ static std::vector<float> run_unary_vulkan_f16(
     env.copy_to_device(buf_out, out_f16.data(), buf_size);
 
     ComputeContext ctx;
-    ctx.expected_backend = Backend::Vulkan;
+    ctx.backend = Backend::Vulkan;
     ctx.vulkan_device = env.device();
     ctx.vulkan_descriptor_pool = env.descriptor_pool();
 
@@ -305,7 +304,6 @@ static std::vector<float> run_unary_vulkan_f16(
     UnaryAttributes attrs;
     attrs.type = op_type;
     attrs.add_to = add_to;
-    auto op = Unary::create(attrs, Backend::Vulkan);
 
     VkCommandBuffer cmd = env.begin_cmd();
     ctx.vulkan_cmd_buffer = cmd;
@@ -316,7 +314,7 @@ static std::vector<float> run_unary_vulkan_f16(
     TensorView out_view(shape, DataType::f16, nullptr);
 
     const TensorView ins[] = {in_view};
-    op->compute(out_view, ins, ctx, nullptr);
+    unary(attrs, out_view, in_view, ctx);
 
     env.submit_and_wait();
 

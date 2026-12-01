@@ -1,12 +1,12 @@
 /// @file test_matmul.cpp
-/// @brief MatMul operator tests — the class API against the CPU reference.
+/// @brief MatMul operator tests — the functional API against the CPU reference.
 ///
 /// Most tests drive the public shape:
-///   1. auto op = MatMul::create(attrs, Backend::CPU);
-///   2. const TensorDesc arr[] = {a_desc, b_desc}; auto descs = op->getOutputTensorDesc(arr);
-///   3. Validate descs[0].rank/dims/layout/dtype
-///   4. Create output via nnops::test::make_channel_first(descs[0], buf.data())
-///   5. const TensorView ins[] = {a, b}; op->compute(out, ins);
+///   1. const TensorDesc arr[] = {a_desc, b_desc};
+///      auto descs = matmul_out_desc(attrs, arr);   // matmul_output_desc
+///   2. Validate descs[0].rank/dims/layout/dtype
+///   3. Create output via nnops::test::make_channel_first(descs[0], buf.data())
+///   4. const TensorView ins[] = {a, b}; matmul_run(attrs, out, ins);  // matmul()
 /// The plan-only tests skip 1-5 and call get_matmul_plan directly;
 /// matmul_naive_kernel_layouts calls arch::matmul_naive the same way.
 ///
@@ -31,8 +31,8 @@
 /// is not monotonic in mc). Threading must be bit-identical to serial: blocks
 /// write disjoint C tiles and no reduction is reordered.
 ///
-/// The prepacked-B (MatMul::prepackWeights) contract: an empty output view is a
-/// query whose answer is a rank-2 PackedB carrying no storage; a packed B must
+/// The prepacked-B contract (matmul_prepack_desc / matmul_prepack): the query
+/// answers a rank-2 PackedB carrying no storage; a packed B must
 /// agree bit-for-bit with a raw B that also takes the tiled GEMM — same panels,
 /// same k-blocks, same accumulation order, only when the pack runs moves — and
 /// only approximately where the raw B would have taken a pack-free kernel. A
@@ -73,6 +73,29 @@ using namespace nnops;
 
 namespace {
 
+/// The descriptor query as the one-element vector the call sites index.
+std::vector<TensorDesc> matmul_out_desc(const MatMulAttributes& attrs,
+                                      std::span<const TensorDesc> d)
+{
+    TensorDesc o;
+    if (!is_ok(matmul_output_desc(attrs, d, o))) {
+        return {};
+    }
+    return {o};
+}
+
+/// The fixed-arity call with an optional trailing bias.
+Status matmul_run(const MatMulAttributes& attrs, TensorView& out,
+                std::span<const TensorView> in, const ComputeContext& ctx = {})
+{
+    return matmul(attrs, out, in[0], in[1], in.size() > 2 ? in[2] : TensorView{}, ctx);
+}
+
+}  // namespace
+
+
+namespace {
+
 // Most tables below run the same case for f32 and f16; these convert at the
 // edges so the body stays type-generic.
 template <typename T>
@@ -108,13 +131,11 @@ namespace nnops::backend::cpu::reference {
 void matmul_ref(const MatMulAttributes& attrs,
                 TensorView& output,
                 std::span<const TensorView> inputs,
-                const ComputeContext& ctx,
-                void* workspace);
+                const ComputeContext& ctx);
 void matmul_dq_ref(const MatMulAttributes& attrs,
                    TensorView& output,
                    std::span<const TensorView> inputs,
-                   const ComputeContext& ctx,
-                   void* workspace);
+                   const ComputeContext& ctx);
 }
 
 using nnops::test::kF16AccumTol;
@@ -134,12 +155,11 @@ NNOPS_TEST(matmul_basic_2d) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
@@ -153,7 +173,7 @@ NNOPS_TEST(matmul_basic_2d) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // Row 0: dot({1,2,3}, B[:,0])=4, dot({1,2,3}, B[:,1])=5
@@ -179,12 +199,11 @@ NNOPS_TEST(matmul_transpose_a) {
 
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));  // M = a.shape[1] = 2
@@ -197,7 +216,7 @@ NNOPS_TEST(matmul_transpose_a) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // Logical A^T = [[1,3,5],[2,4,6]]
@@ -224,12 +243,11 @@ NNOPS_TEST(matmul_transpose_b) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));  // M
@@ -242,7 +260,7 @@ NNOPS_TEST(matmul_transpose_b) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // B^T logical = [[1,0],[0,1],[0,0]]
@@ -270,12 +288,11 @@ NNOPS_TEST(matmul_transpose_both) {
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));  // M = a.shape[1] = 2
@@ -288,7 +305,7 @@ NNOPS_TEST(matmul_transpose_both) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // A^T = [[1,3,5],[2,4,6]], B^T = [[1,0],[0,1],[0,0]]
@@ -315,12 +332,11 @@ NNOPS_TEST(matmul_batch_3d) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));  // batch
@@ -335,7 +351,7 @@ NNOPS_TEST(matmul_batch_3d) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
 
@@ -374,12 +390,11 @@ NNOPS_TEST(matmul_broadcast_a_2d_x_3d) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(3));  // batch (from B)
@@ -394,7 +409,7 @@ NNOPS_TEST(matmul_broadcast_a_2d_x_3d) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
 
@@ -442,12 +457,11 @@ NNOPS_TEST(matmul_broadcast_b_3d_x_2d) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(3));  // batch
@@ -462,7 +476,7 @@ NNOPS_TEST(matmul_broadcast_b_3d_x_2d) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
 
@@ -518,12 +532,11 @@ NNOPS_TEST(matmul_broadcast_multi_dim) {
     TensorView b(bshape, DataType::f32, b_data.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(4));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));   // batch dim 0
@@ -539,7 +552,7 @@ NNOPS_TEST(matmul_broadcast_multi_dim) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
 
@@ -598,12 +611,11 @@ NNOPS_TEST(matmul_beta_add_to_output) {
 
     MatMulAttributes attrs{};
     attrs.beta = 0.5f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -618,7 +630,7 @@ NNOPS_TEST(matmul_beta_add_to_output) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // C_new = A×B + 0.5 * C_old
@@ -642,12 +654,11 @@ NNOPS_TEST(matmul_beta_zero_overwrite) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};  // beta = 0.0 (default)
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
 
@@ -660,7 +671,7 @@ NNOPS_TEST(matmul_beta_zero_overwrite) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // C = A×B + 0*999 = A×B (same as basic_2d)
@@ -686,12 +697,11 @@ NNOPS_TEST(matmul_epilogue_relu) {
 
     MatMulAttributes attrs{};
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
@@ -702,7 +712,7 @@ NNOPS_TEST(matmul_epilogue_relu) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // A×B = [[6,-6],[-15,15]] (row sums over ±1 columns), then Relu.
@@ -730,16 +740,15 @@ NNOPS_TEST(matmul_epilogue_clip_composes) {
     attrs.epilogue.type = EpilogueActivateType::Relu6;
     attrs.epilogue.min_clip = 0.5f;
     attrs.epilogue.max_clip = 2.0f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     // A×B = [[6,-6],[-15,15]], then clamp(0.5, 2) and Relu6 (a no-op inside it).
     float* c = out_buf.data();
@@ -765,12 +774,11 @@ NNOPS_TEST(matmul_epilogue_relu_with_beta) {
     MatMulAttributes attrs{};
     attrs.beta = 0.5f;
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     NNOPS_EXPECT_EQ(descs[0].layout, TensorLayout::Dense);
 
@@ -783,7 +791,7 @@ NNOPS_TEST(matmul_epilogue_relu_with_beta) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // A×B = [[-7,8]]; +0.5·10 → [[-2,13]] → relu → [[0,13]].
@@ -821,8 +829,7 @@ void expect_matches_ref(const MatMulAttributes& attrs,
     descs.reserve(ins.size());
     for (const auto& t : ins) { descs.push_back(t.desc()); }
 
-    auto op = MatMul::create(attrs, Backend::CPU);
-    const auto odescs = op->getOutputTensorDesc(descs);
+    const auto odescs = matmul_out_desc(attrs, descs);
     const TensorDesc& od = odescs[0];
     NNOPS_EXPECT_EQ(od.dtype, DataType::f32);
 
@@ -836,8 +843,8 @@ void expect_matches_ref(const MatMulAttributes& attrs,
     TensorView og = nnops::test::make_channel_first(od, got.data());
     TensorView ow = nnops::test::make_channel_first(od, want.data());
 
-    op->compute(og, ins);
-    nnops::backend::cpu::reference::matmul_ref(attrs, ow, ins, {}, nullptr);
+    matmul_run(attrs, og, ins);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ow, ins, {});
 
     for (size_t i = 0; i < got.size(); ++i) {
         NNOPS_EXPECT_NEAR(got[i], want[i], tol * std::max(1.0f, std::abs(want[i])));
@@ -862,10 +869,9 @@ NNOPS_TEST(matmul_bias_basic_2d) {
     TensorView bias(bias_shape, DataType::f32, bias_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
@@ -876,7 +882,7 @@ NNOPS_TEST(matmul_bias_basic_2d) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 14.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], -15.0f, 1e-6f);
@@ -901,15 +907,14 @@ NNOPS_TEST(matmul_bias_precedes_activation) {
 
     MatMulAttributes attrs{};
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 0.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 4.0f, 1e-6f);
@@ -934,15 +939,14 @@ NNOPS_TEST(matmul_bias_with_beta) {
 
     MatMulAttributes attrs{};
     attrs.beta = 0.5f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 10.0f);
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], -1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 12.0f, 1e-6f);
@@ -1035,10 +1039,9 @@ NNOPS_TEST(matmul_bias_f16) {
     TensorView bias(bias_shape, DataType::f16, bias_f16.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(
@@ -1046,17 +1049,17 @@ NNOPS_TEST(matmul_bias_f16) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     TensorView a32v(a_shape, DataType::f32, a32.data());
     TensorView b32v(b_shape, DataType::f32, b32.data());
     TensorView z32v(bias_shape, DataType::f32, z32.data());
     const TensorDesc ref_arr[] = {a32v.desc(), b32v.desc(), z32v.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
     auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32v, b32v, z32v};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), ref_buf[i], kF16AccumTol);
@@ -1084,10 +1087,9 @@ NNOPS_TEST(matmul_bias_int8_dequant) {
     MatMulAttributes attrs{};
     attrs.output_dtype = DataType::f32;
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
 
@@ -1095,7 +1097,7 @@ NNOPS_TEST(matmul_bias_int8_dequant) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 1.125f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-6f);
@@ -1148,10 +1150,9 @@ NNOPS_TEST(matmul_bias_fp_activation_dq) {
     auto [zv, bias] = test::make_random_tensor({N}, -0.5f, 0.5f, 962);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
 
     std::vector<float> got(static_cast<size_t>(descs[0].numel()));
@@ -1160,8 +1161,8 @@ NNOPS_TEST(matmul_bias_fp_activation_dq) {
     auto ow = nnops::test::make_channel_first(descs[0], want.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(og, ins);
-    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ow, ins, {}, nullptr);
+    matmul_run(attrs, og, ins);
+    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ow, ins, {});
 
     for (size_t i = 0; i < got.size(); ++i) {
         NNOPS_EXPECT_NEAR(got[i], want[i], 1e-6f * std::max(1.0f, std::abs(want[i])));
@@ -1187,15 +1188,14 @@ NNOPS_TEST(matmul_bias_clip_bounds) {
     MatMulAttributes attrs{};
     attrs.epilogue.min_clip = -15.0f;
     attrs.epilogue.max_clip = 15.0f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 14.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], -15.0f, 1e-6f);
@@ -1219,15 +1219,14 @@ NNOPS_TEST(matmul_bias_relu6) {
 
     MatMulAttributes attrs{};
     attrs.epilogue.type = EpilogueActivateType::Relu6;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 6.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-6f);
@@ -1251,17 +1250,16 @@ NNOPS_TEST(matmul_bias_transpose_a) {
 
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(2));
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 14.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], -15.0f, 1e-6f);
@@ -1292,16 +1290,15 @@ NNOPS_TEST(matmul_bias_int8_dequant_clip) {
     attrs.epilogue.type = EpilogueActivateType::Relu;
     attrs.epilogue.min_clip = -1.0f;
     attrs.epilogue.max_clip = 1.0f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> got(static_cast<size_t>(descs[0].numel()));
     auto og = nnops::test::make_channel_first(descs[0], got.data());
 
     // matmul_dq_ref only backs the fp-A route, so these hand-computed values are the spec.
     const TensorView ins[] = {a, b, bias};
-    op->compute(og, ins);
+    matmul_run(attrs, og, ins);
 
     NNOPS_EXPECT_NEAR(got[0], 1.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(got[1], 0.0f, 1e-6f);
@@ -1350,10 +1347,9 @@ NNOPS_TEST(matmul_alpha_fp_routes) {
         attrs.transpose_b = c.tb;
         attrs.alpha = c.alpha;
         attrs.beta = c.beta;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {a.desc(), b.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         NNOPS_EXPECT_EQ(descs[0].dims[0], c.M);
         NNOPS_EXPECT_EQ(descs[0].dims[1], c.N);
 
@@ -1365,14 +1361,14 @@ NNOPS_TEST(matmul_alpha_fp_routes) {
         }
 
         const TensorView ins[] = {a, b};
-        op->compute(output, ins);
+        matmul_run(attrs, output, ins);
 
         std::vector<float> ref_buf(out_buf.size());
         auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
         for (size_t i = 0; i < ref_buf.size(); ++i) {
             ref_buf[i] = 0.25f * static_cast<float>(i % 7) - 0.5f;
         }
-        nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+        nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
         NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-4f, 1e-5f));
     }
@@ -1398,16 +1394,15 @@ NNOPS_TEST(matmul_alpha_scales_product_only) {
     MatMulAttributes attrs{};
     attrs.alpha = 2.0f;
     attrs.beta = 1.0f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
     std::copy(std::begin(c_init), std::end(c_init), out_buf.begin());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 19.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], -8.0f, 1e-6f);
@@ -1435,15 +1430,14 @@ NNOPS_TEST(matmul_alpha_before_activation) {
     attrs.epilogue.type = EpilogueActivateType::Relu;
     attrs.epilogue.min_clip = -15.0f;
     attrs.epilogue.max_clip = 15.0f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b, bias};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     NNOPS_EXPECT_NEAR(out_buf[0], 15.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out_buf[1], 0.0f, 1e-6f);
@@ -1465,10 +1459,9 @@ NNOPS_TEST(matmul_alpha_f16) {
 
     MatMulAttributes attrs{};
     attrs.alpha = 2.5f;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(
@@ -1476,16 +1469,16 @@ NNOPS_TEST(matmul_alpha_f16) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     TensorView a32v(a_shape, DataType::f32, a32.data());
     TensorView b32v(b_shape, DataType::f32, b32.data());
     const TensorDesc ref_arr[] = {a32v.desc(), b32v.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
     auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32v, b32v};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), ref_buf[i], kF16AccumTol);
@@ -1507,13 +1500,12 @@ NNOPS_TEST(matmul_alpha_ignored_on_integer_route) {
         MatMulAttributes attrs{};
         attrs.output_dtype = DataType::f32;
         attrs.alpha = alpha;
-        auto op = MatMul::create(attrs, Backend::CPU);
         const TensorDesc arr[] = {a.desc(), b.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         out.assign(static_cast<size_t>(descs[0].numel()), 0.0f);
         auto output = nnops::test::make_channel_first(descs[0], out.data());
         const TensorView ins[] = {a, b};
-        op->compute(output, ins);
+        matmul_run(attrs, output, ins);
     };
 
     std::vector<float> plain, scaled;
@@ -1540,12 +1532,11 @@ NNOPS_TEST(matmul_1x1_dot) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(1));
@@ -1558,7 +1549,7 @@ NNOPS_TEST(matmul_1x1_dot) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     // dot({1,2,3,4}, {5,6,7,8}) = 5+12+21+32 = 70
     NNOPS_EXPECT_NEAR(out_buf[0], 70.0f, 1e-6f);
@@ -1578,12 +1569,11 @@ NNOPS_TEST(matmul_square) {
     TensorView b(bshape, DataType::f32, b_data);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(3));
@@ -1596,7 +1586,7 @@ NNOPS_TEST(matmul_square) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     float* c = out_buf.data();
     // I × B = B
@@ -1616,12 +1606,11 @@ NNOPS_TEST(matmul_random) {
     auto [b_vec, b] = test::make_random_tensor({16, 32});
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(8));
@@ -1635,7 +1624,7 @@ NNOPS_TEST(matmul_random) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_TRUE(!std::isnan(out_buf[i]));
@@ -1648,12 +1637,11 @@ NNOPS_TEST(matmul_random_batch) {
     auto [b_vec, b] = test::make_random_tensor({4, 16, 32});
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(4));
@@ -1668,7 +1656,7 @@ NNOPS_TEST(matmul_random_batch) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_TRUE(!std::isnan(out_buf[i]));
@@ -1682,12 +1670,11 @@ NNOPS_TEST(matmul_random_transpose_a) {
 
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(8));   // M
@@ -1700,7 +1687,7 @@ NNOPS_TEST(matmul_random_transpose_a) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_TRUE(!std::isnan(out_buf[i]));
@@ -1714,12 +1701,11 @@ NNOPS_TEST(matmul_random_transpose_b) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs.size(), 1u);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(8));
@@ -1732,7 +1718,7 @@ NNOPS_TEST(matmul_random_transpose_b) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins);
+    matmul_run(attrs, output, ins);
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_TRUE(!std::isnan(out_buf[i]));
@@ -1752,12 +1738,11 @@ NNOPS_TEST(matmul_packed_transpose_both_workspace) {
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     // M = A.shape[1] (21), N = B.shape[0] (29)
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(21));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(29));
@@ -1766,11 +1751,11 @@ NNOPS_TEST(matmul_packed_transpose_both_workspace) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-4f, 1e-5f));
 }
@@ -1783,12 +1768,11 @@ NNOPS_TEST(matmul_packed_multiple_kblocks) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(6));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(9));
 
@@ -1796,11 +1780,11 @@ NNOPS_TEST(matmul_packed_multiple_kblocks) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-3f, 1e-4f));
 }
@@ -1814,12 +1798,11 @@ NNOPS_TEST(matmul_packed_beta_relu_workspace) {
     attrs.transpose_b = true;
     attrs.beta = 0.5f;
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     std::vector<float> out_buf(descs[0].numel());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
@@ -1833,8 +1816,8 @@ NNOPS_TEST(matmul_packed_beta_relu_workspace) {
     }
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-4f, 1e-5f));
 }
@@ -1846,12 +1829,11 @@ NNOPS_TEST(matmul_packed_batched_workspace) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].rank, int64_t(3));
     NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(2));
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(16));
@@ -1861,11 +1843,11 @@ NNOPS_TEST(matmul_packed_batched_workspace) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-4f, 1e-5f));
 }
@@ -1884,30 +1866,29 @@ NNOPS_TEST(matmul_packed_f16_workspace) {
 
     MatMulAttributes attrs{};
     attrs.transpose_a = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(descs[0].numel());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     const int64_t a32_shape[] = {7, 6};
     const int64_t b32_shape[] = {7, 5};
     TensorView a32(a32_shape, DataType::f32, a_f32.data());
     TensorView b32(b32_shape, DataType::f32, b_f32.data());
     const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(ref_descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32, b32};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (int64_t i = 0; i < descs[0].numel(); ++i) {
         float v = simd::s_load(&out_buf[static_cast<size_t>(i)]);
@@ -1933,9 +1914,8 @@ NNOPS_TEST(matmul_f16_deep_k_accumulation) {
     TensorView b(b_shape, DataType::f16, b_f16.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     // Pin the kc this shape gets; if the rule moves it, the test still checks correctness.
     const auto plan = cpu::get_matmul_plan(attrs, a.desc(), b.desc(), 1);
@@ -1943,18 +1923,18 @@ NNOPS_TEST(matmul_f16_deep_k_accumulation) {
     std::vector<cpu::half> out_buf(descs[0].numel());
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     const int64_t a32_shape[] = {M, K};
     const int64_t b32_shape[] = {K, N};
     TensorView a32(a32_shape, DataType::f32, a_f32.data());
     TensorView b32(b32_shape, DataType::f32, b_f32.data());
     const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(ref_descs[0].numel());
     auto ref_out = test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32, b32};
-    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     float worst = 0.0f, maxref = 0.0f;
     for (int64_t i = 0; i < descs[0].numel(); ++i) {
@@ -1988,10 +1968,9 @@ NNOPS_TEST(matmul_f16_transpose_b_packed) {
 
     MatMulAttributes attrs{};
     attrs.transpose_b = true;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
     NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(25));
 
@@ -1999,18 +1978,18 @@ NNOPS_TEST(matmul_f16_transpose_b_packed) {
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     const int64_t a32_shape[] = {7, 13};
     const int64_t b32_shape[] = {25, 13};
     TensorView a32(a32_shape, DataType::f32, a_f32.data());
     TensorView b32(b32_shape, DataType::f32, b_f32.data());
     const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(ref_descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32, b32};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (int64_t i = 0; i < descs[0].numel(); ++i) {
         float v = simd::s_load(&out_buf[static_cast<size_t>(i)]);
@@ -2090,21 +2069,20 @@ NNOPS_TEST(matmul_padded_b_stride_pack_b_workspace) {
     NNOPS_EXPECT_EQ(b.desc().row_stride_elems, 4096);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     std::vector<float> out_buf(descs[0].numel());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-3f, 1e-4f));
 }
@@ -2130,17 +2108,16 @@ NNOPS_TEST(matmul_padded_b_stride_f16_workspace) {
     NNOPS_EXPECT_EQ(b.desc().row_stride_elems, pitch_elems);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
     std::vector<nnops::backend::cpu::half> out_buf(descs[0].numel());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     const int64_t a32_shape[] = {M, K};
     const int64_t b32_shape[] = {K, N};
@@ -2148,11 +2125,11 @@ NNOPS_TEST(matmul_padded_b_stride_f16_workspace) {
     TensorView b32(b32_shape, DataType::f32, b_f32.data(),
                    pitch_elems * static_cast<int64_t>(sizeof(float)));
     const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(ref_descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32, b32};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (int64_t i = 0; i < descs[0].numel(); ++i) {
         float v = simd::s_load(&out_buf[static_cast<size_t>(i)]);
@@ -2171,21 +2148,20 @@ NNOPS_TEST(matmul_padded_a_stride_correctness) {
     NNOPS_EXPECT_EQ(a.desc().row_stride_elems, 2048);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     std::vector<float> out_buf(descs[0].numel());
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-3f, 1e-4f));
 }
@@ -2206,7 +2182,6 @@ NNOPS_TEST(matmul_f32_nn_direct_tile_remainders) {
                 auto [b_vec, b] = test::make_random_tensor({K, N});
 
                 MatMulAttributes attrs{};
-                auto op = MatMul::create(attrs, Backend::CPU);
 
                 // Pin the route: direct only while K <= PACK_A_K_THRESHOLD; else
                 // the test silently covers the packed kernels instead.
@@ -2219,16 +2194,16 @@ NNOPS_TEST(matmul_f32_nn_direct_tile_remainders) {
                 }
 
                 const TensorDesc arr[] = {a.desc(), b.desc()};
-                auto descs = op->getOutputTensorDesc(arr);
+                auto descs = matmul_out_desc(attrs, arr);
 
                 std::vector<float> out_buf(descs[0].numel());
                 auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
                 const TensorView ins[] = {a, b};
-                op->compute(output, ins, {}, nullptr);
+                matmul_run(attrs, output, ins, {});
 
                 std::vector<float> ref_buf(descs[0].numel());
                 auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-                nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+                nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
                 if (!test::allclose(output, ref_out, 1e-4f, 1e-5f)) {
                     throw std::runtime_error(
@@ -2264,7 +2239,6 @@ NNOPS_TEST(matmul_f16_nn_direct_tile_remainders) {
                 TensorView b(b_shape, DataType::f16, b_f16.data());
 
                 MatMulAttributes attrs{};
-                auto op = MatMul::create(attrs, Backend::CPU);
 
                 // Pin the route: direct only while K <= PACK_A_K_THRESHOLD; else
                 // the test silently covers the packed kernels instead.
@@ -2277,25 +2251,25 @@ NNOPS_TEST(matmul_f16_nn_direct_tile_remainders) {
                 }
 
                 const TensorDesc arr[] = {a.desc(), b.desc()};
-                auto descs = op->getOutputTensorDesc(arr);
+                auto descs = matmul_out_desc(attrs, arr);
                 NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
 
                 std::vector<nnops::backend::cpu::half> out_buf(descs[0].numel());
                 auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
 
                 const TensorView ins[] = {a, b};
-                op->compute(output, ins, {}, nullptr);
+                matmul_run(attrs, output, ins, {});
 
                 const int64_t a32_shape[] = {M, K};
                 const int64_t b32_shape[] = {K, N};
                 TensorView a32(a32_shape, DataType::f32, a_f32.data());
                 TensorView b32(b32_shape, DataType::f32, b_f32.data());
                 const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-                auto ref_descs = op->getOutputTensorDesc(ref_arr);
+                auto ref_descs = matmul_out_desc(attrs, ref_arr);
                 std::vector<float> ref_buf(ref_descs[0].numel());
                 auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
                 const TensorView ref_ins[] = {a32, b32};
-                nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+                nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
                 for (int64_t i = 0; i < descs[0].numel(); ++i) {
                     const float v = simd::s_load(&out_buf[static_cast<size_t>(i)]);
@@ -2368,16 +2342,15 @@ NNOPS_TEST(matmul_int8_nn_tile_remainders) {
         attrs.transpose_a = s.ta;
         attrs.transpose_b = s.tb;
         attrs.output_dtype = DataType::s32;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc descs[] = {a.desc(), b.desc()};
-        const auto od = op->getOutputTensorDesc(descs)[0];
+        const auto od = matmul_out_desc(attrs, descs)[0];
         std::vector<int32_t> out_buf(static_cast<size_t>(od.numel()));
         TensorView out(std::span<const int64_t>(od.dims.data(),
                                                 static_cast<size_t>(od.rank)),
                        DataType::s32, out_buf.data());
         const TensorView ins[] = {a, b};
-        NNOPS_EXPECT_EQ(op->compute(out, ins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, out, ins, {}), Status::ok);
 
         for (int64_t m = 0; m < s.M; ++m) {
             for (int64_t n = 0; n < s.N; ++n) {
@@ -2406,21 +2379,20 @@ NNOPS_TEST(matmul_mkn_transpose_a_multik) {
     attrs.transpose_a = true;
     attrs.beta = 0.5f;
     attrs.epilogue.type = EpilogueActivateType::Relu;
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     std::vector<float> out_buf(descs[0].numel(), 1.0f);  // prefill for beta
     auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     std::vector<float> ref_buf(descs[0].numel(), 1.0f);
     auto ref_out = nnops::test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-3f, 1e-4f));
 }
@@ -2485,25 +2457,24 @@ NNOPS_TEST(matmul_threaded_matches_serial) {
             MatMulAttributes attrs{};
             attrs.transpose_a = c.ta;
             attrs.transpose_b = c.tb;
-            auto op = MatMul::create(attrs, Backend::CPU);
 
             auto a_desc = in.a.desc();
             auto b_desc = in.b.desc();
             const TensorDesc arr[] = {a_desc, b_desc};
-            auto descs = op->getOutputTensorDesc(arr);
+            auto descs = matmul_out_desc(attrs, arr);
 
             const TensorView ins[] = {in.a, in.b};
 
             std::vector<float> serial_buf(descs[0].numel());
             auto serial_out = test::make_channel_first(descs[0], serial_buf.data());
-            op->compute(serial_out, ins, {}, nullptr);
+            matmul_run(attrs, serial_out, ins, {});
 
             SimplePool pool(nthreads);
             ComputeContext ctx;
             ctx.cpu = pool.cpu;
             std::vector<float> threaded_buf(descs[0].numel());
             auto threaded_out = test::make_channel_first(descs[0], threaded_buf.data());
-            op->compute(threaded_out, ins, ctx, nullptr);
+            matmul_run(attrs, threaded_out, ins, ctx);
 
             for (int64_t i = 0; i < descs[0].numel(); ++i) {
                 if (serial_buf[static_cast<size_t>(i)] != threaded_buf[static_cast<size_t>(i)]) {
@@ -2516,7 +2487,7 @@ NNOPS_TEST(matmul_threaded_matches_serial) {
 
             std::vector<float> ref_buf(descs[0].numel());
             auto ref_out = test::make_channel_first(descs[0], ref_buf.data());
-            nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+            nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
             NNOPS_EXPECT_TRUE(test::allclose(serial_out, ref_out, 1e-3f, 1e-4f));
         }
     }
@@ -2734,12 +2705,11 @@ NNOPS_TEST(matmul_packed_a_bad_remainder_threaded) {
 
         MatMulAttributes attrs{};
         attrs.transpose_a = true;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         auto a_desc = in.a.desc();
         auto b_desc = in.b.desc();
         const TensorDesc arr[] = {a_desc, b_desc};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
 
         // Pin the premise: if the tile-shrink or clamp rule changes, these stop
         // covering the bad remainder.
@@ -2763,8 +2733,8 @@ NNOPS_TEST(matmul_packed_a_bad_remainder_threaded) {
         SimplePool pool(c.nthreads);
         ComputeContext ctx;
         ctx.cpu = pool.cpu;
-        op->compute(out, ins, ctx, nullptr);
-        nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+        matmul_run(attrs, out, ins, ctx);
+        nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
         NNOPS_EXPECT_TRUE(test::allclose(out, ref_out, 1e-3f, 1e-4f));
     }
@@ -2793,10 +2763,9 @@ NNOPS_TEST(matmul_threaded_multi_block_slots) {
 
         MatMulAttributes attrs{};
         attrs.transpose_a = c.ta;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {in.a.desc(), in.b.desc()};
-        auto descs = op->getOutputTensorDesc(arr);
+        auto descs = matmul_out_desc(attrs, arr);
         const TensorView ins[] = {in.a, in.b};
 
         // Guard against a vacuous test: the plan must really be in slot mode
@@ -2814,14 +2783,14 @@ NNOPS_TEST(matmul_threaded_multi_block_slots) {
 
         std::vector<float> serial_buf(descs[0].numel());
         auto serial_out = test::make_channel_first(descs[0], serial_buf.data());
-        op->compute(serial_out, ins, {}, nullptr);
+        matmul_run(attrs, serial_out, ins, {});
 
         SimplePool pool(c.nthreads);
         ComputeContext ctx;
         ctx.cpu = pool.cpu;
         std::vector<float> threaded_buf(descs[0].numel());
         auto threaded_out = test::make_channel_first(descs[0], threaded_buf.data());
-        op->compute(threaded_out, ins, ctx, nullptr);
+        matmul_run(attrs, threaded_out, ins, ctx);
 
         for (int64_t i = 0; i < descs[0].numel(); ++i) {
             if (serial_buf[static_cast<size_t>(i)] != threaded_buf[static_cast<size_t>(i)]) {
@@ -2841,12 +2810,11 @@ NNOPS_TEST(matmul_threaded_batched) {
     auto [b_vec, b] = test::make_random_tensor({B, K, N}, -1.0f, 1.0f, 1010);
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
 
     auto a_desc = a.desc();
     auto b_desc = b.desc();
     const TensorDesc arr[] = {a_desc, b_desc};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
 
     SimplePool pool(4);
     ComputeContext ctx;
@@ -2855,11 +2823,11 @@ NNOPS_TEST(matmul_threaded_batched) {
     std::vector<float> out_buf(descs[0].numel());
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, ctx, nullptr);
+    matmul_run(attrs, output, ins, ctx);
 
     std::vector<float> ref_buf(descs[0].numel());
     auto ref_out = test::make_channel_first(descs[0], ref_buf.data());
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ins, {});
 
     NNOPS_EXPECT_TRUE(test::allclose(output, ref_out, 1e-3f, 1e-4f));
 }
@@ -3019,10 +2987,9 @@ NNOPS_TEST(matmul_gemv_route_layouts) {
             attrs.transpose_b = c.tb;
             if (c.beta) { attrs.beta = 0.5f; }
             if (c.relu) { attrs.epilogue.type = EpilogueActivateType::Relu; }
-            auto op = MatMul::create(attrs, Backend::CPU);
 
             const TensorDesc arr[] = {a.desc(), b.desc()};
-            auto descs = op->getOutputTensorDesc(arr);
+            auto descs = matmul_out_desc(attrs, arr);
             std::vector<T> got_buf(static_cast<size_t>(descs[0].numel()));
             std::vector<float> want_buf(static_cast<size_t>(descs[0].numel()));
             // Seed C so a beta would be observable.
@@ -3033,13 +3000,13 @@ NNOPS_TEST(matmul_gemv_route_layouts) {
             auto got = nnops::test::make_channel_first(descs[0], got_buf.data());
 
             const TensorView ins[] = {a, b};
-            op->compute(got, ins, {}, nullptr);
+            matmul_run(attrs, got, ins, {});
 
             const TensorView ref_ins[] = {a32, b32};
             const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
-            auto ref_descs = op->getOutputTensorDesc(ref_arr);
+            auto ref_descs = matmul_out_desc(attrs, ref_arr);
             auto want = nnops::test::make_channel_first(ref_descs[0], want_buf.data());
-            cpu::reference::matmul_ref(attrs, want, ref_ins, {}, nullptr);
+            cpu::reference::matmul_ref(attrs, want, ref_ins, {});
 
             for (size_t i = 0; i < got_buf.size(); ++i) {
                 NNOPS_EXPECT_NEAR(cast_from<T>(got_buf[i]), want_buf[i], tol);
@@ -3052,7 +3019,7 @@ NNOPS_TEST(matmul_gemv_route_layouts) {
 }
 
 // ============================================================
-// The prepacked B — MatMul::prepackWeights
+// The prepacked B — matmul_prepack_desc / matmul_prepack
 // ============================================================
 
 namespace {
@@ -3062,24 +3029,23 @@ namespace {
 // back to be filled. The caller owns the buffer; the quant params ride on B,
 // since a packed B has to dequantize exactly as the raw one did.
 template <typename T>
-TensorView prepack_b(MatMul& op, TensorView b, std::vector<T>& blob) {
-    TensorView q;
-    const TensorView bq[] = {b};
-    TensorView oq[] = {q};
-    op.prepackWeights(bq, oq);
-    q = oq[0];
-    // Rank 2 separates a blob from "no packed form", which carries no storage.
-    NNOPS_EXPECT_EQ(q.rank(), int64_t(2));
-    NNOPS_EXPECT_TRUE(q.layout() == TensorLayout::PackedB ||
-                      q.layout() == TensorLayout::PackedBSme);
-    NNOPS_EXPECT_TRUE(q.desc().numel() >= b.numel());
+TensorView prepack_b(const MatMulAttributes& attrs, TensorView b,
+                     std::vector<T>& blob) {
+    // The query answers the blob's descriptor; a B with no packed form carries
+    // none, and rank 2 is what separates the two.
+    TensorDesc q;
+    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack_desc(attrs, b, {}, q)));
+    NNOPS_EXPECT_EQ(q.rank, int64_t(2));
+    NNOPS_EXPECT_TRUE(q.layout == TensorLayout::PackedB ||
+                      q.layout == TensorLayout::PackedBSme);
+    NNOPS_EXPECT_TRUE(q.numel() >= b.numel());
 
-    blob.assign(static_cast<size_t>(q.desc().numel()), T{});
-    TensorView packed(q.shape_span(), q.data_type(), blob.data(), q.pitch(),
-                      q.layout(), b.quant_params());
-    const TensorView bp[] = {b};
-    TensorView opk[] = {packed};
-    op.prepackWeights(bp, opk);
+    blob.assign(static_cast<size_t>(q.numel()), T{});
+    const std::vector<int64_t> shape(q.dims.begin(), q.dims.begin() + q.rank);
+    const int64_t unit = static_cast<int64_t>(data_type_size(q.dtype));
+    TensorView packed(shape, q.dtype, blob.data(), q.row_stride_elems * unit,
+                      q.layout, b.quant_params());
+    NNOPS_EXPECT_TRUE(is_ok(matmul_prepack(attrs, b, packed, {})));
     return packed;
 }
 
@@ -3144,10 +3110,9 @@ NNOPS_TEST(matmul_sme_matches_reference) {
             MatMulAttributes attrs;
             attrs.transpose_a = c.ta;
             attrs.transpose_b = c.tb;
-            auto op = MatMul::create(attrs, Backend::CPU);
 
             const TensorDesc descs[] = {a.desc(), b.desc()};
-            const auto od = op->getOutputTensorDesc(descs);
+            const auto od = matmul_out_desc(attrs, descs);
             std::vector<T> want(static_cast<size_t>(od[0].numel()));
             std::vector<T> got(static_cast<size_t>(od[0].numel()));
             auto wo = nnops::test::make_channel_first(od[0], want.data());
@@ -3156,11 +3121,11 @@ NNOPS_TEST(matmul_sme_matches_reference) {
             const TensorView ins[] = {a, b};
             {
                 const SmePin pin(/*on=*/false);
-                NNOPS_EXPECT_EQ(op->compute(wo, ins, {}, nullptr), Status::ok);
+                NNOPS_EXPECT_EQ(matmul_run(attrs, wo, ins, {}), Status::ok);
             }
             {
                 const SmePin pin(/*on=*/true);
-                NNOPS_EXPECT_EQ(op->compute(go, ins, {}, nullptr), Status::ok);
+                NNOPS_EXPECT_EQ(matmul_run(attrs, go, ins, {}), Status::ok);
             }
 
             for (size_t i = 0; i < want.size(); ++i) {
@@ -3281,14 +3246,13 @@ NNOPS_TEST(matmul_sme_i8_matches_reference) {
         attrs.transpose_b = c.tb;
         attrs.output_dtype = c.odt;
         if (c.relu) { attrs.epilogue.type = EpilogueActivateType::Relu; }
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         TensorDesc ins_descs[3];
         ins_descs[0] = a.desc();
         ins_descs[1] = b.desc();
         const size_t n_in = c.bias ? 3 : 2;
         if (c.bias) { ins_descs[2] = bias.desc(); }
-        const auto od = op->getOutputTensorDesc(
+        const auto od = matmul_out_desc(attrs, 
             std::span<const TensorDesc>(ins_descs, n_in))[0];
         const auto oshape = std::span<const int64_t>(od.dims.data(),
                                                      static_cast<size_t>(od.rank));
@@ -3305,11 +3269,11 @@ NNOPS_TEST(matmul_sme_i8_matches_reference) {
         const std::span<const TensorView> ins_span(ins, n_in);
         {
             const SmePin pin(/*on=*/false);
-            NNOPS_EXPECT_EQ(op->compute(gen, ins_span, {}, nullptr), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(attrs, gen, ins_span, {}), Status::ok);
         }
         {
             const SmePin pin(/*on=*/true);
-            NNOPS_EXPECT_EQ(op->compute(sme, ins_span, {}, nullptr), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(attrs, sme, ins_span, {}), Status::ok);
         }
         NNOPS_EXPECT_TRUE(std::memcmp(gen_buf.data(), sme_buf.data(), out_bytes) == 0);
 
@@ -3390,10 +3354,9 @@ NNOPS_TEST(matmul_sme_i8_prepacked) {
         MatMulAttributes attrs;
         attrs.transpose_b = c.tb;
         attrs.output_dtype = c.odt;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc descs[] = {a.desc(), b.desc()};
-        const auto od = op->getOutputTensorDesc(descs)[0];
+        const auto od = matmul_out_desc(attrs, descs)[0];
         const auto oshape = std::span<const int64_t>(od.dims.data(),
                                                      static_cast<size_t>(od.rank));
         const size_t out_bytes =
@@ -3405,15 +3368,15 @@ NNOPS_TEST(matmul_sme_i8_prepacked) {
         TensorView pk(oshape, od.dtype, pk_buf.data(), TensorLayout::Dense, qo);
 
         const TensorView ins[] = {a, b};
-        NNOPS_EXPECT_EQ(op->compute(raw, ins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, raw, ins, {}), Status::ok);
 
         std::vector<int8_t> blob;
-        TensorView packed = prepack_b(*op, b, blob);
+        TensorView packed = prepack_b(attrs, b, blob);
         NNOPS_EXPECT_EQ(static_cast<int>(packed.layout()),
                         static_cast<int>(TensorLayout::PackedBSme));
 
         const TensorView pins[] = {a, packed};
-        NNOPS_EXPECT_EQ(op->compute(pk, pins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, pk, pins, {}), Status::ok);
         NNOPS_EXPECT_TRUE(std::memcmp(raw_buf.data(), pk_buf.data(), out_bytes) == 0);
     }
 }
@@ -3442,24 +3405,22 @@ NNOPS_TEST(matmul_sme_i8_blob_fp_output) {
     TensorView b(bshape, DataType::s8, bv.data(), TensorLayout::Dense, bias_per_tensor(0.004f, 0));
 
     // An integral-output op is what makes the prepack choose the SME layout.
-    auto prepack_op = MatMul::create(MatMulAttributes{}, Backend::CPU);
     std::vector<int8_t> blob;
-    TensorView packed = prepack_b(*prepack_op, b, blob);
+    TensorView packed = prepack_b(MatMulAttributes{}, b, blob);
     NNOPS_EXPECT_EQ(static_cast<int>(packed.layout()),
                     static_cast<int>(TensorLayout::PackedBSme));
 
     const auto run_dq = [&](const TensorView& b_view, const TensorView& a) {
         MatMulAttributes attrs;
         attrs.output_dtype = DataType::f32;
-        auto op = MatMul::create(attrs, Backend::CPU);
         const TensorDesc descs[] = {a.desc(), b_view.desc()};
-        const auto od = op->getOutputTensorDesc(descs)[0];
+        const auto od = matmul_out_desc(attrs, descs)[0];
         const auto oshape = std::span<const int64_t>(od.dims.data(),
                                                      static_cast<size_t>(od.rank));
         std::vector<float> out(static_cast<size_t>(od.numel()));
         TensorView o(oshape, DataType::f32, out.data());
         const TensorView ins[] = {a, b_view};
-        NNOPS_EXPECT_EQ(op->compute(o, ins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, o, ins, {}), Status::ok);
         return out;
     };
 
@@ -3534,10 +3495,9 @@ NNOPS_TEST(matmul_prepacked_b) {
 
             MatMulAttributes attrs;
             attrs.transpose_b = c.tb;
-            auto op = MatMul::create(attrs, Backend::CPU);
 
             const TensorDesc descs[] = {a.desc(), b.desc()};
-            const auto od = op->getOutputTensorDesc(descs);
+            const auto od = matmul_out_desc(attrs, descs);
 
             std::vector<T> raw(static_cast<size_t>(od[0].numel()));
             std::vector<T> pk(static_cast<size_t>(od[0].numel()));
@@ -3545,16 +3505,16 @@ NNOPS_TEST(matmul_prepacked_b) {
             auto po = nnops::test::make_channel_first(od[0], pk.data());
 
             const TensorView ins[] = {a, b};
-            NNOPS_EXPECT_EQ(op->compute(ro, ins, {}, nullptr), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(attrs, ro, ins, {}), Status::ok);
 
             // ---- two-step contract: query, allocate, fill
             // Leading N: what shape inference reads and the panel count is built from.
             std::vector<T> blob;
-            TensorView packed = prepack_b(*op, b, blob);
+            TensorView packed = prepack_b(attrs, b, blob);
             NNOPS_EXPECT_EQ(packed.shape(0), c.N);
 
             const TensorDesc pdescs[] = {a.desc(), packed.desc()};
-            const auto pod = op->getOutputTensorDesc(pdescs);
+            const auto pod = matmul_out_desc(attrs, pdescs);
             NNOPS_EXPECT_EQ(pod[0].rank, od[0].rank);
             for (int64_t d = 0; d < od[0].rank; ++d) {
                 NNOPS_EXPECT_EQ(pod[0].dims[static_cast<size_t>(d)],
@@ -3562,7 +3522,7 @@ NNOPS_TEST(matmul_prepacked_b) {
             }
 
             const TensorView pins[] = {a, packed};
-            NNOPS_EXPECT_EQ(op->compute(po, pins, {}, nullptr), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(attrs, po, pins, {}), Status::ok);
 
             if (c.bitwise) {
                 NNOPS_EXPECT_TRUE(std::memcmp(raw.data(), pk.data(),
@@ -3606,10 +3566,9 @@ NNOPS_TEST(matmul_prepacked_b_sme) {
 
         const int64_t bshape[] = {K, N};
         TensorView b(bshape, dt, bv.data());
-        auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
 
         std::vector<T> blob;
-        TensorView packed = prepack_b(*op, b, blob);
+        TensorView packed = prepack_b(MatMulAttributes{}, b, blob);
         NNOPS_EXPECT_EQ(static_cast<int>(packed.layout()),
                         static_cast<int>(TensorLayout::PackedBSme));
 
@@ -3617,7 +3576,7 @@ NNOPS_TEST(matmul_prepacked_b_sme) {
             const int64_t ashape[] = {M, K};
             TensorView a(ashape, dt, av.data());
             const TensorDesc descs[] = {a.desc(), b.desc()};
-            const auto od = op->getOutputTensorDesc(descs);
+            const auto od = matmul_out_desc(MatMulAttributes{}, descs);
             std::vector<T> raw_out(static_cast<size_t>(od[0].numel()));
             std::vector<T> pk_out(static_cast<size_t>(od[0].numel()));
             auto ro = nnops::test::make_channel_first(od[0], raw_out.data());
@@ -3625,8 +3584,8 @@ NNOPS_TEST(matmul_prepacked_b_sme) {
 
             const TensorView rins[] = {a, b};
             const TensorView pins[] = {a, packed};
-            NNOPS_EXPECT_EQ(op->compute(ro, rins, {}, nullptr), Status::ok);
-            NNOPS_EXPECT_EQ(op->compute(po, pins, {}, nullptr), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(MatMulAttributes{}, ro, rins, {}), Status::ok);
+            NNOPS_EXPECT_EQ(matmul_run(MatMulAttributes{}, po, pins, {}), Status::ok);
             for (size_t i = 0; i < raw_out.size(); ++i) {
                 const float want = cast_from<T>(raw_out[i]);
                 NNOPS_EXPECT_NEAR(cast_from<T>(pk_out[i]), want,
@@ -3679,9 +3638,8 @@ NNOPS_TEST(matmul_prepacked_b_n_tails) {
                 TensorView b32(bshape, DataType::f32, bv.data());
 
                 MatMulAttributes attrs;
-                auto op = MatMul::create(attrs, Backend::CPU);
                 const TensorDesc descs[] = {a.desc(), b.desc()};
-                const auto od = op->getOutputTensorDesc(descs);
+                const auto od = matmul_out_desc(attrs, descs);
                 const int64_t out_n = od[0].numel();
 
                 TensorDesc od32 = od[0];
@@ -3690,15 +3648,15 @@ NNOPS_TEST(matmul_prepacked_b_n_tails) {
                 auto ref_out = nnops::test::make_channel_first(od32, ref.data());
                 const TensorView ref_ins[] = {a32, b32};
                 nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins,
-                                                           {}, nullptr);
+                                                           {});
 
                 std::vector<T> blob;
-                TensorView packed = prepack_b(*op, b, blob);
+                TensorView packed = prepack_b(attrs, b, blob);
 
                 std::vector<T> out_buf(static_cast<size_t>(out_n));
                 auto out = nnops::test::make_channel_first(od[0], out_buf.data());
                 const TensorView ins[] = {a, packed};
-                NNOPS_EXPECT_EQ(op->compute(out, ins, {}, nullptr), Status::ok);
+                NNOPS_EXPECT_EQ(matmul_run(attrs, out, ins, {}), Status::ok);
 
                 for (int64_t i = 0; i < out_n; ++i) {
                     const float e = ref[static_cast<size_t>(i)];
@@ -3779,10 +3737,9 @@ NNOPS_TEST(matmul_prepacked_b_int8) {
         MatMulAttributes attrs;
         attrs.transpose_b = c.tb;
         attrs.output_dtype = c.odt;
-        auto op = MatMul::create(attrs, Backend::CPU);
 
         const TensorDesc descs[] = {a.desc(), b.desc()};
-        const auto od = op->getOutputTensorDesc(descs)[0];
+        const auto od = matmul_out_desc(attrs, descs)[0];
         const auto oshape = std::span<const int64_t>(od.dims.data(),
                                                      static_cast<size_t>(od.rank));
         std::vector<std::byte> raw_buf(static_cast<size_t>(od.numel()) *
@@ -3792,14 +3749,14 @@ NNOPS_TEST(matmul_prepacked_b_int8) {
         TensorView pk(oshape, od.dtype, pk_buf.data());
 
         const TensorView ins[] = {a, b};
-        NNOPS_EXPECT_EQ(op->compute(raw, ins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, raw, ins, {}), Status::ok);
 
         std::vector<int8_t> blob;
-        TensorView packed = prepack_b(*op, b, blob);
+        TensorView packed = prepack_b(attrs, b, blob);
         NNOPS_EXPECT_EQ(packed.shape(0), c.N);
 
         const TensorView pins[] = {a, packed};
-        NNOPS_EXPECT_EQ(op->compute(pk, pins, {}, nullptr), Status::ok);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, pk, pins, {}), Status::ok);
         NNOPS_EXPECT_TRUE(std::memcmp(raw_buf.data(), pk_buf.data(),
                                       raw_buf.size()) == 0);
     }
@@ -3820,15 +3777,14 @@ NNOPS_TEST(matmul_prepacked_b_int8_rejects_u8_activation) {
     TensorView b = quant_view(bshape, 2, DataType::s8, bv.data(),
                               bias_per_tensor(0.004f, 0));
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
     std::vector<int8_t> blob;
-    TensorView packed = prepack_b(*op, b, blob);
+    TensorView packed = prepack_b(MatMulAttributes{}, b, blob);
 
     const int64_t oshape[] = {4, 16};
     std::vector<int32_t> obuf(static_cast<size_t>(4 * 16));
     TensorView out(oshape, DataType::s32, obuf.data());
     const TensorView ins[] = {a, packed};
-    NNOPS_EXPECT_EQ(op->compute(out, ins, {}, nullptr), Status::unsupported);
+    NNOPS_EXPECT_EQ(matmul_run(MatMulAttributes{}, out, ins, {}), Status::unsupported);
 }
 
 NNOPS_TEST(matmul_prepacked_b_contract_errors) {
@@ -3837,9 +3793,8 @@ NNOPS_TEST(matmul_prepacked_b_contract_errors) {
     const int64_t bshape[] = {37, 19};
     auto [bv, b] = test::make_random_tensor({37, 19}, -1.0f, 1.0f, 61);
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
     std::vector<float> blob;
-    TensorView packed = prepack_b(*op, b, blob);
+    TensorView packed = prepack_b(MatMulAttributes{}, b, blob);
 
     // The blob carries no K (only N), so a mismatched-K compute is refused
     // rather than reading past the panels.
@@ -3848,18 +3803,17 @@ NNOPS_TEST(matmul_prepacked_b_contract_errors) {
     std::vector<float> obuf(static_cast<size_t>(4 * 19));
     TensorView out(oshape, DataType::f32, obuf.data());
     const TensorView ins[] = {a, packed};
-    NNOPS_EXPECT_EQ(op->compute(out, ins, {}, nullptr),
+    NNOPS_EXPECT_EQ(matmul_run(MatMulAttributes{}, out, ins, {}),
                     Status::invalid_argument);
 
     // alpha rode the per-call RHS pack: a load-time blob has no slot for it.
     MatMulAttributes scaled;
     scaled.alpha = 2.0f;
-    auto sop = MatMul::create(scaled, Backend::CPU);
     const int64_t ok_a[] = {4, 37};
     std::vector<float> abuf2(static_cast<size_t>(4 * 37), 1.0f);
     TensorView a2(ok_a, DataType::f32, abuf2.data());
     const TensorView sins[] = {a2, packed};
-    NNOPS_EXPECT_EQ(sop->compute(out, sins, {}, nullptr), Status::unsupported);
+    NNOPS_EXPECT_EQ(matmul_run(scaled, out, sins, {}), Status::unsupported);
 }
 
 // ============================================================
@@ -3892,9 +3846,8 @@ void run_bf16_case(const MatMulAttributes& attrs,
     TensorView a(std::span<const int64_t>(as), DataType::bf16, a_bf.data());
     TensorView b(std::span<const int64_t>(bs), DataType::bf16, b_bf.data());
 
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::bf16);
 
     std::vector<cpu::bfloat16> out_buf(static_cast<size_t>(descs[0].numel()));
@@ -3902,18 +3855,18 @@ void run_bf16_case(const MatMulAttributes& attrs,
 
     cpu::aarch64::bf16_force_wide = force_wide;
     const TensorView ins[] = {a, b};
-    const auto st = op->compute(output, ins, {}, nullptr);
+    const auto st = matmul_run(attrs, output, ins, {});
     cpu::aarch64::bf16_force_wide = false;
     NNOPS_EXPECT_EQ(st, Status::ok);
 
     TensorView a32v(std::span<const int64_t>(as), DataType::f32, a32.data());
     TensorView b32v(std::span<const int64_t>(bs), DataType::f32, b32.data());
     const TensorDesc ref_arr[] = {a32v.desc(), b32v.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
     auto ref_out = test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32v, b32v};
-    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), ref_buf[i], tol);
@@ -3998,12 +3951,11 @@ NNOPS_TEST(matmul_bf16_prepacked_b) {
     TensorView b(b_shape, DataType::bf16, b_bf.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     std::vector<nnops::backend::cpu::bfloat16> blob;
-    TensorView packed = prepack_b(*op, b, blob);
+    TensorView packed = prepack_b(attrs, b, blob);
 
     const TensorDesc arr[] = {a.desc(), packed.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::bf16);
 
     std::vector<nnops::backend::cpu::bfloat16> raw_buf(static_cast<size_t>(M * N));
@@ -4012,9 +3964,9 @@ NNOPS_TEST(matmul_bf16_prepacked_b) {
     auto pk_out = test::make_channel_first(descs[0], pk_buf.data());
 
     const TensorView raw_ins[] = {a, b};
-    op->compute(raw_out, raw_ins, {}, nullptr);
+    matmul_run(attrs, raw_out, raw_ins, {});
     const TensorView pk_ins[] = {a, packed};
-    NNOPS_EXPECT_EQ(op->compute(pk_out, pk_ins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(matmul_run(attrs, pk_out, pk_ins, {}), Status::ok);
 
     for (size_t i = 0; i < raw_buf.size(); ++i) {
         NNOPS_EXPECT_EQ(pk_buf[i].bits, raw_buf[i].bits);
@@ -4039,26 +3991,25 @@ NNOPS_TEST(matmul_bf16_bias) {
     TensorView bias(bias_shape, DataType::bf16, bias_bf.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc(), bias.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     NNOPS_EXPECT_EQ(descs[0].dtype, DataType::bf16);
 
     std::vector<nnops::backend::cpu::bfloat16> out_buf(
         static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b, bias};
-    NNOPS_EXPECT_EQ(op->compute(output, ins, {}, nullptr), Status::ok);
+    NNOPS_EXPECT_EQ(matmul_run(attrs, output, ins, {}), Status::ok);
 
     TensorView a32v(a_shape, DataType::f32, a32.data());
     TensorView b32v(b_shape, DataType::f32, b32.data());
     TensorView z32v(bias_shape, DataType::f32, z32.data());
     const TensorDesc ref_arr[] = {a32v.desc(), b32v.desc(), z32v.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
     auto ref_out = test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32v, b32v, z32v};
-    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     for (size_t i = 0; i < out_buf.size(); ++i) {
         NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), ref_buf[i], kBF16AccumTol);
@@ -4083,24 +4034,23 @@ NNOPS_TEST(matmul_bf16_deep_k_accumulation) {
     TensorView b(b_shape, DataType::bf16, b_bf.data());
 
     MatMulAttributes attrs{};
-    auto op = MatMul::create(attrs, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(attrs, arr);
     const auto plan = cpu::get_matmul_plan(attrs, a.desc(), b.desc(), 1);
 
     std::vector<cpu::bfloat16> out_buf(static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    op->compute(output, ins, {}, nullptr);
+    matmul_run(attrs, output, ins, {});
 
     TensorView a32v(a_shape, DataType::f32, a32.data());
     TensorView b32v(b_shape, DataType::f32, b32.data());
     const TensorDesc ref_arr[] = {a32v.desc(), b32v.desc()};
-    auto ref_descs = op->getOutputTensorDesc(ref_arr);
+    auto ref_descs = matmul_out_desc(attrs, ref_arr);
     std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
     auto ref_out = test::make_channel_first(ref_descs[0], ref_buf.data());
     const TensorView ref_ins[] = {a32v, b32v};
-    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {}, nullptr);
+    cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
 
     float worst = 0.0f, maxref = 0.0f;
     for (int64_t i = 0; i < descs[0].numel(); ++i) {
@@ -4127,14 +4077,13 @@ NNOPS_TEST(matmul_bf16_unsupported) {
     TensorView a(a_shape, DataType::bf16, a_bf.data());
     TensorView b(b_shape, DataType::bf16, b_bf.data());
 
-    auto op = MatMul::create(MatMulAttributes{}, Backend::CPU);
     const TensorDesc arr[] = {a.desc(), b.desc()};
-    auto descs = op->getOutputTensorDesc(arr);
+    auto descs = matmul_out_desc(MatMulAttributes{}, arr);
     std::vector<nnops::backend::cpu::bfloat16> out_buf(
         static_cast<size_t>(descs[0].numel()));
     auto output = test::make_channel_first(descs[0], out_buf.data());
     const TensorView ins[] = {a, b};
-    NNOPS_EXPECT_EQ(op->compute(output, ins, {}, nullptr), Status::unsupported);
+    NNOPS_EXPECT_EQ(matmul_run(MatMulAttributes{}, output, ins, {}), Status::unsupported);
 }
 
 #endif

@@ -55,7 +55,6 @@
 #include "backend/cpu/common/dtype_dispatch.hpp"
 #include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/matmul/matmul.h"
-#include "backend/cpu/conv/depthwise_conv_internal.h" // DepthwiseConvAttributes mapping
 #include "backend/cpu/matmul/matmul_helper.h"
 #include "nnops/core/parallel_for.hpp"
 
@@ -65,12 +64,6 @@
 #include <span>
 
 namespace nnops::backend::cpu {
-
-/// The depthwise family's CPU entry (depthwise_conv.cpp), shared with Conv1D's
-/// depthwise route; declared here rather than in a header the way conv1d.cpp
-/// does, since only this file's depthwise branch calls it.
-Status depthwise_conv_cpu(const DepthwiseConvAttributes&, TensorView&,
-                          std::span<const TensorView>, const ComputeContext&, void*);
 
 using namespace nnops::simd;
 
@@ -175,7 +168,7 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
                       TensorLayout::Dense);
 
         const TensorView mins[] = {am, wg};
-        const Status st = matmul_cpu(mm, cm, mins, ictx, nullptr);
+        const Status st = matmul_cpu(mm, cm, mins, ictx);
         if (!is_ok(st)) {
             fail.store(static_cast<int>(st), std::memory_order_relaxed);
             return;
@@ -385,7 +378,7 @@ Status conv3d_impl(const ConvChannels& gm, TensorView& output, std::span<const T
 } // anonymous namespace
 
 // =========================================================================
-//  The prepacked filter (Conv3D::prepackWeights)
+//  The prepacked filter (conv3d_prepack)
 // =========================================================================
 //
 // DHWIO already stores each group's filter in the GEMM's k-major order, so the
@@ -558,64 +551,8 @@ TensorView conv3d_weight_group(const TensorView& weight, const ConvChannels& gm,
                       weight.stride_elems(3) * esz, TensorLayout::Dense);
 }
 
-/// A depthwise filter — one input channel per group, one output channel per
-/// group — is the channel-lane kernel's shape, not a GEMM: the im2col route
-/// gathers C one-channel columns and runs C one-column GEMMs, which on the
-/// measured shapes is the slowest case in the family. The raw DHWIO filter
-/// already stores a tap as a contiguous run of C channels (the kernel's
-/// w_tap_stride), so nothing has to be repacked; a prepacked blob is a GEMM
-/// panel set and stays on that route.
-inline bool conv3d_depthwise_shape(const TensorView& input, const TensorView& weight,
-                                   TensorView& output, const ConvChannels& gm) noexcept
-{
-    if (is_packed_conv3d_weight(weight.layout()) || weight.rank() != 5 ||
-        !is_channel_last_weight_3d(weight.layout())) {
-        return false;
-    }
-    // Multiplier 1 only: the depthwise kernel has no output-channel axis.
-    if (gm.G <= 0 || gm.G != gm.IC || gm.OC != gm.IC || gm.IC_per_G != 1) {
-        return false;
-    }
-    // The kernel reads the filter as flat taps of C channels, so every tap
-    // boundary has to be one: [KD][KH][KW][1][C] dense, not a pitched view.
-    if (weight.stride_elems(4) != 1 || weight.stride_elems(3) != gm.OC ||
-        weight.stride_elems(2) != gm.OC || weight.stride_elems(1) != gm.KW * gm.OC ||
-        weight.stride_elems(0) != gm.KH * gm.KW * gm.OC) {
-        return false;
-    }
-    // It derives both D strides from the row stride, so the depth axis has to
-    // be dense on the way in and on the way out.
-    if (input.stride_elems(1) != gm.IH * input.row_stride_elems() ||
-        output.stride_elems(1) != gm.OH * output.row_stride_elems()) {
-        return false;
-    }
-    const DataType dt = input.data_type();
-    return (dt == DataType::f32 || dt == DataType::f16
-#ifdef NNOPS_ARCH_AARCH64
-            || dt == DataType::bf16
-#endif
-           ) &&
-           weight.data_type() == dt;
-}
-
-/// Map the 3-D attributes onto the depthwise operator's — the spatial arrays,
-/// the epilogue and the residual are the same fields; the groups live in the
-/// shapes, not in the attributes.
-inline DepthwiseConvAttributes conv3d_depthwise_attrs(const Conv3DAttributes& attrs) noexcept
-{
-    DepthwiseConvAttributes d;
-    d.kernel_size = attrs.kernel_size;
-    d.stride = attrs.stride;
-    d.dilation = attrs.dilation;
-    d.padding = attrs.padding;
-    d.epilogue = attrs.epilogue;
-    d.add_to = attrs.add_to;
-    return d;
-}
-
 Status conv3d_cpu(const Conv3DAttributes& attrs, TensorView& output,
-                  std::span<const TensorView> inputs, const ComputeContext& ctx,
-                  void* /*workspace*/)
+                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
@@ -634,10 +571,6 @@ Status conv3d_cpu(const Conv3DAttributes& attrs, TensorView& output,
 
     if (weight.data_type() == DataType::s8) {
         return conv3d_i8_cpu(attrs, output, inputs, ctx);
-    }
-    if (conv3d_depthwise_shape(input, weight, output, gm)) {
-        const DepthwiseConvAttributes dwa = conv3d_depthwise_attrs(attrs);
-        return depthwise_conv_cpu(dwa, output, inputs, ctx, nullptr);
     }
     Status st = Status::unsupported;
     dispatch_f32_f16(input.data_type(), "conv3d_cpu", [&](auto tag) {

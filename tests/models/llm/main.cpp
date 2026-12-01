@@ -211,7 +211,7 @@ bool run_bench(const Qwen2Weights& weights, const ComputeContext& ctx, uint64_t 
     constexpr int kPrefillReps = 5;
     constexpr int kDecodeReps = 9;
 
-    Qwen2State state(cfg, weights.act_dtype, max_len + 32, ctx.expected_backend,
+    Qwen2State state(cfg, weights.act_dtype, max_len + 32, ctx.backend,
                      ctx.cuda_stream);
     std::printf("  kv cache    %.1f MB\n", mb(state.cache_nbytes()));
 
@@ -409,7 +409,7 @@ int main(int argc, char** argv)
         }
         stream = s;
         ctx.cuda_stream = stream;
-        ctx.expected_backend = Backend::CUDA;
+        ctx.backend = Backend::CUDA;
         cudaDeviceProp prop{};
         cudaGetDeviceProperties(&prop, 0);
         std::printf("  cuda        %s, %d SMs, stream %p\n", prop.name, prop.multiProcessorCount,
@@ -441,7 +441,7 @@ int main(int argc, char** argv)
         return run_bench(weights, ctx, args.seed, args.profile) ? 0 : 1;
     }
 
-    Qwen2State state(cfg, act, capacity, ctx.expected_backend, ctx.cuda_stream);
+    Qwen2State state(cfg, act, capacity, ctx.backend, ctx.cuda_stream);
     std::printf("  kv cache    %.1f MB\n", mb(state.cache_nbytes()));
 
     std::mt19937_64 rng(args.seed ^ 0x51ED270B7F1A3C5Dull);

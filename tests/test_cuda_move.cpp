@@ -70,7 +70,8 @@ NNOPS_TEST(cuda_permute_last_two) {
     for (DataType dt : {DataType::f32, DataType::f16}) {
         HostTensor a = rnd({2, 3, 4, 5}, dt, true);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{0, 1, 3, 2}}, be); },
+        run_op_both(free_op(PermuteAttributes{{0, 1, 3, 2}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_last_two");
     }
 }
@@ -79,20 +80,23 @@ NNOPS_TEST(cuda_permute_general) {
     {
         HostTensor a = rnd({2, 3, 4, 5});
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{2, 0, 3, 1}}, be); },
+        run_op_both(free_op(PermuteAttributes{{2, 0, 3, 1}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_general");
     }
     {
         HostTensor a = rnd({3, 5, 7}, DataType::f16);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{2, 1, 0}}, be); },
+        run_op_both(free_op(PermuteAttributes{{2, 1, 0}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_general");
     }
     {
         // A reversed permutation: every axis moves.
         HostTensor a = rnd({2, 3, 4, 5});
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{3, 2, 1, 0}}, be); },
+        run_op_both(free_op(PermuteAttributes{{3, 2, 1, 0}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_general");
     }
 }
@@ -105,19 +109,22 @@ NNOPS_TEST(cuda_permute_int_dtypes) {
     for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
         HostTensor a = raw({2, 3, 4, 5}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{0, 1, 3, 2}}, be); },
+        run_op_both(free_op(PermuteAttributes{{0, 1, 3, 2}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_last_two_int");
     }
     {
         HostTensor a = raw({3, 5, 7}, DataType::s32);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{2, 0, 1}}, be); },
+        run_op_both(free_op(PermuteAttributes{{2, 0, 1}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_general_s32");
     }
     {
         HostTensor a = raw({9}, DataType::u8);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{0}}, be); },
+        run_op_both(free_op(PermuteAttributes{{0}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_rank1_u8");
     }
 }
@@ -126,13 +133,15 @@ NNOPS_TEST(cuda_permute_rank2_and_1) {
     {
         HostTensor a = rnd({3, 5}, DataType::f32, true);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{1, 0}}, be); },
+        run_op_both(free_op(PermuteAttributes{{1, 0}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_rank2");
     }
     {
         HostTensor a = rnd({7}, DataType::f16);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Permute::create(PermuteAttributes{{0}}, be); },
+        run_op_both(free_op(PermuteAttributes{{0}}, permute_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_permute_rank1");
     }
 }
@@ -144,46 +153,40 @@ NNOPS_TEST(cuda_permute_rank2_and_1) {
 NNOPS_TEST(cuda_slice_basic) {
     HostTensor a = rnd({4, 6, 8});
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
-        return Slice::create(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, be);
-    }, std::span<const HostTensor>(in), "cuda_slice_basic");
+    run_op_both(free_op(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_basic");
 }
 
 NNOPS_TEST(cuda_slice_step) {
     HostTensor a = rnd({3, 8, 10}, DataType::f16);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
-        return Slice::create(SliceAttributes{{0}, {10}, {2}, {2}}, be);
-    }, std::span<const HostTensor>(in), "cuda_slice_step");
+    run_op_both(free_op(SliceAttributes{{0}, {10}, {2}, {2}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_step");
 }
 
 NNOPS_TEST(cuda_slice_negative_and_clamp) {
     HostTensor a = rnd({2, 9}, DataType::f32, true);
     const HostTensor in[] = {std::move(a)};
     // -3 and -1 wrap; the end past the axis clamps.
-    run_op_both([](Backend be) {
-        return Slice::create(SliceAttributes{{-3}, {-1}, {1}, {}}, be);
-    }, std::span<const HostTensor>(in), "cuda_slice_negative");
-    run_op_both([](Backend be) {
-        return Slice::create(SliceAttributes{{0, 1}, {50, 4}, {0, 1}, {}}, be);
-    }, std::span<const HostTensor>(in), "cuda_slice_clamp");
+    run_op_both(free_op(SliceAttributes{{-3}, {-1}, {1}, {}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_negative");
+    run_op_both(free_op(SliceAttributes{{0, 1}, {50, 4}, {0, 1}, {}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_clamp");
 }
 
 NNOPS_TEST(cuda_slice_int_dtypes) {
     for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
         HostTensor a = raw({4, 6, 8}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
-            return Slice::create(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, be);
-        }, std::span<const HostTensor>(in), "cuda_slice_int");
+        run_op_both(free_op(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_int");
     }
     {
         // A strided slice leaves the source run non-unit: the scalar walk.
         HostTensor a = raw({3, 8, 10}, DataType::s64);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
-            return Slice::create(SliceAttributes{{0}, {10}, {2}, {2}}, be);
-        }, std::span<const HostTensor>(in), "cuda_slice_step_s64");
+        run_op_both(free_op(SliceAttributes{{0}, {10}, {2}, {2}}, slice_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_step_s64");
     }
 }
 
@@ -195,13 +198,15 @@ NNOPS_TEST(cuda_tile_basic) {
     for (DataType dt : {DataType::f32, DataType::f16}) {
         HostTensor a = rnd({2, 3}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Tile::create(TileAttributes{{2, 3}}, be); },
+        run_op_both(free_op(TileAttributes{{2, 3}}, tile_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_tile_basic");
     }
     {
         HostTensor a = rnd({1, 2, 3}, DataType::f32, true);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Tile::create(TileAttributes{{2, 1, 2}}, be); },
+        run_op_both(free_op(TileAttributes{{2, 1, 2}}, tile_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_tile_basic");
     }
 }
@@ -209,12 +214,14 @@ NNOPS_TEST(cuda_tile_basic) {
 NNOPS_TEST(cuda_tile_last_axis_only) {
     HostTensor a = rnd({3, 4}, DataType::f32);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) { return Tile::create(TileAttributes{{1, 3}}, be); },
+    run_op_both(free_op(TileAttributes{{1, 3}}, tile_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
              std::span<const HostTensor>(in), "cuda_tile_last");
     {
         HostTensor b = rnd({5}, DataType::f16);
         const HostTensor inb[] = {std::move(b)};
-        run_op_both([](Backend be) { return Tile::create(TileAttributes{{4}}, be); },
+        run_op_both(free_op(TileAttributes{{4}}, tile_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(inb), "cuda_tile_rank1");
     }
 }
@@ -222,14 +229,16 @@ NNOPS_TEST(cuda_tile_last_axis_only) {
 NNOPS_TEST(cuda_tile_int_dtypes) {
     HostTensor a = raw({2, 3, 4}, DataType::s32);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) { return Tile::create(TileAttributes{{1, 2, 3}}, be); },
+    run_op_both(free_op(TileAttributes{{1, 2, 3}}, tile_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
              std::span<const HostTensor>(in), "cuda_tile_s32");
 }
 
 NNOPS_TEST(cuda_expand_broadcast) {
     HostTensor a = rnd({1, 3, 1}, DataType::f32);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) { return Expand::create(ExpandAttributes{{2, 3, 4}}, be); },
+    run_op_both(free_op(ExpandAttributes{{2, 3, 4}}, expand_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
              std::span<const HostTensor>(in), "cuda_expand_broadcast");
 }
 
@@ -237,20 +246,23 @@ NNOPS_TEST(cuda_expand_rank_increase) {
     {
         HostTensor a = rnd({3}, DataType::f16);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Expand::create(ExpandAttributes{{2, 2, 3}}, be); },
+        run_op_both(free_op(ExpandAttributes{{2, 2, 3}}, expand_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_expand_rank");
     }
     {
         // -1 keeps the input's extent on that axis.
         HostTensor a = rnd({2, 4}, DataType::f32);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Expand::create(ExpandAttributes{{3, 2, -1}}, be); },
+        run_op_both(free_op(ExpandAttributes{{3, 2, -1}}, expand_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_expand_minus_one");
     }
     {
         HostTensor a = rnd({4, 1, 5}, DataType::f32, true);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) { return Expand::create(ExpandAttributes{{4, 3, 5}}, be); },
+        run_op_both(free_op(ExpandAttributes{{4, 3, 5}}, expand_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
                  std::span<const HostTensor>(in), "cuda_expand_mid_axis");
     }
 }
@@ -264,7 +276,8 @@ NNOPS_TEST(cuda_concat_axis0) {
         HostTensor a = rnd({2, 3}, dt, true);
         HostTensor b = rnd({3, 3}, dt);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{0}, be); },
+        run_op_both(free_op(ConcatAttributes{0}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_axis0");
     }
 }
@@ -274,7 +287,8 @@ NNOPS_TEST(cuda_concat_axis2) {
     HostTensor b = rnd({2, 3, 2});
     HostTensor c = rnd({2, 3, 1});
     const HostTensor in[] = {std::move(a), std::move(b), std::move(c)};
-    run_op_both([](Backend be) { return Concat::create(ConcatAttributes{2}, be); },
+    run_op_both(free_op(ConcatAttributes{2}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
              std::span<const HostTensor>(in), "cuda_concat_axis2");
 }
 
@@ -283,7 +297,8 @@ NNOPS_TEST(cuda_concat_negative_axis_and_rank1) {
         HostTensor a = rnd({2, 3}, DataType::f16);
         HostTensor b = rnd({2, 4}, DataType::f16);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{-1}, be); },
+        run_op_both(free_op(ConcatAttributes{-1}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_neg_axis");
     }
     {
@@ -291,7 +306,8 @@ NNOPS_TEST(cuda_concat_negative_axis_and_rank1) {
         HostTensor a = rnd({3}, DataType::f32);
         HostTensor b = rnd({2}, DataType::f32);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{0}, be); },
+        run_op_both(free_op(ConcatAttributes{0}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_rank1");
     }
 }
@@ -301,7 +317,8 @@ NNOPS_TEST(cuda_concat_int_dtypes) {
         HostTensor a = raw({2, 3}, dt);
         HostTensor b = raw({3, 3}, dt);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{0}, be); },
+        run_op_both(free_op(ConcatAttributes{0}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_int");
     }
     {
@@ -309,14 +326,16 @@ NNOPS_TEST(cuda_concat_int_dtypes) {
         HostTensor a = raw({2, 3, 4}, DataType::s64);
         HostTensor b = raw({2, 3, 2}, DataType::s64);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{-1}, be); },
+        run_op_both(free_op(ConcatAttributes{-1}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_int_last_axis");
     }
     {
         HostTensor a = raw({3}, DataType::s64);
         HostTensor b = raw({2}, DataType::s64);
         const HostTensor in[] = {std::move(a), std::move(b)};
-        run_op_both([](Backend be) { return Concat::create(ConcatAttributes{0}, be); },
+        run_op_both(free_op(ConcatAttributes{0}, concat_output_desc,
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
                  std::span<const HostTensor>(in), "cuda_concat_rank1_s64");
     }
 }
@@ -325,52 +344,87 @@ NNOPS_TEST(cuda_split_int_dtypes) {
     for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
         HostTensor a = raw({5, 4}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             SplitAttributes attrs;
             attrs.axis = 0;
             attrs.split = {2, 3};
-            return Split::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_split_int");
+            return free_op_variadic(
+                attrs,
+                [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                    std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                    return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                    : std::vector<TensorDesc>{};
+                },
+                [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_split_int");
     }
     {
         HostTensor a = raw({2, 6}, DataType::s64);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             SplitAttributes attrs;
             attrs.axis = -1;
             attrs.split = {1, 2, 3};
-            return Split::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_split_int_last_axis");
+            return free_op_variadic(
+                attrs,
+                [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                    std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                    return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                    : std::vector<TensorDesc>{};
+                },
+                [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_split_int_last_axis");
     }
 }
 
 NNOPS_TEST(cuda_split_axis0) {
     HostTensor a = rnd({5, 4});
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
+    run_op_both([] {
         SplitAttributes attrs;
         attrs.axis = 0;
         attrs.split = {2, 3};
-        return Split::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_split_axis0");
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_axis0");
 }
 
 NNOPS_TEST(cuda_split_equal_and_negative_axis) {
     HostTensor a = rnd({2, 6}, DataType::f16);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
+    run_op_both([] {
         SplitAttributes attrs;
         attrs.axis = 1;
         attrs.split = {1, 2, 3};
-        return Split::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_split_axis1");
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_axis1");
 
-    run_op_both([](Backend be) {
+    run_op_both([] {
         SplitAttributes attrs;
         attrs.axis = -1;
         attrs.num_outputs = 2;
-        return Split::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_split_equal");
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_equal");
 }
 
 // ============================================================
@@ -381,68 +435,74 @@ NNOPS_TEST(cuda_pad_constant) {
     for (DataType dt : {DataType::f32, DataType::f16}) {
         HostTensor a = rnd({2, 3}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             PadAttributes attrs;
             attrs.pads = {1, 0, 1, 2};
             attrs.constant_value = -1.5f;
-            return Pad::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_pad_constant");
+            return free_op(attrs, pad_output_desc,
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_constant");
     }
 }
 
 NNOPS_TEST(cuda_pad_edge) {
     HostTensor a = rnd({2, 3, 4}, DataType::f32);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
+    run_op_both([] {
         PadAttributes attrs;
         attrs.pads = {0, 2, 1, 0, 1, 3};
         attrs.mode = PadAttributes::Mode::Edge;
-        return Pad::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_pad_edge");
+        return free_op(attrs, pad_output_desc,
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_edge");
 }
 
 NNOPS_TEST(cuda_pad_reflect) {
     HostTensor a = rnd({2, 4, 5}, DataType::f16);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
+    run_op_both([] {
         PadAttributes attrs;
         attrs.pads = {0, 2, 1, 0, 3, 2};
         attrs.mode = PadAttributes::Mode::Reflect;
-        return Pad::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_pad_reflect");
+        return free_op(attrs, pad_output_desc,
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_reflect");
 }
 
 NNOPS_TEST(cuda_pad_wrap) {
     HostTensor a = rnd({3, 4}, DataType::f32);
     const HostTensor in[] = {std::move(a)};
-    run_op_both([](Backend be) {
+    run_op_both([] {
         PadAttributes attrs;
         attrs.pads = {5, 1, 2, 6};
         attrs.mode = PadAttributes::Mode::Wrap;
-        return Pad::create(attrs, be);
-    }, std::span<const HostTensor>(in), "cuda_pad_wrap");
+        return free_op(attrs, pad_output_desc,
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_wrap");
 }
 
 NNOPS_TEST(cuda_pad_crop_and_rank1) {
     {
         HostTensor a = rnd({2, 6, 6}, DataType::f32, true);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             PadAttributes attrs;
             attrs.pads = {0, -1, -2, 0, 2, 1};
             attrs.constant_value = 0.25f;
-            return Pad::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_pad_crop");
+            return free_op(attrs, pad_output_desc,
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_crop");
     }
     {
         HostTensor a = raw({5}, DataType::s8);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             PadAttributes attrs;
             attrs.pads = {2, 3};
             attrs.constant_value = 7.0f;
-            return Pad::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_pad_rank1_s8");
+            return free_op(attrs, pad_output_desc,
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_rank1_s8");
     }
 }
 
@@ -450,12 +510,13 @@ NNOPS_TEST(cuda_pad_int_dtypes) {
     for (DataType dt : {DataType::s32, DataType::u8, DataType::s64}) {
         HostTensor a = raw({2, 3}, dt);
         const HostTensor in[] = {std::move(a)};
-        run_op_both([](Backend be) {
+        run_op_both([] {
             PadAttributes attrs;
             attrs.pads = {1, 1, 1, 1};
             attrs.mode = PadAttributes::Mode::Edge;
-            return Pad::create(attrs, be);
-        }, std::span<const HostTensor>(in), "cuda_pad_int");
+            return free_op(attrs, pad_output_desc,
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_int");
     }
 }
 

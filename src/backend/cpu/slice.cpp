@@ -122,7 +122,7 @@ void slice_impl(const SliceAttributes& attrs, TensorView& output,
 } // anonymous namespace
 
 Status slice_cpu(const SliceAttributes& attrs, TensorView& output,
-                 std::span<const TensorView> inputs, const ComputeContext& ctx, void* /*workspace*/)
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     // A strided copy of whole elements: every movement dtype, not just the
     // floats — slicing an int64 index tensor is the same walk.

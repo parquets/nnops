@@ -22,7 +22,7 @@
 /// narrowed on store. An f32 output is dequantized and normalized in place in
 /// its own row; f16 and s8/u8 outputs stage each row in a pooled f32 buffer and
 /// convert on write-back — for s8/u8, requantizing with the output view's own
-/// (scale, zero_point). The buffer is pooled, so getWorkspaceSize stays 0.
+/// (scale, zero_point). The buffer comes from the context's scratch arena.
 /// add_to is rejected here — it would mean accumulating into a pre-existing
 /// quantized output.
 
@@ -1170,7 +1170,7 @@ void norm_impl(const NormAttributes& attrs, TensorView& output, std::span<const 
 }
 
 Status norm_cpu(const NormAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
-                const ComputeContext& ctx, void* /*workspace*/)
+                const ComputeContext& ctx)
 {
     const DataType x_dtype = inputs[0].data_type();
 

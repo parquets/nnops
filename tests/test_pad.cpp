@@ -12,6 +12,7 @@
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "ops/validate_api.hpp"
 
 #include <vector>
 
@@ -25,17 +26,17 @@ NNOPS_TEST(pad_constant_1d) {
     PadAttributes attrs;
     attrs.pads = {1, 1};
     attrs.constant_value = 0.0f;
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].rank, 1);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 5);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.rank, 1);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 5);
 
     float out[5] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(out[0], 0.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(out[1], 1.0f, 1e-6f);
@@ -52,17 +53,17 @@ NNOPS_TEST(pad_constant_2d_value) {
     PadAttributes attrs;
     attrs.pads = {1, 0, 1, 0};   // one row before, one after
     attrs.constant_value = -1.0f;
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
-    NNOPS_EXPECT_EQ(descs[0].dims[1], 2);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 2);
 
     float out[8] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     const float want[8] = {-1, -1, 1, 2, 3, 4, -1, -1};
     for (int i = 0; i < 8; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -76,16 +77,16 @@ NNOPS_TEST(pad_edge) {
     PadAttributes attrs;
     attrs.pads = {2, 0};
     attrs.mode = PadAttributes::Mode::Edge;
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 5);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 5);
 
     float out[5] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     const float want[5] = {1, 1, 1, 2, 3};
     for (int i = 0; i < 5; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -99,16 +100,16 @@ NNOPS_TEST(pad_reflect) {
     PadAttributes attrs;
     attrs.pads = {2, 1};
     attrs.mode = PadAttributes::Mode::Reflect;
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 7);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 7);
 
     float out[7] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     // -2→2, -1→1, 4→2
     const float want[7] = {3, 2, 1, 2, 3, 4, 3};
@@ -123,16 +124,16 @@ NNOPS_TEST(pad_wrap) {
     PadAttributes attrs;
     attrs.pads = {1, 2};
     attrs.mode = PadAttributes::Mode::Wrap;
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 6);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 6);
 
     float out[6] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     const float want[6] = {3, 1, 2, 3, 1, 2};
     for (int i = 0; i < 6; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -145,16 +146,16 @@ NNOPS_TEST(pad_negative_crop) {
 
     PadAttributes attrs;
     attrs.pads = {-1, 0};
-    auto op = Pad::create(attrs);
 
     const TensorDesc in_arr[] = {in.desc()};
-    auto descs = op->getOutputTensorDesc(in_arr);
-    NNOPS_EXPECT_EQ(descs[0].dims[0], 4);
+    TensorDesc desc0;
+    pad_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 4);
 
     float out[4] = {};
-    TensorView ov = test::make_channel_first(descs[0], out);
+    TensorView ov = test::make_channel_first(desc0, out);
     const TensorView ins[] = {in};
-    NNOPS_EXPECT_TRUE(op->compute(ov, ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, ov, ins[0]) == Status::ok);
 
     const float want[4] = {2, 3, 4, 5};
     for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
@@ -172,14 +173,14 @@ NNOPS_TEST(pad_f16_bits_and_int64) {
     PadAttributes attrs;
     attrs.pads = {1, 1};
     attrs.constant_value = 0.5f;
-    auto op = Pad::create(attrs);
 
     const TensorDesc h_arr[] = {hin.desc()};
-    auto h_descs = op->getOutputTensorDesc(h_arr);
+    TensorDesc h_desc;
+    pad_output_desc(attrs, h_arr, h_desc);
     half h_out[4];
-    TensorView h_ov = test::make_channel_first(h_descs[0], h_out);
+    TensorView h_ov = test::make_channel_first(h_desc, h_out);
     const TensorView h_ins[] = {hin};
-    NNOPS_EXPECT_TRUE(op->compute(h_ov, h_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(attrs, h_ov, h_ins[0]) == Status::ok);
 
     NNOPS_EXPECT_NEAR(simd::s_load(&h_out[0]), 0.5f, 1e-6f);
     NNOPS_EXPECT_NEAR(simd::s_load(&h_out[1]), 1.5f, 1e-6f);
@@ -192,14 +193,14 @@ NNOPS_TEST(pad_f16_bits_and_int64) {
     PadAttributes iattrs;
     iattrs.pads = {1, 1};
     iattrs.constant_value = 2.6f;  // rounds to 3
-    auto iop = Pad::create(iattrs);
 
     const TensorDesc i_arr[] = {iin.desc()};
-    auto i_descs = iop->getOutputTensorDesc(i_arr);
+    TensorDesc i_desc;
+    pad_output_desc(iattrs, i_arr, i_desc);
     int64_t i_out[4] = {};
-    TensorView i_ov = test::make_channel_first(i_descs[0], i_out);
+    TensorView i_ov = test::make_channel_first(i_desc, i_out);
     const TensorView i_ins[] = {iin};
-    NNOPS_EXPECT_TRUE(iop->compute(i_ov, i_ins) == Status::ok);
+    NNOPS_EXPECT_TRUE(pad(iattrs, i_ov, i_ins[0]) == Status::ok);
 
     NNOPS_EXPECT_EQ(i_out[0], int64_t(3));
     NNOPS_EXPECT_EQ(i_out[1], int64_t(7));
@@ -215,18 +216,16 @@ NNOPS_TEST(pad_rejects_bad_attributes) {
     {
         PadAttributes attrs;
         attrs.pads = {1};  // needs 2 * rank
-        auto op = Pad::create(attrs);
-        const TensorDesc in_arr[] = {in.desc()};
+            const TensorDesc in_arr[] = {in.desc()};
         const TensorDesc out_arr[] = {in.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, out_arr) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(pad_validate(attrs, in_arr, out_arr) == Status::invalid_argument);
     }
     {
         PadAttributes attrs;
         attrs.pads = {4, 0};
         attrs.mode = PadAttributes::Mode::Reflect;  // reflection past the axis
-        auto op = Pad::create(attrs);
-        const TensorDesc in_arr[] = {in.desc()};
+            const TensorDesc in_arr[] = {in.desc()};
         const TensorDesc out_arr[] = {in.desc()};
-        NNOPS_EXPECT_TRUE(op->validate(in_arr, out_arr) == Status::invalid_argument);
+        NNOPS_EXPECT_TRUE(pad_validate(attrs, in_arr, out_arr) == Status::invalid_argument);
     }
 }

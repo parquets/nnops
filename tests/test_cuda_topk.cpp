@@ -118,9 +118,10 @@ void run_case(const TopKCase& c, const char* what)
                                                 : c.axis)
         : make_host_random(c.shape, c.dtype, true, 29, -1.0f, 1.0f);
 
-    auto op_cpu = TopK::create(attrs, Backend::CPU);
     const TensorDesc in_desc = in.view.desc();
-    const std::vector<TensorDesc> descs = op_cpu->getOutputTensorDesc({&in_desc, 1});
+    TensorDesc vd0, id0;
+    NNOPS_EXPECT_TRUE(is_ok(topk_output_desc(attrs, {&in_desc, 1}, vd0, id0)));
+    const std::vector<TensorDesc> descs = {vd0, id0};
     NNOPS_EXPECT_TRUE(descs.size() == 2);
     const TensorDesc vd = descs[0];
     const TensorDesc id = descs[1];
@@ -133,21 +134,13 @@ void run_case(const TopKCase& c, const char* what)
     HostTensor v_dev = make_host_zeroed(vd.dims, vd.dtype, false, vd.layout);
     HostTensor i_dev = make_host_zeroed(id.dims, id.dtype, false, id.layout);
 
-    const TensorView in_views[] = {in.view};
-    TensorView cpu_outs[] = {v_ref.view, i_ref.view};
-    const Status st = op_cpu->compute(std::span<TensorView>(cpu_outs),
-                                      std::span<const TensorView>(in_views));
+    const Status st = topk(attrs, v_ref.view, i_ref.view, in.view, cpu_context());
     NNOPS_EXPECT_TRUE(st == Status::ok);
 
-    auto op_dev = TopK::create(attrs, Backend::CUDA);
     DeviceTensor din = to_device(in);
     DeviceTensor dv = alloc_like(v_dev.view, v_dev);
     DeviceTensor di = alloc_like(i_dev.view, i_dev);
-    TensorView gpu_outs[] = {dv.view, di.view};
-    const TensorView dins[] = {din.view};
-    const Status ds = op_dev->compute(std::span<TensorView>(gpu_outs),
-                                      std::span<const TensorView>(dins),
-                                      cuda_context(), nullptr);
+    const Status ds = topk(attrs, dv.view, di.view, din.view, cuda_context());
     NNOPS_EXPECT_TRUE(ds == Status::ok);
     CudaBuffer::sync();
     from_device(dv, v_dev);

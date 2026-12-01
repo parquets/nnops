@@ -11,20 +11,22 @@ namespace nnops {
 NNOPS_DECLARE_CPU(ResizeAttributes, resize_cpu)
 NNOPS_DECLARE_CUDA(ResizeAttributes, resize_cuda)
 
-NNOPS_OP_BOILERPLATE(Resize, ResizeAttributes, backend::cpu::resize_cpu,
-                     NNOPS_IF_CUDA(backend::cuda::resize_cuda), nullptr)
-
-std::vector<TensorDesc> Resize::getOutputTensorDesc(std::span<const TensorDesc> inputs) const
+Status resize_output_desc(const ResizeAttributes& attrs, std::span<const TensorDesc> inputs,
+                          TensorDesc& out)
 {
-    std::array<int64_t, 3> os = attrs_.output_size;
-    return {resize_output_shape(std::span<const int64_t>(os.data(), os.size()), inputs)};
+    if (inputs.empty() || inputs[0].rank < 3) {
+        return Status::invalid_argument;
+    }
+    std::array<int64_t, 3> os = attrs.output_size;
+    out = resize_output_shape(std::span<const int64_t>(os.data(), os.size()), inputs)[0];
+    return Status::ok;
 }
 
-Status Resize::validate(std::span<const TensorDesc> inputs,
-                        std::span<const TensorDesc> outputs) const
+Status resize_validate(const ResizeAttributes&, std::span<const TensorDesc> inputs,
+                       std::span<const TensorDesc> outputs)
 {
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 1, 1, 1));
-    if (!detail::dtype_in<DataType::f32, DataType::f16>(backend_, inputs[0].dtype)) {
+    if (!detail::dtype_admitted<DataType::f32, DataType::f16>(inputs[0].dtype)) {
         return Status::unsupported;
     }
     if (outputs[0].dtype != inputs[0].dtype) {
@@ -34,15 +36,27 @@ Status Resize::validate(std::span<const TensorDesc> inputs,
         is_layout_supported(inputs[0].layout, LayoutSupport::ChannelLastOnly));
 }
 
-Status Resize::compute(std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                       const ComputeContext& ctx, void* workspace)
+Status resize(const ResizeAttributes& attrs, TensorView& out, TensorView input,
+              const ComputeContext& ctx)
 {
-    NNOPS_TRY(detail::check_views(backend_, outputs, inputs, 1, 1, 1));
-    NNOPS_TRY(validate_views(outputs, inputs));
-    if (!impl_->kernel_fn) {
+    const TensorView ins[] = {input};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<2>(
+        ctx.backend, outs, ins, 1, 1, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return resize_validate(attrs, i, o);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::resize_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::resize_cuda(attrs, out, ins, ctx);
+#endif
+    default:
         return Status::unsupported;
     }
-    return impl_->kernel_fn(attrs_, outputs[0], inputs, ctx, workspace);
 }
 
 } // namespace nnops

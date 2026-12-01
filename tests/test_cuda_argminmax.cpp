@@ -90,16 +90,15 @@ void expect_index_same(const HostTensor& got, const HostTensor& want, const char
     }
 }
 
-std::unique_ptr<OpBase> make_op(const ArgCase& c, Backend backend,
-                                const ArgMinMaxAttributes& attrs)
+/// The CPU/device call for one case: argmax() or argmin(), the name picking
+/// the comparison direction.
+auto arg_call(const ArgCase& c, const ArgMinMaxAttributes& attrs)
 {
-    std::unique_ptr<OpBase> op;
-    if (c.use_argmin) {
-        op = ArgMin::create(attrs, backend);
-    } else {
-        op = ArgMax::create(attrs, backend);
-    }
-    return op;
+    return [c, attrs](TensorView& out, std::span<const TensorView> in,
+                      const ComputeContext& ctx) {
+        return c.use_argmin ? argmin(attrs, out, in[0], ctx)
+                            : argmax(attrs, out, in[0], ctx);
+    };
 }
 
 /// Run one case over a given activation: CPU first (the oracle), then the same
@@ -111,9 +110,8 @@ void run_host(const HostTensor& act, const ArgCase& c, const char* what)
     attrs.axis = c.axis;
     attrs.keepdims = c.keepdims;
 
-    auto op_cpu = make_op(c, Backend::CPU, attrs);
     const std::vector<TensorDesc> descs = {act.view.desc()};
-    const std::vector<TensorDesc> outs = op_cpu->getOutputTensorDesc(descs);
+    const std::vector<TensorDesc> outs = desc_one(attrs, argminmax_output_desc, descs);
     NNOPS_EXPECT_TRUE(!outs.empty());
     const TensorDesc od = outs.front();
     NNOPS_EXPECT_EQ(od.dtype, DataType::s64);
@@ -122,13 +120,12 @@ void run_host(const HostTensor& act, const ArgCase& c, const char* what)
     HostTensor out_dev = make_output(od);
 
     std::vector<TensorView> cpu_ins = {act.view};
-    cpu_run(*op_cpu, out_ref.view, cpu_ins);
+    cpu_run_fn(arg_call(c, attrs), out_ref.view, cpu_ins);
 
-    auto op_dev = make_op(c, Backend::CUDA, attrs);
     DeviceTensor dact = to_device(act);
     std::vector<TensorView> dev_ins = {dact.view};
     DeviceTensor dout = alloc_like(out_dev.view, out_dev);
-    cuda_run(*op_dev, dout.view, dev_ins);
+    cuda_run_fn(arg_call(c, attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
     expect_index_same(out_dev, out_ref, what);
@@ -356,12 +353,15 @@ NNOPS_TEST(cuda_argmax_nan) {
     // the answer at 0, a NaN anywhere else is skipped.
     ArgMinMaxAttributes attrs;
     attrs.axis = 1;
-    auto op = ArgMax::create(attrs, Backend::CPU);
+    const auto call = [attrs](TensorView& o, std::span<const TensorView> i,
+                              const ComputeContext& ctx) {
+        return argmax(attrs, o, i[0], ctx);
+    };
     const std::vector<TensorDesc> descs = {act.view.desc()};
     const TensorDesc od = op->getOutputTensorDesc(descs).front();
     HostTensor out = make_output(od);
     std::vector<TensorView> ins = {act.view};
-    cpu_run(*op, out.view, ins);
+    cpu_run_fn(call, out.view, ins);
     const auto* p = reinterpret_cast<const int64_t*>(out.bytes.data());
     NNOPS_EXPECT_EQ(p[0], int64_t(0));   // x[0] is NaN
     NNOPS_EXPECT_EQ(p[1], int64_t(2));   // 3.0, the NaN skipped

@@ -185,12 +185,12 @@ void compare(const HostTensor& got, const HostTensor& want, float atol, float rt
 void run_route(Backend be, const LinearAttentionAttributes& attrs, std::vector<TensorView>& outs,
                const std::vector<TensorView>& ins, const char* what)
 {
-    auto op = LinearAttention::create(attrs, be);
+    const test::BackendOp op = test::linear_attention_op(attrs);
     if (!op) {
         throw std::runtime_error(std::string(what) + ": create failed");
     }
     const Status st =
-        op->compute(outs, ins, be == Backend::CUDA ? cuda_context() : cpu_context(), nullptr);
+        op.compute(be, outs, ins);
     if (st != Status::ok) {
         throw std::runtime_error(std::string(what) + ": compute returned " + to_string(st));
     }
