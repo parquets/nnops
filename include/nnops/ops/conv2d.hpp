@@ -147,10 +147,45 @@ struct Conv2DAttributes {
     /// a benchmark may pin either. Only read when algorithm is Winograd; the
     /// order is baked into the U blob, so the call cannot disagree with it.
     WinogradOrder winograd_order = WinogradOrder::Recommend;
+
+    /// Winograd's dynamically quantized activation route (k3s1, NHWC). Opt-in,
+    /// and only with algorithm == Winograd. The prepack transforms the filter in
+    /// f32 and requantizes it per (position, output channel) to s8, so the U blob
+    /// is a quarter of the f32 one; compute() fuses each tile position's absmax
+    /// into the input transform, quantizes V to s8 per row, runs the int8 MMA and
+    /// dequantizes before the output transform. The activation must be f32/f16
+    /// and the output follows the activation's dtype (the fp epilogue, bias and
+    /// residual forms apply). The transform order is still baked into the U, so
+    /// winograd_order is read as usual. Refused for a pre-quantized activation
+    /// and for an s8/u8 destination.
+    ///
+    /// This route is F(2,3) only and prices against both the int8 implicit GEMM
+    /// and the fp Winograd. Measured on an i5-13600KF (uniform-random data,
+    /// sums over the 20 k3s1 shapes; 1 skipped because IC=3 has no kc%4
+    /// divisor), with the packed-A MMA:
+    ///   - vs the int8 implicit route on the same s8 filter: f32 0.68x / 0.74x /
+    ///     0.68x at 1/4/20 threads (at 20 threads: 18 win, 0 lose, 2 tie), f16
+    ///     0.71x / 0.77x / 0.69x.
+    ///   - vs the fp Winograd route on the same fp weights: f32 0.48x / 0.50x /
+    ///     0.47x and f16 0.30x / 0.31x / 0.33x.
+    /// The activation absmax is fused into the input transform, the dequant into
+    /// the output transform (no fp M copy), and V is packed into the MMA's A
+    /// panels per (position, k block). Accuracy against the dequantized-filter
+    /// direct convolution (relative L1, per-row V scales): ~1.2%. F(4,3)
+    /// measured ~5.9% and is refused — its output combines 36 positions, so
+    /// per-position quantization noise stands out more than its extra multiply
+    /// saving repays.
+    bool winograd_dynamic_quant = false;
 };
 
 /// Recommendation, not a validity gate: true when Winograd is expected to pay
 /// on this geometry. A caller that wants it anyway sets algorithm = Winograd.
+///
+/// This is the fp route's fence. The dynamic-quant route prices against the
+/// int8 implicit GEMM instead, and its crossover is plane- and channel-shaped
+/// (see Conv2DAttributes::winograd_dynamic_quant): it wins on small planes and
+/// high channel counts, and loses on 56x56-and-up planes where the im2col GEMM
+/// amortizes better.
 inline bool winograd_applicable(const Conv2DAttributes& attrs,
                                 int64_t ic_per_group, int64_t ih, int64_t iw)
 {

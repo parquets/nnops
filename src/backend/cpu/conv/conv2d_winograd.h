@@ -141,6 +141,29 @@ struct WinoU {
 WinoU wino_u(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
                                      DataType dt, WinoOrder order = WinoOrder::F23) noexcept;
 
+/// The s8 U geometry of the dynamically quantized route: int8 B panels, one
+/// f32 scale per panel column stored after the panel's payload (and, on x86,
+/// after its correction block). `ldd` is therefore the whole slot — payload,
+/// correction and `nr` f32 scales — rounded to 64 bytes, and `plane` counts
+/// those slots. kc must be a multiple of 4 (the SDOT/x86 kernels' group); an
+/// IC/G with no such divisor returns the zeroed U (unsupported).
+WinoU wino_u_i8(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
+                WinoOrder order = WinoOrder::F23) noexcept;
+
+/// Byte offset of a panel's f32 scale array inside its int8 slot (one per
+/// output-channel column). Same function prepack and the kernel call, so the
+/// two ends cannot drift.
+int64_t wino_u_i8_scale_off(int64_t kc) noexcept;
+
+/// Fill an s8 U blob from a raw HWIO filter (f32/f16, or already-quantized s8
+/// with its per-channel QuantParams). The transform runs in f32; each
+/// (position, output channel) is requantized against its own absmax and packed
+/// into the int8 B panels, with the scales left in each panel's slot tail.
+/// Defined in conv2d_winograd_i8.cpp.
+Status wino_pack_weight_i8(const TensorView& weight, TensorView& u_out, const WinoU& ug,
+                           int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
+                           const ComputeContext& ctx);
+
 /// Which order a prepack should build. The trade is F(4,3)'s 1.78x fewer
 /// multiplies per output against ~4.5x the transform work per tile, which the
 /// channel count amortizes. The windows are read in place, so the plane alone
@@ -196,9 +219,24 @@ struct Conv2DWinogradPlan {
     int64_t v_p_stride = 0; ///< elements between transform positions
     int64_t v_size = 0;     ///< pos · v_p_stride
     int64_t m_size = 0;     ///< pos · tile_block · ocn_block
-    int64_t a_size = 0;     ///< tile_block · icn_block, the ZA path's packed A
-    int64_t slot_size = 0;  ///< V + M + A, rounded to 16
+    int64_t a_size = 0;     ///< packed A: tile_block · icn_block (ZA) or
+                            ///< num_panels_max(tile_block, MR_I8) · ldd_a (quant)
+    int64_t slot_size = 0;  ///< V + M + A, rounded to 16; fp route only
     size_t workspace_size = 0;
+
+    // ---- the dynamically quantized (s8 U) route ---------------------------
+    // One tile's fp V (the absmax is fused into the transform and is per tile),
+    // a compact s8 V block, one float scale per (position, tile) and the
+    // packed-A panel set the int8 GEMM consumes. M is int32 only: the output
+    // transform dequantizes it as it loads, so no fp copy of M exists.
+    // (Quantizing straight into the A pack from a block-wide fp V was measured
+    // slower: the fp working set shrinks tile_block and the pack copies through
+    // a stack row.)
+    bool quant = false;        ///< inputs[1] is the s8 U, not the fp one
+    int64_t vq_p_stride = 0;   ///< bytes between transform positions in Vq
+    int64_t vq_size = 0;       ///< pos · vq_p_stride, bytes
+    int64_t vs_size = 0;       ///< pos · tile_block f32 scales, bytes
+    int64_t slot_bytes = 0;    ///< the quant route's per-slot bytes
 };
 
 /// Resolve the plan (tile geometry, block sizes, task grid, per-slot scratch
@@ -217,5 +255,12 @@ Conv2DWinogradPlan get_conv2d_winograd_plan(const Conv2DAttributes& attrs,
 /// get_conv2d_winograd_plan); @p workspace is vestigial.
 Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx);
+
+/// The dynamically quantized twin (s8 U, fp activation): the same task grid and
+/// plan, with the tile's absmax fused into the input transform and the int8 MMA
+/// in place of the fp one. Lives in conv2d_winograd_i8.cpp.
+Status conv2d_winograd_i8_kernel(const Conv2DAttributes& attrs, TensorView& output,
+                                 std::span<const TensorView> inputs,
+                                 const ComputeContext& ctx);
 
 } // namespace nnops::backend::cpu

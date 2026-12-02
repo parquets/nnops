@@ -176,6 +176,68 @@ inline void winograd_input(const T* in_plane, int64_t in_row, int64_t pix_stride
     }
 }
 
+/// The same transform, carrying the per-position max |V| across the call: the
+/// dynamic-quant route's row absmax, fused so V is never re-read for it.
+/// `amax[p]` accumulates a vector max (dead lanes are zero, so they contribute
+/// nothing); call v_reduce_max once the tile's last channel block has run.
+///
+/// The window's four row pointers, its per-column element offsets and its
+/// valid-column mask are the caller's, so the per-tile setup is hoisted out of
+/// the channel loop: `row[r]` is null when input row r is off the plane,
+/// `col_off[c]` is the element offset of window column c inside a row, and bit
+/// c of `col_mask` is clear when that column is off the plane. `kFull` says
+/// every pixel is in bounds, which drops the per-pixel test from the loads —
+/// the interior fast path.
+template <class T, bool kFull>
+inline void winograd_input_absmax(const T* const row[4], const int64_t col_off[4],
+                                  unsigned col_mask, int64_t ich, T* v, int64_t v_plane,
+                                  int lanes, v_f32x8 amax[16]) noexcept
+{
+    alignas(32) float e[4][4][8];
+    const v_f32x8 zero = wino_zero();
+    for (int r = 0; r < 4; ++r) {
+        const T* rp = row[r];
+        v_f32x8 d[4];
+        if constexpr (kFull) {
+            for (int c = 0; c < 4; ++c) {
+                d[c] = wino_load_lanes<T>(rp + ich + col_off[c], lanes);
+            }
+        } else if (rp == nullptr) {
+            for (int c = 0; c < 4; ++c) {
+                d[c] = zero;
+            }
+        } else {
+            for (int c = 0; c < 4; ++c) {
+                d[c] = (col_mask & (1u << c)) ?
+                           wino_load_lanes<T>(rp + ich + col_off[c], lanes) :
+                           zero;
+            }
+        }
+        v_store(&e[r][0][0], v_sub(d[0], d[2]));
+        v_store(&e[r][1][0], v_add(d[1], d[2]));
+        v_store(&e[r][2][0], v_sub(d[2], d[1]));
+        v_store(&e[r][3][0], v_sub(d[1], d[3]));
+    }
+    for (int j = 0; j < 4; ++j) {
+        const v_f32x8 e0 = v_load(&e[0][j][0]);
+        const v_f32x8 e1 = v_load(&e[1][j][0]);
+        const v_f32x8 e2 = v_load(&e[2][j][0]);
+        const v_f32x8 e3 = v_load(&e[3][j][0]);
+        const v_f32x8 o0 = v_sub(e0, e2);
+        const v_f32x8 o1 = v_add(e1, e2);
+        const v_f32x8 o2 = v_sub(e2, e1);
+        const v_f32x8 o3 = v_sub(e1, e3);
+        wino_store_lanes(v + (0 * 4 + j) * v_plane, o0, lanes);
+        wino_store_lanes(v + (1 * 4 + j) * v_plane, o1, lanes);
+        wino_store_lanes(v + (2 * 4 + j) * v_plane, o2, lanes);
+        wino_store_lanes(v + (3 * 4 + j) * v_plane, o3, lanes);
+        amax[0 * 4 + j] = v_max(amax[0 * 4 + j], v_abs(o0));
+        amax[1 * 4 + j] = v_max(amax[1 * 4 + j], v_abs(o1));
+        amax[2 * 4 + j] = v_max(amax[2 * 4 + j], v_abs(o2));
+        amax[3 * 4 + j] = v_max(amax[3 * 4 + j], v_abs(o3));
+    }
+}
+
 /// Transform one tile's 16 M planes into its 2×2 outputs, one channel vector at a time; a nullptr destination skips that pixel (past OW/OH on an odd extent). @p p is the tile's destination grid, row-major.
 template <class T>
 inline void winograd_output(const T* m, int64_t m_plane, T* const p[2][2],

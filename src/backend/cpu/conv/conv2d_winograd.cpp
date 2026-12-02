@@ -129,6 +129,45 @@ WinoU wino_u(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
     return u;
 }
 
+int64_t wino_u_i8_scale_off(int64_t kc) noexcept { return int8_panel_stride(kc); }
+
+WinoU wino_u_i8(int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
+                WinoOrder order) noexcept
+{
+    WinoU u;
+    if (ic_per_group <= 0 || oc_per_group <= 0 || groups <= 0) {
+        return u;
+    }
+    u.order = order;
+    u.pos = wino_pos(order);
+    u.za = false;
+    u.nr = NR_MAX_I8;
+
+    // A k-block the int8 kernels can walk: 4-byte groups (SDOT/x86), and the
+    // i8mm packer rounds to 8 internally. No such divisor means the geometry
+    // cannot run the route at all; the zeroed U is the "unsupported" answer.
+    int64_t kc = std::min<int64_t>(ic_per_group, KC_CAP_I8);
+    while (kc > 0 && (ic_per_group % kc != 0 || (kc & 3) != 0)) {
+        --kc;
+    }
+    if (kc <= 0) {
+        return u;
+    }
+    u.kc = kc;
+    u.nb = ic_per_group / kc;
+    u.jb = (oc_per_group + u.nr - 1) / u.nr;
+    u.jbg = groups * u.jb;
+
+    // The int8 panel slot: payload, x86's correction block, then one f32 scale
+    // per panel column. The whole slot is the MMA's panel pitch, so the scales
+    // ride the blob and need no second allocation.
+    const int64_t scales = 4 * u.nr;
+    u.ldd = (wino_u_i8_scale_off(kc) + scales + 63) & ~int64_t{63};
+    u.plane = u.nb * u.jbg * u.ldd;
+    u.total = u.pos * u.plane;
+    return u;
+}
+
 namespace impl {
 namespace {
 
@@ -376,7 +415,8 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     if (dt != DataType::f32 && dt != DataType::f16) {
         return plan;
     }
-    if (u.dtype != dt || out.dtype != dt) {
+    const bool quant = u.dtype == DataType::s8;
+    if ((!quant && u.dtype != dt) || out.dtype != dt) {
         return plan;
     }
     if (inputs.size() > 2 && inputs[2].dtype != dt) {
@@ -418,15 +458,22 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     // the U is what lets the same Conv2D compute both.
     const WinoOrder order =
         (u.dims[0] == wino_pos(WinoOrder::F43)) ? WinoOrder::F43 : WinoOrder::F23;
+    // The dynamically quantized route is F(2,3) only (the wider order's output
+    // transform leaves too much per-position quantization noise).
+    if (quant && order == WinoOrder::F43) {
+        return plan;
+    }
     // The panels' geometry is derived, not read: the same function ran at prepack
     // time, so matching it against the descriptor keeps the two ends from drifting.
-    const WinoU ug = wino_u(ic_per_group, oc_per_group, G, dt, order);
+    const WinoU ug = quant ? wino_u_i8(ic_per_group, oc_per_group, G, order) :
+                             wino_u(ic_per_group, oc_per_group, G, dt, order);
     if (ug.total == 0 || u.dims[0] != ug.pos || u.dims[1] != ug.nb || u.dims[2] != ug.jbg ||
         u.dims[3] != ug.ldd) {
         return plan;
     }
     plan.u = ug;
     plan.order = order;
+    plan.quant = quant;
 
     const int64_t OH = out.dims[1];
     const int64_t OW = out.dims[2];
@@ -485,14 +532,21 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     // A stream and the output transform's M reads fall to L3 and a wider block
     // loses more than the U passes it saves — 224x224 64ch measured 1.07x of
     // the 12-tile block. A U that no longer fits L2 is worth streaming less
-    // often, so the cap follows it; past 12 MiB the arena stops being one
-    // scratch allocation, which is dearer than any pass count.
+    // often, so the cap follows it. Two ceilings bound the block: the U-sized
+    // `workset` (12 MiB) and one allocation per slot (48 MiB / slots).
     const int64_t esz = static_cast<int64_t>(data_type_size(dt));
     const int64_t slots = std::max<int64_t>(1, (num_slots > 0) ? num_slots : nt);
-    constexpr int64_t kArena = 24 << 20;
-    const int64_t workset = std::max<int64_t>(2 << 20, std::min<int64_t>(ug.total * esz, 12 << 20));
-    const int64_t slot_cap = std::min<int64_t>(workset / esz, kArena / (esz * slots));
-    const int64_t per_tile = std::max<int64_t>(1, ug.pos * (plan.v_lda + plan.m_oc_stride));
+    constexpr int64_t kArena = 48 << 20;
+    const int64_t u_bytes = quant ? ug.total : ug.total * esz;
+    const int64_t workset = std::max<int64_t>(2 << 20, std::min<int64_t>(u_bytes, 12 << 20));
+    const int64_t slot_cap = std::min<int64_t>(workset, kArena / slots);
+    // One tile's working set, bytes: the fp route's fp V + fp M; the quant
+    // route's one-tile fp V, s8 V, scale, int32 M and its share of the packed A
+    // (one k-block of a tile's rows is ~kc bytes).
+    const int64_t per_tile = quant
+        ? std::max<int64_t>(1, ug.pos * (plan.v_lda * (esz + 1) + 4 +
+                                         plan.m_oc_stride * 4) + ug.kc)
+        : std::max<int64_t>(1, ug.pos * (plan.v_lda + plan.m_oc_stride) * esz);
     const int64_t tile_cap = std::max<int64_t>(1, slot_cap / per_tile);
     ntb = std::max<int64_t>(ntb, (tiles + tile_cap - 1) / tile_cap);
     // ... but never past the point where a task's U read stops paying.
@@ -509,25 +563,49 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     }
     plan.num_tasks = plane_tasks * plan.oc_chunks;
 
-    plan.v_p_stride = plan.tile_block * plan.v_lda + 8;
-    plan.v_size = ug.pos * plan.v_p_stride;
     plan.m_size = ug.pos * plan.tile_block * plan.m_oc_stride;
-    // The ZA route packs one position's A at a time, so one tile block of
-    // kc-wide rows is all it ever holds.
-    // The packed A is [ceil(tiles/32)][k][32], not dense: a whole 32-row block
-    // exists even when the tile block is shorter.
-    constexpr int64_t kZaRows = 32; // the kernel's A block: two 16-row faces
-    plan.a_size = ug.za ? ((plan.tile_block + kZaRows - 1) / kZaRows) * kZaRows * ug.kc : 0;
-
-    // Round the slot to 16 elements so every slot base keeps the transform's
-    // 32-byte f16 stores aligned.
-    plan.slot_size = ((plan.v_size + plan.m_size + plan.a_size) + 15) / 16 * 16;
+    if (quant) {
+        // One tile's fp V (the absmax is per tile, so nothing wider is live),
+        // the compact s8 V block, the per-(position, tile) scales, the int32
+        // accumulator and the packed-A panel set. No fp M: the output transform
+        // dequantizes as it loads.
+        plan.v_p_stride = plan.v_lda + 8;
+        plan.v_size = ug.pos * plan.v_p_stride;
+        plan.vq_p_stride = plan.tile_block * plan.v_lda + 64;
+        plan.vq_size = ug.pos * plan.vq_p_stride;
+        plan.vs_size = 4 * ug.pos * plan.tile_block;
+        // Packed-A panel set for the packed MMA: one (position, k block) of the
+        // task's tiles at a time, reused across positions. The walk's panel
+        // count is not monotonic in the row count (9 rows is 4+1+1+1 = four
+        // panels, 10 rows is 6+4 = two), so the last, shorter tile block can
+        // need more panels than tile_block itself; `n/MR + MR` bounds every
+        // n <= tile_block.
+        plan.a_size = (plan.tile_block / MR_MAX_I8 + MR_MAX_I8) * GEOM_I8.ldd_a(ug.kc);
+        plan.slot_size = 0;
+        const int64_t raw = plan.v_size * esz + plan.vq_size + plan.vs_size +
+                            plan.m_size * 4 + plan.a_size;
+        plan.slot_bytes = (raw + 63) & ~int64_t{63};
+    } else {
+        plan.v_p_stride = plan.tile_block * plan.v_lda + 8;
+        plan.v_size = ug.pos * plan.v_p_stride;
+        // The ZA route packs one position's A at a time, so one tile block of
+        // kc-wide rows is all it ever holds.
+        // The packed A is [ceil(tiles/32)][k][32], not dense: a whole 32-row block
+        // exists even when the tile block is shorter.
+        constexpr int64_t kZaRows = 32; // the kernel's A block: two 16-row faces
+        plan.a_size =
+            ug.za ? ((plan.tile_block + kZaRows - 1) / kZaRows) * kZaRows * ug.kc : 0;
+        // Round the slot to 16 elements so every slot base keeps the transform's
+        // 32-byte f16 stores aligned.
+        plan.slot_size = ((plan.v_size + plan.m_size + plan.a_size) + 15) / 16 * 16;
+        plan.slot_bytes = plan.slot_size * esz;
+    }
     // The slot count follows the *workers*, not the reported thread count: an
     // over-subscribed grid would otherwise multiply the arena for nothing.
     const int64_t avail = (num_slots > 0) ? num_slots : nt;
     plan.num_slots = (use_thread_slots && avail < plan.num_tasks) ? avail : plan.num_tasks;
     plan.workspace_size =
-        static_cast<size_t>(plan.num_slots * plan.slot_size) * static_cast<size_t>(esz);
+        static_cast<size_t>(plan.num_slots) * static_cast<size_t>(plan.slot_bytes);
     return plan;
 }
 
@@ -553,6 +631,19 @@ Status conv2d_winograd_kernel(const Conv2DAttributes& attrs, TensorView& output,
     // Never fall back to the reference conv2d here: U is not an HWIO weight.
     NNOPS_ASSERT(inputs.size() >= 2);
     const DataType dt = inputs[0].data_type();
+    // The dynamically quantized twin owns an s8 U; its own TU takes it from
+    // here. The activation and the destination stay one fp type.
+    if (inputs[1].data_type() == DataType::s8) {
+        const bool act_ok = dt == DataType::f32 || dt == DataType::f16;
+        if (!act_ok || output.data_type() != dt ||
+            (inputs.size() > 2 && inputs[2].data_type() != dt)) {
+            return Status::unsupported;
+        }
+        NNOPS_ASSERT(inputs[1].layout() == TensorLayout::PackedWinoWeightLast &&
+                     "conv2d_winograd_kernel: inputs[1] must be prepacked U "
+                     "(run prepackWeights first)");
+        return conv2d_winograd_i8_kernel(attrs, output, inputs, ctx);
+    }
     const bool dtypes_ok = (dt == DataType::f32 || dt == DataType::f16) &&
                            inputs[1].data_type() == dt && output.data_type() == dt &&
                            (inputs.size() <= 2 || inputs[2].data_type() == dt);

@@ -116,6 +116,7 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/conv/conv2d_implicit_gemm.cpp
     backend/cpu/conv/conv2d_implicit_gemm_i8.cpp
     backend/cpu/conv/conv2d_winograd.cpp
+    backend/cpu/conv/conv2d_winograd_i8.cpp
     backend/cpu/conv/depthwise_conv.cpp
     backend/cpu/conv/depthwise_conv_i8.cpp
     backend/cpu/conv/depthwise_transpose_conv.cpp

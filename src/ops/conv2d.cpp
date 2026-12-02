@@ -194,6 +194,10 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
 
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
+    // The dynamic-quant flag is a policy for the Winograd route, not a route of
+    // its own; naming another algorithm while setting it is a caller error.
+    NNOPS_TRY(detail::require(!attrs.winograd_dynamic_quant ||
+                              attrs.algorithm == ConvAlgorithm::Winograd));
     NNOPS_TRY(detail::require(is_channel_last(inputs[0].layout)));
     // The weight order must pair with the activation: HWIO, its prepacked form,
     // or the Winograd U.
@@ -214,8 +218,25 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
         NNOPS_TRY(detail::require(attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
                                   attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
                                   attrs.dilation[0] == 1 && attrs.dilation[1] == 1));
-        NNOPS_TRY(detail::require(inputs[1].dtype == DataType::f32 ||
-                                  inputs[1].dtype == DataType::f16, Status::unsupported));
+        if (attrs.winograd_dynamic_quant) {
+            // The s8 U pairs with an fp activation (the V transform runs in
+            // f32); a pre-quantized activation has no dynamic absmax to take and
+            // a requantized destination has no output transform. Both are
+            // unsupported rather than silently reinterpreted.
+            NNOPS_TRY(detail::require(inputs[1].dtype == DataType::s8, Status::unsupported));
+            NNOPS_TRY(detail::require(inputs[0].dtype == DataType::f32 ||
+                                      inputs[0].dtype == DataType::f16, Status::unsupported));
+            // F(2,3) only. The blob's leading dimension is the order, so a
+            // 36-position U is refused here even if the attribute says
+            // Recommend; a pinned F(4,3) is a caller error.
+            NNOPS_TRY(detail::require(attrs.winograd_order != WinogradOrder::F43,
+                                      Status::invalid_argument));
+            NNOPS_TRY(detail::require(inputs[1].rank == 4 && inputs[1].dims[0] == 16,
+                                      Status::unsupported));
+        } else {
+            NNOPS_TRY(detail::require(inputs[1].dtype == DataType::f32 ||
+                                      inputs[1].dtype == DataType::f16, Status::unsupported));
+        }
         break;
     case ConvAlgorithm::Depthwise:
         NNOPS_TRY(detail::require(!u && is_channel_last_weight(wl)));
@@ -243,13 +264,23 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
         if (fp_act && fp_out && odt != act) {
             return Status::unsupported;
         }
+        // The dynamically quantized Winograd route dequantizes into the
+        // activation's dtype and runs the fp output transform, so it takes an
+        // fp destination (and an fp bias) only.
+        if (attrs.winograd_dynamic_quant) {
+            NNOPS_TRY(detail::require(fp_act && fp_out && odt == act, Status::unsupported));
+            NNOPS_TRY(detail::require(inputs.size() <= 2 ||
+                                      inputs[2].dtype == act, Status::unsupported));
+        }
     }
 
     // A pre-activation residual is implemented by every fp CPU route (both
     // layouts, the depthwise route and Winograd) and the reference. The
-    // quantized route refuses it outright; the CUDA routes refuse it in
-    // conv2d(), which is where the backend is known.
-    if (attrs.add_to && attrs.residual_pre_activation && is_quantized_conv2d(inputs[1].dtype)) {
+    // quantized route refuses it outright — but Winograd's dynamic route
+    // dequantizes before the epilogue, so it follows the fp rules there.
+    const bool quant_route_no_pre_act =
+        is_quantized_conv2d(inputs[1].dtype) && !attrs.winograd_dynamic_quant;
+    if (attrs.add_to && attrs.residual_pre_activation && quant_route_no_pre_act) {
         return Status::unsupported;
     }
     return Status::ok;
@@ -341,6 +372,11 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
     if (weight.rank() != 4 || !is_channel_last_weight(weight.layout())) {
         return Status::invalid_argument;
     }
+    // The dynamic-quant flag is a Winograd policy; prepack must not silently
+    // ignore it under another algorithm.
+    if (attrs.winograd_dynamic_quant && attrs.algorithm != ConvAlgorithm::Winograd) {
+        return Status::invalid_argument;
+    }
 
     // The fp CUDA kernels read the raw weight in place (implicit GEMM only), so
     // the query stays empty for them. The quantized CUDA route does have one:
@@ -367,8 +403,20 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         return Status::unsupported;
 
     case ConvAlgorithm::Winograd: {
-        if (weight.data_type() != DataType::f32 && weight.data_type() != DataType::f16) {
+        const bool dq = attrs.winograd_dynamic_quant;
+        const DataType wdt = weight.data_type();
+        const bool fp_w = wdt == DataType::f32 || wdt == DataType::f16;
+        // The fp route transforms an fp filter; the dynamic route dequantizes
+        // an s8 one (or an fp one) and requantizes the transform.
+        if (!(fp_w || (dq && wdt == DataType::s8))) {
             return Status::unsupported;
+        }
+        // The dynamic route is F(2,3) only: F(4,3)'s wider output transform
+        // leaves per-position quantization noise around 6% relative L1, and
+        // the order's extra multiply saving does not repay that. A pinned
+        // F(4,3) is refused; Recommend resolves to F(2,3) below.
+        if (dq && attrs.winograd_order == WinogradOrder::F43) {
+            return Status::invalid_argument;
         }
         if (attrs.kernel_size[0] != 3 || attrs.kernel_size[1] != 3 || attrs.stride[0] != 1 ||
             attrs.stride[1] != 1 || attrs.dilation[0] != 1 || attrs.dilation[1] != 1) {
@@ -382,28 +430,32 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         }
         const int64_t OCG = OC / G;
 
+        // The dynamic route is F(2,3) only (see above): Recommend resolves to
+        // F(2,3) and a pinned F(4,3) was refused already.
         backend::cpu::WinoOrder order = backend::cpu::WinoOrder::F23;
-        if (attrs.winograd_order == WinogradOrder::F43) {
+        if (!dq && attrs.winograd_order == WinogradOrder::F43) {
             order = backend::cpu::WinoOrder::F43;
-        } else if (attrs.winograd_order == WinogradOrder::Recommend) {
+        } else if (!dq && attrs.winograd_order == WinogradOrder::Recommend) {
             // The order is chosen once, here, and baked into U's leading
             // dimension; compute() reads it back, so the two cannot disagree.
             const int64_t oh = activation && activation->rank == 4 ? activation->dims[1] : 0;
             const int64_t ow = activation && activation->rank == 4 ? activation->dims[2] : 0;
             const int team = std::max(ctx.cpu.thread_slot_count(), 1);
-            order = backend::cpu::wino_pick_order(weight.data_type(), ICG, OCG, oh, ow, team);
+            order = backend::cpu::wino_pick_order(wdt, ICG, OCG, oh, ow, team);
         }
 
-        const backend::cpu::WinoU ug =
-            backend::cpu::wino_u(ICG, OCG, G, weight.data_type(), order);
+        const backend::cpu::WinoU ug = dq ?
+            backend::cpu::wino_u_i8(ICG, OCG, G, order) :
+            backend::cpu::wino_u(ICG, OCG, G, wdt, order);
         if (ug.total <= 0) {
             return Status::unsupported;
         }
+        const DataType udt = dq ? DataType::s8 : wdt;
         const int64_t u_shape[] = {ug.pos, ug.nb, ug.jbg, ug.ldd};
         TensorDesc d;
         d.rank = 4;
         d.dims = std::span<const int64_t>(u_shape, 4);
-        d.dtype = weight.data_type();
+        d.dtype = udt;
         d.layout = TensorLayout::PackedWinoWeightLast;
         d.row_stride_elems = ug.ldd;
         out = d;
@@ -448,6 +500,9 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
     if (weight.rank() != 4 || !is_channel_last_weight(weight.layout()) || dst.is_empty()) {
         return Status::invalid_argument;
     }
+    if (attrs.winograd_dynamic_quant && attrs.algorithm != ConvAlgorithm::Winograd) {
+        return Status::invalid_argument;
+    }
 
     if (ctx.backend != Backend::CPU) {
 #if defined(NNOPS_HAS_CUDA)
@@ -485,6 +540,28 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
             return Status::invalid_argument;
         }
         const int64_t OCG = OC / G;
+
+        if (attrs.winograd_dynamic_quant) {
+            // The s8 blob: the transform-domain weight requantized per
+            // (position, output channel), panels and scales together. F(2,3)
+            // only — a 36-position destination is not this route.
+            if (dst.data_type() != DataType::s8 || order != backend::cpu::WinoOrder::F23) {
+                return Status::invalid_argument;
+            }
+            const backend::cpu::WinoU ug = backend::cpu::wino_u_i8(ICG, OCG, G, order);
+            if (ug.total <= 0) {
+                return Status::unsupported;
+            }
+            if (dst.shape(0) != ug.pos || dst.shape(1) != ug.nb || dst.shape(2) != ug.jbg ||
+                dst.shape(3) != ug.ldd || dst.pitch() != ug.ldd) {
+                return Status::invalid_argument;
+            }
+            if (dst.storage_bytes() < static_cast<size_t>(ug.total)) {
+                return Status::invalid_argument;
+            }
+            return backend::cpu::wino_pack_weight_i8(weight, dst, ug, ICG, OCG, G, ctx);
+        }
+
         const backend::cpu::WinoU ug =
             backend::cpu::wino_u(ICG, OCG, G, weight.data_type(), order);
         if (ug.total <= 0) {

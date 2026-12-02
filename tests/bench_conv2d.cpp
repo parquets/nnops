@@ -20,6 +20,8 @@
 /// Three more comparisons ride the same instrument:
 ///  - Winograd vs implicit GEMM on the same NHWC activation, with U
 ///    prepacked outside every timer; only k3s1 routes to Winograd.
+///  - Winograd's dynamic s8 activation vs the int8 implicit GEMM on the same
+///    s8 filter — the two routes a quantized model actually chooses between.
 ///  - Raw filter vs conv2d_prepack_weight, which packs the filter once outside
 ///    every timer. The packed arm must never lose — the caller already paid.
 ///  - MobileNetV2's convs in graph order, every call timed alone, so a row is
@@ -27,6 +29,7 @@
 
 #include "nnops/ops/conv2d.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
+#include "nnops/detail/half.hpp"
 #include "common/bench_harness.hpp"
 #include "common/channel_last.hpp"
 #include "common/cpu_pool.hpp"
@@ -52,6 +55,9 @@ using namespace nnops;
 using half = nnops::backend::cpu::half;
 
 namespace {
+
+inline float bench_as_float(float v) { return v; }
+inline float bench_as_float(half v) { return nnops::backend::cpu::half_to_float(v); }
 
 // ---- functional-API call helpers -------------------------------------------
 
@@ -665,6 +671,347 @@ void run_wino_order_ab(const char* title) {
 }
 
 // ============================================================
+// Winograd's dynamically quantized activation vs the int8 implicit GEMM
+// ============================================================
+//
+// The same s8 filter (per-channel scales) and the same fp activation. A is the
+// existing quantized route: it materializes the activation with the caller's
+// per-tensor scale and runs the im2col int8 GEMM. B transforms, takes a row
+// absmax per transform position and runs the int8 GEMM in the transform domain.
+// Both write the same destination, so a row is the route.
+
+template <class T>
+struct AbWinoDq {
+    explicit AbWinoDq(const Shape& c, int nt) : s(c) {
+        const int64_t ish[] = {c.N, c.IH, c.IW, c.IC};   // channel-last
+        const int64_t wsh[] = {c.KH, c.KW, c.IC / c.groups, c.OC}; // HWIO
+        constexpr DataType dt = dtype_of<T>();
+        const int64_t OC = c.OC, IC = c.IC;
+
+        const auto in32 = random_vec<T>(std::span<const int64_t>(ish, 4), 1);
+        in_cl = test::channel_first_to_channel_last<T>(
+            std::span<const T>(in32.data(), in32.size()), c.N, c.IC, c.IH, c.IW);
+        in_v = TensorView(std::span<const int64_t>(ish, 4), dt, in_cl.data(),
+                          TensorLayout::NHWC);
+
+        // The filter is a quantized model's: fp values, per-channel s8 storage.
+        const auto w32 = random_vec<T>(std::span<const int64_t>(wsh, 4), 2);
+        w_scale.assign(static_cast<size_t>(OC), 1.0f);
+        w_s8.resize(w32.size());
+        for (int64_t oc = 0; oc < OC; ++oc) {
+            float amax = 0.0f;
+            for (int64_t k = 0; k < 9; ++k) {
+                for (int64_t ic = 0; ic < IC / c.groups; ++ic) {
+                    amax = std::max(amax, std::fabs(bench_as_float(
+                        w32[static_cast<size_t>((k * (IC / c.groups) + ic) * OC + oc)])));
+                }
+            }
+            w_scale[static_cast<size_t>(oc)] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        }
+        for (size_t i = 0; i < w32.size(); ++i) {
+            const float s = w_scale[i % static_cast<size_t>(OC)];
+            const long q = std::lround(bench_as_float(w32[i]) / s);
+            w_s8[i] = static_cast<int8_t>(std::min<long>(127, std::max<long>(-127, q)));
+        }
+        wq.granularity = QuantGranularity::PerChannel;
+        wq.scale_data = w_scale.data();
+        wq.num_scales = OC;
+        w_v = TensorView(std::span<const int64_t>(wsh, 4), DataType::s8, w_s8.data(),
+                         TensorLayout::HWIO, wq);
+
+        // The implicit route wants an activation scale; use the plane's absmax,
+        // the best a static per-tensor calibration could do.
+        float amax = 0.0f;
+        for (const T& v : in_cl) { amax = std::max(amax, std::fabs(bench_as_float(v))); }
+        act_qp.scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+        in_v_imq = TensorView(std::span<const int64_t>(ish, 4), dt, in_cl.data(),
+                              TensorLayout::NHWC, act_qp);
+
+        Conv2DAttributes attrs{};
+        attrs.kernel_size = {c.KH, c.KW};
+        attrs.stride = {c.SH, c.SW};
+        attrs.padding = {c.PH, c.PW};
+        attrs.groups = c.groups;
+        im_attrs = attrs;
+        im_attrs.algorithm = ConvAlgorithm::ImplicitGemm;
+        wn_attrs = attrs;
+        wn_attrs.algorithm = ConvAlgorithm::Winograd;
+        wn_attrs.winograd_dynamic_quant = true;
+
+        const TensorDesc d0[] = {in_v.desc(), w_v.desc()};
+        const auto od = bconv_desc(im_attrs, d0);
+        out_desc = od[0];
+        OH = od[0].dims[1];
+        OW = od[0].dims[2];
+        work_im = 2.0 * static_cast<double>(c.N) * c.OC * OH * OW * c.IC * 9.0;
+
+        out_buf.assign(static_cast<size_t>(od[0].numel()), T{});
+        out_v = test::make_channel_first(out_desc, out_buf.data());
+
+        // Prepack the s8 U (query -> allocate -> pack), outside every timer.
+        ComputeContext ctx = nnops::test::bench_context();
+        const int team = nt;
+        ctx.cpu.num_threads = [team]() { return team; };
+        ctx.cpu.thread_id = []() { return 0; };
+        TensorView q;
+        TensorView wi[] = {w_v, in_v};
+        TensorView wo[] = {q};
+        bprepack_into(wn_attrs, wi, wo, ctx);
+        q = wo[0];
+        if (q.rank() == 0) {
+            return; // this geometry has no int8 Winograd panel set
+        }
+        u_buf.assign(static_cast<size_t>(q.storage_bytes()), int8_t{});
+        u_v = TensorView(q.shape_span(), q.data_type(), u_buf.data(), q.pitch(), q.layout());
+        TensorView wo2[] = {u_v};
+        bprepack_into(wn_attrs, wi, wo2, ctx);
+        ok = true;
+
+        const int64_t pos = u_v.shape(0);
+        const int64_t tile = (pos == 36) ? 4 : 2;
+        ord = (pos == 36) ? "F(4,3)" : "F(2,3)";
+        const int64_t ntiles = ((OH + tile - 1) / tile) * ((OW + tile - 1) / tile);
+        work_wn = 2.0 * static_cast<double>(c.N) * c.OC * ntiles * c.IC *
+                  static_cast<double>(pos);
+    }
+
+    void run_im(const ComputeContext& ctx) {
+        const TensorView ins[] = {in_v_imq, w_v};
+        bconv_run(im_attrs, out_v, ins, ctx);
+    }
+    void run_wn(const ComputeContext& ctx) {
+        const TensorView ins[] = {in_v, u_v};
+        bconv_run(wn_attrs, out_v, ins, ctx);
+    }
+
+    Shape s;
+    bool ok = false;
+    const char* ord = "F(2,3)";
+    int64_t OH = 0, OW = 0;
+    double work_im = 0.0, work_wn = 0.0;
+    QuantParams wq{}, act_qp{};
+    Conv2DAttributes im_attrs, wn_attrs;
+    std::vector<T> in_cl, out_buf;
+    std::vector<float> w_scale;
+    std::vector<int8_t> w_s8, u_buf;
+    TensorView in_v, in_v_imq, w_v, u_v, out_v;
+    TensorDesc out_desc{};
+};
+
+template <class T>
+void run_wino_dq_table(const char* title) {
+    const int iters = 10, rounds = 3;
+    std::printf("\n== %s ==\n", title);
+    for (int nt : bench_threads()) {
+        std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
+        std::printf("    %-32s %7s %8s %8s | %8s %8s | %s | %s\n",
+                    "layer", "order", "int8 im ms", "GFLOPS", "wino dq ms", "GFLOPS",
+                    "dq time", "verdict");
+        int wins = 0, losses = 0, ties = 0, skipped = 0;
+        double tot_im = 0.0, tot_wn = 0.0;
+        for (const auto& c : wino_sweep()) {
+            auto op = std::make_unique<AbWinoDq<T>>(c, nt);
+            if (!op->ok) {
+                ++skipped;
+                continue;
+            }
+            const AbResult r = measure_ab(nt,
+                [&](const ComputeContext& x) { op->run_im(x); },
+                [&](const ComputeContext& x) { op->run_wn(x); },
+                iters, rounds);
+            const double ratio = r.b_ms / r.a_ms;
+            const bool real = std::abs(r.a_ms - r.b_ms) / r.a_ms * 100.0 > r.null_pct;
+            const char* verdict = !real ? "tie (noise)"
+                                : (ratio < 1.0 ? "dq wins" : "int8 im wins");
+            if (!real) { ++ties; } else if (ratio < 1.0) { ++wins; } else { ++losses; }
+            tot_im += r.a_ms;
+            tot_wn += r.b_ms;
+            std::printf("    %-32s %7s %8.3f %8.1f | %8.3f %8.1f | %8.2fx | %s\n",
+                        c.name, op->ord, r.a_ms, op->work_im / r.a_ms / 1e6,
+                        r.b_ms, op->work_wn / r.b_ms / 1e6, ratio, verdict);
+        }
+        std::printf("    %-32s %7s %8.3f %8s | %8.3f %8s | %8.2fx | "
+                    "%d win, %d lose, %d tie",
+                    "sum of the layers", "", tot_im, "", tot_wn, "",
+                    tot_wn / std::max(1e-9, tot_im), wins, losses, ties);
+        if (skipped > 0) {
+            std::printf(" (%d skipped: no s8 U)", skipped);
+        }
+        std::printf("\n");
+    }
+}
+
+// ============================================================
+// Winograd's dynamic s8 activation vs the fp Winograd route
+// ============================================================
+//
+// Both arms are F(2,3) Winograd on the same layer and activation; A keeps the
+// fp weight (and so the fp transform-domain GEMM), B is the same layer with
+// per-channel s8 weights and the per-row dynamic activation. This is the
+// question a model with fp weights asks: is quantizing the layer worth it over
+// the fp Winograd it already has?
+
+template <class T>
+struct AbWinoDqVsFp {
+    explicit AbWinoDqVsFp(const Shape& c, int nt) : s(c) {
+        const int64_t ish[] = {c.N, c.IH, c.IW, c.IC};             // channel-last
+        const int64_t wsh[] = {c.KH, c.KW, c.IC / c.groups, c.OC};  // HWIO
+        constexpr DataType dt = dtype_of<T>();
+        const int64_t OC = c.OC, IC = c.IC;
+
+        const auto in_raw = random_vec<T>(std::span<const int64_t>(ish, 4), 1);
+        in_cl = test::channel_first_to_channel_last<T>(
+            std::span<const T>(in_raw.data(), in_raw.size()), c.N, c.IC, c.IH, c.IW);
+        in_v = TensorView(std::span<const int64_t>(ish, 4), dt, in_cl.data(),
+                          TensorLayout::NHWC);
+
+        w_fp = random_vec<T>(std::span<const int64_t>(wsh, 4), 2);
+        // The same values, quantized per output channel for the dynamic arm.
+        w_scale.assign(static_cast<size_t>(OC), 1.0f);
+        w_s8.resize(w_fp.size());
+        for (int64_t oc = 0; oc < OC; ++oc) {
+            float amax = 0.0f;
+            for (int64_t k = 0; k < 9; ++k) {
+                for (int64_t ic = 0; ic < IC / c.groups; ++ic) {
+                    amax = std::max(amax, std::fabs(bench_as_float(
+                        w_fp[static_cast<size_t>((k * (IC / c.groups) + ic) * OC + oc)])));
+                }
+            }
+            w_scale[static_cast<size_t>(oc)] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        }
+        for (size_t i = 0; i < w_fp.size(); ++i) {
+            const float sc = w_scale[i % static_cast<size_t>(OC)];
+            const long q = std::lround(bench_as_float(w_fp[i]) / sc);
+            w_s8[i] = static_cast<int8_t>(std::min<long>(127, std::max<long>(-127, q)));
+        }
+        wq.granularity = QuantGranularity::PerChannel;
+        wq.scale_data = w_scale.data();
+        wq.num_scales = OC;
+
+        w_fp_v = TensorView(std::span<const int64_t>(wsh, 4), dt, w_fp.data(),
+                            TensorLayout::HWIO);
+        w_s8_v = TensorView(std::span<const int64_t>(wsh, 4), DataType::s8, w_s8.data(),
+                            TensorLayout::HWIO, wq);
+
+        Conv2DAttributes attrs{};
+        attrs.kernel_size = {c.KH, c.KW};
+        attrs.stride = {c.SH, c.SW};
+        attrs.padding = {c.PH, c.PW};
+        attrs.groups = c.groups;
+        attrs.algorithm = ConvAlgorithm::Winograd;
+        attrs.winograd_order = WinogradOrder::F23;
+        fp_attrs = attrs;
+        dq_attrs = attrs;
+        dq_attrs.winograd_dynamic_quant = true;
+
+        const TensorDesc d0[] = {in_v.desc(), w_s8_v.desc()};
+        const auto od = bconv_desc(dq_attrs, d0);
+        out_desc = od[0];
+        OH = od[0].dims[1];
+        OW = od[0].dims[2];
+        out_buf.assign(static_cast<size_t>(od[0].numel()), T{});
+        out_v = test::make_channel_first(out_desc, out_buf.data());
+
+        // Both arms are F(2,3) over the same tiles.
+        const int64_t tiles = ((OH + 1) / 2) * ((OW + 1) / 2);
+        work = 2.0 * static_cast<double>(c.N) * c.OC * tiles * c.IC * 16.0;
+
+        ComputeContext ctx = nnops::test::bench_context();
+        const int team = nt;
+        ctx.cpu.num_threads = [team]() { return team; };
+        ctx.cpu.thread_id = []() { return 0; };
+        TensorView wi_fp[] = {w_fp_v, in_v};
+        TensorView q_fp;
+        TensorView wo_fp[] = {q_fp};
+        bprepack_into(fp_attrs, wi_fp, wo_fp, ctx);
+        q_fp = wo_fp[0];
+        if (q_fp.rank() == 0) { return; }
+        u_fp_buf.assign(static_cast<size_t>(q_fp.storage_bytes() / sizeof(T)), T{});
+        u_fp_v = TensorView(q_fp.shape_span(), q_fp.data_type(), u_fp_buf.data(), q_fp.pitch(),
+                            q_fp.layout());
+        TensorView wo_fp2[] = {u_fp_v};
+        bprepack_into(fp_attrs, wi_fp, wo_fp2, ctx);
+
+        TensorView wi_dq[] = {w_s8_v, in_v};
+        TensorView q_dq;
+        TensorView wo_dq[] = {q_dq};
+        bprepack_into(dq_attrs, wi_dq, wo_dq, ctx);
+        q_dq = wo_dq[0];
+        if (q_dq.rank() == 0) { return; }
+        u_dq_buf.assign(static_cast<size_t>(q_dq.storage_bytes()), int8_t{});
+        u_dq_v = TensorView(q_dq.shape_span(), q_dq.data_type(), u_dq_buf.data(), q_dq.pitch(),
+                            q_dq.layout());
+        TensorView wo_dq2[] = {u_dq_v};
+        bprepack_into(dq_attrs, wi_dq, wo_dq2, ctx);
+        ok = true;
+    }
+
+    void run_fp(const ComputeContext& ctx) {
+        const TensorView ins[] = {in_v, u_fp_v};
+        bconv_run(fp_attrs, out_v, ins, ctx);
+    }
+    void run_dq(const ComputeContext& ctx) {
+        const TensorView ins[] = {in_v, u_dq_v};
+        bconv_run(dq_attrs, out_v, ins, ctx);
+    }
+
+    Shape s;
+    bool ok = false;
+    int64_t OH = 0, OW = 0;
+    double work = 0.0;
+    QuantParams wq{};
+    Conv2DAttributes fp_attrs, dq_attrs;
+    std::vector<T> in_cl, w_fp, u_fp_buf, out_buf;
+    std::vector<float> w_scale;
+    std::vector<int8_t> w_s8, u_dq_buf;
+    TensorView in_v, w_fp_v, w_s8_v, u_fp_v, u_dq_v, out_v;
+    TensorDesc out_desc{};
+};
+
+template <class T>
+void run_wino_dq_vs_fp_table(const char* title) {
+    const int iters = 10, rounds = 3;
+    std::printf("\n== %s ==\n", title);
+    for (int nt : bench_threads()) {
+        std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
+        std::printf("    %-32s %8s %8s | %8s %8s | %s | %s\n",
+                    "layer", "fp wino ms", "GFLOPS", "dq wino ms", "GFLOPS",
+                    "dq time", "verdict");
+        int wins = 0, losses = 0, ties = 0, skipped = 0;
+        double tot_fp = 0.0, tot_dq = 0.0;
+        for (const auto& c : wino_sweep()) {
+            auto op = std::make_unique<AbWinoDqVsFp<T>>(c, nt);
+            if (!op->ok) {
+                ++skipped;
+                continue;
+            }
+            const AbResult r = measure_ab(nt,
+                [&](const ComputeContext& x) { op->run_fp(x); },
+                [&](const ComputeContext& x) { op->run_dq(x); },
+                iters, rounds);
+            const double ratio = r.b_ms / r.a_ms;
+            const bool real = std::abs(r.a_ms - r.b_ms) / r.a_ms * 100.0 > r.null_pct;
+            const char* verdict = !real ? "tie (noise)"
+                                : (ratio < 1.0 ? "dq wins" : "fp wino wins");
+            if (!real) { ++ties; } else if (ratio < 1.0) { ++wins; } else { ++losses; }
+            tot_fp += r.a_ms;
+            tot_dq += r.b_ms;
+            std::printf("    %-32s %8.3f %8.1f | %8.3f %8.1f | %8.2fx | %s\n",
+                        c.name, r.a_ms, op->work / r.a_ms / 1e6,
+                        r.b_ms, op->work / r.b_ms / 1e6, ratio, verdict);
+        }
+        std::printf("    %-32s %8.3f %8s | %8.3f %8s | %8.2fx | "
+                    "%d win, %d lose, %d tie",
+                    "sum of the layers", tot_fp, "", tot_dq, "",
+                    tot_dq / std::max(1e-9, tot_fp), wins, losses, ties);
+        if (skipped > 0) {
+            std::printf(" (%d skipped)", skipped);
+        }
+        std::printf("\n");
+    }
+}
+
+// ============================================================
 // The prepacked filter: the same call, raw vs packed
 // ============================================================
 //
@@ -953,6 +1300,26 @@ NNOPS_BENCH(conv2d_wino_vs_implicit_f32) {
 NNOPS_BENCH(conv2d_wino_vs_implicit_f16) {
     run_wino_table<half>(
         "f16: implicit GEMM (HWIO) vs Winograd (U panels)");
+}
+
+NNOPS_BENCH(conv2d_wino_dq_vs_implicit_f32) {
+    run_wino_dq_table<float>(
+        "f32 act: int8 implicit GEMM vs Winograd, dynamic s8 activation");
+}
+
+NNOPS_BENCH(conv2d_wino_dq_vs_implicit_f16) {
+    run_wino_dq_table<half>(
+        "f16 act: int8 implicit GEMM vs Winograd, dynamic s8 activation");
+}
+
+NNOPS_BENCH(conv2d_wino_dq_vs_fp_f32) {
+    run_wino_dq_vs_fp_table<float>(
+        "f32: fp Winograd vs Winograd with s8 weights + dynamic activation (F(2,3))");
+}
+
+NNOPS_BENCH(conv2d_wino_dq_vs_fp_f16) {
+    run_wino_dq_vs_fp_table<half>(
+        "f16: fp Winograd vs Winograd with s8 weights + dynamic activation (F(2,3))");
 }
 
 NNOPS_BENCH(conv2d_filter_prepacked_f32) {
