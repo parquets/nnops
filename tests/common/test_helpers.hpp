@@ -14,6 +14,7 @@
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "random_tensor.hpp"
+#include <algorithm>
 #include <span>
 #include <vector>
 
@@ -41,6 +42,25 @@ inline constexpr float kF16AccumTol = 2e-1f;
 #else
 inline constexpr float kF16AccumTol = 5e-2f;
 #endif
+
+/// The bound above is sized at K≈256 (the GEMM-family shapes). A native f16
+/// accumulator rounds its running sum every step, so the error is a random walk
+/// of ε·|running sum| terms and grows ~linearly with the reduction length
+/// K = IC/G·kh·kw. Measured on SM8845 with uniform data: 0.10 at K=1000, 0.24
+/// at K=3240, 0.45 at K=4840 — a slope near 1e-4·K. x86 widens to f32 before
+/// adding, so it keeps the constant for any K. Use this where a test spans K
+/// well past a few hundred, e.g. a conv sweep with a large kernel over many
+/// channels.
+inline float kF16AccumTolFor(int64_t k, float slope = 1.5e-4f)
+{
+#if defined(NNOPS_ARCH_AARCH64)
+    return std::max(kF16AccumTol, static_cast<float>(k) * slope);
+#else
+    (void)k;
+    (void)slope;
+    return kF16AccumTol;
+#endif
+}
 
 // ============================================================
 // f16 test helpers

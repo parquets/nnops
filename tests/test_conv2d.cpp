@@ -2835,7 +2835,11 @@ NNOPS_TEST(conv2d_f16_shape_sweep_matches_ref) {
     add(1, 3, 11, 9, 48, 7, 7, 1, 1, 3, 3);
 
     for (size_t i = 0; i < cases.size(); ++i) {
-        expect_fp_close(cases[i], DataType::f16, nnops::test::kF16AccumTol,
+        // The sweep deliberately spans a much longer reduction than the GEMM
+        // tests the arch constant was sized for (the 11x11 rect is K≈4840), and
+        // a native f16 accumulator's error grows with K — see kF16AccumTolFor.
+        const int64_t k = (cases[i].ishape[1] / cases[i].groups) * cases[i].kh * cases[i].kw;
+        expect_fp_close(cases[i], DataType::f16, nnops::test::kF16AccumTolFor(k),
                         EpilogueActivateType::None, false, 6000 + i,
                         static_cast<int>(i));
     }
