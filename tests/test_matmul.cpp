@@ -62,6 +62,7 @@
 #include "common/compare.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -2363,6 +2364,250 @@ NNOPS_TEST(matmul_int8_nn_tile_remainders) {
                 }
                 NNOPS_EXPECT_EQ(out_buf[static_cast<size_t>(m * s.N + n)],
                                 static_cast<int32_t>(acc));
+            }
+        }
+    }
+}
+
+// ============================================================
+// Shape sweeps — every route and tail boundary on odd shapes
+// ============================================================
+//
+// The route gates are M*N*K < GEMM_FAST_PATH_THRESHOLD (naive), M <= 4 (GEMV),
+// then the tiled path, where pack_a turns on for transpose_a or K past
+// PACK_A_K_THRESHOLD and the split runs on N when N > M, else M. The grids walk
+// each boundary on deliberately odd shapes, under all four transposes; the flags
+// at the end assert both sides of pack_a and of the split were actually reached.
+
+NNOPS_TEST(matmul_f32_shape_sweep_matches_ref) {
+    namespace cpu = nnops::backend::cpu;
+    using Shape = std::array<int64_t, 3>;
+
+    std::vector<Shape> shapes;
+    const auto add = [&shapes](int64_t M, int64_t N, int64_t K) {
+        shapes.push_back(Shape{M, N, K});
+    };
+
+    const int64_t mr0 = cpu::MR_F32[0];
+    const int64_t mr1 = cpu::MR_F32[1];
+    const int64_t nr0 = cpu::NR_F32[0];
+    const int64_t nr1 = cpu::NR_F32[1];
+    const int64_t kc = cpu::KC_CAP_F32;
+
+    // The naive gate from both sides: 1023 MACs is naive, 1024 splits between
+    // the one-row GEMV and the tiled path at M = 4.
+    add(1, 1, 1);
+    add(2, 3, 7);
+    add(3, 5, 11);
+    add(8, 8, 15);
+    add(4, 4, 63);
+    add(1, 1023, 1);
+    add(4, 4, 64);
+    add(1, 32, 32);
+    add(8, 4, 32);
+
+    // The GEMV gate: M = 1..4 with N and K large, one k-block past.
+    add(1, 17, 33);
+    add(2, 129, 257);
+    add(3, 65, 1025);
+    add(4, 33, 1024);
+    add(1, 2049, 1);
+    add(4, 257, 129);
+
+    // M across the rung boundaries.
+    for (int64_t M : {int64_t{1}, mr0 - 1, mr0, mr0 + 1, mr1 - 1, mr1, mr1 + 1,
+                      mr0 + mr1, int64_t{143}, int64_t{145}}) {
+        add(M, nr0 + 1, 129);
+    }
+
+    // N across the panel widths {nr0, nr1, 1}.
+    for (int64_t N : {int64_t{1}, nr0 - 1, nr0, nr0 + 1, nr0 + nr1 - 1, nr0 + nr1,
+                      nr0 + nr1 + 1, 2 * nr0 - 1, 2 * nr0, 2 * nr0 + 1, int64_t{127},
+                      int64_t{129}}) {
+        add(mr0 + 1, N, 129);
+    }
+
+    // K across the 4-wide unroll, the k-block, and the pack-A threshold.
+    for (int64_t K : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5},
+                      int64_t{31}, int64_t{32}, int64_t{33}, kc - 1, kc, kc + 1,
+                      2 * kc - 1, 2 * kc, 2 * kc + 1, int64_t{1023}, int64_t{1024},
+                      int64_t{1025}, int64_t{1031}}) {
+        add(mr0 + 1, nr0 + 1, K);
+    }
+
+    // Both split directions, and each axis carrying the parallelism.
+    add(5, 257, 129);
+    add(257, 5, 129);
+    add(31, 32, 65);
+    add(32, 31, 65);
+
+    std::sort(shapes.begin(), shapes.end());
+    shapes.erase(std::unique(shapes.begin(), shapes.end()), shapes.end());
+
+    bool saw_pack_a = false, saw_direct_a = false;
+    bool saw_split_n = false, saw_split_m = false;
+    for (size_t ci = 0; ci < shapes.size(); ++ci) {
+        const Shape& s = shapes[ci];
+        for (int tr = 0; tr < 4; ++tr) {
+            const bool ta = (tr & 1) != 0;
+            const bool tb = (tr & 2) != 0;
+            auto [a_vec, a] = test::make_random_tensor(
+                {ta ? s[2] : s[0], ta ? s[0] : s[2]}, -1.0f, 1.0f,
+                7000 + ci * 4 + static_cast<uint64_t>(tr));
+            auto [b_vec, b] = test::make_random_tensor(
+                {tb ? s[1] : s[2], tb ? s[2] : s[1]}, -1.0f, 1.0f,
+                9000 + ci * 4 + static_cast<uint64_t>(tr));
+
+            MatMulAttributes attrs;
+            attrs.transpose_a = ta;
+            attrs.transpose_b = tb;
+
+            const auto plan = cpu::get_matmul_plan(attrs, a.desc(), b.desc(), 1);
+            saw_pack_a |= plan.pack_a;
+            saw_direct_a |= !plan.pack_a;
+            saw_split_n |= plan.split_n;
+            saw_split_m |= !plan.split_n;
+
+            expect_matches_ref(attrs, {a, b});
+        }
+    }
+    NNOPS_EXPECT_TRUE(saw_pack_a && saw_direct_a);
+    NNOPS_EXPECT_TRUE(saw_split_n && saw_split_m);
+
+    // Batched odd shapes: full batch, then each operand broadcast from 2-D.
+    {
+        auto [av, a] = test::make_random_tensor({2, 7, 129}, -1.0f, 1.0f, 501);
+        auto [bv, b] = test::make_random_tensor({2, 129, 33}, -1.0f, 1.0f, 502);
+        MatMulAttributes attrs;
+        expect_matches_ref(attrs, {a, b});
+    }
+    {
+        auto [av, a] = test::make_random_tensor({5, 65}, -1.0f, 1.0f, 503);
+        auto [bv, b] = test::make_random_tensor({3, 65, 17}, -1.0f, 1.0f, 504);
+        MatMulAttributes attrs;
+        expect_matches_ref(attrs, {a, b});
+    }
+    {
+        auto [av, a] = test::make_random_tensor({3, 7, 129}, -1.0f, 1.0f, 505);
+        auto [bv, b] = test::make_random_tensor({129, 5}, -1.0f, 1.0f, 506);
+        MatMulAttributes attrs;
+        expect_matches_ref(attrs, {a, b});
+    }
+
+    // The epilogue seams on odd shapes: bias on the last axis, beta over a
+    // pre-filled C, then clamp and activation in the kernel's order.
+    for (const Shape& s : {Shape{5, 17, 129}, Shape{13, 33, 65}, Shape{1, 33, 257}}) {
+        auto [a_vec, a] = test::make_random_tensor({s[0], s[2]}, -1.0f, 1.0f, 31);
+        auto [b_vec, b] = test::make_random_tensor({s[2], s[1]}, -1.0f, 1.0f, 32);
+        std::vector<float> bias_vec(static_cast<size_t>(s[1]));
+        for (size_t i = 0; i < bias_vec.size(); ++i) {
+            bias_vec[i] = static_cast<float>(i % 7) * 0.125f - 0.5f;
+        }
+        const int64_t bias_shape[] = {s[1]};
+        TensorView bias(bias_shape, DataType::f32, bias_vec.data());
+
+        MatMulAttributes attrs;
+        attrs.beta = 0.5f;
+        attrs.epilogue.type = EpilogueActivateType::Relu;
+        attrs.epilogue.min_clip = -0.75f;
+        attrs.epilogue.max_clip = 1.5f;
+
+        const TensorDesc descs[] = {a.desc(), b.desc(), bias.desc()};
+        const auto od = matmul_out_desc(attrs, descs)[0];
+        const std::vector<float> initial(static_cast<size_t>(od.numel()), 0.25f);
+        expect_matches_ref(attrs, {a, b, bias}, initial);
+    }
+}
+
+NNOPS_TEST(matmul_f16_shape_sweep_matches_ref) {
+    namespace cpu = nnops::backend::cpu;
+    using Shape = std::array<int64_t, 3>;
+
+    std::vector<Shape> shapes;
+    const auto add = [&shapes](int64_t M, int64_t N, int64_t K) {
+        shapes.push_back(Shape{M, N, K});
+    };
+
+    const int64_t mr0 = cpu::MR_F16[0];
+    const int64_t mr1 = cpu::MR_F16[1];
+    const int64_t nr0 = cpu::NR_F16[0];
+    const int64_t kc = cpu::KC_CAP_F16;
+
+    // Same three gates as fp32, with the f16 panel and k-block boundaries.
+    add(1, 1, 1);
+    add(3, 5, 11);
+    add(8, 8, 15);
+    add(4, 4, 64);
+    add(1, 17, 33);
+    add(2, 129, 257);
+    add(3, 65, 1025);
+    add(4, 33, 1024);
+
+    for (int64_t M : {mr0 - 1, mr0, mr0 + 1, mr1 - 1, mr1 + 1, int64_t{143},
+                      int64_t{145}}) {
+        add(M, nr0 + 1, 129);
+    }
+    for (int64_t N : {int64_t{1}, nr0 - 1, nr0, nr0 + 1, 2 * nr0 + 1, int64_t{127},
+                      int64_t{129}}) {
+        add(mr0 + 1, N, 129);
+    }
+    for (int64_t K : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{5}, kc - 1, kc,
+                      kc + 1, int64_t{513}, int64_t{1025}, int64_t{1031}}) {
+        add(mr0 + 1, nr0 + 1, K);
+    }
+    add(5, 257, 129);
+    add(257, 5, 129);
+
+    std::sort(shapes.begin(), shapes.end());
+    shapes.erase(std::unique(shapes.begin(), shapes.end()), shapes.end());
+
+    for (size_t ci = 0; ci < shapes.size(); ++ci) {
+        const Shape& s = shapes[ci];
+        for (int tr = 0; tr < 4; ++tr) {
+            const bool ta = (tr & 1) != 0;
+            const bool tb = (tr & 2) != 0;
+            const int64_t a_rows = ta ? s[2] : s[0], a_cols = ta ? s[0] : s[2];
+            const int64_t b_rows = tb ? s[1] : s[2], b_cols = tb ? s[2] : s[1];
+            const uint64_t seed = 12000 + ci * 4 + static_cast<uint64_t>(tr);
+
+            auto [a_f32, _] = test::make_random_tensor(
+                {a_rows, a_cols}, -1.0f, 1.0f, seed);
+            auto [b_f32, __] = test::make_random_tensor(
+                {b_rows, b_cols}, -1.0f, 1.0f, seed + 1);
+            auto a_f16 = test::f32_to_f16(a_f32);
+            auto b_f16 = test::f32_to_f16(b_f32);
+
+            const int64_t a_shape[] = {a_rows, a_cols};
+            const int64_t b_shape[] = {b_rows, b_cols};
+            TensorView a(a_shape, DataType::f16, a_f16.data());
+            TensorView b(b_shape, DataType::f16, b_f16.data());
+
+            MatMulAttributes attrs;
+            attrs.transpose_a = ta;
+            attrs.transpose_b = tb;
+
+            const TensorDesc descs[] = {a.desc(), b.desc()};
+            const auto od = matmul_out_desc(attrs, descs)[0];
+            std::vector<nnops::backend::cpu::half> out_buf(
+                static_cast<size_t>(od.numel()));
+            auto output = nnops::test::make_channel_first(od, out_buf.data());
+            const TensorView ins[] = {a, b};
+            matmul_run(attrs, output, ins, {});
+
+            TensorView a32(a_shape, DataType::f32, a_f32.data());
+            TensorView b32(b_shape, DataType::f32, b_f32.data());
+            const TensorDesc ref_arr[] = {a32.desc(), b32.desc()};
+            auto ref_descs = matmul_out_desc(attrs, ref_arr);
+            std::vector<float> ref_buf(static_cast<size_t>(ref_descs[0].numel()));
+            auto ref_out = nnops::test::make_channel_first(ref_descs[0], ref_buf.data());
+            const TensorView ref_ins[] = {a32, b32};
+            nnops::backend::cpu::reference::matmul_ref(attrs, ref_out, ref_ins, {});
+
+            for (int64_t i = 0; i < od.numel(); ++i) {
+                const float got = simd::s_load(&out_buf[static_cast<size_t>(i)]);
+                const float want = ref_buf[static_cast<size_t>(i)];
+                NNOPS_EXPECT_TRUE(std::fabs(got - want)
+                                  <= kF16AccumTol + 0.005f * std::fabs(want));
             }
         }
     }

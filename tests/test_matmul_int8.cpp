@@ -394,6 +394,216 @@ NNOPS_TEST(matmul_int8_random_s32) {
     }
 }
 
+// ============================================================
+// Shape sweep — the int8 route's rungs, panels, k-groups and k-blocks
+// ============================================================
+//
+// Int8 has no small/GEMV gate: every shape runs the tiled route, so its
+// boundaries are the M ladder, the B panel width, the four-value k group and
+// the kc cap. The grid walks each from both sides under both B layouts, and a
+// subset repeats with an A transpose, requantized s8/u8 outputs, u8 activations
+// and a bias, so the compensation and epilogue paths see odd shapes too.
+
+NNOPS_TEST(matmul_int8_shape_sweep_matches_ref) {
+    namespace cpu = nnops::backend::cpu;
+
+    struct Shape {
+        int64_t M, N, K;
+    };
+    std::vector<Shape> shapes;
+    const auto add = [&shapes](int64_t M, int64_t N, int64_t K) {
+        for (const Shape& s : shapes) {
+            if (s.M == M && s.N == N && s.K == K) {
+                return;
+            }
+        }
+        shapes.push_back(Shape{M, N, K});
+    };
+
+    const int64_t mr0 = cpu::MR_I8[0];
+    const int64_t mr1 = cpu::MR_I8[1];
+    const int64_t nr = cpu::NR_MAX_I8;
+    const int64_t kc = cpu::KC_CAP_I8;
+
+    // Tiny, then the M ladder, the B panel, the k group and the kc cap.
+    add(1, 1, 1);
+    add(2, 3, 7);
+    add(8, 8, 15);
+    for (int64_t M : {mr0 - 1, mr0, mr0 + 1, mr1 - 1, mr1 + 1, mr0 + mr1,
+                      int64_t{143}, int64_t{145}}) {
+        add(M, nr + 1, 33);
+    }
+    for (int64_t N : {int64_t{1}, nr - 1, nr, nr + 1, 2 * nr - 1, 2 * nr,
+                      2 * nr + 1, int64_t{127}, int64_t{129}}) {
+        add(mr0 + 1, N, 33);
+    }
+    for (int64_t K : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5},
+                      int64_t{7}, int64_t{8}, int64_t{9}, int64_t{31}, int64_t{32},
+                      int64_t{33}, kc - 1, kc, kc + 1, 2 * kc + 1, int64_t{1025}}) {
+        add(mr0 + 1, nr + 1, K);
+    }
+    add(5, 257, 129);
+    add(257, 5, 129);
+    add(31, 32, 65);
+    add(32, 31, 65);
+
+    const auto check = [](int64_t M, int64_t K, int64_t N, bool ta, bool tb,
+                          DataType a_dt, DataType out_dt, bool with_bias,
+                          uint64_t seed) {
+        I8Inputs in = make_i8_inputs(M, K, N, tb, seed, 1, 1, a_dt);
+
+        // make_i8_inputs lays A out M×K; transpose_a needs a K×M operand over
+        // its own buffer, with the scales still per logical token (M of them).
+        std::vector<int8_t> a_t_buf;
+        std::vector<float> a_t_scale;
+        std::vector<int32_t> a_t_zp;
+        if (ta) {
+            nnops::test::XorShift128 rng(seed ^ 0x5eedULL);
+            a_t_buf.resize(static_cast<size_t>(K * M));
+            for (auto& v : a_t_buf) {
+                v = (a_dt == DataType::u8)
+                        ? static_cast<int8_t>(rng.next_u64() % 256)
+                        : static_cast<int8_t>(rng.next_u64() % 255 - 127);
+            }
+            a_t_scale.resize(static_cast<size_t>(M));
+            a_t_zp.resize(static_cast<size_t>(M));
+            for (auto& v : a_t_scale) {
+                v = 0.5f + static_cast<float>(rng.next_u64() % 1000) / 1000.0f;
+            }
+            for (auto& v : a_t_zp) {
+                v = static_cast<int32_t>(rng.next_u64() % 11 - 5);
+            }
+        }
+        const TensorView a_view =
+            ta ? make_q(K, M, a_dt, a_t_buf.data(),
+                        per_token(a_t_scale.data(), a_t_zp.data(), M))
+               : in.a;
+
+        MatMulAttributes attrs;
+        attrs.transpose_a = ta;
+        attrs.transpose_b = tb;
+        attrs.output_dtype = out_dt;
+
+        const QuantParams oq =
+            out_dt == DataType::s32 ? QuantParams{}
+            : out_dt == DataType::s8 ? per_tensor(0.25f, -7)
+                                     : per_tensor(0.5f, 120);
+
+        std::vector<TensorView> ins;
+        ins.push_back(a_view);
+        ins.push_back(in.b);
+        std::vector<int32_t> bias_buf;
+        if (with_bias) {
+            bias_buf.resize(static_cast<size_t>(N));
+            for (int64_t n = 0; n < N; ++n) {
+                bias_buf[static_cast<size_t>(n)] = static_cast<int32_t>(n % 13) - 6;
+            }
+            const int64_t bias_shape[] = {N};
+            ins.push_back(TensorView(bias_shape, DataType::s32, bias_buf.data()));
+        }
+
+        const TensorDesc arr[] = {a_view.desc(), in.b.desc()};
+        const auto od = matmul_out_desc(attrs, arr)[0];
+        if (out_dt == DataType::s32) {
+            expect_matches_ref<int32_t>(attrs, od, ins, oq);
+        } else if (out_dt == DataType::s8) {
+            expect_matches_ref<int8_t>(attrs, od, ins, oq);
+        } else {
+            expect_matches_ref<uint8_t>(attrs, od, ins, oq);
+        }
+    };
+
+    size_t ci = 0;
+    for (const Shape& s : shapes) {
+        check(s.M, s.K, s.N, false, false, DataType::s8, DataType::s32, false,
+              40000 + ci);
+        check(s.M, s.K, s.N, false, true, DataType::s8, DataType::s32, false,
+              41000 + ci);
+        if (ci % 4 == 0) {
+            check(s.M, s.K, s.N, true, false, DataType::s8, DataType::s32, false,
+                  42000 + ci);
+            check(s.M, s.K, s.N, true, true, DataType::s8, DataType::s32, false,
+                  43000 + ci);
+        }
+        if (ci % 3 == 0) {
+            check(s.M, s.K, s.N, false, true, DataType::s8, DataType::s8, false,
+                  44000 + ci);
+            check(s.M, s.K, s.N, false, true, DataType::s8, DataType::u8, false,
+                  45000 + ci);
+        }
+        if (ci % 5 == 0) {
+            check(s.M, s.K, s.N, false, true, DataType::u8, DataType::s32, false,
+                  46000 + ci);
+            check(s.M, s.K, s.N, false, true, DataType::s8, DataType::s32, true,
+                  47000 + ci);
+        }
+        ++ci;
+    }
+
+    // Batched odd shapes, with the batch on both operands.
+    for (const Shape& s : {Shape{7, 13, 33}, Shape{5, 17, 129}}) {
+        I8Inputs in = make_i8_inputs(s.M, s.K, s.N, /*transpose_b=*/false, 51000,
+                                     /*batch_a=*/3, /*batch_b=*/3);
+        const int64_t ashape[] = {3, s.M, s.K};
+        const int64_t bshape[] = {3, s.K, s.N};
+        TensorView a = make_q_nd(ashape, DataType::s8, in.a_buf.data(),
+                                 per_token(in.a_scale.data(), in.a_zp.data(), s.M));
+        TensorView b = make_q_nd(bshape, DataType::s8, in.b_buf.data(),
+                                 per_token(in.b_scale.data(), in.b_zp.data(), s.N));
+
+        MatMulAttributes attrs;
+        attrs.output_dtype = DataType::s32;
+        const TensorDesc arr[] = {a.desc(), b.desc()};
+        const auto od = matmul_out_desc(attrs, arr)[0];
+        const TensorView ins[] = {a, b};
+        expect_matches_ref<int32_t>(attrs, od, ins);
+    }
+}
+
+NNOPS_TEST(matmul_int8_ignores_beta_s32) {
+    // The header contract: the integer routes ignore beta natively. A non-zero
+    // beta must not fold C_old in — the driver only forces the accumulate path
+    // to read a zeroed tile — so both beta values give the raw product. Pin it
+    // on odd tails with a pre-filled C, against a manual int32 dot (the
+    // reference has no C term either).
+    const int64_t M = 7, K = 33, N = 17;
+    I8Inputs in = make_i8_inputs(M, K, N, /*transpose_b=*/false, 60001);
+
+    const int64_t cshape[] = {M, N};
+    for (float beta : {0.0f, 1.0f}) {
+        MatMulAttributes attrs;
+        attrs.output_dtype = DataType::s32;
+        attrs.beta = beta;
+
+        const TensorDesc arr[] = {in.a.desc(), in.b.desc()};
+        const auto od = matmul_out_desc(attrs, arr)[0];
+        std::vector<int32_t> c_buf(static_cast<size_t>(od.numel()));
+        for (size_t i = 0; i < c_buf.size(); ++i) {
+            c_buf[i] = static_cast<int32_t>(i * 7 % 19) - 9;
+        }
+
+        TensorView out(cshape, DataType::s32, c_buf.data());
+        const TensorView ins[] = {in.a, in.b};
+        matmul_run(attrs, out, ins, {});
+
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                int64_t acc = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    const int64_t qa =
+                        static_cast<int64_t>(in.a_buf[static_cast<size_t>(m * K + k)]);
+                    const int64_t qb =
+                        static_cast<int64_t>(in.b_buf[static_cast<size_t>(k * N + n)]);
+                    acc += (qa - in.a_zp[static_cast<size_t>(m)]) *
+                           (qb - in.b_zp[static_cast<size_t>(n)]);
+                }
+                const size_t idx = static_cast<size_t>(m * N + n);
+                NNOPS_EXPECT_EQ(c_buf[idx], static_cast<int32_t>(acc));
+            }
+        }
+    }
+}
+
 NNOPS_TEST(matmul_int8_random_s8) {
     const int64_t M = 9, K = 17, N = 11;
     I8Inputs in = make_i8_inputs(M, K, N, /*transpose_b=*/true, 999);
