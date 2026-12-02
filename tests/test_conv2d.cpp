@@ -160,6 +160,10 @@ struct FpCase {
     /// end-to-end case on the order it is meant to cover instead of following
     /// the policy's thresholds.
     int64_t wino_order = 0;
+    /// Conv2DAttributes::AutoPad, as the enum's integer. The padding fields are
+    /// still the resolved leading pads, because the reference only speaks
+    /// explicit padding; the kernel resolves the same numbers from the plane.
+    int64_t auto_pad = 0;
 };
 
 struct FpResult {
@@ -295,6 +299,7 @@ FpResult run_fp_case(const FpCase& c, DataType dt,
     attrs.stride      = {c.sh, c.sw};
     attrs.dilation    = {c.dh, c.dw};
     attrs.padding     = {c.ph, c.pw};
+    attrs.auto_pad    = static_cast<Conv2DAttributes::AutoPad>(c.auto_pad);
     attrs.groups      = c.groups;
     attrs.epilogue.type = ep;
     attrs.epilogue.min_clip = min_clip;
@@ -1699,6 +1704,9 @@ struct QCase {
     float s_out = 0.03125f;
     int32_t zp_out = 0;
     EpilogueActivateType ep = EpilogueActivateType::None;
+    /// Conv2DAttributes::AutoPad as its integer; the padding fields stay the
+    /// resolved leading pads for the reference.
+    int64_t auto_pad = 0;
     uint64_t seed = 1;
 };
 
@@ -1791,6 +1799,7 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     attrs.stride = {c.sh, c.sw};
     attrs.dilation = {c.dh, c.dw};
     attrs.padding = {c.ph, c.pw};
+    attrs.auto_pad = static_cast<Conv2DAttributes::AutoPad>(c.auto_pad);
     attrs.groups = c.groups;
     attrs.epilogue.type = c.ep;
     attrs.output_dtype = c.out;
@@ -2473,6 +2482,763 @@ NNOPS_TEST(conv2d_i8_threaded_matches_serial) {
                                          " threads)");
             }
         }
+    }
+}
+
+// ============================================================
+// Shape sweeps — the route gates and block tails on odd geometries
+// ============================================================
+//
+// The plan serves both arithmetic families, so the boundaries are walked once
+// per family:
+//
+//  * the input-channel block: the whole group for a 1x1 call and for
+//    IC/G <= 32 (get_ic_block's own rungs sit below the 32-channel floor and
+//    cannot show on their own), 32-channel blocks past that, with a short
+//    trailing block;
+//  * the output-channel block: the group below kOcnSingleCap 192, balanced
+//    panel-rounded blocks past it, and a last panel that is part-live;
+//  * the 24-pixel M tile on a flattened plane, including the pixel count whose
+//    remainder is smaller than an MR step (the tail re-splits the tile) and
+//    multi-row shapes, which flatten across row boundaries;
+//  * the pointwise route (1x1, unit stride, no padding) against the gather,
+//    and the tiny-filter stem's extra gate on top of it;
+//  * the grouped grid, including a rank-1 panel per group (IC/G 1) and the
+//    depthwise weight shape run through the grouped GEMM;
+//  * odd kernels, strides, dilations and asymmetric paddings, which move the
+//    gather's bounds and the output-plane tails;
+//  * the quantized route's own axes: activation storage (s8/u8/f32/f16), the
+//    materialized u8 plane against the padded four-byte gather, and the
+//    integer destination's requant.
+//
+// The flags at the end assert both sides of each gate were actually reached,
+// so a shape list that stops covering one of them fails instead of passing
+// quietly.
+
+namespace {
+
+/// Descriptor-only plan query for a float case, used to prove the sweep hit
+/// every branch it claims to.
+nnops::backend::cpu::Conv2DGemmPlan sweep_plan_fp(const FpCase& c, DataType dt)
+{
+    const int64_t icg = c.ishape[1] / c.groups;
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {c.kh, c.kw};
+    attrs.stride = {c.sh, c.sw};
+    attrs.dilation = {c.dh, c.dw};
+    attrs.padding = {c.ph, c.pw};
+    attrs.auto_pad = static_cast<Conv2DAttributes::AutoPad>(c.auto_pad);
+    attrs.groups = c.groups;
+    const std::array<int64_t, 4> in_cl = {c.ishape[0], c.ishape[2], c.ishape[3],
+                                          c.ishape[1]};
+    const std::array<int64_t, 4> w_cl = {c.kh, c.kw, icg, c.oc};
+    const TensorDesc ins[] = {shape_desc(in_cl, dt, TensorLayout::NHWC),
+                              shape_desc(w_cl, dt, TensorLayout::HWIO)};
+    const auto od = conv_out_desc(attrs, ins);
+    const TensorDesc outs[] = {od[0]};
+    return nnops::backend::cpu::get_conv2d_implicit_gemm_plan(attrs, ins, outs, 1, false);
+}
+
+/// The same query for a quantized case; the output dtype is the descriptor's
+/// own answer (an fp activation resolves it to the activation's dtype).
+nnops::backend::cpu::Conv2DGemmPlan sweep_plan_i8(const QCase& c)
+{
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {c.kh, c.kw};
+    attrs.stride = {c.sh, c.sw};
+    attrs.dilation = {c.dh, c.dw};
+    attrs.padding = {c.ph, c.pw};
+    attrs.auto_pad = static_cast<Conv2DAttributes::AutoPad>(c.auto_pad);
+    attrs.groups = c.groups;
+    attrs.output_dtype = c.out;
+    attrs.act_quant_dtype = c.act_q;
+    const std::array<int64_t, 4> in_cl = {c.ishape[0], c.ishape[2], c.ishape[3],
+                                          c.ishape[1]};
+    const std::array<int64_t, 4> w_cl = {c.kh, c.kw, c.wshape[1], c.wshape[0]};
+    const TensorDesc ins[] = {shape_desc(in_cl, c.act, TensorLayout::NHWC),
+                              shape_desc(w_cl, DataType::s8, TensorLayout::HWIO)};
+    const auto od = conv_out_desc(attrs, ins);
+    const TensorDesc outs[] = {od[0]};
+    return nnops::backend::cpu::get_conv2d_implicit_gemm_plan(attrs, ins, outs, 1, false);
+}
+
+/// The leading pad SAME_UPPER/SAME_LOWER would resolve for one axis, restated
+/// independently of the library's own helper. @p ap is Conv2DAttributes::
+/// AutoPad as its integer (VALID = 3).
+int64_t auto_pad_begin(int64_t in, int64_t k, int64_t s, int64_t d, int64_t ap)
+{
+    if (ap == 3) {
+        return 0;
+    }
+    const int64_t eff = d * (k - 1) + 1;
+    const int64_t out = (in + s - 1) / s;
+    const int64_t total = std::max<int64_t>(0, (out - 1) * s + eff - in);
+    return ap == 1 ? total / 2 : total - total / 2;
+}
+
+}  // namespace
+
+NNOPS_TEST(conv2d_fp_shape_sweep_matches_ref) {
+    std::vector<FpCase> cases;
+    const auto add = [&cases](int64_t N, int64_t IC, int64_t IH, int64_t IW, int64_t OC,
+                              int64_t kh, int64_t kw, int64_t sh = 1, int64_t sw = 1,
+                              int64_t ph = 0, int64_t pw = 0, int64_t dh = 1,
+                              int64_t dw = 1, int64_t groups = 1, bool bias = true) {
+        FpCase c{};
+        c.ishape = {N, IC, IH, IW};
+        c.oc = OC;
+        c.kh = kh;
+        c.kw = kw;
+        c.sh = sh;
+        c.sw = sw;
+        c.ph = ph;
+        c.pw = pw;
+        c.dh = dh;
+        c.dw = dw;
+        c.groups = groups;
+        c.bias = bias;
+        cases.push_back(c);
+    };
+
+    // ---- input-channel blocks: whole <= 32, 32-wide blocks past it --------
+    // OC 17 keeps a narrow group off the tiny-filter stem (OC % 16 != 0), so
+    // the GEMM sees the 1..4 channel cases too.
+    for (int64_t icg : {int64_t{1}, int64_t{2}, int64_t{5}, int64_t{8}, int64_t{15},
+                        int64_t{16}, int64_t{17}, int64_t{23}, int64_t{31}, int64_t{32},
+                        int64_t{33}, int64_t{34}, int64_t{47}, int64_t{48}, int64_t{63},
+                        int64_t{64}, int64_t{65}, int64_t{96}, int64_t{97}}) {
+        add(1, icg, 7, 7, 17, 3, 3, 1, 1, 1, 1);
+    }
+    // The wider gathers at the same 32-channel boundary (the trailing block is
+    // one tap-major panel set at a shorter kdim).
+    const int64_t square_ks[] = {5, 7, 9, 11};
+    for (int64_t k : square_ks) {
+        for (int64_t icg : {int64_t{31}, int64_t{32}, int64_t{33}, int64_t{40}}) {
+            add(1, icg, 9, 9, 13, k, k, 1, 1, k / 2, k / 2);
+        }
+    }
+    // Rectangular kernels move karea across every ladder rung (<= 9, <= 25,
+    // <= 49, past 49) and the narrow whole-group rule.
+    const std::array<std::array<int64_t, 2>, 21> rects = {{
+        {1, 3}, {3, 1}, {1, 5}, {5, 1}, {1, 7}, {7, 1}, {2, 3}, {3, 2},
+        {2, 5}, {5, 2}, {3, 5}, {5, 3}, {4, 4}, {6, 6}, {4, 7}, {7, 4},
+        {6, 8}, {8, 6}, {10, 12}, {12, 10}, {13, 13},
+    }};
+    for (const auto& k : rects) {
+        add(1, 40, 9, 9, 21, k[0], k[1], 1, 1, k[0] / 2, k[1] / 2);
+    }
+
+    // ---- 1x1: A read in place, K spanning the whole group ----------------
+    for (int64_t icg : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{5}, int64_t{7},
+                        int64_t{8}, int64_t{15}, int64_t{16}, int64_t{31}, int64_t{32},
+                        int64_t{63}, int64_t{64}, int64_t{65}, int64_t{127}, int64_t{128},
+                        int64_t{129}, int64_t{255}, int64_t{256}, int64_t{257},
+                        int64_t{300}}) {
+        add(1, icg, 5, 5, 21, 1, 1);
+    }
+    // A padded or strided 1x1 is not pointwise: it gathers like any other tap.
+    add(1, 33, 6, 7, 21, 1, 1, 1, 1, 1, 1);
+    add(1, 33, 6, 7, 21, 1, 1, 2, 2, 0, 0);
+    add(1, 33, 6, 7, 21, 1, 1, 2, 1, 1, 0);
+
+    // ---- pixel-tile tails ------------------------------------------------
+    // A flat plane of one row, and the same widths three rows deep, so the tile
+    // flattens across row boundaries. The widths whose remainder is 1..5 are the
+    // p_tail re-split (a 6-pixel MR step on the x86 f32 route).
+    for (int64_t w : {int64_t{1}, int64_t{5}, int64_t{6}, int64_t{23}, int64_t{24},
+                      int64_t{25}, int64_t{29}, int64_t{30}, int64_t{47}, int64_t{48},
+                      int64_t{49}, int64_t{53}}) {
+        add(1, 8, 1, w, 21, 1, 1);
+        add(1, 8, 3, w, 21, 3, 3, 1, 1, 1, 1);
+    }
+    add(1, 8, 7, 7, 21, 1, 1);
+    add(1, 8, 5, 9, 21, 1, 1);
+    add(1, 8, 11, 13, 21, 1, 1);
+    add(1, 8, 15, 17, 21, 1, 1);
+    add(1, 8, 33, 33, 64, 3, 3, 1, 1, 1, 1);  // several accumulator passes
+    add(1, 64, 33, 33, 128, 3, 3, 1, 1, 1, 1);
+
+    // ---- output-channel blocks -------------------------------------------
+    for (int64_t ocg : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{7}, int64_t{8},
+                        int64_t{15}, int64_t{16}, int64_t{17}, int64_t{31}, int64_t{32},
+                        int64_t{33}, int64_t{63}, int64_t{64}, int64_t{65}, int64_t{95},
+                        int64_t{96}, int64_t{97}, int64_t{127}, int64_t{128},
+                        int64_t{129}, int64_t{143}, int64_t{144}, int64_t{145},
+                        int64_t{191}, int64_t{192}, int64_t{193}, int64_t{199},
+                        int64_t{200}, int64_t{255}, int64_t{256}, int64_t{257},
+                        int64_t{300}}) {
+        add(1, 8, 7, 7, ocg, 3, 3, 1, 1, 1, 1);
+    }
+
+    // ---- groups, rank-1 panels and batches --------------------------------
+    struct GroupCase { int64_t N, IC, IH, IW, OC, groups; };
+    const GroupCase gs[] = {
+        {2, 16, 9, 7, 34, 2},   // batch and per-group tails
+        {3, 21, 7, 9, 24, 3},
+        {1, 128, 9, 9, 128, 4},
+        {1, 4, 7, 7, 4, 4},     // IC/G 1 and OC/G 1: depthwise via the GEMM
+        {1, 8, 7, 7, 8, 8},
+        {1, 34, 7, 7, 64, 2},   // IC/G 17: a short group inside each of two
+        {1, 16, 7, 7, 100, 2},  // OC/G 50: an interior oc block boundary
+        {5, 8, 5, 5, 16, 2},    // batched pointwise
+    };
+    for (const GroupCase& g : gs) {
+        add(g.N, g.IC, g.IH, g.IW, g.OC, 3, 3, 1, 1, 1, 1, 1, 1, g.groups);
+    }
+    add(5, 8, 5, 5, 16, 1, 1, 1, 1, 0, 0, 1, 1, 2);
+
+    // ---- stride, dilation and asymmetric padding -------------------------
+    add(1, 16, 17, 19, 21, 3, 3, 2, 2, 1, 1);
+    add(1, 16, 17, 19, 21, 3, 3, 3, 3, 0, 0);
+    add(1, 16, 19, 21, 21, 3, 3, 1, 1, 2, 2, 2, 2);
+    add(1, 16, 21, 17, 21, 3, 3, 1, 1, 0, 1, 2, 1);
+    add(1, 16, 19, 23, 21, 5, 5, 2, 1, 2, 0, 1, 2);
+    add(1, 16, 23, 25, 21, 5, 5, 1, 1, 0, 4, 2, 2);
+    add(1, 16, 13, 13, 21, 7, 7, 2, 2, 2, 3);
+    add(1, 16, 9, 9, 21, 9, 9, 1, 1, 4, 4);
+
+    // ---- the tiny-filter stem, inside and outside its gate ----------------
+    add(1, 1, 9, 11, 16, 3, 3, 1, 1, 1, 1);
+    add(1, 2, 9, 11, 32, 5, 5, 2, 2, 1, 1);
+    add(1, 3, 11, 9, 48, 7, 7, 1, 1, 3, 3);
+    add(1, 4, 9, 9, 16, 3, 3, 1, 1, 0, 0, 2, 1);
+    add(1, 5, 9, 9, 16, 3, 3, 1, 1, 1, 1);   // IC past 4
+    add(1, 3, 9, 9, 15, 3, 3, 1, 1, 1, 1);   // OC not a multiple of 16
+    add(1, 3, 9, 9, 16, 2, 2, 1, 1, 0, 0);   // not square
+    add(1, 3, 11, 9, 16, 5, 3, 1, 1, 2, 1);  // square only at 3/5/7
+
+    // ---- the shared prepack's 8 MiB cap ----------------------------------
+    // 512x512x3x3 f32 packs to ~9.4 MB, past the cap, so the panels are packed
+    // per task instead of once per call. The plane is deliberately tiny: this
+    // case is about the pack path, not arithmetic.
+    add(1, 512, 4, 4, 512, 3, 3, 1, 1, 0, 0);
+
+    bool saw_pointwise = false, saw_gather = false, saw_ic_tail = false;
+    bool saw_oc_split = false, saw_grouped = false, saw_batched = false;
+    bool saw_per_task_pack = false;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const FpCase& c = cases[i];
+        const auto plan = sweep_plan_fp(c, DataType::f32);
+        saw_pointwise |= plan.icn_block > 0 && plan.pointwise;
+        saw_gather |= plan.icn_block > 0 && !plan.pointwise;
+        saw_ic_tail |= plan.icn_block > 0 && plan.icn_block < c.ishape[1] / c.groups;
+        saw_oc_split |= plan.ocn_block > 0 && plan.ocn_block < c.oc / c.groups;
+        saw_per_task_pack |= plan.icn_block > 0 && plan.shared_elems == 0 &&
+                             plan.pack_size > 0;
+        saw_grouped |= c.groups > 1;
+        saw_batched |= c.ishape[0] > 1;
+
+        expect_fp_close(c, DataType::f32, 2e-4f, EpilogueActivateType::None, false,
+                        4000 + i, static_cast<int>(i));
+
+        // Every few shapes also run the caller-prepacked blob: its panels are
+        // addressed by the same block geometry, so the ic tail and the oc split
+        // move the blob's offsets too. The tiny-filter stem declines a blob, so
+        // those shapes are skipped rather than asked.
+        const bool stem = c.groups == 1 && c.ishape[1] <= 4 && c.oc % 16 == 0 &&
+                          c.kh == c.kw && c.kh >= 3 && c.kh <= 7 && (c.kh & 1) == 1;
+        if (i % 7 == 0 && !stem) {
+            const FpResult pr = run_fp_case(c, DataType::f32, EpilogueActivateType::None,
+                                            false, 4400 + i, ConvAlgorithm::ImplicitGemm,
+                                            /*packed_filter=*/true);
+            NNOPS_EXPECT_TRUE(pr.worst <= 2e-4f);
+        }
+    }
+    NNOPS_EXPECT_TRUE(saw_pointwise && saw_gather);
+    NNOPS_EXPECT_TRUE(saw_ic_tail);
+    // On an SME host a wide fp group takes the ZA route, whose task N tile is
+    // the group's whole width rounded to a 32-column tile — there is no oc
+    // split to observe in that plan, so the NEON geometry is the only place the
+    // split shows.
+    const bool sme_host = nnops::backend::cpu::aarch64::available_sme();
+    NNOPS_EXPECT_TRUE(saw_oc_split || sme_host);
+    NNOPS_EXPECT_TRUE(saw_per_task_pack);
+    NNOPS_EXPECT_TRUE(saw_grouped && saw_batched);
+
+    // The epilogue seams on the same odd extents: a folded Relu, a clip alone
+    // (which is a pass, not a fold), add_to after the activation, and the
+    // pre-activation order.
+    FpCase seam{};
+    seam.ishape = {1, 33, 7, 9};
+    seam.oc = 17;
+    seam.kh = seam.kw = 3;
+    seam.sh = seam.sw = seam.dh = seam.dw = 1;
+    seam.ph = seam.pw = 1;
+    seam.groups = 1;
+    seam.bias = true;
+    expect_fp_close(seam, DataType::f32, 2e-4f, EpilogueActivateType::Relu, false, 4100);
+    expect_fp_close(seam, DataType::f32, 2e-4f, EpilogueActivateType::None, false, 4101,
+                    -1, ConvAlgorithm::ImplicitGemm, false, false, false, -0.5f, 0.75f);
+    expect_fp_close(seam, DataType::f32, 2e-4f, EpilogueActivateType::Relu6, true, 4102);
+    expect_fp_close(seam, DataType::f32, 2e-4f, EpilogueActivateType::Relu, true, 4103,
+                    -1, ConvAlgorithm::ImplicitGemm, false, true);
+}
+
+NNOPS_TEST(conv2d_f16_shape_sweep_matches_ref) {
+    std::vector<FpCase> cases;
+    const auto add = [&cases](int64_t N, int64_t IC, int64_t IH, int64_t IW, int64_t OC,
+                              int64_t kh, int64_t kw, int64_t sh = 1, int64_t sw = 1,
+                              int64_t ph = 0, int64_t pw = 0, int64_t dh = 1,
+                              int64_t dw = 1, int64_t groups = 1, bool bias = true) {
+        FpCase c{};
+        c.ishape = {N, IC, IH, IW};
+        c.oc = OC;
+        c.kh = kh;
+        c.kw = kw;
+        c.sh = sh;
+        c.sw = sw;
+        c.ph = ph;
+        c.pw = pw;
+        c.dh = dh;
+        c.dw = dw;
+        c.groups = groups;
+        c.bias = bias;
+        cases.push_back(c);
+    };
+
+    // The same gate grid at half precision, trimmed to the shapes that differ:
+    // the f16 panel widths and the half-precision accumulator change the tails.
+    for (int64_t icg : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{8}, int64_t{16},
+                        int64_t{17}, int64_t{31}, int64_t{32}, int64_t{33}, int64_t{40},
+                        int64_t{64}, int64_t{65}}) {
+        add(1, icg, 7, 7, 17, 3, 3, 1, 1, 1, 1);
+    }
+    const std::array<std::array<int64_t, 2>, 9> rects = {{
+        {1, 3}, {3, 1}, {2, 2}, {3, 5}, {5, 3}, {5, 5}, {7, 7}, {9, 9}, {11, 11},
+    }};
+    for (const auto& k : rects) {
+        add(1, 40, 9, 9, 21, k[0], k[1], 1, 1, k[0] / 2, k[1] / 2);
+    }
+    for (int64_t icg : {int64_t{1}, int64_t{4}, int64_t{16}, int64_t{31}, int64_t{32},
+                        int64_t{33}, int64_t{255}, int64_t{256}, int64_t{257}}) {
+        add(1, icg, 5, 5, 21, 1, 1);
+    }
+    add(1, 33, 6, 7, 21, 1, 1, 1, 1, 1, 1);
+    add(1, 33, 6, 7, 21, 1, 1, 2, 2, 0, 0);
+    for (int64_t w : {int64_t{1}, int64_t{23}, int64_t{24}, int64_t{25}, int64_t{29},
+                      int64_t{47}, int64_t{53}}) {
+        add(1, 8, 1, w, 21, 1, 1);
+        add(1, 8, 3, w, 21, 3, 3, 1, 1, 1, 1);
+    }
+    for (int64_t ocg : {int64_t{1}, int64_t{15}, int64_t{16}, int64_t{17}, int64_t{127},
+                        int64_t{128}, int64_t{129}, int64_t{191}, int64_t{192},
+                        int64_t{193}, int64_t{255}, int64_t{256}, int64_t{300}}) {
+        add(1, 8, 7, 7, ocg, 3, 3, 1, 1, 1, 1);
+    }
+    add(2, 16, 9, 7, 34, 3, 3, 1, 1, 1, 1, 1, 1, 2);
+    add(1, 8, 7, 7, 8, 3, 3, 1, 1, 1, 1, 1, 1, 8);
+    add(1, 34, 7, 7, 64, 3, 3, 1, 1, 1, 1, 1, 1, 2);
+    add(1, 16, 17, 19, 21, 3, 3, 2, 2, 1, 1);
+    add(1, 16, 19, 21, 21, 3, 3, 1, 1, 2, 2, 2, 2);
+    add(1, 16, 13, 13, 21, 7, 7, 2, 2, 2, 3);
+    add(1, 1, 9, 11, 16, 3, 3, 1, 1, 1, 1);
+    add(1, 3, 11, 9, 48, 7, 7, 1, 1, 3, 3);
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        expect_fp_close(cases[i], DataType::f16, nnops::test::kF16AccumTol,
+                        EpilogueActivateType::None, false, 6000 + i,
+                        static_cast<int>(i));
+    }
+}
+
+NNOPS_TEST(conv2d_auto_pad_matches_explicit) {
+    // SAME_UPPER/SAME_LOWER derive the leading pads from the input plane, so
+    // the gather's origin — and, when the stride does not divide the plane, the
+    // output extent — move with the shape. The reference only takes explicit
+    // padding, so each case resolves its pads by the independent formula above
+    // and the same geometry runs once through SAME and once through the
+    // explicit pads with the reference.
+    struct PadCase
+    {
+        int64_t N, IC, IH, IW, OC, kh, kw, sh, sw, dh, dw, groups, ap;
+    };
+    const PadCase cs[] = {
+        {1, 8, 7, 13, 16, 3, 3, 2, 2, 1, 1, 1, 1},   // W's total pad is odd
+        {1, 8, 7, 13, 16, 3, 3, 2, 2, 1, 1, 1, 2},   // ... and leads on the left
+        {1, 8, 6, 9, 16, 3, 3, 2, 2, 1, 1, 1, 1},    // even plane, one-sided
+        {1, 3, 9, 10, 16, 5, 5, 1, 1, 1, 1, 1, 1},
+        {1, 3, 9, 10, 16, 5, 5, 1, 1, 1, 1, 1, 2},
+        {1, 4, 11, 12, 8, 3, 5, 2, 1, 2, 1, 1, 1},   // non-square, dilated
+        {2, 8, 5, 8, 16, 1, 1, 2, 3, 1, 1, 1, 1},    // 1x1 still pads for SAME
+        {1, 8, 15, 15, 16, 3, 3, 1, 1, 1, 1, 1, 3},  // VALID
+        {1, 8, 15, 15, 16, 3, 3, 2, 2, 1, 1, 1, 3},
+        {1, 33, 7, 9, 17, 3, 3, 1, 1, 1, 1, 1, 1},   // ic tail
+        {1, 9, 10, 10, 200, 3, 3, 2, 2, 1, 1, 1, 2}, // oc blocks
+        {2, 16, 7, 7, 34, 3, 3, 1, 1, 1, 1, 2, 1},   // groups and a batch
+    };
+    for (size_t i = 0; i < std::size(cs); ++i) {
+        const PadCase& x = cs[i];
+        FpCase c{};
+        c.ishape = {x.N, x.IC, x.IH, x.IW};
+        c.oc = x.OC;
+        c.kh = x.kh;
+        c.kw = x.kw;
+        c.sh = x.sh;
+        c.sw = x.sw;
+        c.dh = x.dh;
+        c.dw = x.dw;
+        c.ph = auto_pad_begin(x.IH, x.kh, x.sh, x.dh, x.ap);
+        c.pw = auto_pad_begin(x.IW, x.kw, x.sw, x.dw, x.ap);
+        c.groups = x.groups;
+        c.bias = true;
+        c.auto_pad = x.ap;
+
+        const FpResult r = run_fp_case(c, DataType::f32, EpilogueActivateType::None,
+                                       false, 9000 + i);
+        NNOPS_EXPECT_TRUE(r.worst <= 2e-4f);
+        if (i % 3 == 0) {
+            const FpResult h = run_fp_case(c, DataType::f16, EpilogueActivateType::None,
+                                           false, 9100 + i);
+            NNOPS_EXPECT_TRUE(h.worst <= nnops::test::kF16AccumTol);
+        }
+    }
+}
+
+NNOPS_TEST(conv2d_i8_shape_sweep_matches_ref) {
+    std::vector<QCase> cases;
+    const auto make = [](int64_t N, int64_t IC, int64_t IH, int64_t IW, int64_t OC,
+                         int64_t kh, int64_t kw, int64_t groups = 1) {
+        QCase c;
+        c.ishape = {N, IC, IH, IW};
+        c.wshape = {OC, IC / groups, kh, kw};
+        c.kh = kh;
+        c.kw = kw;
+        c.groups = groups;
+        return c;
+    };
+    const auto add = [&cases](QCase c) { cases.push_back(c); };
+
+    // ---- the whole group is one K block ----------------------------------
+    // The quantized plan takes IC/G as one block, so the tails here are kdim's
+    // rounding to four bytes and the gather widths, not an ic block boundary.
+    for (int64_t icg : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5},
+                        int64_t{7}, int64_t{8}, int64_t{9}, int64_t{15}, int64_t{16},
+                        int64_t{17}, int64_t{31}, int64_t{32}, int64_t{33}, int64_t{40},
+                        int64_t{63}, int64_t{64}, int64_t{65}, int64_t{127},
+                        int64_t{128}, int64_t{129}, int64_t{255}, int64_t{256},
+                        int64_t{257}}) {
+        QCase c = make(1, icg, 5, 5, 21, 3, 3);
+        c.ph = c.pw = 1;
+        if (icg % 3 == 0) {
+            c.act = DataType::u8;   // the +128 shift, and the kdim4 gather
+            c.zp_x = 128;
+        }
+        add(c);
+    }
+    // ---- kernel areas, square and rectangular ----------------------------
+    const std::array<std::array<int64_t, 2>, 14> ks = {{
+        {1, 3}, {3, 1}, {1, 5}, {5, 1}, {1, 7}, {2, 2}, {2, 3},
+        {3, 2}, {3, 5}, {4, 4}, {5, 5}, {6, 6}, {7, 7}, {9, 9},
+    }};
+    for (const auto& k : ks) {
+        QCase c = make(1, 40, 9, 9, 21, k[0], k[1]);
+        c.ph = k[0] / 2;
+        c.pw = k[1] / 2;
+        add(c);
+    }
+    // ---- 1x1: the in-row A read against the padded gather ----------------
+    for (int64_t icg : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{5}, int64_t{7},
+                        int64_t{8}, int64_t{15}, int64_t{16}, int64_t{30}, int64_t{31},
+                        int64_t{32}, int64_t{33}, int64_t{127}, int64_t{128},
+                        int64_t{129}, int64_t{255}, int64_t{256}, int64_t{257}}) {
+        QCase c = make(1, icg, 5, 5, 21, 1, 1);
+        c.act = (icg % 2) ? DataType::u8 : DataType::s8;
+        c.zp_x = c.act == DataType::u8 ? 128 : 0;
+        add(c);
+    }
+    {   // padding and stride turn the pointwise case into a gather
+        QCase c = make(1, 33, 6, 7, 21, 1, 1);
+        c.ph = c.pw = 1;
+        add(c);
+    }
+    {
+        QCase c = make(1, 33, 6, 7, 21, 1, 1);
+        c.sh = c.sw = 2;
+        add(c);
+    }
+    // ---- pixel tails on the flattened plane ------------------------------
+    for (int64_t w : {int64_t{1}, int64_t{5}, int64_t{23}, int64_t{24}, int64_t{25},
+                      int64_t{29}, int64_t{47}, int64_t{48}, int64_t{53}}) {
+        add(make(1, 8, 1, w, 21, 1, 1));
+        QCase c = make(1, 8, 3, w, 21, 3, 3);
+        c.ph = c.pw = 1;
+        add(c);
+    }
+    add(make(1, 8, 7, 7, 21, 1, 1));
+    add(make(1, 8, 11, 13, 21, 1, 1));
+    add(make(1, 64, 33, 33, 64, 3, 3));
+    // ---- output-channel blocks -------------------------------------------
+    for (int64_t ocg : {int64_t{1}, int64_t{3}, int64_t{4}, int64_t{7}, int64_t{8},
+                        int64_t{15}, int64_t{16}, int64_t{17}, int64_t{31}, int64_t{32},
+                        int64_t{33}, int64_t{63}, int64_t{64}, int64_t{65}, int64_t{95},
+                        int64_t{96}, int64_t{97}, int64_t{127}, int64_t{128},
+                        int64_t{129}, int64_t{143}, int64_t{144}, int64_t{145},
+                        int64_t{191}, int64_t{192}, int64_t{193}, int64_t{199},
+                        int64_t{200}, int64_t{255}, int64_t{256}, int64_t{257},
+                        int64_t{300}}) {
+        QCase c = make(1, 16, 7, 7, ocg, 3, 3);
+        c.ph = c.pw = 1;
+        if (ocg % 5 == 0) {
+            c.asym_w = true;
+            c.bias = true;
+        }
+        add(c);
+    }
+    // ---- groups, rank-1 panels, batches ----------------------------------
+    struct GroupCase { int64_t N, IC, IH, IW, OC, groups; };
+    const GroupCase gs[] = {
+        {1, 16, 9, 7, 34, 2},
+        {2, 21, 7, 9, 24, 3},
+        {1, 128, 9, 9, 128, 4},
+        {1, 8, 7, 7, 8, 8},    // depthwise as the grouped GEMM
+        {1, 4, 7, 7, 4, 4},
+        {1, 34, 7, 7, 64, 2},
+        {1, 16, 7, 7, 100, 2},
+        {3, 8, 5, 5, 16, 2},
+    };
+    for (const GroupCase& g : gs) {
+        QCase c = make(g.N, g.IC, g.IH, g.IW, g.OC, 3, 3, g.groups);
+        c.ph = c.pw = 1;
+        c.act = ((g.groups & 1) ? DataType::u8 : DataType::s8);
+        c.zp_x = c.act == DataType::u8 ? 120 : 0;
+        if (g.groups % 4 == 0) {
+            c.asym_w = true;
+        }
+        add(c);
+    }
+    // ---- stride, dilation and asymmetric padding -------------------------
+    {
+        QCase c = make(1, 16, 17, 19, 21, 3, 3);
+        c.sh = c.sw = 2;
+        c.ph = c.pw = 1;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 17, 19, 21, 3, 3);
+        c.sh = c.sw = 3;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 19, 21, 21, 3, 3);
+        c.ph = c.pw = 2;
+        c.dh = c.dw = 2;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 21, 17, 21, 3, 3);
+        c.pw = 1;
+        c.dh = 2;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 19, 23, 21, 5, 5);
+        c.sh = 2;
+        c.ph = 2;
+        c.dw = 2;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 23, 25, 21, 5, 5);
+        c.pw = 4;
+        c.dh = c.dw = 2;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 13, 13, 21, 7, 7);
+        c.sh = c.sw = 2;
+        c.ph = 2;
+        c.pw = 3;
+        add(c);
+    }
+    {
+        QCase c = make(1, 16, 9, 9, 21, 9, 9);
+        c.ph = c.pw = 4;
+        add(c);
+    }
+    // ---- activation / destination pairs ----------------------------------
+    struct DTypeCase
+    {
+        DataType act, act_q, out;
+        bool bias;
+        EpilogueActivateType ep;
+    };
+    const DTypeCase dts[] = {
+        {DataType::s8,  DataType::s8,  DataType::s8,  true,  EpilogueActivateType::Relu6},
+        {DataType::s8,  DataType::s8,  DataType::u8,  true,  EpilogueActivateType::None},
+        {DataType::u8,  DataType::u8,  DataType::s8,  false, EpilogueActivateType::None},
+        {DataType::u8,  DataType::u8,  DataType::u8,  true,  EpilogueActivateType::Relu},
+        {DataType::u8,  DataType::u8,  DataType::f32, false, EpilogueActivateType::Gelu},
+        {DataType::u8,  DataType::u8,  DataType::f16, true,  EpilogueActivateType::None},
+        {DataType::s8,  DataType::s8,  DataType::f16, false, EpilogueActivateType::None},
+        {DataType::f32, DataType::s8,  DataType::f32, true,  EpilogueActivateType::Relu},
+        {DataType::f32, DataType::u8,  DataType::u8,  true,  EpilogueActivateType::None},
+        {DataType::f32, DataType::s8,  DataType::s8,  false, EpilogueActivateType::None},
+        {DataType::f16, DataType::u8,  DataType::f16, true,  EpilogueActivateType::None},
+        {DataType::f16, DataType::s8,  DataType::s8,  true,  EpilogueActivateType::Relu6},
+    };
+    for (const DTypeCase& d : dts) {
+        QCase c = make(3, 33, 7, 9, 23, 3, 3);
+        c.ph = c.pw = 1;
+        c.act = d.act;
+        c.act_q = d.act_q;
+        c.out = d.out;
+        c.bias = d.bias;
+        c.ep = d.ep;
+        // The zero point belongs to the quantization target, which an fp
+        // activation's act_quant_dtype selects: a u8 target keeps it in
+        // [0, 255], an s8 one in [-128, 127].
+        const bool u8_target =
+            d.act == DataType::u8 ||
+            ((d.act == DataType::f32 || d.act == DataType::f16) &&
+             d.act_q == DataType::u8);
+        c.zp_x = u8_target ? 119 : -5;
+        c.zp_out = (d.out == DataType::u8) ? 93 : -11;
+        c.asym_w = true;
+        add(c);
+    }
+    // ---- SAME padding, resolved from the plane per call -------------------
+    for (int64_t ap : {int64_t{1}, int64_t{2}, int64_t{3}}) {
+        QCase c = make(1, 33, 7, 9, 21, 3, 3);
+        c.auto_pad = ap;
+        c.ph = auto_pad_begin(7, 3, 1, 1, ap);
+        c.pw = auto_pad_begin(9, 3, 1, 1, ap);
+        add(c);
+    }
+
+    bool saw_pointwise = false, saw_gather = false, saw_oc_split = false;
+    bool saw_s8 = false, saw_u8 = false, saw_fp_act = false;
+    bool saw_int_out = false, saw_fp_out = false;
+    bool saw_grouped = false, saw_batched = false, saw_whole_k = true;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        QCase& c = cases[i];
+        const auto plan = sweep_plan_i8(c);
+        const int64_t icg = c.ishape[1] / c.groups;
+        saw_pointwise |= plan.icn_block > 0 && plan.pointwise;
+        saw_gather |= plan.icn_block > 0 && !plan.pointwise;
+        saw_oc_split |= plan.ocn_block > 0 && plan.ocn_block < c.wshape[0] / c.groups;
+        // The quantized plan gives the group one K block, whatever the kernel
+        // area: the whole-K decision is the route's, not the tail's.
+        saw_whole_k &= plan.icn_block == icg;
+        saw_s8 |= c.act == DataType::s8;
+        saw_u8 |= c.act == DataType::u8;
+        saw_fp_act |= c.act == DataType::f32 || c.act == DataType::f16;
+        saw_int_out |= c.out == DataType::s8 || c.out == DataType::u8;
+        saw_fp_out |= c.out == DataType::f32 || c.out == DataType::f16;
+        saw_grouped |= c.groups > 1;
+        saw_batched |= c.ishape[0] > 1;
+
+        c.seed = 7000 + i;
+        const bool exact = c.out == DataType::s8 || c.out == DataType::u8;
+        expect_q_match(c, static_cast<int>(i), {}, /*exact=*/exact);
+        // Every third shape also runs the prepacked blob (the quantized
+        // prepack's sums table trails panels whose offsets follow the same
+        // blocks). A tiny-filter geometry queries no blob; the helper skips it.
+        if (i % 3 == 0) {
+            expect_q_match(c, static_cast<int>(i), {}, /*exact=*/exact,
+                           /*packed_w=*/true);
+        }
+    }
+    NNOPS_EXPECT_TRUE(saw_pointwise && saw_gather);
+    NNOPS_EXPECT_TRUE(saw_oc_split);
+    NNOPS_EXPECT_TRUE(saw_s8 && saw_u8 && saw_fp_act);
+    NNOPS_EXPECT_TRUE(saw_int_out && saw_fp_out);
+    NNOPS_EXPECT_TRUE(saw_grouped && saw_batched);
+    NNOPS_EXPECT_TRUE(saw_whole_k);
+}
+
+NNOPS_TEST(conv2d_wino_shape_sweep_matches_ref) {
+    std::vector<FpCase> cases;
+    const auto add = [&cases](int64_t N, int64_t IC, int64_t H, int64_t W, int64_t OC,
+                              int64_t order, int64_t groups = 1, bool bias = true) {
+        FpCase c{};
+        c.ishape = {N, IC, H, W};
+        c.oc = OC;
+        c.kh = c.kw = 3;
+        c.sh = c.sw = c.dh = c.dw = 1;
+        c.ph = c.pw = 1;
+        c.groups = groups;
+        c.bias = bias;
+        c.wino_order = order;
+        cases.push_back(c);
+    };
+
+    // k3s1p1 makes the output plane the input plane, so these are the tile-grid
+    // remainders around F(2,3)'s 2-pixel tile and the transform window's edges.
+    for (int64_t h : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5},
+                      int64_t{6}, int64_t{7}, int64_t{8}, int64_t{9}, int64_t{13}}) {
+        for (int64_t w : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{5}, int64_t{8}}) {
+            add(1, 32, h, w, 32, 2);
+        }
+    }
+    // Rectangular planes, including one output row and one output column.
+    const std::array<std::array<int64_t, 2>, 8> rects = {{
+        {1, 9}, {9, 1}, {2, 9}, {9, 2}, {7, 13}, {13, 7}, {15, 15}, {17, 13},
+    }};
+    for (const auto& hw : rects) {
+        add(1, 32, hw[0], hw[1], 32, 2);
+    }
+
+    // F(4,3): a 4-pixel output tile and a 6-wide window, so its partial tiles and
+    // its window over-read start at different extents.
+    const std::array<std::array<int64_t, 2>, 9> f43_planes = {{
+        {1, 1}, {1, 4}, {4, 1}, {3, 5}, {5, 3}, {7, 9}, {9, 7}, {13, 14}, {15, 16},
+    }};
+    for (const auto& hw : f43_planes) {
+        add(1, 64, hw[0], hw[1], 32, 4);
+    }
+
+    // Output-channel blocks and the GEMM panel tail (OC below and past nr).
+    for (int64_t oc : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{5}, int64_t{7},
+                       int64_t{8}, int64_t{15}, int64_t{16}, int64_t{17}, int64_t{31},
+                       int64_t{32}, int64_t{33}, int64_t{63}, int64_t{64}, int64_t{65},
+                       int64_t{127}, int64_t{128}, int64_t{129}, int64_t{130}}) {
+        add(1, 32, 7, 7, oc, 2);
+    }
+    for (int64_t oc : {int64_t{1}, int64_t{15}, int64_t{16}, int64_t{17}, int64_t{33},
+                       int64_t{64}, int64_t{65}, int64_t{128}, int64_t{129}}) {
+        add(1, 64, 9, 9, oc, 4);
+    }
+
+    // The K block cap (256 channels) and its trailing block.
+    for (int64_t ic : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{31}, int64_t{32},
+                       int64_t{33}, int64_t{63}, int64_t{64}, int64_t{65}, int64_t{127},
+                       int64_t{128}, int64_t{129}, int64_t{255}, int64_t{256},
+                       int64_t{257}}) {
+        add(1, ic, 8, 8, 16, 2);
+    }
+    for (int64_t ic : {int64_t{33}, int64_t{255}, int64_t{256}, int64_t{257},
+                       int64_t{512}}) {
+        add(1, ic, 9, 9, 16, 4);
+    }
+
+    // Groups, batches and the no-bias path at odd extents.
+    add(1, 64, 9, 7, 32, 2, 2);
+    add(1, 66, 7, 9, 32, 2, 2);
+    add(1, 4, 7, 7, 20, 2, 4);
+    add(2, 40, 13, 15, 24, 2);
+    add(3, 32, 6, 10, 17, 4, 1, false);
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const FpCase& c = cases[i];
+        const float tol = c.wino_order == 4 ? 1e-3f : 2e-4f;
+        expect_fp_close(c, DataType::f32, tol, EpilogueActivateType::None, false,
+                        8000 + i, static_cast<int>(i), ConvAlgorithm::Winograd);
+    }
+
+    // The half-precision route on the same extents, pinned to each order. F(4,3)
+    // at f16 carries the order's own measured envelope, as in the fixed cases.
+    const size_t f16_begin = cases.size();
+    add(1, 32, 1, 1, 32, 2);
+    add(1, 32, 3, 7, 33, 2);
+    add(1, 33, 7, 3, 17, 2);
+    add(1, 32, 15, 17, 33, 2);
+    add(1, 32, 9, 9, 32, 4);
+    add(1, 64, 14, 15, 48, 4);
+    for (size_t i = f16_begin; i < cases.size(); ++i) {
+        const FpCase& c = cases[i];
+        const float tol = c.wino_order == 4 ? 8e-1f : nnops::test::kF16AccumTol;
+        expect_fp_close(c, DataType::f16, tol, EpilogueActivateType::None, false,
+                        8300 + i, static_cast<int>(i), ConvAlgorithm::Winograd);
     }
 }
 
