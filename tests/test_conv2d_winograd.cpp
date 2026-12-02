@@ -1075,3 +1075,131 @@ NNOPS_TEST(wino_dynamic_quant_threaded_is_bit_identical) {
         NNOPS_EXPECT_EQ(serial[i], threaded[i]);
     }
 }
+
+// The dynamic-quant fence: the route's own crossover with the int8 implicit
+// GEMM. Pinned at the measured points (see the header's table), not at the
+// exact boundaries, so a policy retune keeps these honest.
+NNOPS_TEST(wino_dq_applicable_thresholds) {
+    Conv2DAttributes a;
+    a.kernel_size = {3, 3};
+    a.padding = {1, 1};
+
+    // A 128-wide pair is in from every plane and team size measured.
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 128, 128, 224, 224, 1));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 128, 128, 56, 56, 1));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 512, 128, 7, 7, 1));
+
+    // A 64-wide pair: the tiny planes need no team; the mid planes do on
+    // aarch64; the wide planes need one on both arches.
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 64, 64, 14, 14, 1));
+#if defined(NNOPS_ARCH_AARCH64)
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 64, 64, 56, 56, 1));
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 64, 64, 56, 56, 4));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 64, 64, 56, 56, 8));
+#else
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 64, 64, 56, 56, 1));
+#endif
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 64, 64, 112, 112, 4));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 64, 64, 112, 112, 8));
+
+    // A 32-wide pair: 28x28 and under, with a full team. The 56x56-and-up
+    // planes lose at every team size measured.
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 32, 32, 56, 56, 20));
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 32, 32, 28, 28, 4));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 32, 32, 28, 28, 8));
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 32, 32, 14, 14, 1));
+    NNOPS_EXPECT_TRUE(winograd_dynamic_quant_applicable(a, 32, 32, 14, 14, 4));
+
+    // Narrower than 32 never pays, and the geometry gate is the route's.
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 16, 64, 28, 28, 20));
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(a, 64, 16, 28, 28, 20));
+    Conv2DAttributes k1 = a;
+    k1.kernel_size = {1, 1};
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(k1, 128, 128, 28, 28, 20));
+    Conv2DAttributes s2 = a;
+    s2.stride = {2, 2};
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(s2, 128, 128, 28, 28, 20));
+    Conv2DAttributes d2 = a;
+    d2.dilation = {2, 2};
+    NNOPS_EXPECT_FALSE(winograd_dynamic_quant_applicable(d2, 128, 128, 28, 28, 20));
+}
+
+// conv2d_recommend_attrs owns the route/flag pair: the dq fence where it
+// applies, and a fallback that stays valid for the filter's dtype.
+NNOPS_TEST(conv2d_recommend_resolves_the_dq_pair) {
+    const auto desc = [](int64_t d0, int64_t d1, int64_t d2, int64_t d3, DataType dt,
+                         TensorLayout lay) {
+        TensorDesc d;
+        d.rank = 4;
+        d.dims.push_back(d0);
+        d.dims.push_back(d1);
+        d.dims.push_back(d2);
+        d.dims.push_back(d3);
+        d.dtype = dt;
+        d.layout = lay;
+        return d;
+    };
+    DqPool pool(8);
+    ComputeContext ctx;
+    ctx.cpu = pool.cpu;
+
+    Conv2DAttributes base;
+    base.kernel_size = {3, 3};
+    base.padding = {1, 1};
+
+    // A winning shape: Winograd with the flag kept, whichever filter dtype.
+    const TensorDesc in28 = desc(1, 28, 28, 128, DataType::f32, TensorLayout::NHWC);
+    const TensorDesc w_s8 = desc(3, 3, 128, 128, DataType::s8, TensorLayout::HWIO);
+    const TensorDesc w_fp = desc(3, 3, 128, 128, DataType::f32, TensorLayout::HWIO);
+    for (const TensorDesc* w : {&w_s8, &w_fp}) {
+        Conv2DAttributes a = base;
+        a.winograd_dynamic_quant = true;
+        conv2d_recommend_attrs(a, in28, *w, ctx);
+        NNOPS_EXPECT_TRUE(a.algorithm == ConvAlgorithm::Winograd);
+        NNOPS_EXPECT_TRUE(a.winograd_dynamic_quant);
+        Conv2DAttributes dq = base;
+        dq.winograd_dynamic_quant = true;
+        NNOPS_EXPECT_TRUE(conv2d_recommend(dq, in28, *w, ctx) ==
+                          ConvAlgorithm::Winograd);
+    }
+
+    // A losing shape with an s8 filter: no fp Winograd to fall back to, so the
+    // pair becomes ImplicitGemm with the flag cleared.
+    {
+        const TensorDesc in56 = desc(1, 56, 56, 32, DataType::f32, TensorLayout::NHWC);
+        const TensorDesc w = desc(3, 3, 32, 32, DataType::s8, TensorLayout::HWIO);
+        Conv2DAttributes a = base;
+        a.winograd_dynamic_quant = true;
+        conv2d_recommend_attrs(a, in56, w, ctx);
+        NNOPS_EXPECT_TRUE(a.algorithm == ConvAlgorithm::ImplicitGemm);
+        NNOPS_EXPECT_FALSE(a.winograd_dynamic_quant);
+
+        // Without the opt-in an s8 filter stays on its own route too: the fp
+        // Winograd fence must not claim a weight it cannot read.
+        a = base;
+        conv2d_recommend_attrs(a, in56, w, ctx);
+        NNOPS_EXPECT_TRUE(a.algorithm == ConvAlgorithm::ImplicitGemm);
+    }
+
+    // An fp filter without the opt-in keeps the floating-point policy.
+    {
+        const TensorDesc in = desc(1, 28, 28, 64, DataType::f32, TensorLayout::NHWC);
+        const TensorDesc w = desc(3, 3, 64, 64, DataType::f32, TensorLayout::HWIO);
+        Conv2DAttributes a = base;
+        conv2d_recommend_attrs(a, in, w, ctx);
+        NNOPS_EXPECT_TRUE(a.algorithm == ConvAlgorithm::Winograd);
+        NNOPS_EXPECT_FALSE(a.winograd_dynamic_quant);
+    }
+
+    // A depthwise geometry wins first and clears the flag.
+    {
+        const TensorDesc in = desc(1, 28, 28, 32, DataType::f32, TensorLayout::NHWC);
+        const TensorDesc w = desc(3, 3, 1, 32, DataType::f32, TensorLayout::HWIO);
+        Conv2DAttributes a = base;
+        a.groups = 32;
+        a.winograd_dynamic_quant = true;
+        conv2d_recommend_attrs(a, in, w, ctx);
+        NNOPS_EXPECT_TRUE(a.algorithm == ConvAlgorithm::Depthwise);
+        NNOPS_EXPECT_FALSE(a.winograd_dynamic_quant);
+    }
+}

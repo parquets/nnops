@@ -182,10 +182,10 @@ struct Conv2DAttributes {
 /// on this geometry. A caller that wants it anyway sets algorithm = Winograd.
 ///
 /// This is the fp route's fence. The dynamic-quant route prices against the
-/// int8 implicit GEMM instead, and its crossover is plane- and channel-shaped
-/// (see Conv2DAttributes::winograd_dynamic_quant): it wins on small planes and
-/// high channel counts, and loses on 56x56-and-up planes where the im2col GEMM
-/// amortizes better.
+/// int8 implicit GEMM instead and has its own crossover; use
+/// winograd_dynamic_quant_applicable() (or conv2d_recommend_attrs(), which
+/// resolves the flag with it) rather than this function when that route is on
+/// the table.
 inline bool winograd_applicable(const Conv2DAttributes& attrs,
                                 int64_t ic_per_group, int64_t ih, int64_t iw)
 {
@@ -196,6 +196,30 @@ inline bool winograd_applicable(const Conv2DAttributes& attrs,
            ic_per_group >= 32 && ih >= floor && iw >= floor;
 }
 
+/// Recommendation, not a validity gate: true when the dynamically quantized
+/// Winograd route (Conv2DAttributes::winograd_dynamic_quant) is expected to beat
+/// the int8 implicit GEMM on this geometry. Prices the same s8 filter through
+/// both routes; a caller comparing it with an fp route should expect more,
+/// since the route also takes the activation to s8 (0.47x of fp Winograd).
+///
+/// The fence is channel- and plane-shaped, and moves with the team: the
+/// per-tile transform costs ~1/OC and the output dequant ~1/IC, so a wide pair
+/// amortizes both, while the im2col GEMM's gather amortizes on the big planes.
+/// Measured on an i5-13600KF and an SM8845 (uniform data, the k3s1 sweep):
+///   - a pair with both sides >= 128 wins at every plane and team size
+///     measured, 0.38-0.78x of the implicit route;
+///   - a 64-wide pair wins on 14x14-and-under planes at one worker, on the
+///     28x28-56x56 planes at one worker on x86 (eight on aarch64, where one
+///     worker measures 1.12-1.25x), and on 112x112-and-up planes from eight
+///     workers on both;
+///   - a 32-wide pair only pays on 28x28-and-under planes with a full team
+///     (at one worker it ties at 14x14 and loses above it).
+/// The losing shapes are 56x56-and-up at 32 wide (1.06-1.25x) and 112x112-and-up
+/// at 64 wide below eight workers (1.12-1.39x).
+bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs,
+                                       int64_t ic_per_group, int64_t oc_per_group,
+                                       int64_t ih, int64_t iw, int num_workers);
+
 /// Recommendation, not a validity gate: true when the weight geometry is the
 /// depthwise one (groups == OC and IC/G == 1, channel-last).
 bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weight);
@@ -205,11 +229,26 @@ bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weigh
 /// descriptor's leading dimension (16 for F23, 36 for F43).
 WinogradOrder wino_pick_order(int64_t out_h, int64_t out_w, int num_workers) noexcept;
 
-/// The route the library would recommend: depthwise geometry first, Winograd
-/// where winograd_applicable(), else ImplicitGemm. Assigning the result keeps
-/// the decision in the caller's code while the policy stays in one place.
+/// The route the library would recommend: depthwise geometry first, then the
+/// dynamic-quant fence when Conv2DAttributes::winograd_dynamic_quant is set,
+/// then Winograd where winograd_applicable(), else ImplicitGemm. Assigning the
+/// result keeps the decision in the caller's code while the policy stays in one
+/// place. This form cannot clear the flag — a caller that sets it should use
+/// conv2d_recommend_attrs() so the attributes stay a valid pair.
 ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& input,
                                const TensorDesc& weight, const ComputeContext& ctx);
+
+/// The same recommendation applied to @p attrs in one step, and the form that
+/// owns the winograd_dynamic_quant pair: when the flag is set and
+/// winograd_dynamic_quant_applicable() agrees, the route is Winograd with the
+/// flag kept; otherwise the flag is cleared (the dq route was not chosen) and
+/// the fallback decides — the fp policy for an fp filter, ImplicitGemm for an
+/// s8 one (a quantized filter has no fp Winograd, so its im2col GEMM is the
+/// route that reads it). The result is always a route/flag pair validate()
+/// accepts. `input` and `weight` are the raw, channel-last descriptors the call
+/// itself uses, and @p ctx's worker count is the team the fence is priced for.
+void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
+                            const TensorDesc& weight, const ComputeContext& ctx);
 
 /// ---- functional API -------------------------------------------------------
 

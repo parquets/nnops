@@ -133,18 +133,93 @@ WinogradOrder wino_pick_order(int64_t out_h, int64_t out_w, int num_workers) noe
                : WinogradOrder::F23;
 }
 
+bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs, int64_t ic_per_group,
+                                       int64_t oc_per_group, int64_t ih, int64_t iw,
+                                       int num_workers)
+{
+    if (attrs.kernel_size[0] != 3 || attrs.kernel_size[1] != 3 || attrs.stride[0] != 1 ||
+        attrs.stride[1] != 1 || attrs.dilation[0] != 1 || attrs.dilation[1] != 1) {
+        return false;
+    }
+    if (ic_per_group <= 0 || oc_per_group <= 0 || ih <= 0 || iw <= 0) {
+        return false;
+    }
+    const int64_t narrow = std::min(ic_per_group, oc_per_group);
+    const int64_t plane = ih * iw;
+
+    // A 128-wide pair pays everywhere measured: the per-tile transform and the
+    // output dequant are amortized, and 4/9 of the im2col GEMM's multiplies is
+    // enough to cover them.
+    if (narrow >= 128) {
+        return true;
+    }
+    // A 64-wide pair pays on the tiny planes even single-threaded; the mid
+    // planes need a team on aarch64 (its im2col GEMM amortizes the gather
+    // better there, and one worker measures 1.12-1.25x), and the wide planes
+    // need one on both arches.
+    if (narrow >= 64) {
+        if (plane <= 14 * 14) {
+            return true;
+        }
+        if (plane <= 56 * 56) {
+#if defined(NNOPS_ARCH_AARCH64)
+            return num_workers >= 8;
+#else
+            return true;
+#endif
+        }
+        return num_workers >= 8;
+    }
+    // A 32-wide pair: the per-tile costs are too dear for the 4/9 saving except
+    // on the small planes with a full team. The 56x56-and-up planes lose at
+    // every team size measured (1.06-1.25x).
+    if (narrow >= 32) {
+        if (plane <= 14 * 14) {
+            return num_workers >= 4;
+        }
+        return num_workers >= 8 && plane <= 28 * 28;
+    }
+    return false;
+}
+
+void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
+                            const TensorDesc& weight, const ComputeContext& ctx)
+{
+    if (depthwise_applicable(attrs, weight)) {
+        attrs.algorithm = ConvAlgorithm::Depthwise;
+        attrs.winograd_dynamic_quant = false;
+        return;
+    }
+    const int64_t icg = weight.rank >= 3 ? weight.dims[2] : 0;
+    const int64_t ocg =
+        weight.rank >= 4 ? weight.dims[3] / std::max<int64_t>(attrs.groups, 1) : 0;
+    const int64_t ih = input.rank >= 3 ? input.dims[1] : 0;
+    const int64_t iw = input.rank >= 3 ? input.dims[2] : 0;
+    if (attrs.winograd_dynamic_quant &&
+        winograd_dynamic_quant_applicable(attrs, icg, ocg, ih, iw,
+                                          ctx.cpu.worker_count())) {
+        attrs.algorithm = ConvAlgorithm::Winograd;
+        return;
+    }
+    // The dq route was not chosen: clear the flag so the pair stays valid, then
+    // let the floating-point policy decide — except for a quantized filter,
+    // which has no fp Winograd to fall back to; its im2col GEMM is the route
+    // that reads an s8 weight.
+    attrs.winograd_dynamic_quant = false;
+    if (weight.dtype == DataType::s8) {
+        attrs.algorithm = ConvAlgorithm::ImplicitGemm;
+        return;
+    }
+    attrs.algorithm = winograd_applicable(attrs, icg, ih, iw) ? ConvAlgorithm::Winograd
+                                                              : ConvAlgorithm::ImplicitGemm;
+}
+
 ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& input,
                                const TensorDesc& weight, const ComputeContext& ctx)
 {
-    (void)ctx;
-    if (depthwise_applicable(attrs, weight)) {
-        return ConvAlgorithm::Depthwise;
-    }
-    const int64_t icg = weight.rank >= 3 ? weight.dims[2] : 0;
-    const int64_t ih = input.rank >= 3 ? input.dims[1] : 0;
-    const int64_t iw = input.rank >= 3 ? input.dims[2] : 0;
-    return winograd_applicable(attrs, icg, ih, iw) ? ConvAlgorithm::Winograd
-                                                   : ConvAlgorithm::ImplicitGemm;
+    Conv2DAttributes resolved = attrs;
+    conv2d_recommend_attrs(resolved, input, weight, ctx);
+    return resolved.algorithm;
 }
 
 // ---- shape inference and validation ----------------------------------------
