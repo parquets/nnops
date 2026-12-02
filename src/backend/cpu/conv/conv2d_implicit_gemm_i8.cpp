@@ -1414,7 +1414,8 @@ void write_weight_sums(const int8_t* w, int64_t OC, int64_t ic_per_group, int64_
 /// The block stride is the kdim_max slot; the last k block packs shorter but
 /// stays in it.
 void pack_weight_sme_i8(const TensorView& weight, TensorView& packed, const ConvPackedWeight& g,
-                        int64_t ic_per_group, int64_t oc_per_group, int64_t groups)
+                        int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
+                        const ComputeContext& ctx)
 {
     const int64_t karea = g.kdim_max / g.icn_block;
     const int64_t OC = weight.shape(3);
@@ -1467,7 +1468,7 @@ void conv_packed_weight_pack_i8(const TensorView& weight, TensorView& packed,
 {
     if (packed.layout() == TensorLayout::PackedHWIOSme) {
 #if defined(NNOPS_ARCH_SME)
-        pack_weight_sme_i8(weight, packed, g, ic_per_group, oc_per_group, groups);
+        pack_weight_sme_i8(weight, packed, g, ic_per_group, oc_per_group, groups, ctx);
         return;
 #else
         NNOPS_ASSERT(!"conv_packed_weight_pack_i8: SME blob on a non-SME build");
