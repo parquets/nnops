@@ -804,10 +804,11 @@ void run_wino_dq_table(const char* title) {
     std::printf("\n== %s ==\n", title);
     for (int nt : bench_threads()) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
-        std::printf("    %-32s %7s %8s %8s | %8s %8s | %s | %s\n",
+        std::printf("    %-32s %7s %8s %8s | %8s %8s | %s | %4s | %s\n",
                     "layer", "order", "int8 im ms", "GFLOPS", "wino dq ms", "GFLOPS",
-                    "dq time", "verdict");
+                    "dq time", "rec", "verdict");
         int wins = 0, losses = 0, ties = 0, skipped = 0;
+        int rec_use = 0, rec_lost = 0, rec_missed = 0;
         double tot_im = 0.0, tot_wn = 0.0;
         for (const auto& c : wino_sweep()) {
             auto op = std::make_unique<AbWinoDq<T>>(c, nt);
@@ -824,16 +825,26 @@ void run_wino_dq_table(const char* title) {
             const char* verdict = !real ? "tie (noise)"
                                 : (ratio < 1.0 ? "dq wins" : "int8 im wins");
             if (!real) { ++ties; } else if (ratio < 1.0) { ++wins; } else { ++losses; }
+            // The route recommendation this row is priced for: a "use" that the
+            // timer contradicts, or a "skip" the timer says was a win, is the
+            // fence being wrong at this geometry/team size.
+            const bool rec = nnops::winograd_dynamic_quant_applicable(
+                op->wn_attrs, c.IC / c.groups, c.OC / c.groups, c.IH, c.IW, nt);
+            if (rec) { ++rec_use; }
+            if (real && ratio >= 1.0 && rec) { ++rec_lost; }
+            if (real && ratio < 1.0 && !rec) { ++rec_missed; }
             tot_im += r.a_ms;
             tot_wn += r.b_ms;
-            std::printf("    %-32s %7s %8.3f %8.1f | %8.3f %8.1f | %8.2fx | %s\n",
+            std::printf("    %-32s %7s %8.3f %8.1f | %8.3f %8.1f | %8.2fx | %4s | %s\n",
                         c.name, op->ord, r.a_ms, op->work_im / r.a_ms / 1e6,
-                        r.b_ms, op->work_wn / r.b_ms / 1e6, ratio, verdict);
+                        r.b_ms, op->work_wn / r.b_ms / 1e6, ratio,
+                        rec ? "use" : "skip", verdict);
         }
         std::printf("    %-32s %7s %8.3f %8s | %8.3f %8s | %8.2fx | "
-                    "%d win, %d lose, %d tie",
+                    "%d win, %d lose, %d tie | rec %d use, %d lost, %d missed",
                     "sum of the layers", "", tot_im, "", tot_wn, "",
-                    tot_wn / std::max(1e-9, tot_im), wins, losses, ties);
+                    tot_wn / std::max(1e-9, tot_im), wins, losses, ties, rec_use,
+                    rec_lost, rec_missed);
         if (skipped > 0) {
             std::printf(" (%d skipped: no s8 U)", skipped);
         }
