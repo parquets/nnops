@@ -12,6 +12,7 @@
 #include "nnops/ops/conv1d.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 
 namespace nnops {
 
@@ -34,7 +35,8 @@ Status conv1d_output_desc(const Conv1DAttributes& attrs, const TensorDesc& input
     // HWIO's last axis is OC, so the channel count is the weight's last dim.
     const bool wt_hwio = is_channel_last_weight(inputs[1].layout);
     std::vector<TensorDesc> outs =
-        conv1d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, attrs.padding,
+        conv1d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation,
+                            pad_begin(attrs, 0), pad_end(attrs, 0),
                             static_cast<int>(attrs.auto_pad), attrs.groups, inputs, wt_hwio);
     if (outs.empty()) {
         return Status::invalid_argument;

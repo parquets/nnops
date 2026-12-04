@@ -41,6 +41,7 @@
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
+#include "nnops/detail/padding.hpp"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -76,7 +77,17 @@ struct Conv2DAttributes {
     std::array<int64_t, 2> kernel_size = {1, 1};
     std::array<int64_t, 2> stride = {1, 1};
     std::array<int64_t, 2> dilation = {1, 1};
+    /// Symmetric zero-padding [PH, PW], the shorthand for both ends.
     std::array<int64_t, 2> padding = {0, 0};
+
+    /// ONNX's explicit `pads = [top, left, bottom, right]`, split by end.
+    /// Setting any entry of either array switches the operator to this explicit
+    /// form (a zero then means no pad on that side); see detail/padding.hpp.
+    /// The implicit-GEMM and depthwise routes support it. Winograd keeps its
+    /// k3s1 symmetric-only restriction and rejects an explicit asymmetric pad.
+    std::array<int64_t, 2> padding_begin = {0, 0};
+    std::array<int64_t, 2> padding_end = {0, 0};
+
     int64_t groups = 1;
 
     enum class AutoPad : uint8_t {
@@ -193,6 +204,8 @@ inline bool winograd_applicable(const Conv2DAttributes& attrs,
     return attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
            attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
            attrs.dilation[0] == 1 && attrs.dilation[1] == 1 &&
+           // Winograd's tile walk is symmetric-pad only.
+           !has_explicit_padding(attrs) &&
            ic_per_group >= 32 && ih >= floor && iw >= floor;
 }
 

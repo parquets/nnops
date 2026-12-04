@@ -13,6 +13,7 @@
 #include "conv3d_common.cuh"
 #include "nnops/core/tensor_layout.hpp"
 #include "nnops/ops/conv3d.hpp"
+#include "nnops/detail/padding.hpp"
 
 #include <climits>
 #include <span>
@@ -70,9 +71,9 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     p.dd = static_cast<int>(attrs.dilation[0]);
     p.dh = static_cast<int>(attrs.dilation[1]);
     p.dw = static_cast<int>(attrs.dilation[2]);
-    p.pd = static_cast<int>(attrs.padding[0]);
-    p.ph = static_cast<int>(attrs.padding[1]);
-    p.pw = static_cast<int>(attrs.padding[2]);
+    p.pd = static_cast<int>(pad_begin(attrs, 0));
+    p.ph = static_cast<int>(pad_begin(attrs, 1));
+    p.pw = static_cast<int>(pad_begin(attrs, 2));
 
     p.groups = static_cast<int>(attrs.groups);
     p.icg = static_cast<int>(wgt.shape(3));

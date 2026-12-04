@@ -45,7 +45,14 @@ struct Conv3DAttributes {
     std::array<int64_t, 3> kernel_size = {1, 1, 1};
     std::array<int64_t, 3> stride = {1, 1, 1};
     std::array<int64_t, 3> dilation = {1, 1, 1};
+    /// Symmetric zero-padding [PD, PH, PW], the shorthand for both ends.
     std::array<int64_t, 3> padding = {0, 0, 0};
+
+    /// Explicit leading/trailing pad per axis; setting any nonzero entry
+    /// switches to this form (see detail/padding.hpp).
+    std::array<int64_t, 3> padding_begin = {0, 0, 0};
+    std::array<int64_t, 3> padding_end = {0, 0, 0};
+
     int64_t groups = 1;
 
     enum class AutoPad : uint8_t {

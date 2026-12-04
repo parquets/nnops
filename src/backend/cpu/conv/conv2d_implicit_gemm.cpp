@@ -81,8 +81,10 @@
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/assert.hpp"
+#include "nnops/detail/padding.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -542,8 +544,10 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
     c.SW = static_cast<int>(attrs.stride[1]);
     c.DH = static_cast<int>(attrs.dilation[0]);
     c.DW = static_cast<int>(attrs.dilation[1]);
-    c.PH = static_cast<int>(attrs.padding[0]);
-    c.PW = static_cast<int>(attrs.padding[1]);
+    // The implicit GEMM gather only needs the leading pad; the trailing one has
+    // already shaped the output view.
+    c.PH = static_cast<int>(pad_begin(attrs, 0));
+    c.PW = static_cast<int>(pad_begin(attrs, 1));
     c.karea = c.KH * c.KW;
 
     c.pointwise = plan.pointwise;
@@ -1027,7 +1031,8 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     // A — no gather. No pitch test needed: a pixel's channels are contiguous
     // whatever the row pitch, and a tile never leaves its output row.
     plan.pointwise = (karea == 1 && attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
-                      attrs.padding[0] == 0 && attrs.padding[1] == 0);
+                      pad_begin(attrs, 0) == 0 && pad_end(attrs, 0) == 0 &&
+                      pad_begin(attrs, 1) == 0 && pad_end(attrs, 1) == 0);
 
 #if defined(NNOPS_ARCH_SME)
     // The SME route's tile is two 16-row ZA faces: 32 pixels. A 24-row kMBlock
@@ -1276,7 +1281,7 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
     const int64_t k_eff = attrs.dilation[1] * (attrs.kernel_size[1] - 1) + 1;
     const int64_t min_len =
         std::max<int64_t>(8 * k_eff, is_quantized_conv2d(weight.data_type()) ? 128 : 1);
-    if (OW < 2 * min_len || (OW - 1) * attrs.stride[1] - attrs.padding[1] >= IW) {
+    if (OW < 2 * min_len || (OW - 1) * attrs.stride[1] - pad_begin(attrs, 1) >= IW) {
         return 1;
     }
 
@@ -1329,14 +1334,19 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
         const int64_t OW = output.shape(2);
         const int64_t IW = inputs[0].shape(2);
         const int64_t S = attrs.stride[1];
-        const int64_t P = attrs.padding[1];
+        const int64_t P = pad_begin(attrs, 1);
+        const std::array<int64_t, 2> gb = {pad_begin(attrs, 0), P};
+        const std::array<int64_t, 2> ge = {pad_end(attrs, 0), pad_end(attrs, 1)};
         std::atomic<int> fail{0};
         ctx.cpu.run(0, col_chunks, [&](int64_t c) {
             const int64_t o0 = c * OW / col_chunks;
             const int64_t o1 = (c + 1) * OW / col_chunks;
             const int64_t origin = std::max<int64_t>(0, o0 * S - P);
             Conv2DAttributes ac = attrs;
-            ac.padding[1] = std::max<int64_t>(0, P - o0 * S);
+            // A chunk shifted right by k pixels needs k·S less leading pad.
+            ac.padding_begin = gb;
+            ac.padding_begin[1] = std::max<int64_t>(0, P - o0 * S);
+            ac.padding_end = ge;
             TensorView ops[4];
             std::copy(inputs.begin(), inputs.end(), ops);
             ops[0] = wide_window(inputs[0], origin, IW - origin);

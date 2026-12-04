@@ -17,6 +17,7 @@
 #include "nnops/ops/conv3d.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
 #include "backend/cpu/conv/conv3d_implicit_gemm_internal.h"
 
@@ -79,8 +80,12 @@ Status conv3d_output_desc(const Conv3DAttributes& attrs, const TensorDesc& input
     // A raw weight is DHWIO, so OC is its last axis; a packed blob leads with
     // OC. Anything else is malformed and is caught by validate().
     const bool raw = inputs[1].rank == 5 && is_channel_last_weight_3d(inputs[1].layout);
+    const std::array<int64_t, 3> pb = {pad_begin(attrs, 0), pad_begin(attrs, 1),
+                                       pad_begin(attrs, 2)};
+    const std::array<int64_t, 3> pe = {pad_end(attrs, 0), pad_end(attrs, 1),
+                                       pad_end(attrs, 2)};
     std::vector<TensorDesc> outs =
-        conv3d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, attrs.padding,
+        conv3d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, pb, pe,
                             static_cast<int>(attrs.auto_pad), attrs.groups, inputs, raw);
     if (outs.empty()) {
         return Status::invalid_argument;
@@ -186,6 +191,8 @@ Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView inpu
                 attrs.stride[static_cast<size_t>(i)], attrs.dilation[static_cast<size_t>(i)],
                 attrs.padding[static_cast<size_t>(i)], ap);
         }
+        attrs.padding_begin = {0, 0, 0};
+        attrs.padding_end = {0, 0, 0};
         attrs.auto_pad = Conv3DAttributes::AutoPad::NOTSET;
     }
 
@@ -195,7 +202,8 @@ Status conv3d(const Conv3DAttributes& attrs_in, TensorView& out, TensorView inpu
         dw.kernel_size = attrs.kernel_size;
         dw.stride = attrs.stride;
         dw.dilation = attrs.dilation;
-        dw.padding = attrs.padding;
+        // The depthwise window walk needs only the leading pad.
+        dw.padding = {pad_begin(attrs, 0), pad_begin(attrs, 1), pad_begin(attrs, 2)};
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
         // The weight as [KD][KH][KW][C]: the innermost row is the channel run

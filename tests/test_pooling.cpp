@@ -522,3 +522,187 @@ NNOPS_TEST(pooling_adaptive_rejects_quantized) {
     const TensorDesc outs[] = {out};
     NNOPS_EXPECT_TRUE(pooling_validate(attrs, ins, outs) == Status::unsupported);
 }
+
+// ============================================================
+// ceil_mode — the output is rounded up, and a last window that would start in
+// the trailing padding is dropped. The window walk itself is unchanged: the
+// kernel already bounds-tests every tap.
+// ============================================================
+
+NNOPS_TEST(pooling_ceil_mode_hand_checked) {
+    // [1, H=5, W=1, C=4], kernel 2x1, stride 2: floor gives 2 windows, ceil 3.
+    const int64_t shape[] = {1, 5, 1, 4};
+    float data[] = {
+        1, 2, 3, 4,   // h0
+        5, 6, 7, 8,   // h1
+        3, 3, 3, 3,   // h2
+        7, 7, 7, 7,   // h3
+        2, 2, 2, 2,   // h4
+    };
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Max;
+    attrs.kernel_shape = {1, 2, 1};
+    attrs.stride = {1, 2, 1};
+    attrs.auto_pad = PoolingAttributes::AutoPad::NOTSET;
+
+    TensorDesc out_desc;
+    attrs.ceil_mode = false;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 2);
+
+    attrs.ceil_mode = true;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 3);
+
+    float out[12] = {};
+    auto ov = test::make_channel_first(out_desc, out);
+    NNOPS_EXPECT_TRUE(is_ok(pooling(attrs, ov, in)));
+
+    const float want[12] = {5, 6, 7, 8, 7, 7, 7, 7, 2, 2, 2, 2};
+    for (int i = 0; i < 12; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
+}
+
+NNOPS_TEST(pooling_ceil_mode_average_divisor) {
+    const int64_t shape[] = {1, 5, 1, 4};
+    float data[] = {
+        1, 2, 3, 4,
+        5, 6, 7, 8,
+        3, 3, 3, 3,
+        7, 7, 7, 7,
+        2, 2, 2, 2,
+    };
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Average;
+    attrs.kernel_shape = {1, 2, 1};
+    attrs.stride = {1, 2, 1};
+    attrs.ceil_mode = true;
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 3);
+
+    // exclude_pad: the last one-tap window divides by its one valid tap.
+    attrs.exclude_pad = true;
+    float out_ex[12] = {};
+    auto ov_ex = test::make_channel_first(out_desc, out_ex);
+    NNOPS_EXPECT_TRUE(is_ok(pooling(attrs, ov_ex, in)));
+    const float want_ex[12] = {3, 4, 5, 6, 5, 5, 5, 5, 2, 2, 2, 2};
+    for (int i = 0; i < 12; ++i) { NNOPS_EXPECT_NEAR(out_ex[i], want_ex[i], 1e-6f); }
+
+    // count_include_pad: the phantom tap past the image counts as zero, so the
+    // divisor stays the kernel area (2).
+    attrs.exclude_pad = false;
+    float out_in[12] = {};
+    auto ov_in = test::make_channel_first(out_desc, out_in);
+    NNOPS_EXPECT_TRUE(is_ok(pooling(attrs, ov_in, in)));
+    const float want_in[12] = {3, 4, 5, 6, 5, 5, 5, 5, 1, 1, 1, 1};
+    for (int i = 0; i < 12; ++i) { NNOPS_EXPECT_NEAR(out_in[i], want_in[i], 1e-6f); }
+}
+
+NNOPS_TEST(pooling_ceil_mode_drops_last_window) {
+    // H=4, kernel 2, stride 2: ceil would name a third window, but it would
+    // start at the input's end, so it is dropped. Output stays 2.
+    const int64_t shape[] = {1, 4, 1, 2};
+    float data[] = {1, 1, 2, 2, 3, 3, 4, 4};
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Max;
+    attrs.kernel_shape = {1, 2, 1};
+    attrs.stride = {1, 2, 1};
+    attrs.ceil_mode = true;
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 2);
+}
+
+NNOPS_TEST(pooling_ceil_mode_vs_ref) {
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Average;
+    attrs.kernel_shape = {1, 3, 3};
+    attrs.stride = {1, 2, 2};
+    attrs.padding = {0, 1, 1};
+    attrs.ceil_mode = true;
+    test_vs_ref<float>({2, 7, 11, 13}, attrs, 1e-4f);
+
+    attrs.type = PoolingType::Max;
+    attrs.exclude_pad = true;
+    attrs.padding = {0, 0, 0};
+    test_vs_ref<float>({1, 5, 9, 9}, attrs, 1e-4f);
+}
+
+// ============================================================
+// Asymmetric padding — the window's leading edge moves with padding_begin and
+// the output extent uses both ends.
+// ============================================================
+
+NNOPS_TEST(pooling_asymmetric_padding_hand_checked) {
+    // [1, H=3, W=1, C=1], kernel 2x1, stride 1; one leading and one trailing
+    // H pad gives (3 + 1 + 1 - 2) + 1 = 4 output rows.
+    const int64_t shape[] = {1, 3, 1, 1};
+    float data[] = {1.0f, 5.0f, 2.0f};
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Max;
+    attrs.kernel_shape = {1, 2, 1};
+    attrs.stride = {1, 1, 1};
+    attrs.padding_begin = {0, 1, 0};
+    attrs.padding_end = {0, 1, 0};
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 4);
+
+    float out[4] = {};
+    auto ov = test::make_channel_first(out_desc, out);
+    NNOPS_EXPECT_TRUE(is_ok(pooling(attrs, ov, in)));
+
+    // Windows start at -1, 0, 1, 2: {1}, {1,5}, {5,2}, {2}.
+    const float want[4] = {1.0f, 5.0f, 5.0f, 2.0f};
+    for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
+}
+
+NNOPS_TEST(pooling_asymmetric_padding_average_exclude_pad) {
+    const int64_t shape[] = {1, 3, 1, 1};
+    float data[] = {1.0f, 5.0f, 2.0f};
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Average;
+    attrs.kernel_shape = {1, 2, 1};
+    attrs.stride = {1, 1, 1};
+    attrs.padding_begin = {0, 1, 0};
+    attrs.padding_end = {0, 1, 0};
+    attrs.exclude_pad = true;
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pooling_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 4);
+
+    float out[4] = {};
+    auto ov = test::make_channel_first(out_desc, out);
+    NNOPS_EXPECT_TRUE(is_ok(pooling(attrs, ov, in)));
+
+    const float want[4] = {1.0f, 3.0f, 3.5f, 2.0f};
+    for (int i = 0; i < 4; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
+}
+
+NNOPS_TEST(pooling_asymmetric_padding_vs_ref) {
+    PoolingAttributes attrs;
+    attrs.type = PoolingType::Max;
+    attrs.kernel_shape = {1, 3, 2};
+    attrs.stride = {1, 2, 1};
+    attrs.padding_begin = {0, 1, 0};
+    attrs.padding_end = {0, 2, 3};
+    test_vs_ref<float>({1, 9, 8, 7}, attrs, 1e-4f);
+
+    attrs.type = PoolingType::Average;
+    attrs.exclude_pad = true;
+    test_vs_ref<float>({2, 5, 7, 6}, attrs, 1e-4f);
+}

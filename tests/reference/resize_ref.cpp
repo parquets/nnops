@@ -157,15 +157,20 @@ void resize_impl_ref(const ResizeAttributes& attrs,
                             float src_d = compute_src_coord(od, eff_ID, OD, coord_mode);
                             float src_h = compute_src_coord(oh, eff_IH, OH, coord_mode);
                             float src_w = compute_src_coord(ow, eff_IW, OW, coord_mode);
-                            int64_t id = clamp_idx(static_cast<int64_t>(std::round(src_d)), eff_ID);
-                            int64_t ih = clamp_idx(static_cast<int64_t>(std::round(src_h)), eff_IH);
-                            int64_t iw = clamp_idx(static_cast<int64_t>(std::round(src_w)), eff_IW);
+                            int64_t id = clamp_idx(
+                                resize_nearest_index(src_d, attrs.nearest_mode), eff_ID);
+                            int64_t ih = clamp_idx(
+                                resize_nearest_index(src_h, attrs.nearest_mode), eff_IH);
+                            int64_t iw = clamp_idx(
+                                resize_nearest_index(src_w, attrs.nearest_mode), eff_IW);
                             result = s_load(&in_ch[id * in_d_stride + ih * in_row_stride + iw]);
                         } else {
                             float src_h = compute_src_coord(oh, eff_IH, OH, coord_mode);
                             float src_w = compute_src_coord(ow, eff_IW, OW, coord_mode);
-                            int64_t ih = clamp_idx(static_cast<int64_t>(std::round(src_h)), eff_IH);
-                            int64_t iw = clamp_idx(static_cast<int64_t>(std::round(src_w)), eff_IW);
+                            int64_t ih = clamp_idx(
+                                resize_nearest_index(src_h, attrs.nearest_mode), eff_IH);
+                            int64_t iw = clamp_idx(
+                                resize_nearest_index(src_w, attrs.nearest_mode), eff_IW);
                             result = s_load(&in_ch[ih * in_row_stride + iw]);
                         }
                     } else if (mode == ResizeMode::Cubic) {

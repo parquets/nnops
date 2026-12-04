@@ -133,18 +133,26 @@ Status launch_gather(const TensorView& data, const TensorView& indices, TensorVi
         return Status::ok;
     }
 
+    // A rank-1 data axis gathered by a rank-0 index produces a rank-0 output:
+    // one element, with no row or column axis to decode. It runs the element
+    // kernel with a one-wide flat row.
+    const bool scalar_out = (orank == 0);
+
     GatherGeom g;
-    g.outer_rank = orank - 1;
-    g.cols = output.shape(orank - 1);
+    g.outer_rank = scalar_out ? 0 : orank - 1;
+    g.cols = scalar_out ? 1 : output.shape(orank - 1);
     g.rows = (g.cols > 0) ? total / g.cols : 0;
     g.axis_stride = data.stride_elems(axis);
     g.axis_dim = data.shape(axis);
-    g.out_step = output.stride_elems(orank - 1);
+    g.out_step = scalar_out ? 1 : output.stride_elems(orank - 1);
     g.src_step = data.stride_elems(data.rank() - 1);
-    g.idx_last_step = indices.stride_elems(irank - 1);
+    // Rank-0 indices have no last axis; their single element is read at offset 0.
+    g.idx_last_step = (irank > 0) ? indices.stride_elems(irank - 1) : 0;
     // Only GatherElements has the data's last axis inside a row it must step per
     // element; the plain form reaches this kernel with the index block last.
-    g.elem_trail = (elements_form && axis != orank - 1) ? data.stride_elems(orank - 1) : 0;
+    g.elem_trail = (elements_form && !scalar_out && axis != orank - 1)
+                       ? data.stride_elems(orank - 1)
+                       : 0;
 
     int64_t dims[8], dst_strides[8];
     fill_output_dims(output, dims);
@@ -172,11 +180,13 @@ Status launch_gather(const TensorView& data, const TensorView& indices, TensorVi
         }
     }
 
-    g.dst = make_move_layout(dims, dst_strides);
-    g.dst_compact = view_is_compact(output);
+    if (!scalar_out) {
+        g.dst = make_move_layout(dims, dst_strides);
+    }
+    g.dst_compact = scalar_out || view_is_compact(output);
 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
-    const bool row_form = !elements_form && (axis + irank < orank);
+    const bool row_form = !elements_form && !scalar_out && (axis + irank < orank);
     if (row_form) {
         gather_rows_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(
             data.ptr<T>(), indices.ptr<I>(), output.ptr<T>(), g);

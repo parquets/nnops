@@ -9,8 +9,8 @@
 /// expressions down to the rounding — the multiply and the subtract that place a
 /// source coordinate are kept apart (`__fmul_rn`/`__fsub_rn`) rather than fused,
 /// so a half-pixel mapping lands on the same side of a .5 boundary as the CPU's,
-/// and nearest rounds with `roundf`, which is the half-away-from-zero the CPU
-/// uses.
+/// and nearest follows ResizeAttributes::nearest_mode (round_prefer_floor by
+/// default, ties down) exactly as the CPU does.
 ///
 /// The lane is on the channel: one thread owns one 16 B vector of one output
 /// pixel (four f32 or eight f16 taps through a single 128-bit load), adjacent
@@ -49,7 +49,8 @@ struct ResizeGeom {
     int64_t in_n, in_d, in_row, in_pix;
     int64_t out_n, out_d, out_row, out_pix;
 
-    int coord_mode; // 0 half pixel, 1 align corners, 2 asymmetric
+    int coord_mode;    // 0 half pixel, 1 align corners, 2 asymmetric
+    int nearest_mode;  // 0 round-prefer-floor, 1 floor, 2 ceil, 3 round-prefer-ceil
     float cubic_a;
     bool add_to;
 };
@@ -77,9 +78,26 @@ __device__ inline int64_t rsz_clamp(int64_t i, int64_t size)
     return i < 0 ? 0 : (i >= size ? size - 1 : i);
 }
 
-__device__ inline int64_t rsz_nearest(int64_t o, int64_t in_size, int64_t out_size, int mode)
+__device__ inline int64_t rsz_nearest(int64_t o, int64_t in_size, int64_t out_size, int mode,
+                                      int nearest_mode)
 {
-    return rsz_clamp(int64_t(roundf(rsz_src(o, in_size, out_size, mode))), in_size);
+    const float src = rsz_src(o, in_size, out_size, mode);
+    int64_t i;
+    switch (nearest_mode) {
+    case 1:
+        i = int64_t(floorf(src));
+        break;
+    case 2:
+        i = int64_t(ceilf(src));
+        break;
+    case 3:
+        i = int64_t(floorf(src + 0.5f));
+        break;
+    default: // ONNX round_prefer_floor: ties go down
+        i = int64_t(ceilf(src - 0.5f));
+        break;
+    }
+    return rsz_clamp(i, in_size);
 }
 
 /// The two neighbours and the weight of the upper/right one. Clamping the near
@@ -185,10 +203,10 @@ __global__ void resize_vec_kernel(const T* __restrict__ in, T* __restrict__ out,
             if constexpr (Mode == 0) {
                 int64_t iz = 0;
                 if constexpr (ThreeD) {
-                    iz = rsz_nearest(od, g.id, g.od, g.coord_mode);
+                    iz = rsz_nearest(od, g.id, g.od, g.coord_mode, g.nearest_mode);
                 }
-                const int64_t iy = rsz_nearest(oh, g.ih, g.oh, g.coord_mode);
-                const int64_t ix = rsz_nearest(ow, g.iw, g.ow, g.coord_mode);
+                const int64_t iy = rsz_nearest(oh, g.ih, g.oh, g.coord_mode, g.nearest_mode);
+                const int64_t ix = rsz_nearest(ow, g.iw, g.ow, g.coord_mode, g.nearest_mode);
                 const T* src = in + in_img + iz * g.in_d + iy * g.in_row + ix * g.in_pix;
                 const V x = *reinterpret_cast<const V*>(src);
                 const T* xs = reinterpret_cast<const T*>(&x);
@@ -347,10 +365,10 @@ __global__ void resize_scalar_kernel(const T* __restrict__ in, T* __restrict__ o
             if constexpr (Mode == 0) {
                 int64_t iz = 0;
                 if constexpr (ThreeD) {
-                    iz = rsz_nearest(od, g.id, g.od, g.coord_mode);
+                    iz = rsz_nearest(od, g.id, g.od, g.coord_mode, g.nearest_mode);
                 }
-                const int64_t iy = rsz_nearest(oh, g.ih, g.oh, g.coord_mode);
-                const int64_t ix = rsz_nearest(ow, g.iw, g.ow, g.coord_mode);
+                const int64_t iy = rsz_nearest(oh, g.ih, g.oh, g.coord_mode, g.nearest_mode);
+                const int64_t ix = rsz_nearest(ow, g.iw, g.ow, g.coord_mode, g.nearest_mode);
                 const T* src = in + in_img + iz * g.in_d + iy * g.in_row + ix * g.in_pix;
                 for (int64_t c = 0; c < g.c; ++c) {
                     rsz_store(&dst[c], s_load(&src[c]), g.add_to);
@@ -503,6 +521,7 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
     g.oh = output.shape(rank - 3);
     g.ow = output.shape(rank - 2);
     g.coord_mode = int(attrs.coord_mode);
+    g.nearest_mode = int(attrs.nearest_mode);
     g.cubic_a = attrs.cubic_coeff_a;
     g.add_to = attrs.add_to;
 

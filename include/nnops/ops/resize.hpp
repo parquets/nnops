@@ -10,12 +10,17 @@
 /// reports unsupported), the same split PyTorch and ONNX Runtime draw. Taps
 /// outside the image clamp to the edge, so their weight folds into the border
 /// pixel.
+///
+/// ONNX `antialias=1` is not supported: it widens the Linear/Cubic filter as
+/// the downscale factor grows, which this table build does not do. An importer
+/// must reject it rather than drop the flag.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/core/backend.hpp"
 #include "nnops/core/compute_context.hpp"
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -34,9 +39,39 @@ enum class CoordinateTransformMode : uint8_t {
     Asymmetric,   ///< src = dst * scale
 };
 
+/// How the source coordinate is taken to an integer index for Nearest
+/// (ONNX's nearest_mode). At an exact .5 the two Round variants differ: the
+/// floor form is ONNX's default, the ceil form is what `std::round` does for
+/// non-negative coordinates.
+enum class NearestMode : uint8_t {
+    RoundPreferFloor = 0,  ///< ONNX default; ties go down
+    Floor,
+    Ceil,
+    RoundPreferCeil,       ///< ties go up
+};
+
+/// Source coordinate to the nearest tap index, unclamped.
+inline int64_t resize_nearest_index(float src, NearestMode mode) noexcept
+{
+    switch (mode) {
+    case NearestMode::Floor:
+        return static_cast<int64_t>(std::floor(src));
+    case NearestMode::Ceil:
+        return static_cast<int64_t>(std::ceil(src));
+    case NearestMode::RoundPreferCeil:
+        return static_cast<int64_t>(std::floor(src + 0.5f));
+    case NearestMode::RoundPreferFloor:
+    default:
+        return static_cast<int64_t>(std::ceil(src - 0.5f));
+    }
+}
+
 struct ResizeAttributes {
     ResizeMode mode = ResizeMode::Nearest;
     CoordinateTransformMode coord_mode = CoordinateTransformMode::HalfPixel;
+
+    /// Nearest's rounding rule; ignored by Linear and Cubic.
+    NearestMode nearest_mode = NearestMode::RoundPreferFloor;
 
     /// Output spatial size [OD, OH, OW]; 2D uses OH/OW.
     std::array<int64_t, 3> output_size = {0, 0, 0};

@@ -31,14 +31,27 @@ struct PoolingAttributes {
     /// [SD, SH, SW]
     std::array<int64_t, 3> stride = {1, 1, 1};
 
-    /// [PD, PH, PW]
+    /// [PD, PH, PW] symmetric padding, the shorthand for both ends.
     std::array<int64_t, 3> padding = {0, 0, 0};
+
+    /// Explicit leading/trailing pad per axis; setting any nonzero entry
+    /// switches to this form (see detail/padding.hpp).
+    std::array<int64_t, 3> padding_begin = {0, 0, 0};
+    std::array<int64_t, 3> padding_end = {0, 0, 0};
 
     /// [DD, DH, DW]
     std::array<int64_t, 3> dilation = {1, 1, 1};
 
     /// If true, exclude padded positions from the average (Average only).
     bool exclude_pad = false;
+
+    /// Round the output size up instead of down (ONNX MaxPool/AveragePool
+    /// ceil_mode). The last window may then extend past the input's trailing
+    /// edge; a window that would *start* in the trailing padding is dropped.
+    /// Only read with auto_pad NOTSET. AveragePool keeps its divisor rule:
+    /// count_include_pad (exclude_pad false) divides by the full kernel area,
+    /// so the phantom positions beyond the image contribute zeros.
+    bool ceil_mode = false;
 
     /// Auto-padding mode.
     enum class AutoPad : uint8_t {

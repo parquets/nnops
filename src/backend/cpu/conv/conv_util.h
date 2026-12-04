@@ -42,6 +42,7 @@
 #include "backend/cpu/simd_kernel/simd_col2im.hpp" // Tconv2dColGeom / Tconv3dColGeom
 #include "nnops/core/epilogue.hpp"
 #include "nnops/core/tensor_view.hpp"
+#include "nnops/detail/padding.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -122,9 +123,9 @@ inline void fill_conv_axes(ConvAxes& a, const Attrs& attrs, const TensorView& in
         a.DD = attrs.dilation[0];
         a.DH = attrs.dilation[1];
         a.DW = attrs.dilation[2];
-        a.PD = attrs.padding[0];
-        a.PH = attrs.padding[1];
-        a.PW = attrs.padding[2];
+        a.PD = pad_begin(attrs, 0);
+        a.PH = pad_begin(attrs, 1);
+        a.PW = pad_begin(attrs, 2);
     } else {
         a.KH = attrs.kernel_size[0];
         a.KW = attrs.kernel_size[1];
@@ -132,8 +133,8 @@ inline void fill_conv_axes(ConvAxes& a, const Attrs& attrs, const TensorView& in
         a.SW = attrs.stride[1];
         a.DH = attrs.dilation[0];
         a.DW = attrs.dilation[1];
-        a.PH = attrs.padding[0];
-        a.PW = attrs.padding[1];
+        a.PH = pad_begin(attrs, 0);
+        a.PW = pad_begin(attrs, 1);
     }
     a.epilogue = attrs.epilogue;
     a.add_to = attrs.add_to;

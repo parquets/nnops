@@ -18,6 +18,7 @@
 #include "backend/cpu/simd_kernel/simd_depthwise_conv.hpp"
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/tensor_view.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
 
 #include <span>
@@ -47,9 +48,9 @@ inline kernel::DwConvParams dwconv_params(const DepthwiseConvAttributes& attrs,
     p.DD = attrs.dilation[0];
     p.DH = attrs.dilation[1];
     p.DW = attrs.dilation[2];
-    p.PD = attrs.padding[0];
-    p.PH = attrs.padding[1];
-    p.PW = attrs.padding[2];
+    p.PD = pad_begin(attrs, 0);
+    p.PH = pad_begin(attrs, 1);
+    p.PW = pad_begin(attrs, 2);
     p.out_row_stride = out.row_stride_elems();
     p.in_row_stride = in.row_stride_elems();
     p.in_d_stride = p.IH * p.in_row_stride;

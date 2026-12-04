@@ -262,9 +262,34 @@ NNOPS_TEST(resize_2d_nearest_upsample) {
     attrs.coord_mode = CoordinateTransformMode::Asymmetric;
     attrs.output_size = {0, 4, 4};
 
+    // scale=0.5, src = dst*0.5; the ONNX default (round_prefer_floor) maps the
+    // coordinates {0, 0.5, 1, 1.5} to {0, 0, 1, 1}, so each input pixel fills a
+    // 2x2 block.
     run_resize_roundtrip(ishape, oshape, in_data, attrs, [](const TensorView& result) {
         const float* r = result.ptr<float>();
-        // scale=0.5, each input pixel maps to a 2x2 block
+        NNOPS_EXPECT_NEAR(r[0],  1.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[3],  2.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[4],  1.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[7],  2.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[12], 3.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[15], 4.0f, 1e-6f);
+    });
+}
+
+NNOPS_TEST(resize_2d_nearest_upsample_round_prefer_ceil) {
+    // The same geometry with ties rounded up: {0, 0.5, 1, 1.5} → {0, 1, 1, 1}.
+    const std::vector<int64_t> ishape = {1, 1, 2, 2};
+    const std::vector<int64_t> oshape = {1, 1, 4, 4};
+    const std::vector<float> in_data = {1, 2, 3, 4};
+
+    ResizeAttributes attrs;
+    attrs.mode = ResizeMode::Nearest;
+    attrs.nearest_mode = NearestMode::RoundPreferCeil;
+    attrs.coord_mode = CoordinateTransformMode::Asymmetric;
+    attrs.output_size = {0, 4, 4};
+
+    run_resize_roundtrip(ishape, oshape, in_data, attrs, [](const TensorView& result) {
+        const float* r = result.ptr<float>();
         NNOPS_EXPECT_NEAR(r[0],  1.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[3],  2.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[4],  3.0f, 1e-6f);
@@ -807,16 +832,16 @@ NNOPS_TEST(resize_2d_crop_nearest_hand_verified) {
     // Crop [1:3, 1:3) = {6,7; 10,11}, nearest-upsample Asymmetric to 4x4.
     //
     // scale = 2/4 = 0.5.  Asymmetric: src = dst * scale.
-    //   dst=0 → src=0.0, round=0
-    //   dst=1 → src=0.5, round=1  (std::round half-away-from-zero)
-    //   dst=2 → src=1.0, round=1
-    //   dst=3 → src=1.5, round=2 → clamped to the last crop index (1)
+    //   dst=0 → src=0.0 → 0
+    //   dst=1 → src=0.5 → 0  (round_prefer_floor: ties go down)
+    //   dst=2 → src=1.0 → 1
+    //   dst=3 → src=1.5 → 1  (ties go down)
     //
     // Expected output (4x4):
-    //   6   7   7   7
-    //  10  11  11  11
-    //  10  11  11  11
-    //  10  11  11  11
+    //   6   6   7   7
+    //   6   6   7   7
+    //  10  10  11  11
+    //  10  10  11  11
     const std::vector<int64_t> ishape = {1, 1, 4, 4};
     const std::vector<float> in_data = {
         1,  2,  3,  4,
@@ -835,22 +860,82 @@ NNOPS_TEST(resize_2d_crop_nearest_hand_verified) {
     run_resize_roundtrip(ishape, {1, 1, 4, 4}, in_data, attrs, [](const TensorView& result) {
         const float* r = result.ptr<float>();
         NNOPS_EXPECT_NEAR(r[0],  6.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[1],  7.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[1],  6.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[2],  7.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[3],  7.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[4], 10.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[5], 11.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[6], 11.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[7], 11.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[4],  6.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[5],  6.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[6],  7.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[7],  7.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[8], 10.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[9], 11.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[9], 10.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[10], 11.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[11], 11.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[12], 10.0f, 1e-6f);
-        NNOPS_EXPECT_NEAR(r[13], 11.0f, 1e-6f);
+        NNOPS_EXPECT_NEAR(r[13], 10.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[14], 11.0f, 1e-6f);
         NNOPS_EXPECT_NEAR(r[15], 11.0f, 1e-6f);
     });
+}
+
+NNOPS_TEST(resize_2d_crop_nearest_round_prefer_ceil) {
+    // The same crop with ties rounded up: {0, 0.5, 1, 1.5} → {0, 1, 1, 1}.
+    const std::vector<int64_t> ishape = {1, 1, 4, 4};
+    const std::vector<float> in_data = {
+        1,  2,  3,  4,
+        5,  6,  7,  8,
+        9, 10, 11, 12,
+       13, 14, 15, 16
+    };
+
+    ResizeAttributes attrs;
+    attrs.mode = ResizeMode::Nearest;
+    attrs.nearest_mode = NearestMode::RoundPreferCeil;
+    attrs.coord_mode = CoordinateTransformMode::Asymmetric;
+    attrs.output_size = {0, 4, 4};
+    attrs.crop_start = {0, 1, 1};
+    attrs.crop_end   = {0, 3, 3};
+
+    run_resize_roundtrip(ishape, {1, 1, 4, 4}, in_data, attrs, [](const TensorView& result) {
+        const float* r = result.ptr<float>();
+        const float want[16] = {6, 7, 7, 7, 10, 11, 11, 11, 10, 11, 11, 11, 10, 11, 11, 11};
+        for (int i = 0; i < 16; ++i) {
+            NNOPS_EXPECT_NEAR(r[i], want[i], 1e-6f);
+        }
+    });
+}
+
+// The four nearest modes on one geometry whose source coordinates include both
+// a .5 tie (x=1.5) and non-tie fractions (0.7, 2.3, 3.1).
+NNOPS_TEST(resize_2d_nearest_modes) {
+    const std::vector<int64_t> ishape = {1, 1, 1, 4};
+    const std::vector<int64_t> oshape = {1, 1, 1, 5};
+    const std::vector<float> in_data = {10, 20, 30, 40};
+
+    // HalfPixel over 4→5: src = (o + 0.5)·0.8 - 0.5 = -0.1, 0.7, 1.5, 2.3, 3.1.
+    struct Case {
+        NearestMode mode;
+        float want[5];
+    };
+    const Case cases[] = {
+        {NearestMode::Floor,            {10, 10, 20, 30, 40}},
+        {NearestMode::Ceil,             {10, 20, 30, 40, 40}},
+        {NearestMode::RoundPreferFloor, {10, 20, 20, 30, 40}},
+        {NearestMode::RoundPreferCeil,  {10, 20, 30, 30, 40}},
+    };
+    for (const Case& c : cases) {
+        ResizeAttributes attrs;
+        attrs.mode = ResizeMode::Nearest;
+        attrs.nearest_mode = c.mode;
+        attrs.coord_mode = CoordinateTransformMode::HalfPixel;
+        attrs.output_size = {0, 1, 5};
+        run_resize_roundtrip(ishape, oshape, in_data, attrs, [&](const TensorView& result) {
+            const float* r = result.ptr<float>();
+            for (int i = 0; i < 5; ++i) {
+                NNOPS_EXPECT_NEAR(r[i], c.want[i], 1e-6f);
+            }
+        });
+    }
 }
 
 NNOPS_TEST(resize_2d_crop_bilinear_hand_verified) {

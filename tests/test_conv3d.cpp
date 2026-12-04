@@ -992,3 +992,18 @@ NNOPS_TEST(conv3d_int8_refusals) {
                         Status::invalid_argument);
     }
 }
+
+// ============================================================
+// Asymmetric padding — the 3D gather's leading pad and the output extent's
+// two ends are independent per axis. The reference reads the same pad_begin.
+// ============================================================
+
+NNOPS_TEST(conv3d_asymmetric_padding_matches_ref) {
+    Conv3DAttributes attrs;
+    attrs.kernel_size = {2, 2, 2};
+    attrs.stride = {1, 1, 1};
+    attrs.padding_begin = {1, 0, 2};
+    attrs.padding_end = {0, 2, 1};
+    // DHWIO weight [KD, KH, KW, IC, OC], NHWC-family activation [N, IC, ID, IH, IW].
+    test_vs_ref({1, 3, 4, 5, 6}, {2, 2, 2, 3, 4}, attrs, /*has_bias=*/true);
+}

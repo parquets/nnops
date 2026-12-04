@@ -11,6 +11,7 @@
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 
 namespace nnops {
 
@@ -42,8 +43,12 @@ Status pooling_output_desc(const PoolingAttributes& attrs, const TensorDesc& inp
         }
         return Status::ok;
     }
-    out = pooling_output_shape(attrs.kernel_shape, attrs.stride, attrs.dilation, attrs.padding,
-                               static_cast<int>(attrs.auto_pad), inputs)[0];
+    const std::array<int64_t, 3> pb = {pad_begin(attrs, 0), pad_begin(attrs, 1),
+                                       pad_begin(attrs, 2)};
+    const std::array<int64_t, 3> pe = {pad_end(attrs, 0), pad_end(attrs, 1),
+                                       pad_end(attrs, 2)};
+    out = pooling_output_shape(attrs.kernel_shape, attrs.stride, attrs.dilation, pb, pe,
+                               static_cast<int>(attrs.auto_pad), inputs, attrs.ceil_mode)[0];
     return Status::ok;
 }
 
@@ -113,6 +118,8 @@ Status pooling(const PoolingAttributes& attrs_in, TensorView& out, TensorView in
                                                         attrs.stride[ai], attrs.dilation[ai],
                                                         attrs.padding[ai], ap);
         }
+        attrs.padding_begin = {0, 0, 0};
+        attrs.padding_end = {0, 0, 0};
         attrs.auto_pad = PoolingAttributes::AutoPad::NOTSET;
     }
 

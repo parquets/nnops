@@ -55,6 +55,14 @@ struct TransposeConv2DAttributes {
     /// opposite of regular conv).
     std::array<int64_t, 2> padding = {0, 0};
 
+    /// Explicit leading/trailing pad, with the same reversed sign as `padding`:
+    /// the leading pad is subtracted from the output's start, the trailing one
+    /// from its end. Setting any nonzero entry switches to this form. The
+    /// current CPU/CUDA routes accept only the symmetric pad and reject an
+    /// explicit asymmetric one.
+    std::array<int64_t, 2> padding_begin = {0, 0};
+    std::array<int64_t, 2> padding_end = {0, 0};
+
     /// Extra size on each spatial dimension's trailing edge, to disambiguate
     /// the output size when stride > 1.
     std::array<int64_t, 2> output_padding = {0, 0};

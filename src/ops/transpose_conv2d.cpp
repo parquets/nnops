@@ -13,6 +13,7 @@
 #include "nnops/ops/depthwise_transpose_conv.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 
 namespace nnops {
 
@@ -54,9 +55,11 @@ Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& attrs,
     if (inputs.size() < 2) {
         return Status::invalid_argument;
     }
+    const std::array<int64_t, 2> pb = {pad_begin(attrs, 0), pad_begin(attrs, 1)};
+    const std::array<int64_t, 2> pe = {pad_end(attrs, 0), pad_end(attrs, 1)};
     std::vector<TensorDesc> outs =
-        transpose_conv2d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation,
-                                      attrs.padding, attrs.output_padding, attrs.groups, inputs);
+        transpose_conv2d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, pb, pe,
+                                      attrs.output_padding, attrs.groups, inputs);
     if (outs.empty()) {
         return Status::invalid_argument;
     }
@@ -87,6 +90,9 @@ Status transpose_conv2d_validate(const TransposeConv2DAttributes& attrs,
 
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
+    // The transposed routes still walk a symmetric pad; an explicit asymmetric
+    // one is refused until its reverse-direction geometry is implemented.
+    NNOPS_TRY(detail::require(!has_explicit_padding(attrs), Status::unsupported));
     // The fp routes fold the residual in before the epilogue; the quantized
     // route refuses add_to outright, so it has no pre-activation order either.
     if (attrs.add_to && attrs.residual_pre_activation && inputs.size() > 1 &&

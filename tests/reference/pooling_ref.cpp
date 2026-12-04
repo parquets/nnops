@@ -16,6 +16,7 @@
 #include "nnops/detail/assert.hpp"
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "nnops/detail/padding.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -84,9 +85,9 @@ void pooling_impl_ref(const PoolingAttributes& attrs,
     const int64_t SH = glb ? 1 : attrs.stride[1];
     const int64_t SW = glb ? 1 : attrs.stride[2];
 
-    const int64_t PD = glb ? 0 : ((srank == 3) ? attrs.padding[0] : 0);
-    const int64_t PH = glb ? 0 : attrs.padding[1];
-    const int64_t PW = glb ? 0 : attrs.padding[2];
+    const int64_t PD = glb ? 0 : ((srank == 3) ? pad_begin(attrs, 0) : 0);
+    const int64_t PH = glb ? 0 : pad_begin(attrs, 1);
+    const int64_t PW = glb ? 0 : pad_begin(attrs, 2);
 
     // Dilation stretches the window without changing its tap count, so K_total
     // stays the kernel volume.
@@ -260,9 +261,9 @@ void pooling_impl_ref_quant(const PoolingAttributes& attrs,
     const int64_t SH = glb ? 1 : attrs.stride[1];
     const int64_t SW = glb ? 1 : attrs.stride[2];
 
-    const int64_t PD = glb ? 0 : ((srank == 3) ? attrs.padding[0] : 0);
-    const int64_t PH = glb ? 0 : attrs.padding[1];
-    const int64_t PW = glb ? 0 : attrs.padding[2];
+    const int64_t PD = glb ? 0 : ((srank == 3) ? pad_begin(attrs, 0) : 0);
+    const int64_t PH = glb ? 0 : pad_begin(attrs, 1);
+    const int64_t PW = glb ? 0 : pad_begin(attrs, 2);
 
     const int64_t DIL_D = glb ? 1 : ((srank == 3) ? attrs.dilation[0] : 1);
     const int64_t DIL_H = glb ? 1 : attrs.dilation[1];

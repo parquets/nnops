@@ -56,6 +56,8 @@ Conv2DAttributes to_2d(const Conv1DAttributes& a) {
     c.stride      = {1, a.stride};
     c.dilation    = {1, a.dilation};
     c.padding     = {0, a.padding};
+    c.padding_begin = {0, a.padding_begin};
+    c.padding_end   = {0, a.padding_end};
     c.groups      = a.groups;
     return c;
 }
@@ -64,6 +66,7 @@ struct Geom {
     const char* name;
     int64_t N, IC, L, OC, G, K, S, D, P;
     bool bias;
+    int64_t PB = 0, PE = 0;  ///< explicit leading/trailing pad (nonzero wins)
 };
 
 /// NHWC activation + HWIO filter, compared with the 2D reference on the same
@@ -79,6 +82,8 @@ void run_case(const Geom& g)
     attrs.stride      = g.S;
     attrs.dilation    = g.D;
     attrs.padding     = g.P;
+    attrs.padding_begin = g.PB;
+    attrs.padding_end = g.PE;
     attrs.groups      = g.G;
 
     // NHWC activation [N, L, C], filter [K, IC/G, OC].
@@ -128,4 +133,5 @@ NNOPS_TEST(conv1d_nhwc_f32) {
     run_case({"stride2", 1, 6, 37, 8, 1, 3, 2, 1, 1, false});
     run_case({"groups", 1, 8, 19, 8, 2, 3, 1, 1, 1, false});
     run_case({"depthwise", 1, 6, 27, 6, 6, 3, 1, 1, 1, false});
+    run_case({"asym", 2, 4, 23, 6, 1, 3, 1, 1, 1, false, 1, 2});
 }

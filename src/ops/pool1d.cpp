@@ -11,6 +11,7 @@
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 
 namespace nnops {
 
@@ -37,8 +38,9 @@ Status pool1d_output_desc(const Pool1DAttributes& attrs, const TensorDesc& input
         out.dims[2] = in.dims[2];
         return Status::ok;
     }
-    out = pool1d_output_shape(attrs.kernel_shape, attrs.stride, attrs.dilation, attrs.padding,
-                              static_cast<int>(attrs.auto_pad), inputs)[0];
+    out = pool1d_output_shape(attrs.kernel_shape, attrs.stride, attrs.dilation,
+                              pad_begin(attrs, 0), pad_end(attrs, 0),
+                              static_cast<int>(attrs.auto_pad), inputs, attrs.ceil_mode)[0];
     return Status::ok;
 }
 

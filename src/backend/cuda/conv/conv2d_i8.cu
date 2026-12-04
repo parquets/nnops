@@ -960,8 +960,8 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.sw = static_cast<int>(attrs.stride[1]);
     p.dh = static_cast<int>(attrs.dilation[0]);
     p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(attrs.padding[0]);
-    p.pw = static_cast<int>(attrs.padding[1]);
+    p.ph = static_cast<int>(pad_begin(attrs, 0));
+    p.pw = static_cast<int>(pad_begin(attrs, 1));
 
     p.in_batch = act.stride_elems(0);
     p.in_c = act.stride_elems(3);

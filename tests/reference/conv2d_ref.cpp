@@ -5,6 +5,7 @@
 /// with per-sample parallelism via the external parallel_for hook.
 
 #include "nnops/ops/conv2d.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/core/parallel_for.hpp"
 #include "simd_kernel/simd_epilogue.hpp"
 
@@ -44,8 +45,8 @@ void conv2d_ref(const Conv2DAttributes& attrs,
     const int64_t SW = attrs.stride[1];
     const int64_t DH = attrs.dilation[0];
     const int64_t DW = attrs.dilation[1];
-    const int64_t PH = attrs.padding[0];
-    const int64_t PW = attrs.padding[1];
+    const int64_t PH = pad_begin(attrs, 0);
+    const int64_t PW = pad_begin(attrs, 1);
 
     auto* out_ptr = output.ptr<float>();
     const auto* in_ptr  = input.ptr<float>();

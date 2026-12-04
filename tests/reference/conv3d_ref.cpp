@@ -13,6 +13,7 @@
 /// Output: [N, OC, OD, OH, OW]
 
 #include "nnops/ops/conv3d.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/core/parallel_for.hpp"
 #include "simd_kernel/simd_epilogue.hpp"
 
@@ -62,9 +63,9 @@ void conv3d_channel_first_ref(const Conv3DAttributes& attrs,
     const int64_t DD = attrs.dilation[0];
     const int64_t DH = attrs.dilation[1];
     const int64_t DW = attrs.dilation[2];
-    const int64_t PD = attrs.padding[0];
-    const int64_t PH = attrs.padding[1];
-    const int64_t PW = attrs.padding[2];
+    const int64_t PD = pad_begin(attrs, 0);
+    const int64_t PH = pad_begin(attrs, 1);
+    const int64_t PW = pad_begin(attrs, 2);
 
     auto* out_ptr = output.ptr<float>();
     const auto* in_ptr = input.ptr<float>();

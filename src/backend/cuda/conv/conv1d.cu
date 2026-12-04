@@ -95,6 +95,8 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
     a.stride = {1, attrs.stride};
     a.dilation = {1, attrs.dilation};
     a.padding = {0, attrs.padding};
+    a.padding_begin = {0, pad_begin(attrs, 0)};
+    a.padding_end = {0, pad_end(attrs, 0)};
     a.groups = attrs.groups;
     a.epilogue = attrs.epilogue;
     a.add_to = attrs.add_to;
@@ -109,6 +111,8 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
         a.padding[1] = resolve_leading_padding(input.shape(1), attrs.kernel_size, attrs.stride,
                                                attrs.dilation, attrs.padding,
                                                static_cast<int>(attrs.auto_pad));
+        a.padding_begin = {0, 0};
+        a.padding_end = {0, 0};
     }
     TensorView in4 = lift_wide(input);
     TensorView out4 = lift_wide(output);

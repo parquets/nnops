@@ -56,7 +56,14 @@ struct Conv1DAttributes {
     int64_t kernel_size = 1;
     int64_t stride = 1;
     int64_t dilation = 1;
+    /// Symmetric zero-padding, the shorthand for both ends.
     int64_t padding = 0;
+
+    /// Explicit leading/trailing pad. Setting either nonzero switches to the
+    /// explicit form (see detail/padding.hpp).
+    int64_t padding_begin = 0;
+    int64_t padding_end = 0;
+
     int64_t groups = 1;
 
     enum class AutoPad : uint8_t {

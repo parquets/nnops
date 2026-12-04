@@ -15,6 +15,7 @@
 /// nearest-even, clamp to the storage range.
 
 #include "nnops/ops/conv3d.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/assert.hpp"
 #include "simd_kernel/simd_epilogue.hpp"
@@ -78,7 +79,7 @@ void conv3d_int8_ref_impl(const Conv3DAttributes& attrs, TensorView& output,
     const int64_t OC_per_G = OC / G;
     const int64_t SD = attrs.stride[0], SH = attrs.stride[1], SW = attrs.stride[2];
     const int64_t DD = attrs.dilation[0], DH = attrs.dilation[1], DW = attrs.dilation[2];
-    const int64_t PD = attrs.padding[0], PH = attrs.padding[1], PW = attrs.padding[2];
+    const int64_t PD = pad_begin(attrs, 0), PH = pad_begin(attrs, 1), PW = pad_begin(attrs, 2);
 
     const QuantParams& qa = input.quant_params();
     const QuantParams& qw = weight.quant_params();

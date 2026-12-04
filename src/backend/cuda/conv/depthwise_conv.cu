@@ -27,6 +27,7 @@
 
 #include "../cuda_common.cuh"
 #include "nnops/ops/depthwise_conv.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/detail/assert.hpp"
 
 #include <algorithm>
@@ -390,9 +391,9 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     g.DD = three_d ? attrs.dilation[0] : 1;
     g.DH = attrs.dilation[1];
     g.DW = attrs.dilation[2];
-    g.PD = three_d ? attrs.padding[0] : 0;
-    g.PH = attrs.padding[1];
-    g.PW = attrs.padding[2];
+    g.PD = three_d ? pad_begin(attrs, 0) : 0;
+    g.PH = pad_begin(attrs, 1);
+    g.PW = pad_begin(attrs, 2);
 
     // The pixel stride: a pixel is C channels wide, a row IW of them, and the weight
     // is [tap][C].

@@ -1693,6 +1693,9 @@ struct QCase {
     std::array<int64_t, 4> ishape = {1, 1, 3, 3};  // N, IC, IH, IW
     std::array<int64_t, 4> wshape = {1, 1, 2, 2};  // OC, IC/G, KH, KW (OIHW)
     int64_t kh = 2, kw = 2, sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
+    /// Trailing pads; -1 means symmetric (same as ph/pw). A case with either
+    /// set runs the explicit ONNX pads form.
+    int64_t peh = -1, pew = -1;
     int64_t groups = 1;
     DataType act = DataType::s8;      // activation storage / dtype
     DataType out = DataType::f32;     // output dtype
@@ -1799,6 +1802,8 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
     attrs.stride = {c.sh, c.sw};
     attrs.dilation = {c.dh, c.dw};
     attrs.padding = {c.ph, c.pw};
+    attrs.padding_begin = {c.ph, c.pw};
+    attrs.padding_end = {c.peh >= 0 ? c.peh : c.ph, c.pew >= 0 ? c.pew : c.pw};
     attrs.auto_pad = static_cast<Conv2DAttributes::AutoPad>(c.auto_pad);
     attrs.groups = c.groups;
     attrs.epilogue.type = c.ep;
@@ -2074,6 +2079,9 @@ NNOPS_TEST(conv2d_i8_matches_ref_all_routes) {
     // ---- both asymmetric: every compensation term is live ----------------
     { QCase c; c.ishape = {1, 5, 7, 7}; c.wshape = {6, 5, 3, 3}; c.kh = c.kw = 3;
       c.ph = c.pw = 1; c.act = DataType::u8; c.zp_x = 130; c.asym_w = true; add(c); }
+    // ---- explicit ONNX pads, different on the two ends of each axis ------
+    { QCase c; c.ishape = {1, 4, 7, 8}; c.wshape = {8, 4, 3, 3}; c.kh = c.kw = 3;
+      c.ph = 1; c.pw = 0; c.peh = 2; c.pew = 3; c.seed = 777; add(c); }
     // ---- u8 whose zero point does not cancel the shift (col_term) --------
     { QCase c; c.ishape = {1, 8, 6, 6}; c.wshape = {4, 8, 3, 3}; c.kh = c.kw = 3;
       c.act = DataType::u8; c.zp_x = 120; add(c); }
@@ -3246,3 +3254,90 @@ NNOPS_TEST(conv2d_wino_shape_sweep_matches_ref) {
     }
 }
 
+
+// ============================================================
+// Asymmetric padding — ONNX's explicit pads = [top, left, bottom, right].
+// The gather's origin moves with the leading pad and the output extent with
+// both, so the same geometry must equal "zero-pad the activation explicitly,
+// then run a valid conv".
+// ============================================================
+
+NNOPS_TEST(conv2d_asymmetric_padding_matches_explicit_pad) {
+    constexpr int64_t N = 1, IC = 2, IH = 3, IW = 4, OC = 4, KH = 2, KW = 2;
+    auto [in_vec, in_view] = test::make_random_tensor({N, IC, IH, IW});
+    auto [w_vec, w_view] = test::make_random_tensor({OC, IC, KH, KW});
+    (void)in_view;
+    (void)w_view;
+
+    auto in_cl = test::channel_first_to_channel_last<float>(in_vec, N, IC, IH, IW);
+    auto w_hwio = test::oihw_to_hwio<float>(w_vec, OC, IC, KH, KW);
+
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {KH, KW};
+    attrs.padding_begin = {1, 0};  // top, left
+    attrs.padding_end = {2, 3};    // bottom, right
+
+    const int64_t in_shape[] = {N, IH, IW, IC};
+    TensorView in(in_shape, DataType::f32, in_cl.data(), TensorLayout::NHWC);
+    const int64_t w_shape[] = {KH, KW, IC, OC};
+    TensorView w(w_shape, DataType::f32, w_hwio.data(), TensorLayout::HWIO);
+
+    TensorDesc od;
+    NNOPS_EXPECT_TRUE(is_ok(conv2d_output_desc(attrs, in.desc(), w.desc(), TensorDesc{}, od)));
+    // OH = (3 + 1 + 2 - 2) + 1 = 5, OW = (4 + 0 + 3 - 2) + 1 = 6.
+    NNOPS_EXPECT_EQ(od.dims[1], 5);
+    NNOPS_EXPECT_EQ(od.dims[2], 6);
+    NNOPS_EXPECT_EQ(od.dims[3], OC);
+
+    std::vector<float> out(static_cast<size_t>(od.numel()));
+    TensorView out_v(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)),
+                     DataType::f32, out.data(), TensorLayout::NHWC);
+    NNOPS_EXPECT_TRUE(is_ok(conv2d(attrs, out_v, in, w, TensorView{})));
+
+    // The same activation, explicitly zero-padded and convolved with no pad.
+    const int64_t PH = IH + attrs.padding_begin[0] + attrs.padding_end[0];
+    const int64_t PW = IW + attrs.padding_begin[1] + attrs.padding_end[1];
+    std::vector<float> padded(static_cast<size_t>(N * PH * PW * IC), 0.0f);
+    for (int64_t h = 0; h < IH; ++h) {
+        for (int64_t x = 0; x < IW; ++x) {
+            const float* src = in_cl.data() + ((h * IW) + x) * IC;
+            float* dst = padded.data() +
+                         (((h + attrs.padding_begin[0]) * PW) + (x + attrs.padding_begin[1])) * IC;
+            std::memcpy(dst, src, static_cast<size_t>(IC) * sizeof(float));
+        }
+    }
+    const int64_t pad_shape[] = {N, PH, PW, IC};
+    TensorView padded_v(pad_shape, DataType::f32, padded.data(), TensorLayout::NHWC);
+
+    Conv2DAttributes valid = attrs;
+    valid.padding_begin = {0, 0};
+    valid.padding_end = {0, 0};
+    valid.padding = {0, 0};
+    std::vector<float> out_explicit(out.size());
+    TensorView out_explicit_v(
+        std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), DataType::f32,
+        out_explicit.data(), TensorLayout::NHWC);
+    NNOPS_EXPECT_TRUE(is_ok(conv2d(valid, out_explicit_v, padded_v, w, TensorView{})));
+
+    for (size_t i = 0; i < out.size(); ++i) {
+        NNOPS_EXPECT_NEAR(out[i], out_explicit[i], 1e-6f);
+    }
+}
+
+NNOPS_TEST(conv2d_asymmetric_padding_rejected_by_winograd) {
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {3, 3};
+    attrs.padding_begin = {1, 0};
+    attrs.padding_end = {1, 1};
+    attrs.algorithm = ConvAlgorithm::Winograd;
+
+    // Descriptors only: a U blob (PackedWinoWeightLast) is what the route wants.
+    TensorDesc in; in.rank = 4; in.dtype = DataType::f32; in.layout = TensorLayout::NHWC;
+    in.dims = {1, 8, 8, 32};
+    TensorDesc u; u.rank = 4; u.dtype = DataType::f32; u.layout = TensorLayout::PackedWinoWeightLast;
+    u.dims = {16, 1, 2, 16};
+    TensorDesc out; out.rank = 4; out.dtype = DataType::f32; out.layout = TensorLayout::NHWC;
+    out.dims = {1, 8, 8, 8};
+
+    NNOPS_EXPECT_TRUE(conv2d_validate(attrs, in, u, TensorDesc{}, out) == Status::unsupported);
+}

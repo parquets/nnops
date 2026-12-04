@@ -34,11 +34,23 @@ struct Pool1DAttributes {
 
     int64_t kernel_shape = 2;
     int64_t stride = 1;
+    /// Symmetric padding, the shorthand for both ends.
     int64_t padding = 0;
+
+    /// Explicit leading/trailing pad; setting either nonzero switches to this
+    /// form (see detail/padding.hpp).
+    int64_t padding_begin = 0;
+    int64_t padding_end = 0;
+
     int64_t dilation = 1;
 
     /// If true, exclude padded positions from the average (Average only).
     bool exclude_pad = false;
+
+    /// Round the output length up instead of down (ONNX ceil_mode); a window
+    /// that would start in the trailing padding is dropped. Only read with
+    /// auto_pad NOTSET.
+    bool ceil_mode = false;
 
     enum class AutoPad : uint8_t {
         NOTSET = 0,

@@ -41,6 +41,7 @@
 #include "conv_panel.cuh"
 #include "transpose_conv_common.cuh"
 #include "nnops/ops/transpose_conv2d.hpp"
+#include "nnops/detail/padding.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -659,8 +660,8 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     p.sw = static_cast<int>(attrs.stride[1]);
     p.dh = static_cast<int>(attrs.dilation[0]);
     p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(attrs.padding[0]);
-    p.pw = static_cast<int>(attrs.padding[1]);
+    p.ph = static_cast<int>(pad_begin(attrs, 0));
+    p.pw = static_cast<int>(pad_begin(attrs, 1));
 
     p.in_batch = act.stride_elems(0);
     p.in_c = act.stride_elems(3);

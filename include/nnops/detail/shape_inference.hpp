@@ -13,8 +13,9 @@
 ///
 /// Conventions the per-op helpers encode:
 ///  - `auto_pad` mirrors Conv2DAttributes::AutoPad, Conv3DAttributes::AutoPad
-///    and PoolingAttributes::AutoPad: 0=NOTSET (explicit symmetric `padding`),
-///    1=SAME_UPPER, 2=SAME_LOWER, 3=VALID.
+///    and PoolingAttributes::AutoPad: 0=NOTSET (explicit pads — the per-axis
+///    `padding_begin`/`padding_end` arrays, with `padding` as the symmetric
+///    shorthand), 1=SAME_UPPER, 2=SAME_LOWER, 3=VALID.
 ///  - Conv2D weights are OIHW [OC, IC/G, KH, KW]. The Spatial reading
 ///    `weight_hwio` instead expects TensorLayout::HWIO, TensorFlow's
 ///    [KH, KW, IC/G, OC], so OC is the last axis; Conv3D is always read that
@@ -50,21 +51,30 @@ inline int64_t ceil_div(int64_t a, int64_t b) noexcept {
     return (a + b - 1) / b;
 }
 
-/// One spatial output dimension; `padding` applies only to NOTSET, and an
-/// unrecognized `auto_pad` returns 0.
+/// Floor division, valid for a negative numerator (C++ `/` truncates).
+inline int64_t floor_div(int64_t a, int64_t b) noexcept {
+    const int64_t q = a / b;
+    return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+/// One spatial output dimension; the pads apply only to NOTSET, and an
+/// unrecognized `auto_pad` returns 0. The two ends are separate so an explicit
+/// ONNX asymmetric `pads` is exact; a symmetric caller passes the same value
+/// twice (or uses the 6-argument overload below).
 inline int64_t compute_spatial_output_size(
     int64_t input_size,
     int64_t kernel,
     int64_t stride,
     int64_t dilation,
-    int64_t padding,
+    int64_t padding_begin,
+    int64_t padding_end,
     int auto_pad) noexcept
 {
     const int64_t effective_kernel = dilation * (kernel - 1) + 1;
 
     switch (auto_pad) {
     case 0: // NOTSET
-        return (input_size + 2 * padding - effective_kernel) / stride + 1;
+        return (input_size + padding_begin + padding_end - effective_kernel) / stride + 1;
 
     case 1: // SAME_UPPER
         return ceil_div(input_size, stride);
@@ -80,6 +90,64 @@ inline int64_t compute_spatial_output_size(
     default:
         return 0;
     }
+}
+
+/// Symmetric shorthand: the same pad on both ends.
+inline int64_t compute_spatial_output_size(
+    int64_t input_size,
+    int64_t kernel,
+    int64_t stride,
+    int64_t dilation,
+    int64_t padding,
+    int auto_pad) noexcept
+{
+    return compute_spatial_output_size(input_size, kernel, stride, dilation, padding, padding,
+                                       auto_pad);
+}
+
+/// Pooling's output size: `compute_spatial_output_size` with the ONNX
+/// ceil_mode rounding. The rounding is the one PyTorch uses — ceil the window
+/// count, then drop a last window that would start inside the trailing pad.
+/// With an explicit auto_pad the mode already fixes the size, so ceil_mode is
+/// ignored (ONNX reads it only for NOTSET).
+inline int64_t compute_pooling_output_size(
+    int64_t input_size,
+    int64_t kernel,
+    int64_t stride,
+    int64_t dilation,
+    int64_t padding_begin,
+    int64_t padding_end,
+    int auto_pad,
+    bool ceil_mode) noexcept
+{
+    if (!ceil_mode || auto_pad != 0) {
+        return compute_spatial_output_size(input_size, kernel, stride, dilation, padding_begin,
+                                           padding_end, auto_pad);
+    }
+    const int64_t effective_kernel = dilation * (kernel - 1) + 1;
+    int64_t out = floor_div(
+                      input_size + padding_begin + padding_end - effective_kernel + stride - 1,
+                      stride) +
+                  1;
+    // A last window that would start in the trailing padding is dropped.
+    if (out > 0 && (out - 1) * stride >= input_size + padding_begin) {
+        --out;
+    }
+    return out;
+}
+
+/// Symmetric shorthand: the same pad on both ends.
+inline int64_t compute_pooling_output_size(
+    int64_t input_size,
+    int64_t kernel,
+    int64_t stride,
+    int64_t dilation,
+    int64_t padding,
+    int auto_pad,
+    bool ceil_mode) noexcept
+{
+    return compute_pooling_output_size(input_size, kernel, stride, dilation, padding, padding,
+                                       auto_pad, ceil_mode);
 }
 
 /// Leading zero-pad for one dimension; the trailing half only affects the
@@ -147,7 +215,8 @@ inline std::vector<TensorDesc> conv2d_output_shape(
     std::span<const int64_t> kernel_size,
     std::span<const int64_t> stride,
     std::span<const int64_t> dilation,
-    std::span<const int64_t> padding,
+    std::span<const int64_t> padding_begin,
+    std::span<const int64_t> padding_end,
     int auto_pad,
     int64_t groups,
     std::span<const TensorDesc> inputs,
@@ -166,9 +235,11 @@ inline std::vector<TensorDesc> conv2d_output_shape(
     out.dims[3] = weight_hwio ? wt.dims[3] : wt.dims[0];
 
     out.dims[1] = compute_spatial_output_size(
-        in.dims[1], kernel_size[0], stride[0], dilation[0], padding[0], auto_pad);
+        in.dims[1], kernel_size[0], stride[0], dilation[0], padding_begin[0], padding_end[0],
+        auto_pad);
     out.dims[2] = compute_spatial_output_size(
-        in.dims[2], kernel_size[1], stride[1], dilation[1], padding[1], auto_pad);
+        in.dims[2], kernel_size[1], stride[1], dilation[1], padding_begin[1], padding_end[1],
+        auto_pad);
 
     return {out};
 }
@@ -179,7 +250,8 @@ inline std::vector<TensorDesc> conv1d_output_shape(
     int64_t kernel_size,
     int64_t stride,
     int64_t dilation,
-    int64_t padding,
+    int64_t padding_begin,
+    int64_t padding_end,
     int auto_pad,
     int64_t groups,
     std::span<const TensorDesc> inputs,
@@ -198,7 +270,7 @@ inline std::vector<TensorDesc> conv1d_output_shape(
     out.dims[2] = weight_hwio ? wt.dims[2] : wt.dims[0];
 
     out.dims[1] = compute_spatial_output_size(
-        in.dims[1], kernel_size, stride, dilation, padding, auto_pad);
+        in.dims[1], kernel_size, stride, dilation, padding_begin, padding_end, auto_pad);
 
     (void)groups;  // OC comes from the filter; the caller validates the split
     return {out};
@@ -210,9 +282,11 @@ inline std::vector<TensorDesc> pool1d_output_shape(
     int64_t kernel_size,
     int64_t stride,
     int64_t dilation,
-    int64_t padding,
+    int64_t padding_begin,
+    int64_t padding_end,
     int auto_pad,
-    std::span<const TensorDesc> inputs)
+    std::span<const TensorDesc> inputs,
+    bool ceil_mode = false)
 {
     const auto& in = inputs[0];
 
@@ -223,8 +297,9 @@ inline std::vector<TensorDesc> pool1d_output_shape(
 
     out.dims.resize(3);
     out.dims[0] = in.dims[0];
-    out.dims[1] = compute_spatial_output_size(
-        in.dims[1], kernel_size, stride, dilation, padding, auto_pad);
+    out.dims[1] = compute_pooling_output_size(
+        in.dims[1], kernel_size, stride, dilation, padding_begin, padding_end, auto_pad,
+        ceil_mode);
     out.dims[2] = in.dims[2];
 
     return {out};
@@ -236,7 +311,8 @@ inline std::vector<TensorDesc> conv3d_output_shape(
     std::span<const int64_t> kernel_size,
     std::span<const int64_t> stride,
     std::span<const int64_t> dilation,
-    std::span<const int64_t> padding,
+    std::span<const int64_t> padding_begin,
+    std::span<const int64_t> padding_end,
     int auto_pad,
     int64_t groups,
     std::span<const TensorDesc> inputs,
@@ -255,11 +331,14 @@ inline std::vector<TensorDesc> conv3d_output_shape(
     out.dims[4] = weight_dhwio ? wt.dims[4] : wt.dims[0];
 
     out.dims[1] = compute_spatial_output_size(
-        in.dims[1], kernel_size[0], stride[0], dilation[0], padding[0], auto_pad);
+        in.dims[1], kernel_size[0], stride[0], dilation[0], padding_begin[0], padding_end[0],
+        auto_pad);
     out.dims[2] = compute_spatial_output_size(
-        in.dims[2], kernel_size[1], stride[1], dilation[1], padding[1], auto_pad);
+        in.dims[2], kernel_size[1], stride[1], dilation[1], padding_begin[1], padding_end[1],
+        auto_pad);
     out.dims[3] = compute_spatial_output_size(
-        in.dims[3], kernel_size[2], stride[2], dilation[2], padding[2], auto_pad);
+        in.dims[3], kernel_size[2], stride[2], dilation[2], padding_begin[2], padding_end[2],
+        auto_pad);
 
     return {out};
 }
@@ -269,7 +348,8 @@ inline std::vector<TensorDesc> transpose_conv2d_output_shape(
     std::span<const int64_t> kernel_size,
     std::span<const int64_t> stride,
     std::span<const int64_t> dilation,
-    std::span<const int64_t> padding,
+    std::span<const int64_t> padding_begin,
+    std::span<const int64_t> padding_end,
     std::span<const int64_t> output_padding,
     int64_t groups,
     std::span<const TensorDesc> inputs)
@@ -286,15 +366,19 @@ inline std::vector<TensorDesc> transpose_conv2d_output_shape(
     out.dims[0] = in.dims[0];
     out.dims[3] = wt.dims[1] * groups;
 
+    // Transposed padding is subtracted: the leading pad trims the start of the
+    // output, the trailing pad its end.
     auto compute_output = [](int64_t I, int64_t K, int64_t S,
-                              int64_t D, int64_t P, int64_t OP) {
-        return (I - 1) * S - 2 * P + D * (K - 1) + OP + 1;
+                              int64_t D, int64_t PB, int64_t PE, int64_t OP) {
+        return (I - 1) * S - PB - PE + D * (K - 1) + OP + 1;
     };
 
     out.dims[1] = compute_output(
-        in.dims[1], kernel_size[0], stride[0], dilation[0], padding[0], output_padding[0]);
+        in.dims[1], kernel_size[0], stride[0], dilation[0], padding_begin[0], padding_end[0],
+        output_padding[0]);
     out.dims[2] = compute_output(
-        in.dims[2], kernel_size[1], stride[1], dilation[1], padding[1], output_padding[1]);
+        in.dims[2], kernel_size[1], stride[1], dilation[1], padding_begin[1], padding_end[1],
+        output_padding[1]);
 
     return {out};
 }
@@ -415,9 +499,11 @@ inline std::vector<TensorDesc> pooling_output_shape(
     std::span<const int64_t> kernel_shape,
     std::span<const int64_t> stride,
     std::span<const int64_t> dilation,
-    std::span<const int64_t> padding,
+    std::span<const int64_t> padding_begin,
+    std::span<const int64_t> padding_end,
     int auto_pad,
-    std::span<const TensorDesc> inputs)
+    std::span<const TensorDesc> inputs,
+    bool ceil_mode = false)
 {
     const auto& in = inputs[0];
     const int64_t rank = in.rank;
@@ -440,10 +526,11 @@ inline std::vector<TensorDesc> pooling_output_shape(
         const int64_t k_size   = kernel_shape[k_idx];
         const int64_t k_stride = stride[k_idx];
         const int64_t k_dil    = dilation[k_idx];
-        const int64_t k_pad    = padding[k_idx];
+        const int64_t k_pb     = padding_begin[k_idx];
+        const int64_t k_pe     = padding_end[k_idx];
 
-        out.dims[static_cast<size_t>(1 + d)] = compute_spatial_output_size(
-            in_dim, k_size, k_stride, k_dil, k_pad, auto_pad);
+        out.dims[static_cast<size_t>(1 + d)] = compute_pooling_output_size(
+            in_dim, k_size, k_stride, k_dil, k_pb, k_pe, auto_pad, ceil_mode);
     }
 
     return {out};

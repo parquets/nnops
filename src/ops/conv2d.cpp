@@ -27,6 +27,7 @@
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 #include "nnops/detail/shape_inference.hpp"
+#include "nnops/detail/padding.hpp"
 #include "backend/cpu/conv/conv2d_implicit_gemm.h"
 #include "backend/cpu/conv/conv2d_winograd.h"
 #include "backend/cpu/simd_kernel/simd_winograd.hpp"
@@ -138,7 +139,8 @@ bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs, int64_t ic
                                        int num_workers)
 {
     if (attrs.kernel_size[0] != 3 || attrs.kernel_size[1] != 3 || attrs.stride[0] != 1 ||
-        attrs.stride[1] != 1 || attrs.dilation[0] != 1 || attrs.dilation[1] != 1) {
+        attrs.stride[1] != 1 || attrs.dilation[0] != 1 || attrs.dilation[1] != 1 ||
+        has_explicit_padding(attrs)) {
         return false;
     }
     if (ic_per_group <= 0 || oc_per_group <= 0 || ih <= 0 || iw <= 0) {
@@ -236,8 +238,10 @@ Status conv2d_output_desc(const Conv2DAttributes& attrs, const TensorDesc& input
         return Status::invalid_argument;
     }
     const bool wt_hwio = is_channel_last_weight(inputs[1].layout);
+    const std::array<int64_t, 2> pb = {pad_begin(attrs, 0), pad_begin(attrs, 1)};
+    const std::array<int64_t, 2> pe = {pad_end(attrs, 0), pad_end(attrs, 1)};
     std::vector<TensorDesc> outs =
-        conv2d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, attrs.padding,
+        conv2d_output_shape(attrs.kernel_size, attrs.stride, attrs.dilation, pb, pe,
                             static_cast<int>(attrs.auto_pad), attrs.groups, inputs, wt_hwio);
     if (outs.empty()) {
         return Status::invalid_argument;
@@ -290,6 +294,9 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
     switch (attrs.algorithm) {
     case ConvAlgorithm::Winograd:
         NNOPS_TRY(detail::require(u));
+        // The tile walk reads a symmetric pad; an explicit asymmetric one is
+        // refused rather than silently losing its trailing half.
+        NNOPS_TRY(detail::require(!has_explicit_padding(attrs), Status::unsupported));
         NNOPS_TRY(detail::require(attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
                                   attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
                                   attrs.dilation[0] == 1 && attrs.dilation[1] == 1));
@@ -385,6 +392,10 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
         attrs.padding[1] =
             resolve_leading_padding(input.shape(2), attrs.kernel_size[1], attrs.stride[1],
                                     attrs.dilation[1], attrs.padding[1], ap);
+        // The auto mode resolved into the symmetric shorthand; drop any
+        // explicit pad so the two forms cannot disagree.
+        attrs.padding_begin = {0, 0};
+        attrs.padding_end = {0, 0};
         attrs.auto_pad = Conv2DAttributes::AutoPad::NOTSET;
     }
 
@@ -405,7 +416,8 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
         dw.kernel_size = {1, attrs.kernel_size[0], attrs.kernel_size[1]};
         dw.stride = {1, attrs.stride[0], attrs.stride[1]};
         dw.dilation = {1, attrs.dilation[0], attrs.dilation[1]};
-        dw.padding = {0, attrs.padding[0], attrs.padding[1]};
+        // The depthwise window walk needs only the leading pad.
+        dw.padding = {0, pad_begin(attrs, 0), pad_begin(attrs, 1)};
         dw.epilogue = attrs.epilogue;
         dw.add_to = attrs.add_to;
         dw.residual_pre_activation = attrs.residual_pre_activation;

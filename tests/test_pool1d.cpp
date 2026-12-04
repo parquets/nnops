@@ -306,3 +306,56 @@ NNOPS_TEST(pool1d_validate_rejects_bad_rank) {
     const TensorDesc ins_q[] = {in};
     NNOPS_EXPECT_TRUE(!is_ok(pool1d_validate(Pool1DAttributes{}, ins_q, outs)));
 }
+
+// ============================================================
+// ceil_mode — Pool1D rounds the output length up exactly as Pooling does.
+// ============================================================
+
+NNOPS_TEST(pool1d_ceil_mode_hand_checked) {
+    // [N=1, L=5, C=1], kernel 2, stride 2: floor gives 2, ceil 3.
+    const int64_t shape[] = {1, 5, 1};
+    float data[] = {1, 5, 3, 7, 2};
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    Pool1DAttributes attrs;
+    attrs.type = Pool1DType::Max;
+    attrs.kernel_shape = 2;
+    attrs.stride = 2;
+    attrs.ceil_mode = true;
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pool1d_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.rank, 3);
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 3);
+
+    float out[3] = {};
+    auto ov = test::make_channel_first(out_desc, out);
+    NNOPS_EXPECT_TRUE(is_ok(pool1d(attrs, ov, in)));
+
+    const float want[3] = {5, 7, 2};
+    for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
+}
+
+NNOPS_TEST(pool1d_ceil_mode_average_exclude_pad) {
+    const int64_t shape[] = {1, 5, 1};
+    float data[] = {1, 5, 3, 7, 2};
+    TensorView in(shape, DataType::f32, data, TensorLayout::NHWC);
+
+    Pool1DAttributes attrs;
+    attrs.type = Pool1DType::Average;
+    attrs.kernel_shape = 2;
+    attrs.stride = 2;
+    attrs.ceil_mode = true;
+    attrs.exclude_pad = true;
+
+    TensorDesc out_desc;
+    NNOPS_EXPECT_TRUE(is_ok(pool1d_output_desc(attrs, in.desc(), out_desc)));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], 3);
+
+    float out[3] = {};
+    auto ov = test::make_channel_first(out_desc, out);
+    NNOPS_EXPECT_TRUE(is_ok(pool1d(attrs, ov, in)));
+
+    const float want[3] = {3, 5, 2};
+    for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
+}

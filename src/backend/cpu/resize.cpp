@@ -31,7 +31,8 @@ struct CoordTable {
     std::vector<int64_t> i1;
     std::vector<float> w;
 
-    void build(int64_t in_size, int64_t out_size, CoordinateTransformMode coord_mode, bool linear)
+    void build(int64_t in_size, int64_t out_size, CoordinateTransformMode coord_mode, bool linear,
+               NearestMode nearest_mode)
     {
         i0.resize(static_cast<size_t>(out_size));
         i1.resize(static_cast<size_t>(out_size));
@@ -40,7 +41,7 @@ struct CoordTable {
             const float src = k::resize_compute_src_coord(o, in_size, out_size, coord_mode);
             if (!linear) {
                 const int64_t idx =
-                    k::resize_clamp_idx(static_cast<int64_t>(std::round(src)), in_size);
+                    k::resize_clamp_idx(resize_nearest_index(src, nearest_mode), in_size);
                 i0[static_cast<size_t>(o)] = idx;
                 i1[static_cast<size_t>(o)] = idx;
                 w[static_cast<size_t>(o)] = 0.0f;
@@ -128,10 +129,10 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
         kx.build(eff_IW, OW, attrs.coord_mode, attrs.cubic_coeff_a);
         ky.build(eff_IH, OH, attrs.coord_mode, attrs.cubic_coeff_a);
     } else {
-        cx.build(eff_IW, OW, attrs.coord_mode, linear);
-        cy.build(eff_IH, OH, attrs.coord_mode, linear);
+        cx.build(eff_IW, OW, attrs.coord_mode, linear, attrs.nearest_mode);
+        cy.build(eff_IH, OH, attrs.coord_mode, linear, attrs.nearest_mode);
         if (srank == 3) {
-            cz.build(eff_ID, OD, attrs.coord_mode, linear);
+            cz.build(eff_ID, OD, attrs.coord_mode, linear, attrs.nearest_mode);
         }
     }
 

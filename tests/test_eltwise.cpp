@@ -907,3 +907,97 @@ NNOPS_TEST(eltwise_broadcast_rejects_incompatible) {
     const TensorDesc outs[] = {o};
     NNOPS_EXPECT_TRUE(eltwise_validate(attrs, ins, outs) == Status::invalid_argument);
 }
+
+// ============================================================
+// Rank-0 operands are scalar values, not absent slots. Both Eltwise inputs are
+// required, so a rank-0 descriptor participates in the NumPy broadcast.
+// ============================================================
+
+NNOPS_TEST(eltwise_rank0_rhs_scalar) {
+    const int64_t shape[] = {2, 3};
+    float a_data[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    float s = 2.0f;
+    TensorView a(shape, DataType::f32, a_data);
+    TensorView b(std::span<const int64_t>(), DataType::f32, &s);
+
+    EltwiseAttributes attrs;
+    attrs.type = EltwiseType::Mul;
+
+    TensorDesc desc0;
+    NNOPS_EXPECT_TRUE(is_ok(eltwise_output_desc(attrs, a.desc(), b.desc(), desc0)));
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+    NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+    NNOPS_EXPECT_TRUE(eltwise_validate(attrs, a.desc(), b.desc(), desc0) == Status::ok);
+
+    float out_buf[6] = {};
+    auto out = test::make_channel_first(desc0, out_buf);
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, a, b)));
+
+    for (int i = 0; i < 6; ++i) {
+        NNOPS_EXPECT_NEAR(out_buf[i], a_data[i] * 2.0f, 1e-6f);
+    }
+}
+
+NNOPS_TEST(eltwise_rank0_lhs_scalar) {
+    const int64_t shape[] = {2, 3};
+    float b_data[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    float s = 10.0f;
+    TensorView a(std::span<const int64_t>(), DataType::f32, &s);
+    TensorView b(shape, DataType::f32, b_data);
+
+    EltwiseAttributes attrs;
+    attrs.type = EltwiseType::Div;
+
+    TensorDesc desc0;
+    NNOPS_EXPECT_TRUE(is_ok(eltwise_output_desc(attrs, a.desc(), b.desc(), desc0)));
+    NNOPS_EXPECT_EQ(desc0.rank, 2);
+    // A rank-changing broadcast leaves a dense tensor (the scalar's rank is 0).
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::Dense);
+
+    float out_buf[6] = {};
+    auto out = test::make_channel_first(desc0, out_buf);
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out, a, b)));
+
+    for (int i = 0; i < 6; ++i) {
+        NNOPS_EXPECT_NEAR(out_buf[i], 10.0f / b_data[i], 1e-6f);
+    }
+}
+
+NNOPS_TEST(eltwise_rank0_scalar_pair) {
+    float av = 3.0f;
+    float bv = 4.0f;
+    TensorView a(std::span<const int64_t>(), DataType::f32, &av);
+    TensorView b(std::span<const int64_t>(), DataType::f32, &bv);
+
+    EltwiseAttributes attrs;
+    attrs.type = EltwiseType::Add;
+
+    TensorDesc desc0;
+    NNOPS_EXPECT_TRUE(is_ok(eltwise_output_desc(attrs, a.desc(), b.desc(), desc0)));
+    NNOPS_EXPECT_EQ(desc0.rank, 0);
+    NNOPS_EXPECT_EQ(desc0.numel(), int64_t{1});
+
+    float out = 0.0f;
+    auto out_view = test::make_channel_first(desc0, &out);
+    NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, out_view, a, b)));
+    NNOPS_EXPECT_NEAR(out, 7.0f, 1e-6f);
+}
+
+NNOPS_TEST(eltwise_rank0_layout_follows_first) {
+    // The scalar is the second operand, so the output keeps the first input's
+    // channel-last layout tag (its rank survives the broadcast).
+    const int64_t shape[] = {1, 2, 2, 4};
+    float a_data[16] = {};
+    float s = 1.0f;
+    TensorView a(shape, DataType::f32, a_data, TensorLayout::NHWC);
+    TensorView b(std::span<const int64_t>(), DataType::f32, &s);
+
+    EltwiseAttributes attrs;
+    attrs.type = EltwiseType::Add;
+
+    TensorDesc desc0;
+    NNOPS_EXPECT_TRUE(is_ok(eltwise_output_desc(attrs, a.desc(), b.desc(), desc0)));
+    NNOPS_EXPECT_EQ(desc0.rank, 4);
+    NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::NHWC);
+}

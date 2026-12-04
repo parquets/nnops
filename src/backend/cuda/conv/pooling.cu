@@ -40,6 +40,7 @@
 #include "../quant_elementwise.cuh"
 #include "nnops/ops/pool1d.hpp"
 #include "nnops/ops/pooling.hpp"
+#include "nnops/detail/padding.hpp"
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/shape_inference.hpp"
 
@@ -574,9 +575,9 @@ inline PoolGeom pooling_geom(const PoolingAttributes& attrs, const TensorView& i
     g.DD = (srank == 3) ? attrs.dilation[0] : 1;
     g.DH = attrs.dilation[1];
     g.DW = attrs.dilation[2];
-    g.PD = (srank == 3) ? attrs.padding[0] : 0;
-    g.PH = attrs.padding[1];
-    g.PW = attrs.padding[2];
+    g.PD = (srank == 3) ? pad_begin(attrs, 0) : 0;
+    g.PH = pad_begin(attrs, 1);
+    g.PW = pad_begin(attrs, 2);
     g.type = attrs.type;
     g.exclude_pad = attrs.exclude_pad;
     g.add_to = attrs.add_to;
@@ -909,6 +910,8 @@ void pooling_quant_impl(const PoolingAttributes& attrs, TensorView& output,
             a.kernel_shape[first + static_cast<size_t>(d)] = input.shape(2 + d);
             a.stride[first + static_cast<size_t>(d)] = 1;
             a.padding[first + static_cast<size_t>(d)] = 0;
+            a.padding_begin[first + static_cast<size_t>(d)] = 0;
+            a.padding_end[first + static_cast<size_t>(d)] = 0;
             a.dilation[first + static_cast<size_t>(d)] = 1;
         }
         a.global = false;
@@ -1032,8 +1035,11 @@ Status pool1d_cuda(const Pool1DAttributes& attrs, TensorView& output,
     a.kernel_shape = {1, 1, attrs.kernel_shape};
     a.stride = {1, 1, attrs.stride};
     a.padding = {0, 0, attrs.padding};
+    a.padding_begin = {0, 0, pad_begin(attrs, 0)};
+    a.padding_end = {0, 0, pad_end(attrs, 0)};
     a.dilation = {1, 1, attrs.dilation};
     a.exclude_pad = attrs.exclude_pad;
+    a.ceil_mode = attrs.ceil_mode;
     a.add_to = attrs.add_to;
     a.global = attrs.global;
     a.output_size = {0, 1, attrs.output_size};
@@ -1042,6 +1048,8 @@ Status pool1d_cuda(const Pool1DAttributes& attrs, TensorView& output,
         a.padding[2] = resolve_leading_padding(
             input.shape(2), attrs.kernel_shape, attrs.stride, attrs.dilation, attrs.padding,
             static_cast<int>(attrs.auto_pad));
+        a.padding_begin = {0, 0, 0};
+        a.padding_end = {0, 0, 0};
     }
     a.auto_pad = PoolingAttributes::AutoPad::NOTSET;
 

@@ -346,6 +346,8 @@ inline PoolingAttributes full_extent_window(PoolingAttributes attrs, const Tenso
         attrs.kernel_shape[first + static_cast<size_t>(d)] = in.shape(2 + d);
         attrs.stride[first + static_cast<size_t>(d)] = 1;
         attrs.padding[first + static_cast<size_t>(d)] = 0;
+        attrs.padding_begin[first + static_cast<size_t>(d)] = 0;
+        attrs.padding_end[first + static_cast<size_t>(d)] = 0;
         attrs.dilation[first + static_cast<size_t>(d)] = 1;
     }
     attrs.global = false;
@@ -428,8 +430,11 @@ Status pool1d_cpu(const Pool1DAttributes& attrs, TensorView& output,
     a.kernel_shape = {1, 1, attrs.kernel_shape};
     a.stride = {1, 1, attrs.stride};
     a.padding = {0, 0, attrs.padding};
+    a.padding_begin = {0, 0, pad_begin(attrs, 0)};
+    a.padding_end = {0, 0, pad_end(attrs, 0)};
     a.dilation = {1, 1, attrs.dilation};
     a.exclude_pad = attrs.exclude_pad;
+    a.ceil_mode = attrs.ceil_mode;
     a.add_to = attrs.add_to;
     a.global = attrs.global;
     // A 2D activation reads output_size's H and W slots; H stays 1.
@@ -439,6 +444,8 @@ Status pool1d_cpu(const Pool1DAttributes& attrs, TensorView& output,
         a.padding[2] = resolve_leading_padding(input.shape(2), attrs.kernel_shape, attrs.stride,
                                                attrs.dilation, attrs.padding,
                                                static_cast<int>(attrs.auto_pad));
+        a.padding_begin = {0, 0, 0};
+        a.padding_end = {0, 0, 0};
     }
     a.auto_pad = PoolingAttributes::AutoPad::NOTSET;
 

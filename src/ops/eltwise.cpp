@@ -17,14 +17,10 @@ NNOPS_DECLARE_METAL(EltwiseAttributes, eltwise_metal)
 Status eltwise_output_desc(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
                            const TensorDesc& b_desc, TensorDesc& out)
 {
-    const TensorDesc in_desc[] = {a_desc, b_desc};
-    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
-    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
-    const std::span<const TensorDesc> inputs(in_desc, n_desc);
-
-    if (inputs.size() < 2) {
-        return Status::invalid_argument;
-    }
+    // Both operands are required: a rank-0 descriptor is a scalar value, not an
+    // absent slot. This is the one place the Conv-bias/Activation-slope "rank-0
+    // means omitted" convention does not apply.
+    const TensorDesc inputs[] = {a_desc, b_desc};
     out = broadcast_binary_output_shape(inputs)[0];
     return Status::ok;
 }
@@ -32,14 +28,9 @@ Status eltwise_output_desc(const EltwiseAttributes& attrs, const TensorDesc& a_d
 Status eltwise_validate(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
                         const TensorDesc& b_desc, const TensorDesc& out)
 {
-    const TensorDesc in_desc[] = {a_desc, b_desc};
-    size_t n_desc = sizeof(in_desc) / sizeof(in_desc[0]);
-    while (n_desc > 0 && in_desc[n_desc - 1].rank == 0) { --n_desc; }
-    const std::span<const TensorDesc> inputs(in_desc, n_desc);
-    const TensorDesc out_arr[] = {out};
-    const std::span<const TensorDesc> outputs(out_arr, 1);
+    const TensorDesc inputs[] = {a_desc, b_desc};
+    const TensorDesc outputs[] = {out};
 
-    NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 2, 1));
     const auto& a = inputs[0];
     const auto& b = inputs[1];
 

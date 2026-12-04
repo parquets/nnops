@@ -45,6 +45,7 @@
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/detail/half.hpp"
 #include "nnops/detail/assert.hpp"
+#include "nnops/detail/padding.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -457,8 +458,8 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     c.SW = static_cast<int>(attrs.stride[1]);
     c.DH = static_cast<int>(attrs.dilation[0]);
     c.DW = static_cast<int>(attrs.dilation[1]);
-    c.PH = static_cast<int>(attrs.padding[0]);
-    c.PW = static_cast<int>(attrs.padding[1]);
+    c.PH = static_cast<int>(pad_begin(attrs, 0));
+    c.PW = static_cast<int>(pad_begin(attrs, 1));
     c.karea = c.KH * c.KW;
     c.k_full = c.ic_per_group * c.karea;
 
@@ -1125,8 +1126,8 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
         const int64_t out_rs = output.row_stride_elems();
         const int SH = static_cast<int>(attrs.stride[0]);
         const int SW = static_cast<int>(attrs.stride[1]);
-        const int PH = static_cast<int>(attrs.padding[0]);
-        const int PW = static_cast<int>(attrs.padding[1]);
+        const int PH = static_cast<int>(pad_begin(attrs, 0));
+        const int PW = static_cast<int>(pad_begin(attrs, 1));
         const int DH = static_cast<int>(attrs.dilation[0]);
         const int DW = static_cast<int>(attrs.dilation[1]);
         // HWIO: one (tap, input channel) is one OC-length run.

@@ -1101,7 +1101,8 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     if (attrs.kernel_size[0] != 1 || attrs.kernel_size[1] != 1 ||
         attrs.stride[0] != 1 || attrs.stride[1] != 1 ||
         attrs.dilation[0] != 1 || attrs.dilation[1] != 1 ||
-        attrs.padding[0] != 0 || attrs.padding[1] != 0 || attrs.groups != 1) {
+        pad_begin(attrs, 0) != 0 || pad_end(attrs, 0) != 0 ||
+        pad_begin(attrs, 1) != 0 || pad_end(attrs, 1) != 0 || attrs.groups != 1) {
         return false;
     }
     const int knob = ::nnops::detail::cuda_conv_pw.load(std::memory_order_relaxed);
@@ -1263,8 +1264,8 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.sw = static_cast<int>(attrs.stride[1]);
     p.dh = static_cast<int>(attrs.dilation[0]);
     p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(attrs.padding[0]);
-    p.pw = static_cast<int>(attrs.padding[1]);
+    p.ph = static_cast<int>(pad_begin(attrs, 0));
+    p.pw = static_cast<int>(pad_begin(attrs, 1));
 
     p.in_batch = act.stride_elems(0);
     p.in_c = act.stride_elems(3);
