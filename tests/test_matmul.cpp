@@ -723,6 +723,80 @@ NNOPS_TEST(matmul_epilogue_relu) {
     NNOPS_EXPECT_NEAR(c[3], 15.0f, 1e-6f);   // relu(15) = 15
 }
 
+NNOPS_TEST(matmul_epilogue_gelu_exact) {
+    // The exact (erf) GELU rides the fp write-back for an f32 and an f16
+    // destination. The expected values are the scalar formula on the same
+    // products; the f16 case computes them from the f16-rounded operands, so
+    // only the destination's storage rounding remains.
+    const int64_t ashape[] = {3, 5};
+    const int64_t bshape[] = {5, 4};
+    auto [av, a] = test::make_random_tensor({3, 5}, -2.0f, 2.0f, 1201);
+    auto [bv, b] = test::make_random_tensor({5, 4}, -2.0f, 2.0f, 1202);
+
+    MatMulAttributes attrs{};
+    attrs.epilogue.type = EpilogueActivateType::GeluExact;
+
+    const auto expected_for = [](const std::vector<float>& av_in,
+                                 const std::vector<float>& bv_in) {
+        std::vector<float> expected(12);
+        for (int m = 0; m < 3; ++m) {
+            for (int n = 0; n < 4; ++n) {
+                float x = 0.0f;
+                for (int k = 0; k < 5; ++k) {
+                    x += av_in[static_cast<size_t>(m * 5 + k)] *
+                         bv_in[static_cast<size_t>(k * 4 + n)];
+                }
+                expected[static_cast<size_t>(m * 4 + n)] =
+                    0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f));
+            }
+        }
+        return expected;
+    };
+
+    {
+        const std::vector<float> expected = expected_for(av, bv);
+        const TensorDesc arr[] = {a.desc(), b.desc()};
+        auto descs = matmul_out_desc(attrs, arr);
+        NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f32);
+        std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+        auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
+        const TensorView ins[] = {a, b};
+        matmul_run(attrs, output, ins);
+        for (size_t i = 0; i < out_buf.size(); ++i) {
+            NNOPS_EXPECT_NEAR(out_buf[i], expected[i], 1e-5f);
+        }
+    }
+    {
+        auto a_f16 = test::f32_to_f16(av);
+        auto b_f16 = test::f32_to_f16(bv);
+        std::vector<float> av_h(a_f16.size());
+        std::vector<float> bv_h(b_f16.size());
+        for (size_t i = 0; i < a_f16.size(); ++i) {
+            av_h[i] = nnops::backend::cpu::half_to_float(a_f16[i]);
+        }
+        for (size_t i = 0; i < b_f16.size(); ++i) {
+            bv_h[i] = nnops::backend::cpu::half_to_float(b_f16[i]);
+        }
+        const std::vector<float> expected = expected_for(av_h, bv_h);
+
+        TensorView af(ashape, DataType::f16, a_f16.data());
+        TensorView bf(bshape, DataType::f16, b_f16.data());
+        const TensorDesc arr[] = {af.desc(), bf.desc()};
+        auto descs = matmul_out_desc(attrs, arr);
+        NNOPS_EXPECT_EQ(descs[0].dtype, DataType::f16);
+        std::vector<nnops::backend::cpu::half> out_buf(
+            static_cast<size_t>(descs[0].numel()));
+        auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
+        const TensorView ins[] = {af, bf};
+        matmul_run(attrs, output, ins);
+        for (size_t i = 0; i < out_buf.size(); ++i) {
+            const float got =
+                nnops::backend::cpu::half_to_float(out_buf[i]);
+            NNOPS_EXPECT_NEAR(got, expected[i], 1e-2f);
+        }
+    }
+}
+
 NNOPS_TEST(matmul_epilogue_clip_composes) {
     // The clip bounds are the other half of the epilogue contract:
     // activate(clamp(x, min_clip, max_clip)). The pure-clamp fold composes with

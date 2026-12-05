@@ -68,6 +68,8 @@ __device__ inline float device_apply_epilogue(EpilogueActivateType ep_type, floa
     }
     case EpilogueActivateType::Elu:
         return (x > 0.0f) ? x : alpha * (expf(x) - 1.0f);
+    case EpilogueActivateType::GeluExact:
+        return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
     }
     return x;
 }

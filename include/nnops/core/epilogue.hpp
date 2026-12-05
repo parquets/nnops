@@ -36,6 +36,7 @@ enum class EpilogueActivateType : uint8_t {
     HardSwish  = 7,   ///< f(x) = x * relu6(x + 3) * beta / 6
     Elu        = 8,   ///< f(x) = x > 0 ? x : alpha * (exp(x) - 1)
     Relu6      = 9,   ///< f(x) = min(max(0, x), 6)
+    GeluExact  = 10,  ///< f(x) = 0.5x(1 + erf(x/√2)) — the exact form, not Gelu's tanh
 };
 
 /// The activations the *gated* fusion points implement — Linear's gated form,

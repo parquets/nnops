@@ -74,6 +74,8 @@ __device__ inline float gemm_apply_activation(EpilogueActivateType ep, float a, 
     }
     case EpilogueActivateType::Elu:
         return (x > 0.0f) ? x : a * (expf(x) - 1.0f);
+    case EpilogueActivateType::GeluExact:
+        return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
     }
     return x;
 }

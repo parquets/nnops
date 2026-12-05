@@ -84,6 +84,8 @@ inline float apply_epilogue(const Epilogue& ep, float x)
         constexpr float c = 0.7978845608028654f; // sqrt(2/pi)
         return 0.5f * x * (1.0f + std::tanh(c * (x + 0.044715f * x * x * x)));
     }
+    case EpilogueActivateType::GeluExact:
+        return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f));
     case EpilogueActivateType::Silu:
         return x / (1.0f + std::exp(-x)); // x * sigmoid(x)
     case EpilogueActivateType::HardSwish: {
@@ -565,6 +567,21 @@ inline vec_for<T> apply_epilogue_vec(const Epilogue& ep, const T* type_tag, vec_
         constexpr float c = 0.7978845608028654f;
         return v_gelu(vx, v_set1(type_tag, 0.5f), v_set1(type_tag, 1.0f), v_set1(type_tag, c),
                       v_set1(type_tag, 0.044715f));
+    }
+    case EpilogueActivateType::GeluExact: {
+        // The erf body is f32 lanes, like the standalone activation kernel: a
+        // half row widens once and narrows once.
+        if constexpr (std::is_same_v<T, half>) {
+            v_f32x8 f = v_cvt_f16_to_f32(vx);
+            f = v_mul(v_mul(v_set1_f32x8(0.5f), f),
+                      v_add(v_set1_f32x8(1.0f),
+                            v_erf(v_mul(f, v_set1_f32x8(0.7071067811865476f)))));
+            return v_cvt_f32_to_f16(f);
+        } else {
+            return v_mul(v_mul(v_set1(type_tag, 0.5f), vx),
+                         v_add(v_set1(type_tag, 1.0f),
+                               v_erf(v_mul(vx, v_set1(type_tag, 0.7071067811865476f)))));
+        }
     }
     case EpilogueActivateType::Silu:
         return v_silu(vx, v_set1(type_tag, 1.0f));
