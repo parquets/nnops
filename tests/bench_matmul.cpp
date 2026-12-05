@@ -1803,6 +1803,16 @@ NNOPS_BENCH(matmul_i8_layer1) {
     bench_i8_case({"i8 nn 3136x576x64", 3136, 576, 64});
 }
 
+NNOPS_BENCH(matmul_i8_conv_shapes) {
+    // The bare int8 GEMM on DeepLabV3's conv products (M = pixels, K = ic*taps,
+    // N = oc), so conv2d_i8_deeplab_shapes' rows can be read against the kernel
+    // alone: the gap between a row here and the matching conv row is the
+    // gather, the A pack and the epilogue.
+    bench_i8_case({"i8 nn 7500x2048x256", 7500, 2048, 256});
+    bench_i8_case({"i8 nn 7500x4608x512", 7500, 4608, 512});
+    bench_i8_case({"i8 nn 7500x18432x256", 7500, 18432, 256});
+}
+
 NNOPS_BENCH(matmul_f32_vit_qkv) {
     // timm's ViT keeps the batch axis second, so the QKV projection arrives as
     // [197, 1, 768] x [768, 2304]. ONNX reads that as 197 batches of M = 1,

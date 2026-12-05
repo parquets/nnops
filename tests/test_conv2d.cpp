@@ -2915,6 +2915,48 @@ NNOPS_TEST(conv2d_i8_threaded_matches_serial) {
     }
 }
 
+NNOPS_TEST(conv2d_i8_many_oc_blocks_matches_ref) {
+    // Eight oc blocks over one pixel tile: the column-inner loop gathers and
+    // packs A once per tile and every block then multiplies those panels. A
+    // pack sized for the first block only, or a block that walks on to the
+    // next weight panel's bytes, shows here as a wrong tail of output
+    // channels. The destination is u8 with the int32 bias a folded QDQ graph
+    // hands the conv, so the requantizing store is the one that runs.
+    QCase c;
+    c.ishape = {1, 64, 14, 14};
+    c.wshape = {1024, 64, 3, 3};
+    c.kh = c.kw = 3;
+    c.sh = c.sw = 1;
+    c.ph = c.pw = 1;
+    c.act = DataType::u8;
+    c.out = DataType::u8;
+    c.zp_x = 128;
+    c.zp_out = -11;
+    c.asym_w = false; // the fused store: no weight zero point to compensate
+    c.bias = true;
+    c.seed = 9001;
+
+    for (const bool packed : {false, true}) {
+        const std::string diff = run_q_case(c, {}, /*exact=*/true, packed);
+        if (!diff.empty()) {
+            throw std::runtime_error(std::string(packed ? "packed: " : "raw: ") + diff);
+        }
+    }
+    // A weight-axis split starts a task mid-oc-block, so the first block of a
+    // chunk is short and the rest are whole.
+    for (int nthreads : {2, 4, 20}) {
+        SimplePool pool(nthreads);
+        ComputeContext ctx;
+        ctx.cpu = pool.cpu;
+        ctx.cpu.num_threads = [nthreads] { return nthreads; };
+        ctx.cpu.thread_slots = [nthreads] { return nthreads; };
+        const std::string diff = run_q_case(c, ctx, /*exact=*/true);
+        if (!diff.empty()) {
+            throw std::runtime_error(diff + " (" + std::to_string(nthreads) + " threads)");
+        }
+    }
+}
+
 // ============================================================
 // Shape sweeps — the route gates and block tails on odd geometries
 // ============================================================

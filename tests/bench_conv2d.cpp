@@ -363,7 +363,8 @@ struct AbFp : AbLayer {
 // ============================================================
 
 struct AbI8 : AbLayer {
-    explicit AbI8(const Shape& c, bool folded = false) : s(c) {
+    explicit AbI8(const Shape& c, bool folded = false, bool i32_bias = false)
+        : s(c), i32_bias_(i32_bias) {
         icg = c.IC / c.groups;
         const int64_t ish[] = {c.N, c.IH, c.IW, c.IC};  // channel-last
         const int64_t wsh[] = {c.OC, icg, c.KH, c.KW};        // OIHW
@@ -436,7 +437,17 @@ struct AbI8 : AbLayer {
                              act_cl.data(), TensorLayout::NHWC, qa);
         w_nhwc  = TensorView(std::span<const int64_t>(wsh_cl, 4), DataType::s8,
                              w_hwio.data(), TensorLayout::HWIO, qw);
-        b_v     = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32, bias.data());
+        if (i32_bias_) {
+            // What the QDQ fold hands a conv: b_i32 = round(b / (s_a*s_b)).
+            bias_i32.resize(static_cast<size_t>(c.OC));
+            for (int64_t oc = 0; oc < c.OC; ++oc) {
+                bias_i32[static_cast<size_t>(oc)] = static_cast<int32_t>(std::nearbyintf(
+                    bias[static_cast<size_t>(oc)] / (s_x * w_s[static_cast<size_t>(oc)])));
+            }
+            b_v = TensorView(std::span<const int64_t>(bsh, 1), DataType::s32, bias_i32.data());
+        } else {
+            b_v = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32, bias.data());
+        }
 
         const TensorDesc d0[] = {in_nhwc.desc(), w_nhwc.desc(), b_v.desc()};
         const auto od = bconv_desc(attrs, d0);
@@ -487,6 +498,8 @@ struct AbI8 : AbLayer {
     TensorView in_nhwc, w_nhwc, b_v;
     TensorView out_nhwc;
     bool folded_ = false;
+    bool i32_bias_ = false;
+    std::vector<int32_t> bias_i32;
 };
 
 // ============================================================
@@ -1132,7 +1145,8 @@ struct AbPacked {
 /// Same buffers as AbI8: the s8 blob is the weight panels plus the per-channel
 /// sums the epilogue compensates with.
 struct AbPackedI8 : AbI8 {
-    explicit AbPackedI8(const Shape& c, bool folded = false) : AbI8(c, folded) {
+    explicit AbPackedI8(const Shape& c, bool folded = false, bool i32_bias = false)
+        : AbI8(c, folded, i32_bias) {
         Conv2DAttributes pattrs{};
         pattrs.kernel_size = {c.KH, c.KW};
         pattrs.stride = {c.SH, c.SW};
@@ -1407,6 +1421,41 @@ NNOPS_BENCH(conv2d_i8_layer1_probe) {
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
     std::printf("  conv i8 layer1: %.3f ms  %.1f GOPS\n", ms, l.work / ms / 1e6);
+}
+
+NNOPS_BENCH(conv2d_i8_deeplab_shapes) {
+    // DeepLabV3's own conv geometries (75x100 planes), one row per distinct
+    // shape, as a quantized graph runs them: u8 destination on the folded Q2
+    // grid with the round trip in the store, and the int32 bias the
+    // QuantOutputFusion pass hands the conv. Lines up row by row with
+    // onnxruntime's per-node profile of the same model.
+    const std::vector<Shape> shapes = {
+        {"aspp 1x1 75x100 2048->256", 1, 2048, 75, 100, 256, 1, 1},
+        {"aspp 3x3 75x100 2048->256", 1, 2048, 75, 100, 256, 3, 3, 1, 1, 1, 1},
+        {"l4c2 3x3 75x100 512->512",  1,  512, 75, 100, 512, 3, 3, 1, 1, 1, 1},
+        {"l4c1 1x1 75x100 2048->512", 1, 2048, 75, 100, 512, 1, 1},
+        {"l4ds 1x1 75x100 1024->2048", 1, 1024, 75, 100, 2048, 1, 1, 2, 2},
+        {"l4c3 1x1 75x100  512->2048", 1,  512, 75, 100, 2048, 1, 1},
+        {"proj 1x1 75x100 1280->256", 1, 1280, 75, 100, 256, 1, 1},
+        {"l3c2 3x3 75x100  256->256",  1,  256, 75, 100, 256, 3, 3, 1, 1, 1, 1},
+        {"l4c2 3x3 75x100 1024->1024", 1, 1024, 75, 100, 1024, 3, 3, 1, 1, 1, 1},
+    };
+    const ComputeContext ctx = nnops::test::bench_context();
+    std::printf("    %-30s %9s %8s\n", "layer", "ms", "GOPS");
+    for (const auto& c : shapes) {
+        AbPackedI8 l(c, /*folded=*/true, /*i32_bias=*/true);
+        for (int i = 0; i < 3; ++i) {
+            l.run_packed(ctx);
+        }
+        constexpr int iters = 10;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            l.run_packed(ctx);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        std::printf("    %-30s %9.3f %8.1f\n", c.name, ms, l.work / ms / 1e6);
+    }
 }
 
 NNOPS_BENCH(conv2d_i8_layer1_folded_probe) {
