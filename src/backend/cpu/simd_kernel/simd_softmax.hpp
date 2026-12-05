@@ -71,6 +71,14 @@ inline void softmax_per_lane(const T* x, T* y, int64_t D, int64_t stride, bool l
     }
 }
 
+/// The softmax exponent floor. exp(-80) is 1.8e-35 — a normal number — while
+/// anything below about -87 lands in the denormal range, where x86 runs
+/// 30-100x slower unless the caller enabled flush-to-zero. A masked lane
+/// (attention's -100 bias is the common one) otherwise poisons the whole row's
+/// exp, sum and P-V GEMM with denormals. Clamping the exponent keeps the
+/// error below 1e-35 of a sum that is at least 1, which is what FTZ would do.
+constexpr float kSoftmaxExpFloor = -80.0f;
+
 template <typename T, bool HasMask> inline auto softmax_xm(const T* x, const T* mask, int64_t i)
 {
     if constexpr (HasMask) {
@@ -130,12 +138,13 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
         auto v_sum = v_zero(x);
         auto v_neg_max = v_set1(x, neg_max);
         auto v_inv_T = v_set1(x, inv_T);
+        auto v_floor = v_set1(x, kSoftmaxExpFloor);
         for (; i + L <= D; i += L) {
             auto v = v_add(softmax_xm<T, HasMask>(x, mask, i), v_neg_max);
             if (inv_T != 1.0f) {
                 v = v_mul(v, v_inv_T);
             }
-            v = v_exp(v);
+            v = v_exp(v_max(v, v_floor));
             if (store_exp) {
                 v_store(y + i, v);
             }
@@ -144,7 +153,11 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
         sum_exp = v_reduce_sum(v_sum);
     }
     for (; i < D; ++i) {
-        float val = std::exp((softmax_xm_scalar<T, HasMask>(x, mask, i) - max_val) * inv_T);
+        float t = (softmax_xm_scalar<T, HasMask>(x, mask, i) - max_val) * inv_T;
+        if (t < kSoftmaxExpFloor) {
+            t = kSoftmaxExpFloor;
+        }
+        const float val = std::exp(t);
         if (store_exp) {
             s_store(&y[i], val);
         }
@@ -217,19 +230,24 @@ inline float softmax_row_exp_sum(const T* x, T* y, int64_t n, float ref_max, flo
         auto v_sum = v_zero(x);
         auto v_neg_ref = v_set1(x, -ref_max);
         auto v_inv_T = v_set1(x, inv_T);
+        auto v_floor = v_set1(x, kSoftmaxExpFloor);
         for (; i + L <= n; i += L) {
             auto v = v_add(v_load(x + i), v_neg_ref);
             if (inv_T != 1.0f) {
                 v = v_mul(v, v_inv_T);
             }
-            v = v_exp(v);
+            v = v_exp(v_max(v, v_floor));
             v_store(y + i, v);
             v_sum = v_add(v_sum, v);
         }
         sum = v_reduce_sum(v_sum);
     }
     for (; i < n; ++i) {
-        float val = std::exp((s_load(&x[i]) - ref_max) * inv_T);
+        float t = (s_load(&x[i]) - ref_max) * inv_T;
+        if (t < kSoftmaxExpFloor) {
+            t = kSoftmaxExpFloor;
+        }
+        const float val = std::exp(t);
         s_store(&y[i], val);
         sum += val;
     }
