@@ -57,7 +57,8 @@ PackedWeightOffsets packed_weight_offsets(const RecurrentPackedHeader& h) noexce
     const MatMulPackedB wg = w_pack_geom(h.total_cols, h.input, dt);
     o.w = take(packed_b_numel(h.total_cols, wg.total));
     for (int64_t ph = 0; ph < h.nphases; ++ph) {
-        const MatMulPackedB rg = matmul_packed_b_geom(h.phase_cols[ph], h.hidden, dt);
+        const MatMulPackedB rg = matmul_packed_b_geom(h.phase_cols[ph], h.hidden, dt,
+                                                      /*segmented=*/false);
         o.r[ph] = take(packed_b_numel(h.phase_cols[ph], rg.total));
     }
     for (int64_t ph = 0; ph < h.nphases; ++ph) {
@@ -127,7 +128,8 @@ void pack_direction(const RecurrentParams& p, const RecurrentPackedHeader& h, co
         TensorView pv = packed_view(h.total_cols, wg.total, reinterpret_cast<T*>(base + o.w),
                                     w_pack_is_za(wg) ? TensorLayout::PackedBSme :
                                                        TensorLayout::PackedB);
-        matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx);
+        matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx,
+                             /*segmented=*/false);
     }
 
     for (int64_t ph = 0; ph < h.nphases; ++ph) {
@@ -140,10 +142,12 @@ void pack_direction(const RecurrentParams& p, const RecurrentPackedHeader& h, co
             int64_t sh[2] = {h.phase_cols[ph], H};
             TensorView rv(std::span<const int64_t>(sh, 2), dt, raw,
                           H * static_cast<int64_t>(sizeof(T)));
-            const MatMulPackedB rg = matmul_packed_b_geom(h.phase_cols[ph], H, dt);
+            const MatMulPackedB rg = matmul_packed_b_geom(h.phase_cols[ph], H, dt,
+                                                          /*segmented=*/false);
             TensorView pv =
                 packed_view(h.phase_cols[ph], rg.total, reinterpret_cast<T*>(base + o.r[ph]));
-            matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx);
+            matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx,
+                             /*segmented=*/false);
         }
 
         // Rbh belongs after the recurrent product under linear_before_reset, so

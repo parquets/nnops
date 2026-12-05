@@ -159,7 +159,7 @@ struct PackedBView {
     const void* base = nullptr;
     int64_t ldd = 0; // panel pitch: elements for fp, bytes for int8
     int64_t np = 0;  // panels per segment (int8 only)
-    int64_t seg = 0; // k segment length (int8 only; 0 = the whole K)
+    int64_t seg = 0; // k segment length (int8, f32/f16 blobs; 0 = the whole K)
 
     bool ok() const noexcept { return base != nullptr; }
 };

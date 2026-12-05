@@ -175,7 +175,7 @@ inline MatMulPackedB w_pack_geom(int64_t cols, int64_t input, DataType dt) noexc
         return g;
     }
 #endif
-    return matmul_packed_b_geom(cols, input, dt);
+    return matmul_packed_b_geom(cols, input, dt, /*segmented=*/false);
 }
 
 /// True when @p g is the ZA geometry (the panel width is the tile's).

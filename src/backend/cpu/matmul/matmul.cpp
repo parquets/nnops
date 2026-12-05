@@ -117,10 +117,19 @@ template <class T> struct FpRoute {
     /// whole-K panel per call, negated so the tile reads it as a blob.
     static constexpr int64_t ldb_packed = -1;
 
-    /// The blob's panel for (k block, panel) and the pitch to walk it: the
-    /// k-block's slice of a k-major panel, panels `ldd` apart.
+    /// The blob's panel for (k block, panel) and the pitch to walk it.
+    ///
+    /// A segmented blob (f32/f16; see matmul_packed_b_geom) keeps a k-block's
+    /// panels contiguous at the per-call pack's stride, so the whole Nc goes to
+    /// one microkernel call — `-1` is that "this call's own panels" form. The
+    /// whole-K blob puts panels `ldd` apart and the walk drops to one call per
+    /// panel, so it names the stride explicitly.
     static std::pair<const T*, int64_t> prepacked_addr(const PackedBView& pb, int64_t panel0, int k)
     {
+        if (pb.seg > 0) {
+            const int64_t block = static_cast<int64_t>(k) / pb.seg;
+            return {static_cast<const T*>(pb.base) + (block * pb.np + panel0) * pb.ldd, -1};
+        }
         return {static_cast<const T*>(pb.base) + panel0 * pb.ldd +
                     static_cast<int64_t>(k) * b_panel_w(),
                 -pb.ldd};

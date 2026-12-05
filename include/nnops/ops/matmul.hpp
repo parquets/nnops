@@ -26,11 +26,13 @@
 ///
 /// prepack is a caller-driven pair: matmul_prepack_weight_desc() answers the blob that
 /// sizes the buffer (unsupported when this B has no packed form), and
-/// matmul_prepack_weight() fills the caller's storage. A float blob holds the whole K,
-/// which is what makes it independent of the per-call plan -- and why alpha,
-/// which otherwise rides the RHS pack, must be 1. The segmented int8 blob has
-/// its panel correction block read at the call's kc, so the plan pins kc to one
-/// segment instead, and only an s8 activation can read it. On an SME machine an
+/// matmul_prepack_weight() fills the caller's storage. A float blob is cut into
+/// k segments of a divisor of K (see matmul_packed_b_geom), so one segment's
+/// panels are contiguous at the pack's own stride; the plan pins kc to a
+/// segment. That is why alpha, which otherwise rides the RHS pack, must be 1.
+/// The segmented int8 blob has its panel correction block read at the call's
+/// kc, so its plan pins kc to one segment instead, and only an s8 activation
+/// can read it. On an SME machine an
 /// s8 weight prepacked for an integral output takes the ZA blob instead: raw B,
 /// whole K, s8 and u8 activations both, and an fp output decodes it once. A
 /// packed B carries N but no K: the check takes K from A, and the

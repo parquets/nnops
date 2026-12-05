@@ -115,7 +115,7 @@ Status build_plan(const RecurrentParams& p, const ComputeContext& ctx, RecPlan& 
             g.rgeo = q8_pack_geom(g.cols, H);
             g.q8_kc = q8_k_block(q8_geom_is_za(g.rgeo), H);
         } else {
-            g.rgeo = matmul_packed_b_geom(g.cols, H, p.dtype);
+            g.rgeo = matmul_packed_b_geom(g.cols, H, p.dtype, /*segmented=*/false);
             if (!g.rgeo.ok()) {
                 return Status::invalid_argument;
             }

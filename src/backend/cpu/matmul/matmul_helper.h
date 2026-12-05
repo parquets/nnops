@@ -878,18 +878,20 @@ void xor0x80_i8(int8_t* p, int nbytes);
 // query the ops hand back, the pack, and the kernel that reads it later.
 //
 // The layout is the per-call one, one level up: ceil(N/nr_max) panels of
-// nr_max columns, each [K][nr_max] k-major with the columns past N zero-filled,
-// `ldd` elements apart. Packing at full K is what makes the float blobs
-// independent of the plan (kc follows M and the worker count), and why alpha, a
-// per-call scale that otherwise rides the RHS pack, must be 1 here.
+// nr_max columns, each [seg][nr_max] k-major with the columns past N
+// zero-filled, `ldd` elements apart. `seg` is a divisor of K no longer than the
+// dtype's kc cap, so the plan can pin kc to one segment; the tile walk then
+// reads a block's panels contiguously — the same shape a per-call pack writes —
+// and the microkernel covers the whole N block in one call. A K with no useful
+// divisor (or a consumer with its own whole-K panel walk) keeps seg 0, one
+// panel per k, which the walk reads with an explicit negative pitch.
 //
-// An int8 blob is the one exception, and the correction block is why: on x86 a
+// An int8 blob is cut the same way, and the correction block is why: on x86 a
 // panel carries 16 int32 of -128·Σ_k B[k,n] right after its data, and the kernel
-// reads them at the call's own kc. So the blob is cut into k segments of at most
+// reads them at the call's own kc. So it is cut into k segments of at most
 // KC_CAP_I8, each its own sequence of np panels at int8_panel_stride(segment),
-// and the plan pins kc to one segment. `seg` is that length; the float blobs
-// leave it 0, their panels already span the whole K. Last segment sits at a
-// whole panel slot too: a caller never has to read its shorter pitch.
+// and the plan pins kc to one segment. Last segment sits at a whole panel slot
+// too: a caller never has to read its shorter pitch.
 //
 // That segmented int8 blob is what the planned and dequantizing routes read. On
 // an SME machine an s8 weight prepacked for an integral destination instead
@@ -902,7 +904,7 @@ struct MatMulPackedB {
     int64_t nr = 0;    ///< panel width (the arch's uniform RHS width)
     int64_t ldd = 0;   ///< panel stride: elements (fp), bytes (int8)
     int64_t np = 0;    ///< ceil(N / nr)
-    int64_t seg = 0;   ///< k segment length (int8); 0 = the whole K
+    int64_t seg = 0;   ///< k segment length (int8, and f32/f16 panel blobs); 0 = the whole K
     int64_t total = 0; ///< the blob's numel: np × ldd, × ⌈K/seg⌉ for int8
 
     bool ok() const noexcept { return total > 0; }
@@ -911,7 +913,15 @@ struct MatMulPackedB {
 /// The blob's geometry for a product N wide and K deep. `ok()` is false for a
 /// dtype with no packed RHS route (anything but f32, f16 and s8), and for a
 /// non-positive extent.
-MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype) noexcept;
+///
+/// A float blob is cut into k segments of `seg` rows (a divisor of K), so one
+/// segment's panels sit contiguously at the per-call pack's stride — that is
+/// what lets the tile walk hand a whole N block to one microkernel call. The
+/// matmul routes want that; a consumer with its own whole-K panel walk (the
+/// recurrent driver's projection, Conv3D's implicit GEMM) passes
+/// @p segmented = false for the older [panel][K] layout.
+MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype,
+                                   bool segmented = true) noexcept;
 
 /// The SME blob's geometry: the ZA kernels' [⌈N/64⌉] blocks, `ldd` the stride
 /// between them over the whole K (f32 K·64, f16 ⌈K/2⌉·128, s8 ⌈K/4⌉·256).
@@ -960,9 +970,10 @@ void matmul_packed_b_sme_i8_pack(const TensorView& raw, TensorView& packed, bool
 /// different K, which is otherwise indistinguishable from a correct one.
 bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept;
 
-/// Fill @p packed, sized from matmul_packed_b_desc, from the raw B.
+/// Fill @p packed, sized from matmul_packed_b_desc, from the raw B. @p segmented
+/// must name the same geometry the reader resolves (see matmul_packed_b_geom).
 void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transpose_b,
-                          const ComputeContext& ctx);
+                          const ComputeContext& ctx, bool segmented = true);
 
 /// Σ_k B[k,n] per column, read out of an int8 blob's panels: the int8 output
 /// pass needs it when the activation zero point is not symmetric, and a packed

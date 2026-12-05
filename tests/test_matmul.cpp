@@ -3769,12 +3769,20 @@ NNOPS_TEST(matmul_prepacked_b) {
             const TensorView pins[] = {a, packed};
             NNOPS_EXPECT_EQ(matmul_run(attrs, po, pins, {}), Status::ok);
 
-            if (c.bitwise) {
+            const float tol = std::is_same_v<T, float> ? 1e-5f : kF16AccumTol;
+            // A prepacked float blob pins kc at its k segment, so its
+            // k-blocking — and with it the summation order — can differ from
+            // the raw route's solver-chosen kc. The two are bit-exact only when
+            // the block boundaries agree.
+            const cpu::MatMulPackedB bg =
+                cpu::matmul_packed_b_geom(c.N, c.K, dt);
+            const cpu::MatMulPlan raw_plan =
+                cpu::get_matmul_plan(attrs, a.desc(), b.desc(), 1);
+            if (c.bitwise && (bg.seg == 0 || bg.seg == raw_plan.kc)) {
                 NNOPS_EXPECT_TRUE(std::memcmp(raw.data(), pk.data(),
                                               raw.size() * sizeof(T)) == 0);
                 continue;
             }
-            const float tol = std::is_same_v<T, float> ? 1e-5f : kF16AccumTol;
             for (size_t i = 0; i < raw.size(); ++i) {
                 const float e = cast_from<T>(raw[i]);
                 NNOPS_EXPECT_NEAR(cast_from<T>(pk[i]), e, tol * std::max(1.0f, std::abs(e)));

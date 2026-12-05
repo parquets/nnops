@@ -424,7 +424,8 @@ void pack_fp_weights(const Run<T>& run, int64_t d, Arena& arena, const ComputeCo
                                                                  plan.wgeo.total)),
                                     w_pack_is_za(plan.wgeo) ? TensorLayout::PackedBSme :
                                                               TensorLayout::PackedB);
-        matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx);
+        matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx,
+                             /*segmented=*/false);
         dw.w = pv.ptr<T>();
     }
 
@@ -444,7 +445,8 @@ void pack_fp_weights(const Run<T>& run, int64_t d, Arena& arena, const ComputeCo
             TensorView rv(std::span<const int64_t>(sh, 2), run.p.dtype, raw, run.H * esz);
             TensorView pv = packed_view(g.cols, g.rgeo.total,
                                         arena.take<T>(packed_b_numel(g.cols, g.rgeo.total)));
-            matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx);
+            matmul_packed_b_pack(rv, pv, /*transpose_b=*/true, ctx,
+                             /*segmented=*/false);
             dw.r[ph] = pv.ptr<T>();
         }
 

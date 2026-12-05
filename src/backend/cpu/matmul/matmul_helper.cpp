@@ -557,7 +557,37 @@ void tile_mma_direct(int Mc, int Nc, int Kc, bfloat16* c, int ldc, const bfloat1
 
 // ---- the blob ---------------------------------------------------------
 
-MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype) noexcept
+namespace {
+
+/// The k segment a float blob is cut into: the largest divisor of @p K no
+/// longer than @p cap, or 0 when that is too small to be a useful k-block.
+///
+/// The per-call pack lays a k-block's panels contiguously at `ldd_b(kc)`, which
+/// is what lets the tile walk hand the whole Nc to one microkernel call and
+/// share the packed A across panels. A whole-K blob instead puts panels `ldd`
+/// apart, and the walk falls back to one call per panel with A re-read each
+/// time — 3–8% on the ViT/DepthAnything shapes. Cutting the blob at a divisor
+/// of K keeps every block full, so the segmented blob reads exactly like a
+/// per-call pack.
+constexpr int64_t kMinFloatSegment = 32;
+
+int64_t float_b_segment(int64_t K, int64_t cap) noexcept
+{
+    if (K <= 0 || cap <= 0) {
+        return 0;
+    }
+    for (int64_t s = std::min<int64_t>(K, cap); s >= 1; --s) {
+        if (K % s == 0) {
+            return s >= kMinFloatSegment ? s : 0;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype,
+                                   bool segmented) noexcept
 {
     MatMulPackedB g;
     if (N <= 0 || K <= 0) {
@@ -597,11 +627,27 @@ MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype) noexcep
     const int64_t nr = (dtype == DataType::f16) ? NR_MAX_F16 : NR_MAX_F32;
     const int64_t esz = static_cast<int64_t>(data_type_size(dtype));
     g.nr = nr;
+    g.np = (N + nr - 1) / nr;
+    // Segmented like the int8 blob (see float_b_segment): the plan pins kc to
+    // the segment, and each k-block's panels sit contiguously at the per-call
+    // pack's stride. A K with no useful divisor keeps the whole-K slot.
+    const int64_t seg = segmented
+                            ? float_b_segment(K, dtype == DataType::f16 ? KC_CAP_F16
+                                                                        : KC_CAP_F32)
+                            : 0;
+    if (seg > 0) {
+        g.seg = seg;
+        g.ldd = static_cast<int64_t>(
+                    mma_pack_align(static_cast<size_t>(nr * seg) *
+                                   static_cast<size_t>(esz))) /
+                esz;
+        g.total = (K / seg) * g.np * g.ldd;
+        return g;
+    }
     // The same aligned slot the per-call pack uses, only at the whole K.
     g.ldd = static_cast<int64_t>(
                 mma_pack_align(static_cast<size_t>(nr * K) * static_cast<size_t>(esz))) /
             esz;
-    g.np = (N + nr - 1) / nr;
     g.total = g.np * g.ldd;
     return g;
 }
@@ -739,7 +785,7 @@ bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept
 }
 
 void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transpose_b,
-                          const ComputeContext& ctx)
+                          const ComputeContext& ctx, bool segmented)
 {
     const DataType dt = packed.data_type();
     const bool trans = transpose_b;
@@ -760,7 +806,7 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
 #endif
         return;
     }
-    const MatMulPackedB g = matmul_packed_b_geom(N, K, dt);
+    const MatMulPackedB g = matmul_packed_b_geom(N, K, dt, segmented);
     NNOPS_ASSERT(g.ok() && "matmul_packed_b_pack: no packed form for this B");
     NNOPS_ASSERT(packed.numel() == packed_b_numel(g, N) &&
                  "matmul_packed_b_pack: the buffer does not match the geometry");
@@ -768,7 +814,6 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
     const int64_t lds = raw.row_stride_elems();
     const int ldd = static_cast<int>(g.ldd);
     const int lds_i = static_cast<int>(lds);
-    const int kc = static_cast<int>(K);
 
     if (dt == DataType::s8) {
         // One cell per (k segment, panel). The correction block is the s8 A
@@ -799,30 +844,38 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
         return;
     }
 
-    // Panels are independent: one contiguous range per task, each panel packed
-    // by the same kernel the per-call route runs on a k-block.
-    const int64_t tasks = std::min<int64_t>(g.np, std::max<int64_t>(ctx.cpu.thread_count(), 1));
+    // Cells are independent: one (k segment, panel) each, packed by the same
+    // kernel the per-call route runs on a k-block. A whole-K blob (bf16, or a
+    // K with no usable divisor) has one cell per panel.
+    const int64_t nb = g.seg > 0 ? K / g.seg : 1;
+    const int64_t block_k = g.seg > 0 ? g.seg : K;
+    const int64_t cells = nb * g.np;
+    const int64_t tasks =
+        std::min<int64_t>(cells, std::max<int64_t>(ctx.cpu.thread_count(), 1));
     ctx.cpu.run(0, tasks, [&](int64_t t) {
-        const int64_t p0 = t * g.np / tasks;
-        const int64_t p1 = (t + 1) * g.np / tasks;
-        for (int64_t p = p0; p < p1; ++p) {
+        const int64_t c0 = t * cells / tasks;
+        const int64_t c1 = (t + 1) * cells / tasks;
+        for (int64_t c = c0; c < c1; ++c) {
+            const int64_t p = c % g.np;
+            const int64_t k0 = (c / g.np) * block_k;
             const int64_t n_start = p * g.nr;
             const int w = static_cast<int>(std::min<int64_t>(g.nr, N - n_start));
-            const int64_t src_off = trans ? n_start * lds : n_start;
+            const int64_t src_off = trans ? n_start * lds + k0 : k0 * lds + n_start;
+            const int kc_seg = static_cast<int>(block_k);
             if (dt == DataType::f32) {
                 const float* src = raw.ptr<float>() + src_off;
-                float* dst = packed.ptr<float>() + p * g.ldd;
-                tile_pack_rhs(trans, w, kc, dst, ldd, src, lds_i, 1.0f);
+                float* dst = packed.ptr<float>() + c * g.ldd;
+                tile_pack_rhs(trans, w, kc_seg, dst, ldd, src, lds_i, 1.0f);
             } else if (dt == DataType::f16) {
                 const half* src = raw.ptr<half>() + src_off;
-                half* dst = packed.ptr<half>() + p * g.ldd;
-                tile_pack_rhs(trans, w, kc, dst, ldd, src, lds_i, 1.0f);
+                half* dst = packed.ptr<half>() + c * g.ldd;
+                tile_pack_rhs(trans, w, kc_seg, dst, ldd, src, lds_i, 1.0f);
             }
 #ifdef NNOPS_ARCH_AARCH64
             else {
                 const bfloat16* src = raw.ptr<bfloat16>() + src_off;
-                bfloat16* dst = packed.ptr<bfloat16>() + p * g.ldd;
-                tile_pack_rhs(trans, w, kc, dst, ldd, src, lds_i, 1.0f);
+                bfloat16* dst = packed.ptr<bfloat16>() + c * g.ldd;
+                tile_pack_rhs(trans, w, kc_seg, dst, ldd, src, lds_i, 1.0f);
             }
 #endif
         }
@@ -1047,6 +1100,22 @@ MatMulPlan get_matmul_plan(const MatMulAttributes& attrs, const TensorDesc& a_de
         choose_tile_impl(M, N, K, geom->mr_max, geom->nr_max, geom->elem, num_threads, plan.split_n,
                          geom->kc_cap, bg.seg, features.l1_cache_size(),
                          features.l2_shared_cache_size(), plan.mc, plan.nc, plan.kc);
+    } else if (packed_b && b_desc.layout != TensorLayout::PackedBSme &&
+               (dt_b == DataType::f32 || dt_b == DataType::f16)) {
+        // A segmented float blob reads like a per-call pack only when one
+        // k-block is one segment, so kc is frozen at the segment length (see
+        // float_b_segment). A whole-K blob keeps the solver's own kc.
+        const MatMulPackedB bg = matmul_packed_b_geom(N, K, dt_b);
+        if (bg.seg > 0) {
+            choose_tile_impl(M, N, K, geom->mr_max, geom->nr_max, geom->elem, num_threads,
+                             plan.split_n, geom->kc_cap, bg.seg,
+                             features.l1_cache_size(), features.l2_shared_cache_size(),
+                             plan.mc, plan.nc, plan.kc);
+        } else {
+            choose_matmul_tile(M, N, K, geom->mr_max, geom->nr_max, geom->elem, num_threads,
+                               plan.split_n, geom->kc_cap, features.l1_cache_size(),
+                               features.l2_shared_cache_size(), plan.mc, plan.nc, plan.kc);
+        }
     } else {
         choose_matmul_tile(M, N, K, geom->mr_max, geom->nr_max, geom->elem, num_threads,
                            plan.split_n, geom->kc_cap, features.l1_cache_size(),

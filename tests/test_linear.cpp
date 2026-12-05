@@ -28,6 +28,7 @@
 /// outputs are bit-identical at every size.
 
 #include "nnops/ops/linear.hpp"
+#include "backend/cpu/matmul/matmul_helper.h"    // the blob geometry / plan kc"
 #include "nnops/core/quant_params.hpp"
 #include "nnops/detail/q4.hpp"
 #include "nnops/detail/half.hpp"
@@ -836,12 +837,21 @@ void check_prepacked_weight(const PrepackShape& c, uint64_t seed,
     pins[1] = packed;
     NNOPS_EXPECT_EQ(linear_run(attrs, ow, pins, {}), Status::ok);
 
-    if (bitwise) {
+    const float tol = std::is_same_v<T, half> ? test::kF16AccumTol : 1e-5f;
+    // A prepacked float blob pins kc at its k segment; when that differs from
+    // the raw route's solver-chosen kc the summation order moves, so the two
+    // agree to rounding rather than bit for bit.
+    nnops::MatMulAttributes ma;
+    ma.transpose_b = true;  // Linear's weight is [N, K]
+    const nnops::backend::cpu::MatMulPackedB bg =
+        nnops::backend::cpu::matmul_packed_b_geom(c.N, c.K, dt);
+    const nnops::backend::cpu::MatMulPlan raw_plan =
+        nnops::backend::cpu::get_matmul_plan(ma, x.desc(), weight.desc(), 1);
+    if (bitwise && (bg.seg == 0 || bg.seg == raw_plan.kc)) {
         NNOPS_EXPECT_TRUE(std::memcmp(got.data(), want.data(),
                                       got.size() * sizeof(T)) == 0);
         return;
     }
-    const float tol = std::is_same_v<T, half> ? test::kF16AccumTol : 1e-5f;
     for (size_t i = 0; i < got.size(); ++i) {
         const float e = to_f(want[i]);
         NNOPS_EXPECT_NEAR(to_f(got[i]), e, tol * std::max(1.0f, std::abs(e)));

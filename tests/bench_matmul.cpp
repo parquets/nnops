@@ -1845,6 +1845,73 @@ NNOPS_BENCH(matmul_f32_vit_qkv) {
     run(false, "[197,768]");
 }
 
+NNOPS_BENCH(matmul_f32_vit_mlp) {
+    // The transformer block's GEMMs at the shapes the ViT/DepthAnything graphs
+    // run them, with the weight prepacked the way MatMulLayer prepares it at
+    // plan time. Both arms are the same kernel; the difference is the per-call
+    // B pack the packed blob saves.
+    const struct {
+        const char* tag;
+        int64_t M, K, N;
+    } shapes[] = {
+        {"vit qkv ", 197, 768, 2304},
+        {"vit mlp1", 197, 768, 3072},
+        {"vit mlp2", 197, 3072, 768},
+        {"vit proj", 197, 768, 768},
+        {"da qkv  ", 1370, 384, 1152},
+        {"da proj ", 1370, 384, 384},
+        {"da mlp1 ", 1370, 384, 1536},
+        {"da mlp2 ", 1370, 1536, 384},
+    };
+    for (const auto& s : shapes) {
+        RouteAB<float> r(s.M, s.K, s.N, /*transpose_a=*/false, 7);
+        const TensorView bq[] = {r.b};
+        TensorView q;
+        TensorView oq[] = {q};
+        r.op->prepackWeights(bq, oq);
+        q = oq[0];
+        if (q.rank() != 2) {
+            std::printf("  %s: no packed form\n", s.tag);
+            continue;
+        }
+        std::vector<float> blob(static_cast<size_t>(q.desc().numel()), 0.0f);
+        TensorView fill(q.shape_span(), q.data_type(), blob.data(), q.pitch(),
+                        q.layout(), r.b.quant_params());
+        TensorView oq2[] = {fill};
+        r.op->prepackWeights(bq, oq2);
+        const TensorView packed = oq2[0];
+        const TensorView packed_ins[] = {r.a, packed};
+        const ComputeContext ctx = nnops::test::bench_context();
+        const auto packed_gflops = [&] {
+            for (int i = 0; i < 2; ++i) {
+                r.op->compute(r.out, packed_ins, ctx);
+            }
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            for (int i = 0; i < 6; ++i) {
+                r.op->compute(r.out, packed_ins, ctx);
+            }
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            const double ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count() / 6;
+            return 2.0 * s.M * s.N * s.K / ms / 1e6;
+        };
+        // Interleaved rounds: the host drifts, so compare medians.
+        std::vector<double> raw(3), pk(3);
+        for (int round = 0; round < 3; ++round) {
+            raw[static_cast<size_t>(round)] = r.time(6, ctx);
+            pk[static_cast<size_t>(round)] = packed_gflops();
+        }
+        const auto median = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        std::printf("  %s %5lldx%5lldx%5lld  raw=%7.1f  packed=%7.1f GFLOPS  p/r=%.3f\n",
+                    s.tag, static_cast<long long>(s.M),
+                    static_cast<long long>(s.K), static_cast<long long>(s.N),
+                    median(raw), median(pk), median(pk) / median(raw));
+    }
+}
+
 NNOPS_BENCH(matmul_i8_nn_256) {
     bench_i8_case({"i8 nn 256^3", 256, 256, 256});
 }

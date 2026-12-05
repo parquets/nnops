@@ -411,7 +411,8 @@ Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group
     } else if (weight_dtype == DataType::s8) {
         g.group_elems = kdim * oc_per_group;
     } else {
-        const MatMulPackedB mb = matmul_packed_b_geom(oc_per_group, kdim, weight_dtype);
+        const MatMulPackedB mb = matmul_packed_b_geom(oc_per_group, kdim, weight_dtype,
+                                           /*segmented=*/false);
         if (!mb.ok()) {
             return g;
         }
@@ -520,7 +521,8 @@ void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& 
         TensorView dst(std::span<const int64_t>(dst_shape, 2), dt,
                        blob + gi * g.group_elems * esz, (g.group_elems / OCG) * esz,
                        sme ? TensorLayout::PackedBSme : TensorLayout::PackedB);
-        matmul_packed_b_pack(raw, dst, /*transpose_b=*/false, ctx);
+        matmul_packed_b_pack(raw, dst, /*transpose_b=*/false, ctx,
+                             /*segmented=*/false);
     }
 }
 
