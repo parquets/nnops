@@ -236,6 +236,8 @@ struct Conv2DWinogradPlan {
     int64_t vq_p_stride = 0;   ///< bytes between transform positions in Vq
     int64_t vq_size = 0;       ///< pos · vq_p_stride, bytes
     int64_t vs_size = 0;       ///< pos · tile_block f32 scales, bytes
+    int64_t suv_bytes = 0;     ///< pos · ⌈ocn_block/8⌉ · 8 f32 — s_U hoisted per
+                               ///< oc block; sized by the block, not a constant
     int64_t slot_bytes = 0;    ///< the quant route's per-slot bytes
 };
 

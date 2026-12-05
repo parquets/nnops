@@ -176,10 +176,11 @@ using namespace nnops::simd;
 /// Blocks stop shrinking here: below it a task re-reads its whole U slice
 /// (pos·kc·oc) for too few tiles of MACs, and the per-task transform cost shows.
 constexpr int64_t kTileBlockMin(WinoOrder o) noexcept { return o == WinoOrder::F43 ? 6 : 8; }
-/// Output channels per GEMM (the N side), snapped down to whole panels — each
-/// extra oc block is another pass over the task's tiles (accumulator traffic
-/// plus one more B read).
-constexpr int64_t kOcnBlock = 64;
+/// Widest output-channel block (the GEMM's N side) in columns, snapped to whole
+/// panels. Width is a GEMM-efficiency knob: every block is another pass over the
+/// task's V and another GEMM call. The plan cuts it back only when the pool
+/// needs more tasks than the tile axis can supply.
+constexpr int64_t kOcnBlockMax = 1024;
 
 /// Winograd kernel: per-slot scratch is V then M, and U is read in place.
 /// The transform order is a template parameter because it fixes the position
@@ -499,11 +500,25 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     // 4-worker grid it pairs a nearly idle worker with a busy one. Rounding the
     // cap up (64 -> 72 at nr 12) and splitting the panels evenly instead gives
     // one 6-panel block for OC 64 and two for OC 128.
+    //
+    // Width is a GEMM-efficiency knob: every oc block is another pass over the
+    // task's V and another GEMM call, so at one worker the whole OC (up to
+    // kOcnBlockMax columns) wins — measured on SM8845 f16, 1024-wide 3x3
+    // (75x100, 36 positions) 1.22x over the old 64-column block, and the
+    // 7x7/512 plane 1.13x. Above one worker the block is sized so the team
+    // gets one each (OC/team, never below the old 64 columns): the oc axis is
+    // the pool-fill axis that does *not* repeat a pass over U, so the tile
+    // axis stays at whatever the working set needs.
     const int64_t nr = ug.nr;
     const int64_t panels = (oc_per_group + nr - 1) / nr;
-    const int64_t max_panels = std::max<int64_t>(1, (kOcnBlock + nr - 1) / nr);
+    const int64_t team = std::max<int64_t>(1, (num_slots > 0) ? num_slots : num_threads);
+    const int64_t want_cols = std::max<int64_t>(
+        64, std::min<int64_t>(kOcnBlockMax, (oc_per_group + team - 1) / team));
+    const int64_t max_panels =
+        std::max<int64_t>(1, std::min<int64_t>(panels, (want_cols + nr - 1) / nr));
     const int64_t nblk = std::max<int64_t>(1, (panels + max_panels - 1) / max_panels);
     plan.ocn_block = nr * ((panels + nblk - 1) / nblk);
+    const int64_t nt = std::max<int64_t>(num_threads, 1);
 
     // V: one [tile][ic] plane per position, tiles contiguous inside a position
     // (that is the GEMM's A, so lda is a tile row). The row is padded to the
@@ -523,7 +538,6 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     // it. Measured at 1 thread on NHWC f32, whole-plane against the old
     // ~12-tile block: 28x28 512->512 1.10x, 28x28 256 1.15x, 56x56 256 flat.
     const int64_t NB = (in.dims[0] > 0) ? in.dims[0] : 1;
-    const int64_t nt = std::max<int64_t>(num_threads, 1);
     const int64_t oc_blocks = (oc_per_group + plan.ocn_block - 1) / plan.ocn_block;
     const int64_t waves = NB * G * oc_blocks;
     int64_t ntb = std::max<int64_t>(1, (nt + waves - 1) / waves);
@@ -551,6 +565,21 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     ntb = std::max<int64_t>(ntb, (tiles + tile_cap - 1) / tile_cap);
     // ... but never past the point where a task's U read stops paying.
     ntb = std::min<int64_t>(ntb, std::max<int64_t>(1, tiles / kTileBlockMin(order)));
+
+    // A static split hands each worker an equal share of the *items*, so a
+    // count that is not a multiple of the workers leaves one worker a whole
+    // extra task — 3 tile blocks on 2 workers made the 512-wide 3x3 1.14x
+    // slower than 4 balanced blocks, whose extra U pass is cheap by comparison.
+    // An over-subscribed grid (nt > workers) claims items dynamically and
+    // needs no alignment.
+    const int64_t workers = std::max<int64_t>(1, (num_slots > 0) ? num_slots : nt);
+    if (workers > 1 && nt == workers) {
+        const int64_t max_ntb = std::max<int64_t>(1, tiles / kTileBlockMin(order));
+        const int64_t aligned = ((ntb + workers - 1) / workers) * workers;
+        if (aligned > ntb && aligned <= max_ntb) {
+            ntb = aligned;
+        }
+    }
 
     plan.tile_block = (tiles + ntb - 1) / ntb;
     plan.num_tile_blocks = (tiles + plan.tile_block - 1) / plan.tile_block;
@@ -582,8 +611,14 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
         // n <= tile_block.
         plan.a_size = (plan.tile_block / MR_MAX_I8 + MR_MAX_I8) * GEOM_I8.ldd_a(ug.kc);
         plan.slot_size = 0;
+        // s_U hoisted per oc block: ⌈ocn_block/8⌉ eight-lane groups per
+        // position. Sized by the block (up to kOcnBlockMax columns) instead of
+        // a fixed 16-group window, which is what let the fp route widen while
+        // this one stayed at 128.
+        plan.suv_bytes = ug.pos * ((plan.ocn_block + 7) / 8) * 8 *
+                         static_cast<int64_t>(sizeof(float));
         const int64_t raw = plan.v_size * esz + plan.vq_size + plan.vs_size +
-                            plan.m_size * 4 + plan.a_size;
+                            plan.m_size * 4 + plan.a_size + plan.suv_bytes;
         plan.slot_bytes = (raw + 63) & ~int64_t{63};
     } else {
         plan.v_p_stride = plan.tile_block * plan.v_lda + 8;

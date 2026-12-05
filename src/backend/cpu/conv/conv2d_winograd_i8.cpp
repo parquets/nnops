@@ -399,6 +399,7 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
         float* vs = reinterpret_cast<float*>(vq + plan.vq_size);  // [pos][tile]
         int32_t* mi = reinterpret_cast<int32_t*>(reinterpret_cast<int8_t*>(vs) + plan.vs_size);
         int8_t* ap = reinterpret_cast<int8_t*>(mi + plan.m_size); // packed-A panel set
+        float* suv = reinterpret_cast<float*>(ap + plan.a_size);  // s_U per (chunk, pos)
 
         const T* task_in = in_ptr + n * in_n_stride + g * ic_per_group;
         T* task_out = out_ptr + n * out_n_stride + g * oc_per_group;
@@ -470,8 +471,6 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
             // s_U per (8-channel chunk, position), hoisted out of the tile loop:
             // the fused output transform then only multiplies by s_V[tile].
             const int64_t nchunks = (ocnc + 7) / 8;
-            NNOPS_ASSERT(nchunks <= 16);
-            alignas(32) float suv[16][kpos][8];
             for (int64_t c = 0; c < nchunks; ++c) {
                 const int64_t oc = c * 8;
                 const int lanes = static_cast<int>(std::min<int64_t>(8, ocnc - oc));
@@ -489,13 +488,13 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
                 for (int64_t p = 0; p < kpos; ++p) {
                     for (int lane = 0; lane < 8; ++lane) {
                         if (lane >= lanes) {
-                            suv[c][p][lane] = 0.0f;
+                            suv[(c * kpos + p) * 8 + lane] = 0.0f;
                             continue;
                         }
                         const int8_t* sp =
                             u_ptr + ((g * ug.jb + ocn0 / ug.nr + lane_panel[lane]) * ug.ldd +
                                      p * ug.plane + scale_off);
-                        suv[c][p][lane] =
+                        suv[(c * kpos + p) * 8 + lane] =
                             reinterpret_cast<const float*>(sp)[lane_col[lane]];
                     }
                 }
@@ -536,7 +535,7 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
                     alignas(32) float mul[kpos][8];
                     for (int64_t p = 0; p < kpos; ++p) {
                         const v_f32x8 sv = v_set1_f32x8(vs[p * tile_block + tl]);
-                        v_store(&mul[p][0], v_mul(sv, v_load(&suv[chunk][p][0])));
+                        v_store(&mul[p][0], v_mul(sv, v_load(&suv[(chunk * kpos + p) * 8])));
                     }
                     T* base = task_out + oh * out_h_stride + ow * out_w_stride + ocn0 + oc;
                     T* dst[ktile][ktile];
