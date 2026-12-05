@@ -1,7 +1,7 @@
 #pragma once
 /// @file simd_winograd.hpp
-/// @brief SIMD transforms for the two Winograd Conv2D paths (k3s1): F(2×2, 3×3)
-///        and F(4×4, 3×3).
+/// @brief SIMD transforms for the two Winograd Conv2D paths (k3s1, any
+///        dilation): F(2×2, 3×3) and F(4×4, 3×3).
 ///
 /// Both paths compute
 ///
@@ -140,21 +140,26 @@ template <class T> inline void wino_store_lanes(T* p, const v_f32x8& v, int lane
 }
 
 /// Transform one 4×4 input window into V = Bᵀ d B, one channel vector at a time.
+///
+/// Inside one dilation phase a dilated 3×3 *is* a plain 3×3 over that phase's
+/// decimated subgrid (see Conv2DWinogradPlan), so the same transform applies
+/// with its window read at stride `dil`: tap (r, c) is input pixel
+/// (ih0 + r·dil_h, iw0 + c·dil_w). B, A and the weight U are untouched.
 template <class T>
 inline void winograd_input(const T* in_plane, int64_t in_row, int64_t pix_stride,
                                         int ih0, int iw0, int IH, int IW, T* v, int64_t v_plane,
-                                        int lanes) noexcept
+                                        int lanes, int dil_h = 1, int dil_w = 1) noexcept
 {
     // E = d B in an f32 stack buffer (16 live vectors would spill on 16-ymm x86);
     // the window is read row by row, so only four d vectors are ever live.
     alignas(32) float e[4][4][8];
     const v_f32x8 zero = wino_zero();
     for (int r = 0; r < 4; ++r) {
-        const int h = ih0 + r;
+        const int h = ih0 + r * dil_h;
         const T* row = (h >= 0 && h < IH) ? in_plane + h * in_row : nullptr;
         v_f32x8 d[4];
         for (int c = 0; c < 4; ++c) {
-            const int w = iw0 + c;
+            const int w = iw0 + c * dil_w;
             d[c] = (row != nullptr && w >= 0 && w < IW) ?
                        wino_load_lanes<T>(row + w * pix_stride, lanes) :
                        zero;
@@ -354,10 +359,11 @@ inline void wino43_bt(v_f32x8 d[6]) noexcept
 // =========================================================================
 
 /// Transform one 6×6 input window into V = Bᵀ d B, one channel vector at a time.
+/// The dilated window's sampling steps are `dil_h`/`dil_w` (see winograd_input).
 template <class T>
 inline void winograd43_input(const T* in_plane, int64_t in_row, int64_t pix_stride,
                                           int ih0, int iw0, int IH, int IW, T* v, int64_t v_plane,
-                                          int lanes) noexcept
+                                          int lanes, int dil_h = 1, int dil_w = 1) noexcept
 {
     // E = d B in an f32 stack buffer: 36 live vectors would spill every register
     // on both arches, and the window is read row by row, so only six d vectors
@@ -365,11 +371,11 @@ inline void winograd43_input(const T* in_plane, int64_t in_row, int64_t pix_stri
     alignas(32) float e[6][6][8];
     const v_f32x8 zero = wino_zero();
     for (int r = 0; r < 6; ++r) {
-        const int h = ih0 + r;
+        const int h = ih0 + r * dil_h;
         const T* row = (h >= 0 && h < IH) ? in_plane + h * in_row : nullptr;
         v_f32x8 d[6];
         for (int c = 0; c < 6; ++c) {
-            const int w = iw0 + c;
+            const int w = iw0 + c * dil_w;
             d[c] = (row != nullptr && w >= 0 && w < IW) ?
                        wino_load_lanes<T>(row + w * pix_stride, lanes) :
                        zero;

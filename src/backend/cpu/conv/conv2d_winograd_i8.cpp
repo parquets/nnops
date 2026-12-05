@@ -344,13 +344,17 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
     const int64_t oc_per_group = logical_oc / G;
     const int64_t PH = attrs.padding[0];
     const int64_t PW = attrs.padding[1];
+    // The window's per-tap sampling step (see Conv2DWinogradPlan): a dilated
+    // 3×3 is phase-decomposed, and inside a phase its 4×4 window is read at
+    // stride d.
+    const int64_t DH = attrs.dilation[0];
+    const int64_t DW = attrs.dilation[1];
 
     const WinoU& ug = plan.u;
     NNOPS_ASSERT(u_tensor.shape(0) == kpos && u_tensor.shape(1) == ug.nb &&
                  u_tensor.shape(2) == ug.jbg && u_tensor.shape(3) == ug.ldd);
     const int64_t scale_off = wino_u_i8_scale_off(ug.kc);
 
-    const int64_t TW = plan.num_tile_cols;
     const int64_t tiles = plan.num_tiles;
     const int64_t tile_block = plan.tile_block;
     const int64_t num_tile_blocks = plan.num_tile_blocks;
@@ -406,11 +410,10 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
 
         // ---- input transform with the row absmax fused, then quantize ----
         for (int64_t tl = 0; tl < ntl; ++tl) {
-            const int64_t tt = tile0 + tl;
-            const int64_t th = tt / TW;
-            const int64_t tw = tt - th * TW;
-            const int64_t ih0 = ktile * th - PH;
-            const int64_t iw0 = ktile * tw - PW;
+            const WinoTilePos pos = wino_decode_tile(plan, tile0 + tl);
+            // The phase's decimated subgrid: see the fp kernel's identical walk.
+            const int64_t ih0 = (pos.ph - PH) + DH * (ktile * pos.th);
+            const int64_t iw0 = (pos.pw - PW) + DW * (ktile * pos.tw);
             alignas(32) v_f32x8 amax[kpos];
             for (int64_t p = 0; p < kpos; ++p) {
                 amax[p] = k::wino_zero();
@@ -421,13 +424,13 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
             // unchecked load path.
             const T* wrow[4];
             for (int r = 0; r < 4; ++r) {
-                const int64_t h = ih0 + r;
+                const int64_t h = ih0 + r * DH;
                 wrow[r] = (h >= 0 && h < logical_h) ? task_in + h * in_h_stride : nullptr;
             }
             int64_t col_off[4];
             unsigned col_mask = 0;
             for (int c = 0; c < 4; ++c) {
-                const int64_t w = iw0 + c;
+                const int64_t w = iw0 + c * DW;
                 col_off[c] = w * in_w_stride;
                 if (w >= 0 && w < logical_w) {
                     col_mask |= 1u << c;
@@ -524,11 +527,9 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
             // scaled by s_V[position][tile] · s_U[position][oc] as each
             // position's channel vector loads, so no fp M copy is written.
             for (int64_t tl = 0; tl < ntl; ++tl) {
-                const int64_t tt = tile0 + tl;
-                const int64_t th = tt / TW;
-                const int64_t tw = tt - th * TW;
-                const int64_t oh = ktile * th;
-                const int64_t ow = ktile * tw;
+                const WinoTilePos pos = wino_decode_tile(plan, tile0 + tl);
+                const int64_t oh = pos.ph + DH * (ktile * pos.th);
+                const int64_t ow = pos.pw + DW * (ktile * pos.tw);
                 for (int64_t oc = 0; oc < ocnc; oc += vec) {
                     const int lanes = static_cast<int>(std::min<int64_t>(vec, ocnc - oc));
                     const int64_t chunk = oc / 8;
@@ -541,8 +542,10 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
                     T* dst[ktile][ktile];
                     for (int r = 0; r < ktile; ++r) {
                         for (int c = 0; c < ktile; ++c) {
-                            dst[r][c] = (oh + r < logical_oh && ow + c < logical_ow) ?
-                                            base + r * out_h_stride + c * out_w_stride :
+                            dst[r][c] = (oh + r * DH < logical_oh &&
+                                         ow + c * DW < logical_ow) ?
+                                            base + r * DH * out_h_stride +
+                                                c * DW * out_w_stride :
                                             nullptr;
                         }
                     }

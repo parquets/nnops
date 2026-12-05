@@ -16,8 +16,8 @@
 ///
 /// Routes are explicit. ImplicitGemm is the general tiled im2col + GEMM path and
 /// handles any geometry, with a raw weight or its packed panels. Winograd is
-/// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 (dilation 1)
-/// and only when conv2d() is handed the transform-domain U from
+/// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 at any
+/// dilation and only when conv2d() is handed the transform-domain U from
 /// conv2d_prepack_weight(), not the raw weight. Depthwise is the groups == OC == IC/G
 /// case and reads the raw [KH][KW][1][OC] weight; it serves the fp pair and,
 /// on the CPU, an s8/u8 weight against a pre-quantized u8/s8 activation of the
@@ -30,9 +30,11 @@
 ///
 /// winograd_applicable() is the library's recommendation, not a validity gate:
 /// a caller that wants Winograd anyway sets algorithm = Winograd. It requires
-/// k3s1, at least 32 input channels per group, and a 7x7 plane floor. The
-/// transforms cost a fixed amount per tile
-/// per channel, so the 2.25x multiply saving needs wide K to pay for them (a
+/// k3s1, at least 32 input channels per group, and a 7x7 plane floor — for a
+/// dilated kernel, the floor applies to one phase's decimated subgrid
+/// (ceil(IH/d) × ceil(IW/d)), because the d×d phases are each an ordinary 3×3
+/// convolution on their own subgrid. The transforms cost a fixed amount per
+/// tile per channel, so the 2.25x multiply saving needs wide K to pay for them (a
 /// wash at 8 channels, ~1.2x at 32, 1.5-1.6x at 128-256). The spatial pose has
 /// no deinterleaving load, no strided column store and no 8-lane tile packing
 /// (its tiles are flattened, so a 7x7 plane's 16 tiles are exactly 16), and
@@ -46,6 +48,7 @@
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/epilogue.hpp"
 #include "nnops/detail/padding.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -58,7 +61,7 @@ namespace nnops {
 /// not belong to it.
 enum class ConvAlgorithm : uint8_t {
     ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry, raw or packed weight)
-    Winograd,          ///< F(2×2, 3×3) / F(4×4, 3×3), k3s1 only, requires prepacked U
+    Winograd,          ///< F(2×2, 3×3) / F(4×4, 3×3), k3s1 (any dilation), requires prepacked U
     Depthwise,         ///< groups == OC == IC/G == 1, raw [KH][KW][1][OC] weight
 };
 
@@ -160,8 +163,8 @@ struct Conv2DAttributes {
     DataType act_quant_dtype = DataType::s8;
 
     /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
-    /// the default. `Winograd` requires a k3s1 fp weight and the U blob from
-    /// conv2d_prepack_weight(); `Depthwise` requires groups == OC == IC/G == 1 and the
+    /// the default. `Winograd` requires a k3s1 fp weight (any dilation) and the
+    /// U blob from conv2d_prepack_weight(); `Depthwise` requires groups == OC == IC/G == 1 and the
     /// raw [KH][KW][1][OC] weight. A weight that does not belong to the named
     /// route is refused at validate(), never silently rerouted.
     ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
@@ -217,12 +220,20 @@ inline bool winograd_applicable(const Conv2DAttributes& attrs,
                                 int64_t ic_per_group, int64_t ih, int64_t iw)
 {
     constexpr int64_t floor = 7;
+    // A dilated 3×3 is decomposed into d_h×d_w phases, each an ordinary 3×3
+    // conv on a decimated subgrid, so the transforms and the multiply saving
+    // are unchanged — but the tile grid is now per phase, and what must pay for
+    // the per-tile transforms is that *subgrid*. So the plane floor applies to
+    // ceil(IH/d_h) × ceil(IW/d_w): at dilation 1 it is the old fence, and heavy
+    // dilation (an ASPP 3×3 over a 75×100 plane) correctly falls out — its
+    // phases are a few outputs wide and a Winograd tile would be mostly empty.
+    const int64_t dil_h = std::max<int64_t>(attrs.dilation[0], 1);
+    const int64_t dil_w = std::max<int64_t>(attrs.dilation[1], 1);
     return attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
            attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
-           attrs.dilation[0] == 1 && attrs.dilation[1] == 1 &&
            // Winograd's tile walk is symmetric-pad only.
            !has_explicit_padding(attrs) &&
-           ic_per_group >= 32 && ih >= floor && iw >= floor;
+           ic_per_group >= 32 && ih / dil_h >= floor && iw / dil_w >= floor;
 }
 
 /// Recommendation, not a validity gate: true when the dynamically quantized
@@ -244,7 +255,9 @@ inline bool winograd_applicable(const Conv2DAttributes& attrs,
 ///   - a 32-wide pair only pays on 28x28-and-under planes with a full team
 ///     (at one worker it ties at 14x14 and loses above it).
 /// The losing shapes are 56x56-and-up at 32 wide (1.06-1.25x) and 112x112-and-up
-/// at 64 wide below eight workers (1.12-1.39x).
+/// at 64 wide below eight workers (1.12-1.39x). Dilation is not recommended: the
+/// fence above was measured at dilation 1 and the phase grid a dilated kernel
+/// tiles has its own economics. The kernel itself handles any dilation.
 bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs,
                                        int64_t ic_per_group, int64_t oc_per_group,
                                        int64_t ih, int64_t iw, int num_workers);

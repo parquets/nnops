@@ -318,9 +318,22 @@ NNOPS_TEST(wino_applicable_thresholds) {
     s2.stride = {2, 2};
     NNOPS_EXPECT_FALSE(winograd_applicable(s2, 64, 28, 28));
 
+    // Dilation is not a fence in itself: the d×d phases are each an ordinary
+    // 3×3 conv on a decimated subgrid, so the multiply saving and transform
+    // cost are unchanged — the plane floor just applies to that subgrid.
     Conv2DAttributes d2 = a;
     d2.dilation = {2, 2};
-    NNOPS_EXPECT_FALSE(winograd_applicable(d2, 64, 28, 28));
+    NNOPS_EXPECT_TRUE(winograd_applicable(d2, 64, 28, 28));
+    // Heavy dilation falls out: the fence applies to a phase's decimated
+    // subgrid, and a 75x100 plane at d12 is a 6x8 subgrid — a Winograd tile
+    // would be mostly empty, so the im2col route keeps the ASPP convs.
+    Conv2DAttributes d12 = a;
+    d12.dilation = {12, 36};
+    NNOPS_EXPECT_FALSE(winograd_applicable(d12, 2048, 75, 100));
+    // d2 on a 16x16 plane is an 8x8 subgrid per phase: still inside the fence.
+    Conv2DAttributes d2_small = a;
+    d2_small.dilation = {2, 2};
+    NNOPS_EXPECT_TRUE(winograd_applicable(d2_small, 64, 16, 16));
 
     // winograd_applicable is advice about the geometry, not a route switch:
     // the caller's off switch is simply not setting algorithm = Winograd.
@@ -444,12 +457,12 @@ template <> inline half dq_store<half>(float v) { return float_to_half(v); }
 void dq_direct_ref(std::span<const float> in, int64_t N, int64_t H, int64_t W, int64_t IC,
                    std::span<const float> w, int64_t OC, int64_t G, int64_t pad,
                    std::span<const float> bias, std::span<const float> residual,
-                   std::vector<float>& out)
+                   std::vector<float>& out, int64_t dil = 1)
 {
     const int64_t ICG = IC / G;
     const int64_t OCG = OC / G;
-    const int64_t OH = H + 2 * pad - 2;
-    const int64_t OW = W + 2 * pad - 2;
+    const int64_t OH = H + 2 * pad - 2 * dil;
+    const int64_t OW = W + 2 * pad - 2 * dil;
     out.assign(static_cast<size_t>(N * OH * OW * OC), 0.0f);
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t oc = 0; oc < OC; ++oc) {
@@ -461,10 +474,10 @@ void dq_direct_ref(std::span<const float> in, int64_t N, int64_t H, int64_t W, i
                     double acc = bias[static_cast<size_t>(oc)];
                     for (int64_t icl = 0; icl < ICG; ++icl) {
                         for (int64_t kh = 0; kh < 3; ++kh) {
-                            const int64_t ih = oh + kh - pad;
+                            const int64_t ih = oh + kh * dil - pad;
                             if (ih < 0 || ih >= H) { continue; }
                             for (int64_t kw = 0; kw < 3; ++kw) {
-                                const int64_t iw = ow + kw - pad;
+                                const int64_t iw = ow + kw * dil - pad;
                                 if (iw < 0 || iw >= W) { continue; }
                                 const float x = in[static_cast<size_t>(
                                     ((n * H + ih) * W + iw) * IC + gg * ICG + icl)];
@@ -489,6 +502,8 @@ struct DqCase {
     int64_t order;   // 2 = F(2,3), 4 = F(4,3)
     bool add_to;
     float tol;
+    int64_t dil = 1; // per-axis dilation; the route's fence is dilation 1, but
+                     // the kernel handles any (a phase-decomposed dilated conv)
 };
 
 static void naive_btdb23(const float d[4][4], float v[4][4]) {
@@ -752,6 +767,7 @@ void dq_run_case(const DqCase& c, const ComputeContext& ctx, std::vector<TIn>* o
     Conv2DAttributes attrs;
     attrs.kernel_size = {3, 3};
     attrs.stride = {1, 1};
+    attrs.dilation = {c.dil, c.dil};
     attrs.padding = {c.pad, c.pad};
     attrs.groups = c.G;
     attrs.algorithm = ConvAlgorithm::Winograd;
@@ -793,10 +809,12 @@ void dq_run_case(const DqCase& c, const ComputeContext& ctx, std::vector<TIn>* o
     // transforms differ from the kernel's in the last f32 bits, which can flip
     // an f16 activation's V quantization boundary — so the exact check runs on
     // the f32 cases, where the transforms agree.
+    // The exact-pipeline oracle walks a dilation-1 tile grid; a dilated case is
+    // checked against the direct reference only.
     if constexpr (std::is_same_v<TIn, float>) {
         // The oracle reads the SDOT/x86 group-4 U package; i8mm builds zip
         // their k groups differently, so the structural check does not apply.
-        if (!nnops::backend::cpu::i8mm_enabled()) {
+        if (c.dil == 1 && !nnops::backend::cpu::i8mm_enabled()) {
         const auto ug = nnops::backend::cpu::wino_u_i8(
             IC / c.G, OC / c.G, c.G,
             c.order == 4 ? nnops::backend::cpu::WinoOrder::F43
@@ -815,7 +833,7 @@ void dq_run_case(const DqCase& c, const ComputeContext& ctx, std::vector<TIn>* o
     if (out_copy != nullptr) { *out_copy = out_buf; }
 
     std::vector<float> want;
-    dq_direct_ref(in_ref, N, H, W, IC, w_deq, OC, c.G, c.pad, bias, residual, want);
+    dq_direct_ref(in_ref, N, H, W, IC, w_deq, OC, c.G, c.pad, bias, residual, want, c.dil);
 
     double sum_abs_err = 0.0, sum_abs_want = 0.0;
     for (size_t i = 0; i < want.size(); ++i) {
@@ -1048,6 +1066,10 @@ NNOPS_TEST(wino_dynamic_quant_matches_reference) {
         {"f32 F23 9x9 32->32",     1,  9,  9, 32, 32, 1, 1, 2, false, 0.015f},
         {"f32 F23 10x10 grouped",  1, 10, 10, 64, 64, 2, 1, 2, false, 0.015f},
         {"f32 F23 add_to",         1, 14, 14, 32, 32, 1, 1, 2, true,  0.015f},
+        // Dilated: the phase-decomposed grid (pad == dil keeps the extent).
+        {"f32 F23 d2 14x14",       1, 14, 14, 32, 32, 1, 2, 2, false, 0.015f, 2},
+        {"f32 F23 d3 15x15",       1, 15, 15, 32, 32, 1, 3, 2, false, 0.015f, 3},
+        {"f32 F23 d2 grouped",     1, 14, 14, 64, 64, 2, 2, 2, true,  0.015f, 2},
         {"f16 F23 14x14 32->32",   1, 14, 14, 32, 32, 1, 1, 2, false, 0.015f},
         {"f16 F23 14x14 64->64",   1, 14, 14, 64, 64, 1, 1, 2, false, 0.015f},
     };

@@ -220,6 +220,11 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
     const int64_t oc_per_group = logical_oc / G;
     const int64_t PH = attrs.padding[0];
     const int64_t PW = attrs.padding[1];
+    // The window's per-tap sampling step. A dilated conv is phase-decomposed
+    // (see Conv2DWinogradPlan), so within a phase the window is read at stride
+    // d — the transforms and the U stay dilation-free.
+    const int DH = static_cast<int>(attrs.dilation[0]);
+    const int DW = static_cast<int>(attrs.dilation[1]);
 
     // U: [pos][nb][G·jb][ldd] — the GEMM's B panels, one set per transform
     // position, and the dims must match the geometry prepack derived them under.
@@ -227,7 +232,6 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
     NNOPS_ASSERT(u_tensor.shape(0) == kpos && u_tensor.shape(1) == ug.nb &&
                  u_tensor.shape(2) == ug.jbg && u_tensor.shape(3) == ug.ldd);
 
-    const int64_t TW = plan.num_tile_cols;
     const int64_t tiles = plan.num_tiles;
 
     const int64_t tile_block = plan.tile_block;
@@ -284,11 +288,13 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
         // Input transform, tile by tile: the tile's window is swept across the
         // channel blocks while its input lines are still hot.
         for (int64_t tl = 0; tl < ntl; ++tl) {
-            const int64_t tt = tile0 + tl;
-            const int64_t th = tt / TW;
-            const int64_t tw = tt - th * TW;
-            const int64_t ih0 = ktile * th - PH;
-            const int64_t iw0 = ktile * tw - PW;
+            const WinoTilePos pos = wino_decode_tile(plan, tile0 + tl);
+            // Window tap 0 of the phase's decimated subgrid: output
+            // oh = ph + DH·u samples input oh − PH + DH·a, so the tile's
+            // subgrid base u0 = ktile·th puts the window at
+            // (ph − PH) + DH·u0.
+            const int64_t ih0 = (pos.ph - PH) + DH * (ktile * pos.th);
+            const int64_t iw0 = (pos.pw - PW) + DW * (ktile * pos.tw);
             for (int64_t ic = 0; ic < ic_per_group; ic += vec) {
                 const int lanes = static_cast<int>(std::min<int64_t>(vec, ic_per_group - ic));
                 // The block's channel offset goes into both pointers: V's row
@@ -298,12 +304,12 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
                     k::winograd_input<T>(
                         task_in + ic, in_h_stride, in_w_stride, static_cast<int>(ih0),
                         static_cast<int>(iw0), static_cast<int>(logical_h),
-                        static_cast<int>(logical_w), v_tile, v_p_stride, lanes);
+                        static_cast<int>(logical_w), v_tile, v_p_stride, lanes, DH, DW);
                 } else {
                     k::winograd43_input<T>(
                         task_in + ic, in_h_stride, in_w_stride, static_cast<int>(ih0),
                         static_cast<int>(iw0), static_cast<int>(logical_h),
-                        static_cast<int>(logical_w), v_tile, v_p_stride, lanes);
+                        static_cast<int>(logical_w), v_tile, v_p_stride, lanes, DH, DW);
                 }
             }
         }
@@ -358,23 +364,21 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
                 }
             }
 
-            // Output transform + bias + epilogue + write-back, per tile: its
-            // tile×tile pixels are adjacent in memory, and a short output extent
-            // leaves the pixels past it with a null destination.
+            // Output transform + bias + epilogue + write-back, per tile: a
+            // phase's tile pixels are strided by the dilation, and a short
+            // output extent leaves the pixels past it with a null destination.
             for (int64_t tl = 0; tl < ntl; ++tl) {
-                const int64_t tt = tile0 + tl;
-                const int64_t th = tt / TW;
-                const int64_t tw = tt - th * TW;
-                const int64_t oh = ktile * th;
-                const int64_t ow = ktile * tw;
+                const WinoTilePos pos = wino_decode_tile(plan, tile0 + tl);
+                const int64_t oh = pos.ph + DH * (ktile * pos.th);
+                const int64_t ow = pos.pw + DW * (ktile * pos.tw);
                 for (int64_t oc = 0; oc < ocnc; oc += vec) {
                     const int lanes = static_cast<int>(std::min<int64_t>(vec, ocnc - oc));
                     T* base = task_out + oh * out_h_stride + ow * out_w_stride + ocn0 + oc;
                     T* dst[ktile][ktile];
                     for (int r = 0; r < ktile; ++r) {
                         for (int c = 0; c < ktile; ++c) {
-                            dst[r][c] = (oh + r < logical_oh && ow + c < logical_ow) ?
-                                            base + r * out_h_stride + c * out_w_stride :
+                            dst[r][c] = (oh + r * DH < logical_oh && ow + c * DW < logical_ow) ?
+                                            base + r * DH * out_h_stride + c * DW * out_w_stride :
                                             nullptr;
                         }
                     }
@@ -424,15 +428,16 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
         return plan;
     }
 
-    // k3s1 only — the F(2,3) derivation assumes a 3×3, unit-stride, undilated
-    // kernel.
+    // k3s1, any dilation: the derivation assumes a 3×3, unit-stride kernel, and
+    // a dilated one is decomposed into phases below. Anything else is not an
+    // F(2,3)/F(4,3) problem.
     if (attrs.kernel_size[0] != 3 || attrs.kernel_size[1] != 3) {
         return plan;
     }
     if (attrs.stride[0] != 1 || attrs.stride[1] != 1) {
         return plan;
     }
-    if (attrs.dilation[0] != 1 || attrs.dilation[1] != 1) {
+    if (attrs.dilation[0] < 1 || attrs.dilation[1] < 1) {
         return plan;
     }
     if (in.rank != 4 || out.rank != 4 || u.rank != 4) {
@@ -483,10 +488,22 @@ Conv2DWinogradPlan make_plan(const Conv2DAttributes& attrs, std::span<const Tens
     }
 
     const int64_t tile = wino_tile(order);
-    const int64_t TH = (OH + tile - 1) / tile;
-    const int64_t TW = (OW + tile - 1) / tile;
-    const int64_t tiles = TH * TW;
+    // The phase decomposition (see Conv2DWinogradPlan): d_h×d_w interleaved
+    // ordinary convs, each tiling its own ceil(OH/d_h) × ceil(OW/d_w) subgrid.
+    // A phase can have one output fewer than the maximum, so a tile's last row
+    // or column of outputs may fall past OH/OW and is skipped at write-back.
+    const int64_t dil_h = std::max<int64_t>(attrs.dilation[0], 1);
+    const int64_t dil_w = std::max<int64_t>(attrs.dilation[1], 1);
+    const int64_t phases_h = std::min(dil_h, OH);
+    const int64_t phases_w = std::min(dil_w, OW);
+    const int64_t sub_h = (OH + phases_h - 1) / phases_h;
+    const int64_t sub_w = (OW + phases_w - 1) / phases_w;
+    const int64_t TH = (sub_h + tile - 1) / tile;
+    const int64_t TW = (sub_w + tile - 1) / tile;
+    const int64_t tiles = phases_h * phases_w * TH * TW;
 
+    plan.num_phase_h = phases_h;
+    plan.num_phase_w = phases_w;
     plan.num_tile_rows = TH;
     plan.num_tile_cols = TW;
     plan.num_tiles = tiles;

@@ -1,6 +1,17 @@
 #pragma once
 /// @file conv2d_winograd.h
-/// @brief Winograd Conv2D — the k3s1 fast path on NHWC, two tile sizes.
+/// @brief Winograd Conv2D — the k3s1 fast path on NHWC, two tile sizes, any
+///        dilation.
+///
+/// A dilated 3×3 is decomposed into d_h×d_w interleaved *phases*: the outputs
+/// with oh ≡ ρ (mod d_h) sample the plane on a stride-d_h grid, so each phase
+/// is an ordinary, undilated 3×3 convolution on its own decimated subgrid. The
+/// transforms and the U are therefore dilation-free; only the tile grid and the
+/// output write-back know about d. Winograd only ever tiles *adjacent* outputs,
+/// which is why this decomposition is what makes a dilated kernel expressible
+/// at all — and why the tiling is per phase: a phase few outputs wide (a
+/// heavily dilated ASPP conv) pads most of a tile, which is exactly what
+/// winograd_applicable()'s per-phase plane floor refuses.
 ///
 /// Winograd replaces the 3×3 convolution with `pos` batched GEMMs in the
 /// transform domain: for each transform position p,
@@ -74,7 +85,8 @@
 /// the transforms cost a fixed amount per tile per channel, so with few channels
 /// the multiply saving never pays for them. So whether a conv is worth
 /// transforming is the caller's decision, taken once when it prepacks —
-/// winograd_applicable() is that policy (the caller allows it, k3s1, at least
+/// winograd_applicable() is that policy (the caller allows it, k3s1 at any
+/// dilation with the plane floor applied per phase, at least
 /// 32 input channels per group, and a 7x7 plane) — and ConvAlgorithm::Auto then
 /// only follows the weight it is given.
 ///
@@ -195,9 +207,20 @@ struct Conv2DWinogradPlan {
     WinoOrder order = WinoOrder::F23; ///< transform order
 
     // ---- transform-domain geometry ----
-    int64_t num_tile_rows = 0; ///< TH  = ceil(OH / tile)
-    int64_t num_tile_cols = 0; ///< TW  = ceil(OW / tile)
-    int64_t num_tiles = 0;     ///< TH · TW — the GEMM's M
+    // A dilated 3×3 is decomposed into d_h×d_w interleaved phases: the outputs
+    // with oh ≡ ρ_h (mod d_h) sample the plane on a stride-d_h grid, so each
+    // phase is an ordinary 3×3 conv on its own (decimated) subgrid. Winograd
+    // only ever tiles adjacent outputs, so this is what makes the dilated
+    // kernel expressible; the transforms and the U stay dilation-free. With
+    // dilation 1 there is one phase and everything is the plain tiling.
+    //
+    // The tile grid is therefore per phase — TH/TW are that phase's tile counts
+    // and num_tiles spans every phase.
+    int64_t num_phase_h = 1;   ///< output phases along H = min(dilation_h, OH)
+    int64_t num_phase_w = 1;   ///< output phases along W = min(dilation_w, OW)
+    int64_t num_tile_rows = 0; ///< TH  = ceil(ceil(OH / d_h) / tile)
+    int64_t num_tile_cols = 0; ///< TW  = ceil(ceil(OW / d_w) / tile)
+    int64_t num_tiles = 0;     ///< phases_h · phases_w · TH · TW — the GEMM's M
 
     // ---- blocking ----
     int64_t icn_block = 0;  ///< the U's k-block (kc)
@@ -250,7 +273,31 @@ Conv2DWinogradPlan get_conv2d_winograd_plan(const Conv2DAttributes& attrs,
                                             std::span<const TensorDesc> outputs, int num_threads,
                                             bool use_thread_slots = false, int64_t num_slots = 0);
 
-/// Winograd Conv2D kernel (f32 / f16, k3s1, NHWC, F(2,3) or F(4,3)).
+/// Decode a flat tile index into (phase_h, phase_w, tile_row, tile_col) — the
+/// layout both kernels' task grids walk. The phase changes slowest so a tile
+/// block stays inside one phase, where consecutive tiles are adjacent in the
+/// decimated plane.
+struct WinoTilePos {
+    int64_t ph; ///< output phase along H (oh % d_h)
+    int64_t pw; ///< output phase along W (ow % d_w)
+    int64_t th; ///< tile row inside the phase
+    int64_t tw; ///< tile column inside the phase
+};
+
+inline WinoTilePos wino_decode_tile(const Conv2DWinogradPlan& plan, int64_t t) noexcept
+{
+    const int64_t per_phase = plan.num_tile_rows * plan.num_tile_cols;
+    const int64_t phase = t / per_phase;
+    const int64_t inner = t - phase * per_phase;
+    const int64_t ph = phase / plan.num_phase_w;
+    const int64_t pw = phase - ph * plan.num_phase_w;
+    const int64_t th = inner / plan.num_tile_cols;
+    const int64_t tw = inner - th * plan.num_tile_cols;
+    return WinoTilePos{ph, pw, th, tw};
+}
+
+/// Winograd Conv2D kernel (f32 / f16, k3s1, any dilation, NHWC, F(2,3) or
+/// F(4,3)).
 ///
 /// inputs[1] must be the prepacked U (PackedWinoWeightLast) produced by
 /// conv2d_prepack. Scratch is pooled internally (sized by

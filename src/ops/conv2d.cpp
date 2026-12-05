@@ -332,7 +332,7 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
         NNOPS_TRY(detail::require(!has_explicit_padding(attrs), Status::unsupported));
         NNOPS_TRY(detail::require(attrs.kernel_size[0] == 3 && attrs.kernel_size[1] == 3 &&
                                   attrs.stride[0] == 1 && attrs.stride[1] == 1 &&
-                                  attrs.dilation[0] == 1 && attrs.dilation[1] == 1));
+                                  attrs.dilation[0] >= 1 && attrs.dilation[1] >= 1));
         if (attrs.winograd_dynamic_quant) {
             // The s8 U pairs with an fp activation (the V transform runs in
             // f32); a pre-quantized activation has no dynamic absmax to take and
@@ -552,7 +552,7 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
             return Status::invalid_argument;
         }
         if (attrs.kernel_size[0] != 3 || attrs.kernel_size[1] != 3 || attrs.stride[0] != 1 ||
-            attrs.stride[1] != 1 || attrs.dilation[0] != 1 || attrs.dilation[1] != 1) {
+            attrs.stride[1] != 1 || attrs.dilation[0] < 1 || attrs.dilation[1] < 1) {
             return Status::invalid_argument;
         }
         const int64_t ICG = weight.shape(2);
@@ -571,8 +571,14 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         } else if (!dq && attrs.winograd_order == WinogradOrder::Recommend) {
             // The order is chosen once, here, and baked into U's leading
             // dimension; compute() reads it back, so the two cannot disagree.
-            const int64_t oh = activation && activation->rank == 4 ? activation->dims[1] : 0;
-            const int64_t ow = activation && activation->rank == 4 ? activation->dims[2] : 0;
+            // The plane that matters is a phase's decimated subgrid (see
+            // winograd_applicable), so a dilated conv is priced on IH/d.
+            const int64_t dil_h = std::max<int64_t>(attrs.dilation[0], 1);
+            const int64_t dil_w = std::max<int64_t>(attrs.dilation[1], 1);
+            const int64_t oh =
+                activation && activation->rank == 4 ? activation->dims[1] / dil_h : 0;
+            const int64_t ow =
+                activation && activation->rank == 4 ? activation->dims[2] / dil_w : 0;
             const int team = std::max(ctx.cpu.thread_slot_count(), 1);
             order = backend::cpu::wino_pick_order(wdt, ICG, OCG, oh, ow, team);
         }

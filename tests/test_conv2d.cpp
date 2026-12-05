@@ -1272,6 +1272,13 @@ NNOPS_TEST(conv2d_wino_matches_ref) {
         // F(2,3) so the tail stays on this order rather than following the
         // 16x16 plane to F(4,3).
         {{{1, 33, 16, 16},  32, 3, 3, 1, 1, 1, 1, 1, 1, 1, false, 2}, 96},
+        // Dilated 3×3: d×d phases, each an ordinary 3×3 over a decimated
+        // subgrid (see Conv2DWinogradPlan). d2 with pad 1, then unequal
+        // dilation and padding on both axes — the phases are per axis.
+        {{{1, 64, 16, 16},  64, 3, 3, 1, 1, 1, 1, 2, 2, 1, true,  2}, 120},
+        {{{1, 32, 17, 19},  48, 3, 3, 1, 1, 1, 3, 2, 3, 1, true,  2}, 121},
+        // groups 2, IC/G 32 and OC/G 16, dilated with a 2-wide pad.
+        {{{2, 64, 15, 15},  32, 3, 3, 1, 1, 2, 2, 2, 2, 2, false, 2}, 122},
     };
     for (size_t i = 0; i < std::size(f32_cases); ++i) {
         expect_fp_close(f32_cases[i].c, DataType::f32, 2e-4f,
@@ -1300,6 +1307,10 @@ NNOPS_TEST(conv2d_wino_matches_ref) {
         // groups 2 with IC/G 48 and OC/G 16, so the per-group panel set is
         // narrower than one tile.
         {{{1, 96, 20, 20},  32, 3, 3, 1, 1, 1, 1, 1, 1, 2, false, 4}, 98},
+        // Dilated: the 6×6 window steps every d-th pixel inside a phase. d4 on
+        // a 12x12 output (3x3 whole tiles) and d3 on 18x18 with pad 3.
+        {{{1, 64, 16, 16},  64, 3, 3, 1, 1, 2, 2, 4, 4, 1, true,  4}, 124},
+        {{{1, 32, 18, 18},  96, 3, 3, 1, 1, 3, 3, 3, 3, 1, false, 4}, 125},
     };
     // The order is pinned: prepack is handed no activation descriptor here, so
     // the policy's plane fence would otherwise send every one of these back to
@@ -1320,6 +1331,8 @@ NNOPS_TEST(conv2d_wino_matches_ref) {
         {{{2, 16, 20, 20},   8, 3, 3, 1, 1, 1, 1, 1, 1, 2, false, 2},   84},
         // The 7x7 plane floor at half precision, pinned to F(2,3).
         {{{1, 32, 7, 7},    32, 3, 3, 1, 1, 1, 1, 1, 1, 1, true,  2},   99},
+        // Dilated at f16, d2 with pad 1.
+        {{{1, 32, 16, 16},  32, 3, 3, 1, 1, 1, 1, 2, 2, 1, true,  2},  126},
     };
     for (size_t i = 0; i < std::size(f16_f23_cases); ++i) {
         expect_fp_close(f16_f23_cases[i].c, DataType::f16, nnops::test::kF16AccumTol,
