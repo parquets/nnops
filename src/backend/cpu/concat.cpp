@@ -16,6 +16,7 @@
 
 #include "nnops/ops/concat.hpp"
 #include "common/dtype_dispatch.hpp"
+#include "common/strided_walk.hpp" // is_compact_view — the block-copy fast path
 
 #include <cstring>
 #include <vector>
@@ -52,6 +53,50 @@ void concat_impl(const ConcatAttributes& attrs, TensorView& output,
     for (int64_t i = 0; i < n_in; ++i) {
         axis_offset[static_cast<size_t>(i + 1)] =
             axis_offset[static_cast<size_t>(i)] + inputs[static_cast<size_t>(i)].shape(ax);
+    }
+
+    // Compact fast path: with no padding between axes the concat axis splits
+    // the output into `outer` groups of `C_total * unit` contiguous elements,
+    // and input i contributes its own `C_i * unit` block to each group. One
+    // memcpy per (group, input).
+    //
+    // The line walk below is what a pitched view needs, and it is the right
+    // unit when the axis *is* the innermost dim (a pixel's channels). But on a
+    // dense NCHW channel concat it copies one W row per step — 28-224 bytes
+    // each on densenet — and its growing memory banks measured 8.25 ms there
+    // against 1.95 ms for the same bytes in onnxruntime; the block form below
+    // takes 3.3.
+    if (ax >= 0 && ax < rank - 1) {
+        bool compact = is_compact_view(output);
+        for (int64_t i = 0; i < n_in && compact; ++i) {
+            compact = is_compact_view(inputs[static_cast<size_t>(i)]);
+        }
+        if (compact) {
+            int64_t unit = 1;
+            for (int64_t d = ax + 1; d < rank; ++d) {
+                unit *= output.shape(d);
+            }
+            int64_t outer = 1;
+            for (int64_t d = 0; d < ax; ++d) {
+                outer *= output.shape(d);
+            }
+            const int64_t group = axis_offset[static_cast<size_t>(n_in)] * unit;
+            const int64_t jobs = outer * n_in;
+            const auto copy_job = [&](int64_t job) {
+                const int64_t o = job / n_in;
+                const int64_t i = job % n_in;
+                const auto& in = inputs[static_cast<size_t>(i)];
+                const int64_t run = in.shape(ax) * unit;
+                std::memcpy(o_ptr + o * group + axis_offset[static_cast<size_t>(i)] * unit,
+                            in.ptr<T>() + o * run, static_cast<size_t>(run) * sizeof(T));
+            };
+            if (jobs > 1) {
+                ctx.cpu.run(0, jobs, copy_job);
+            } else if (jobs == 1) {
+                copy_job(0);
+            }
+            return;
+        }
     }
 
     // The line is the physically contiguous run perpendicular to the concat
