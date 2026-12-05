@@ -94,10 +94,16 @@ void conv2d_int8_ref_impl(const Conv2DAttributes& attrs,
 
     const auto* in_ptr  = input.ptr<TAct>();
     const auto* w_ptr   = weight.ptr<int8_t>();
+    // An integer destination takes an int32 bias (the accumulate domain) or an
+    // f32 one; the f32 form forces the fp write-back, as any epilogue that
+    // needs a float does.
+    const bool bias_f32 = has_bias && inputs[2].data_type() == DataType::f32;
+    const bool bias_i32 = has_bias && inputs[2].data_type() == DataType::s32;
+    const bool fp_stage = kIntOut && (epilogue_needs_fp(attrs.epilogue) || bias_f32);
     [[maybe_unused]] const TOut* b_ptr =
         (has_bias && !kIntOut) ? inputs[2].ptr<TOut>() : nullptr;
-    [[maybe_unused]] const int32_t* b_i32 =
-        (has_bias && kIntOut) ? inputs[2].ptr<int32_t>() : nullptr;
+    [[maybe_unused]] const int32_t* b_i32 = bias_i32 ? inputs[2].ptr<int32_t>() : nullptr;
+    [[maybe_unused]] const float* b_f32 = bias_f32 ? inputs[2].ptr<float>() : nullptr;
     auto*       out_ptr = output.ptr<TOut>();
     [[maybe_unused]] const QuantParams& qc = output.quant_params();
     [[maybe_unused]] const float out_scale = quant_scale_at(qc, 0);
@@ -159,6 +165,19 @@ void conv2d_int8_ref_impl(const Conv2DAttributes& attrs,
                         const int64_t out_idx =
                             ((n * OC + oc_global) * OH + oh) * out_row_stride + ow;
                         if constexpr (kIntOut) {
+                            if (fp_stage) {
+                                // ---- same tail as dq_epilogue_row + requant --
+                                float f = static_cast<float>(acc) * (s_w * s_x);
+                                if (has_bias) {
+                                    f += bias_f32 ? b_f32[oc_global]
+                                                  : static_cast<float>(b_i32[oc_global]) *
+                                                        (s_w * s_x);
+                                }
+                                f = apply_epilogue(attrs.epilogue, f);
+                                out_ptr[out_idx] = quantize_value<TOut>(
+                                    f, 1.0f / oc_out_scale, static_cast<float>(oc_zp_out));
+                                continue;
+                            }
                             // ---- same tail as int8_epilogue_row_quant --------
                             int32_t v = acc;
                             if (has_bias) { v += b_i32[oc_global]; }

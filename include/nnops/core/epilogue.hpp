@@ -16,6 +16,8 @@
 /// fields below are the per-channel Dequantize/Requantize stage and are not
 /// live yet.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -79,6 +81,26 @@ struct Epilogue {
     float min_clip = -std::numeric_limits<float>::infinity();  ///< Clamp bounds, applied before the activation.
     float max_clip =  std::numeric_limits<float>::infinity();
 
+    // ---- Quantize→Dequantize round trip, applied before the clip ----------
+    //
+    // A QDQ graph puts a QuantizeLinear→DequantizeLinear pair between a
+    // producer and its activation (`Conv → Q → DQ → Clip → Q`). Folding the
+    // whole chain into the epilogue must keep that pair: the round trip is a
+    // real re-quantization of the output, not an approximation of one, and
+    // dropping it changes the value the following quantize sees (ORT keeps it
+    // too — see docs/nnops-quantization-improvements.md). `qdq_scale <= 0`
+    // disables the stage; otherwise the round trip is
+    //
+    //   x ← (clamp(round_half_even(x / qdq_scale) + qdq_zero_point,
+    //              qdq_min, qdq_max) − qdq_zero_point) · qdq_scale
+    //
+    // with [qdq_min, qdq_max] the storage range of the quantize (u8: 0..255,
+    // s8: −128..127).
+    float qdq_scale = 0.0f;
+    int32_t qdq_zero_point = 0;
+    int32_t qdq_min = 0;
+    int32_t qdq_max = 255;
+
     // ---- Quantization stage, applied after the activation ----
     EpilogueQuantType quant = EpilogueQuantType::None;
 
@@ -99,8 +121,36 @@ struct Epilogue {
 inline bool epilogue_is_active(const Epilogue& ep) noexcept {
     return ep.type != EpilogueActivateType::None ||
            ep.quant != EpilogueQuantType::None ||
+           ep.qdq_scale > 0.0f ||
            ep.min_clip > -std::numeric_limits<float>::infinity() ||
            ep.max_clip <  std::numeric_limits<float>::infinity();
+}
+
+/// True when the epilogue cannot be applied to an int32 accumulate: a round
+/// trip, a clip bound, or an activation other than Relu. A quantized route
+/// whose destination is an integer requantizes straight from the accumulate
+/// when this is false; otherwise it dequantizes first — the write-back is then
+/// exactly the fp one followed by a requantizing store.
+inline bool epilogue_needs_fp(const Epilogue& ep) noexcept {
+    return ep.qdq_scale > 0.0f ||
+           (ep.type != EpilogueActivateType::None && ep.type != EpilogueActivateType::Relu) ||
+           ep.min_clip > -std::numeric_limits<float>::infinity() ||
+           ep.max_clip <  std::numeric_limits<float>::infinity();
+}
+
+/// The round-trip stage on one scalar; identity when disabled.
+inline float apply_epilogue_qdq(const Epilogue& ep, float x) noexcept {
+    if (!(ep.qdq_scale > 0.0f)) {
+        return x;
+    }
+    // The quantize half is a QuantizeLinear's own arithmetic — a multiply by
+    // the reciprocal through an fma, then nearest-even — so a folded chain and
+    // the separate kernel agree on the boundary cases.
+    const float z = static_cast<float>(ep.qdq_zero_point);
+    float q = std::nearbyintf(std::fma(x, 1.0f / ep.qdq_scale, z));
+    q = std::min(std::max(q, static_cast<float>(ep.qdq_min)),
+                 static_cast<float>(ep.qdq_max));
+    return (q - z) * ep.qdq_scale;
 }
 
 /// The per-row scale / zero point of the quant stage, with the per-tensor form

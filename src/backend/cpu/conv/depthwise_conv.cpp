@@ -15,7 +15,8 @@
 /// Dispatch:
 ///   depthwise_conv_cpu
 ///     f32/f16/bf16       -> dwconv_fp_impl       (lane on C)
-///     s8/u8              -> depthwise_conv_i8.cpp (dwconv_quant_run)
+///     s8/u8              -> depthwise_conv_i8.cpp (dwconv_quant_run; the
+///                           destination picks requantize or the fp store)
 
 #include "depthwise_conv_internal.h"
 #include "conv_util.h"
@@ -163,28 +164,45 @@ Status depthwise_conv_cpu(const DepthwiseConvAttributes& attrs, TensorView& outp
 {
     const auto dtype = inputs[0].data_type();
     const auto odtype = output.data_type();
+    const auto wtype = inputs[1].data_type();
 
     if (!is_channel_last(inputs[0].layout())) {
+        return Status::unsupported;
+    }
+    // The fp lanes read the activation and the weight through one element type,
+    // so a mismatched pair would reinterpret the weight's bytes rather than
+    // convert them. The quantized route keeps each operand in its own integer
+    // type (a QDQ graph pairs u8 activations with s8 weights), so any 8-bit
+    // pair goes there.
+    const bool in_int = dtype == DataType::s8 || dtype == DataType::u8;
+    const bool w_int = wtype == DataType::s8 || wtype == DataType::u8;
+    if (in_int != w_int || (!in_int && wtype != dtype)) {
         return Status::unsupported;
     }
 
     switch (dtype) {
     case DataType::f32:
+        if (odtype != dtype) {
+            return Status::unsupported;
+        }
         dwconv_fp_impl<float>(attrs, output, inputs, ctx);
         return Status::ok;
     case DataType::f16:
+        if (odtype != dtype) {
+            return Status::unsupported;
+        }
         dwconv_fp_impl<half>(attrs, output, inputs, ctx);
         return Status::ok;
 #ifdef NNOPS_ARCH_AARCH64
     case DataType::bf16:
+        if (odtype != dtype) {
+            return Status::unsupported;
+        }
         dwconv_fp_impl<bfloat16>(attrs, output, inputs, ctx);
         return Status::ok;
 #endif
     case DataType::s8:
     case DataType::u8:
-        if (odtype != DataType::s8 && odtype != DataType::u8) {
-            return Status::unsupported;
-        }
         return dwconv_quant_run(attrs, output, inputs, ctx);
     default:
         return Status::unsupported;

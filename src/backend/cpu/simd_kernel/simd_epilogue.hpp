@@ -43,6 +43,7 @@
 #include "nnops/core/quant_params.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "activation_kernels.hpp"
+#include "simd_quant.hpp"  // requantize_8, for the fp pass into an integer destination
 
 #include <cmath>
 #include <type_traits>
@@ -62,7 +63,9 @@ inline float apply_epilogue(const Epilogue& ep, float x)
     // The clip bounds are part of the contract for every operator that applies
     // an epilogue: the result is activate(clamp(x, min_clip, max_clip)). They
     // used to be MatMul's alone, which left Conv2D unable to take a general
-    // Clip and made one Epilogue struct mean two things.
+    // Clip and made one Epilogue struct mean two things. The Q→DQ round trip,
+    // when the caller folded one, runs first.
+    x = apply_epilogue_qdq(ep, x);
     x = std::min(std::max(x, ep.min_clip), ep.max_clip);
     switch (ep.type) {
     case EpilogueActivateType::None:
@@ -500,11 +503,47 @@ template <typename T> using vec_for = decltype(v_load(std::declval<const T*>()))
 /// Apply an epilogue to one SIMD vector. `type_tag` only picks the f32 / f16
 /// overloads of v_set1 and v_zero; every type is a min/max decomposition, so one
 /// kernel serves f32x8, f16x8 and all backends.
+/// The Q→DQ round trip on eight f32 lanes — apply_epilogue_qdq's vector twin,
+/// lane for lane (division, nearest-even, then the clamp to the storage range).
+inline v_f32x8 apply_epilogue_qdq_vec(const Epilogue& ep, v_f32x8 vx)
+{
+    const v_f32x8 z = v_set1_f32x8(static_cast<float>(ep.qdq_zero_point));
+    vx = v_round_even(v_fmadd(vx, v_set1_f32x8(1.0f / ep.qdq_scale), z));
+    vx = v_min(v_max(vx, v_set1_f32x8(static_cast<float>(ep.qdq_min))),
+               v_set1_f32x8(static_cast<float>(ep.qdq_max)));
+    return v_mul(v_sub(vx, z), v_set1_f32x8(ep.qdq_scale));
+}
+
+/// True when the vector epilogue is exact against the scalar one: the min/max
+/// forms and the round trip are all one correctly-rounded operation per step.
+/// The transcendental activations are close but not bit-identical, so those
+/// keep the scalar lane loop.
+inline bool epilogue_vector_exact(const Epilogue& ep) noexcept
+{
+    switch (ep.type) {
+    case EpilogueActivateType::None:
+    case EpilogueActivateType::Relu:
+    case EpilogueActivateType::Relu6:
+    case EpilogueActivateType::LeakyRelu:
+    case EpilogueActivateType::HardSwish:
+        return true;
+    default:
+        return false;
+    }
+}
+
 template <typename T>
 inline vec_for<T> apply_epilogue_vec(const Epilogue& ep, const T* type_tag, vec_for<T> vx)
 {
-    // Clamp first, then activate — the scalar overload's contract. Only paid
-    // when a bound is set.
+    // Round trip, clamp, then activate — the scalar overload's contract. Only
+    // paid when a stage is set.
+    if (ep.qdq_scale > 0.0f) {
+        if constexpr (std::is_same_v<T, half>) {
+            vx = v_cvt_f32_to_f16(apply_epilogue_qdq_vec(ep, v_cvt_f16_to_f32(vx)));
+        } else {
+            vx = apply_epilogue_qdq_vec(ep, vx);
+        }
+    }
     if (ep.min_clip > -std::numeric_limits<float>::infinity() ||
         ep.max_clip < std::numeric_limits<float>::infinity()) {
         vx = v_min(v_max(vx, v_set1(type_tag, ep.min_clip)), v_set1(type_tag, ep.max_clip));
@@ -782,8 +821,11 @@ inline void int8_epilogue_tile(const Int8EpilogueParams& p, int32_t* c, int ldc,
 // C_old is the destination's own value, read before the store: the
 // pre-activation residual, which joins the sum the clip and the activation see.
 
-/// The row-constant half of the fp output pass.
-template <class TOut> struct DqEpilogueRow {
+/// The row-constant half of the fp output pass. TOut is the destination's
+/// element type — an fp one stores the value, an integer one requantizes it;
+/// TBias is the bias's, which follows the destination on an fp one and is f32
+/// whenever the value the bias joins is a float.
+template <class TOut, class TBias = TOut> struct DqEpilogueRow {
     int32_t coef_rb; ///< a_bias_offset + zp_a
     int32_t coef_zp; ///< r_a − k·zp_a
     bool compensate; ///< the −coef_zp·zp_b[n] half is live
@@ -801,18 +843,28 @@ template <class TOut> struct DqEpilogueRow {
     const float* s_b; ///< per-channel B scales, or nullptr
     float s_b_scalar;
     float bias;           ///< output-row bias, added before the clip (0 if none)
-    const TOut* col_bias; ///< per-column bias, indexed by absolute column, or null
+    const TBias* col_bias; ///< per-column bias, indexed by absolute column, or null
+    /// A per-column bias in the int32 accumulate domain, scaled by this row's
+    /// (s_a·s_b[n]) on the way into the float — the bias form an integer
+    /// destination's caller hands over. Null → none; col_bias wins if both.
+    const int32_t* col_bias_i32;
     int32_t k;
-    const Epilogue* ep; ///< clip bounds + activation
+    const Epilogue* ep; ///< round trip + clip bounds + activation
     bool residual;      ///< add the destination's old value before the clip
+    /// An integer destination: the fp value is requantized on the way out with
+    /// (out_scale, out_zp), clamped to the storage range.
+    float out_scale = 1.0f;
+    int32_t out_zp = 0;
 };
 
-template <class TOut>
+template <class TOut, class TBias = TOut>
 inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
-                            const DqEpilogueRow<TOut>& p) noexcept
+                            const DqEpilogueRow<TOut, TBias>& p) noexcept
 {
+    constexpr bool kIntOut = std::is_same_v<TOut, int8_t> || std::is_same_v<TOut, uint8_t>;
     const Epilogue& ep = *p.ep;
-    const bool plain = (ep.type == EpilogueActivateType::None);
+    // A staged epilogue (round trip) has work even when the activation is None.
+
     int64_t n = n0;
 
 #if defined(NNOPS_ARCH_X86_64)
@@ -847,29 +899,55 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         }
 
         const __m256 sb = p.s_b ? _mm256_loadu_ps(p.s_b + n) : vsbs;
-        __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_mul_ps(vsa, sb));
+        const __m256 vscale = _mm256_mul_ps(vsa, sb);
+        __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), vscale);
         if (biased) {
             f = _mm256_add_ps(f, vbias);
         }
         if (col_biased) {
-            if constexpr (std::is_same_v<TOut, half>) {
+            if constexpr (std::is_same_v<TBias, half>) {
                 f = _mm256_add_ps(f, _mm256_cvtph_ps(_mm_loadu_si128(
                                          reinterpret_cast<const __m128i*>(p.col_bias + n))));
             } else {
                 f = _mm256_add_ps(f, _mm256_loadu_ps(p.col_bias + n));
             }
         }
-        if (p.residual) {
-            if constexpr (std::is_same_v<TOut, half>) {
-                f = _mm256_add_ps(
-                    f, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(out + n))));
-            } else {
-                f = _mm256_add_ps(f, _mm256_loadu_ps(out + n));
+        if (p.col_bias_i32 != nullptr) {
+            f = _mm256_add_ps(
+                f, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(
+                                         reinterpret_cast<const __m256i*>(p.col_bias_i32 + n))),
+                                 vscale));
+        }
+        if constexpr (!kIntOut) {
+            if (p.residual) {
+                if constexpr (std::is_same_v<TOut, half>) {
+                    f = _mm256_add_ps(f, _mm256_cvtph_ps(_mm_loadu_si128(
+                                             reinterpret_cast<const __m128i*>(out + n))));
+                } else {
+                    f = _mm256_add_ps(f, _mm256_loadu_ps(out + n));
+                }
             }
         }
-        f = _mm256_min_ps(_mm256_max_ps(f, vmin), vmax);
+        // A cheap activation (the min/max forms) folds into vectors exactly,
+        // round trip and clip included; the transcendental ones keep the
+        // scalar lane loop, which computes the epilogue in its own order.
+        const bool vec_epi = epilogue_vector_exact(ep);
+        if (vec_epi) {
+            f = apply_epilogue_vec(ep, static_cast<const float*>(nullptr), v_f32x8(f)).val;
+        } else {
+            f = _mm256_min_ps(_mm256_max_ps(f, vmin), vmax);
+        }
 
-        if (plain) {
+        if constexpr (kIntOut) {
+            // Never plain: the value is requantized on the way out.
+            _mm256_store_ps(fbuf, f);
+            if (!vec_epi) {
+                for (int i = 0; i < 8; ++i) {
+                    fbuf[i] = nnops::apply_epilogue(ep, fbuf[i]);
+                }
+            }
+            quant_kernel::requantize_8<TOut>(out + n, fbuf, 1.0f / p.out_scale, p.out_zp);
+        } else if (vec_epi) {
             if constexpr (std::is_same_v<TOut, half>) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(out + n),
                                  _mm256_cvtps_ph(f, _MM_FROUND_TO_NEAREST_INT));
@@ -912,28 +990,76 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         }
 
         const float32x4_t sb = p.s_b ? vld1q_f32(p.s_b + n) : vsbs;
-        float32x4_t f = vmulq_f32(vcvtq_f32_s32(v), vmulq_f32(vsa, sb));
+        const float32x4_t vscale = vmulq_f32(vsa, sb);
+        float32x4_t f = vmulq_f32(vcvtq_f32_s32(v), vscale);
         if (biased) {
             f = vaddq_f32(f, vbias);
         }
         if (col_biased) {
-            if constexpr (std::is_same_v<TOut, half>) {
+            if constexpr (std::is_same_v<TBias, half>) {
                 f = vaddq_f32(
                     f, vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(p.col_bias + n))));
             } else {
                 f = vaddq_f32(f, vld1q_f32(p.col_bias + n));
             }
         }
-        if (p.residual) {
-            if constexpr (std::is_same_v<TOut, half>) {
-                f = vaddq_f32(f, vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(out + n))));
-            } else {
-                f = vaddq_f32(f, vld1q_f32(out + n));
+        if (p.col_bias_i32 != nullptr) {
+            f = vaddq_f32(f, vmulq_f32(vcvtq_f32_s32(vld1q_s32(p.col_bias_i32 + n)), vscale));
+        }
+        if constexpr (!kIntOut) {
+            if (p.residual) {
+                if constexpr (std::is_same_v<TOut, half>) {
+                    f = vaddq_f32(f,
+                                  vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(out + n))));
+                } else {
+                    f = vaddq_f32(f, vld1q_f32(out + n));
+                }
             }
         }
-        f = vminq_f32(vmaxq_f32(f, vmin), vmax);
+        // See the x86 twin: the min/max epilogues stay in vectors (the round
+        // trip and the clip included); the rest keep the scalar lane loop.
+        const bool vec_epi = epilogue_vector_exact(ep);
+        if (vec_epi) {
+            if (ep.qdq_scale > 0.0f) {
+                const float32x4_t z = vdupq_n_f32(static_cast<float>(ep.qdq_zero_point));
+                f = vaddq_f32(vrndnq_f32(vfmaq_f32(z, f, vdupq_n_f32(1.0f / ep.qdq_scale))), z);
+                f = vminq_f32(vmaxq_f32(f, vdupq_n_f32(static_cast<float>(ep.qdq_min))),
+                              vdupq_n_f32(static_cast<float>(ep.qdq_max)));
+                f = vmulq_f32(vsubq_f32(f, z), vdupq_n_f32(ep.qdq_scale));
+            }
+            f = vminq_f32(vmaxq_f32(f, vmin), vmax);
+            if (ep.type == EpilogueActivateType::Relu) {
+                f = vmaxq_f32(f, vdupq_n_f32(0.0f));
+            } else if (ep.type == EpilogueActivateType::Relu6) {
+                f = vminq_f32(vmaxq_f32(f, vdupq_n_f32(0.0f)), vdupq_n_f32(6.0f));
+            } else if (ep.type == EpilogueActivateType::LeakyRelu) {
+                const float32x4_t slope = vmulq_f32(f, vdupq_n_f32(ep.alpha));
+                f = vbslq_f32(vcgtq_f32(f, vdupq_n_f32(0.0f)), f, slope);
+            }
+        } else {
+            f = vminq_f32(vmaxq_f32(f, vmin), vmax);
+        }
 
-        if (plain) {
+        if constexpr (kIntOut) {
+            // Never plain: the value is requantized on the way out.
+            // requantize_8 is the eight-lane primitive; this path's vector is
+            // four, so the other four lanes are staging only.
+            vst1q_f32(fbuf, f);
+            if (!vec_epi) {
+                for (int i = 0; i < 4; ++i) {
+                    fbuf[i] = nnops::apply_epilogue(ep, fbuf[i]);
+                }
+            }
+            alignas(16) float lanes8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int i = 0; i < 4; ++i) {
+                lanes8[i] = fbuf[i];
+            }
+            TOut q[8] = {};
+            quant_kernel::requantize_8<TOut>(q, lanes8, 1.0f / p.out_scale, p.out_zp);
+            for (int i = 0; i < 4; ++i) {
+                out[n + i] = q[i];
+            }
+        } else if (vec_epi) {
             if constexpr (std::is_same_v<TOut, half>) {
                 vst1_f16(reinterpret_cast<__fp16*>(out + n), vcvt_f16_f32(f));
             } else {
@@ -965,18 +1091,33 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         }
         if (p.col_bias != nullptr) {
             f += s_load(&p.col_bias[n]);
+        } else if (p.col_bias_i32 != nullptr) {
+            f += static_cast<float>(p.col_bias_i32[n]) * scale;
         }
-        if (p.residual) {
-            f += s_load(&out[n]);
+        if constexpr (!kIntOut) {
+            if (p.residual) {
+                f += s_load(&out[n]);
+            }
         }
-        f = std::min(std::max(f, ep.min_clip), ep.max_clip);
+        // apply_epilogue clips; it runs after the round trip it also applies.
         f = nnops::apply_epilogue(ep, f);
-        s_store(&out[n], f);
+        if constexpr (kIntOut) {
+            // The vector path's arithmetic, lane for lane: fma into the
+            // destination's grid, nearest-even, saturated.
+            constexpr int32_t kLo = std::is_same_v<TOut, uint8_t> ? 0 : -128;
+            constexpr int32_t kHi = std::is_same_v<TOut, uint8_t> ? 255 : 127;
+            const float q = std::fma(f, 1.0f / p.out_scale, static_cast<float>(p.out_zp));
+            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            qi = std::min(std::max(qi, kLo), kHi);
+            out[n] = static_cast<TOut>(qi);
+        } else {
+            s_store(&out[n], f);
+        }
     }
 }
 
 /// Everything the fp tile output pass needs beyond the tile itself.
-template <class TOut> struct DqEpilogueParams {
+template <class TOut, class TBias = TOut> struct DqEpilogueParams {
     const int32_t* r_a;  ///< Σ_k A[m,k], indexed by global row
     const float* s_a;    ///< per-token A scales, or nullptr
     const int32_t* zp_a; ///< per-token A zero points, or nullptr
@@ -999,28 +1140,35 @@ template <class TOut> struct DqEpilogueParams {
     const Epilogue* ep;
     /// Per-row bias, added after the dequantize and before the clip — the same
     /// place fp's accumulator seed puts it. nullptr → no bias.
-    const TOut* bias;
+    const TBias* bias;
     /// Per-column bias over the full [N] output width, added in the same place:
     /// MatMul's [N] bias, or Conv2D's per-column one. nullptr → none.
-    const TOut* col_bias;
+    const TBias* col_bias;
+    /// The same, in the int32 accumulate domain (an integer destination's bias):
+    /// multiplied by (s_a·s_b[n]) on the way into the float.
+    const int32_t* col_bias_i32 = nullptr;
     /// Add the destination's old value to the dequantized sum before the clip —
     /// the pre-activation residual. The int8 routes accumulate into a buffer of
     /// their own, so the destination still holds C_old when this pass runs.
     bool residual = false;
-    TOut* out; ///< fp destination
+    /// An integer destination requantizes the epilogue's fp value on the way
+    /// out (see DqEpilogueRow); unused for an fp one.
+    float out_scale = 1.0f;
+    int32_t out_zp = 0;
+    TOut* out; ///< destination: fp, or the integer storage to requantize into
     int ldc_out;
 };
 
 /// Apply the fp output pass to one C tile — rows [m0, m0+mc) × columns
 /// [n0, n0+nc) — at last_k, like the int8 pass.
-template <class TOut>
-inline void dq_epilogue_tile(const DqEpilogueParams<TOut>& p, const int32_t* c, int ldc, int64_t m0,
-                             int n0, int64_t mc, int64_t nc) noexcept
+template <class TOut, class TBias = TOut>
+inline void dq_epilogue_tile(const DqEpilogueParams<TOut, TBias>& p, const int32_t* c, int ldc,
+                             int64_t m0, int n0, int64_t mc, int64_t nc) noexcept
 {
     for (int64_t r = 0; r < mc; ++r) {
         const int64_t m = m0 + r;
         const int32_t zp_a = int8_zp_at(p.zp_a, p.zp_a_scalar, m);
-        const DqEpilogueRow<TOut> row{
+        const DqEpilogueRow<TOut, TBias> row{
             p.a_bias_offset + zp_a,
             p.compensate ? p.r_a[m] - p.k * zp_a : 0,
             p.compensate,
@@ -1037,9 +1185,12 @@ inline void dq_epilogue_tile(const DqEpilogueParams<TOut>& p, const int32_t* c, 
             p.s_b_scalar,
             p.bias ? s_load(&p.bias[m]) : 0.0f,
             p.col_bias,
+            p.col_bias_i32,
             p.k,
             p.ep,
             p.residual,
+            p.out_scale,
+            p.out_zp,
         };
         dq_epilogue_row(c + r * ldc, p.out + m * p.ldc_out, n0, n0 + nc, row);
     }

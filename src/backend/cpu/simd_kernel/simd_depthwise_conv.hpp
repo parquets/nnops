@@ -60,6 +60,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace nnops::kernel {
 
@@ -77,11 +78,40 @@ struct DwConvParams {
     int64_t pix_stride = 8;   // elems between pixels (= C, set by the driver)
     int64_t w_tap_stride = 8; // elems between taps (= C of a raw HWCM filter,
                               // 8 in the dequantized staging block)
+    // The activation's dequantization, for a raw-code source: applied per tap
+    // exactly as the staged plane would have been, so the two routes agree bit
+    // for bit. Unused when the source is fp.
+    float src_scale = 1.0f;
+    float src_zero = 0.0f;
     // ---- cursor (set before each call) ----
     int64_t od, oh;           // current output position
     int64_t ow0 = 0;          // first output column this call covers
     int64_t ow_end = -1;      // one past the last; negative means OW
 };
+
+/// The activation load the 3x3 kernels share. An fp plane is a plain vector
+/// load; a quantized one converts eight raw codes to f32 lane for lane — the
+/// zero point and the input scale are folded into the block's bias and weights
+/// before the call, which is why no scale is applied here.
+template <typename S>
+inline auto dw_src_load(const S* p, const struct DwConvParams& prm)
+{
+    if constexpr (std::is_same_v<S, uint8_t> || std::is_same_v<S, int8_t>) {
+        // The staged plane held (code - zero) * scale; one tap reproduces it
+        // with the same two operations, so an fp and a raw-code source produce
+        // the same accumulator bit for bit.
+        v_f32x8 v;
+        if constexpr (std::is_same_v<S, uint8_t>) {
+            v = v_cvt_u8_to_f32(p);
+        } else {
+            v = v_cvt_s8_to_f32(p);
+        }
+        v = v_sub(v, v_set1_f32x8(prm.src_zero));
+        return v_mul(v, v_set1_f32x8(prm.src_scale));
+    } else {
+        return v_load(p);
+    }
+}
 
 /// R output rows per call; W is the weight type and Tag picks the epilogue overload.
 ///
@@ -329,24 +359,24 @@ inline void dwconv_3x3_1v(T* out_rows, const T* in_img, const T* w_tap0,
 /// leaves the plane falls back to the checked path for *every* column, and at
 /// both ends of every plane that is exactly one row: skipping its tap at
 /// compile time is what puts those groups back on the unchecked loop.
-template <int R, int SH, bool TOP_OK, bool BOT_OK, typename T>
-inline void dwconv_3x3_2v_masked(T* out_rows, const T* in_img, const T* w_tap0,
+template <int R, int SH, bool TOP_OK, bool BOT_OK, typename T, typename InT = T>
+inline void dwconv_3x3_2v_masked(T* out_rows, const InT* in_img, const T* w_tap0,
                                               const T* bias_vec, const DwConvParams& p,
                                               const Epilogue& epilogue, bool add_to, bool pre_act)
 {
-    using V = decltype(v_load(in_img));
+    using V = decltype(dw_src_load(in_img, p));
     constexpr int64_t kL = kChannelLanes;
     constexpr int64_t kRows = (R - 1) * SH + 3;
     const int64_t pix = p.pix_stride;
     const int64_t wtap = p.w_tap_stride;
     const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
 
-    const V vbias[2] = {bias_vec ? v_load(bias_vec) : v_zero(in_img),
-                        bias_vec ? v_load(bias_vec + kL) : v_zero(in_img)};
+    const V vbias[2] = {bias_vec ? v_load(bias_vec) : v_zero(out_rows),
+                        bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows)};
 
     // A masked-out row never reaches the FMA, so it holds a pointer that is
     // valid to form — the plane's own first pixel — and is never dereferenced.
-    const T* row[kRows];
+    const InT* row[kRows];
     for (int64_t i = 0; i < kRows; ++i) {
         const int64_t ih = p.oh * SH + i - p.PH;
         row[i] = (!TOP_OK && i == 0) ? in_img : in_img + ih * p.in_row_stride - p.PW * pix;
@@ -377,9 +407,9 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const T* in_img, const T* w_tap0,
                         if ((!TOP_OK && r == 0 && kh == 0) || (!BOT_OK && r == R - 1 && kh == 2)) {
                             continue;
                         }
-                        const T* ip = row[r * SH + kh] + at;
-                        acc[r][0] = v_fmadd(v_load(ip), w0, acc[r][0]);
-                        acc[r][1] = v_fmadd(v_load(ip + kL), w1, acc[r][1]);
+                        const InT* ip = row[r * SH + kh] + at;
+                        acc[r][0] = v_fmadd(dw_src_load(ip, p), w0, acc[r][0]);
+                        acc[r][1] = v_fmadd(dw_src_load(ip + kL, p), w1, acc[r][1]);
                     }
                 }
             }
@@ -399,9 +429,9 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const T* in_img, const T* w_tap0,
                         if ((!TOP_OK && r == 0 && kh == 0) || (!BOT_OK && r == R - 1 && kh == 2)) {
                             continue;
                         }
-                        const T* ip = row[r * SH + kh] + at;
-                        acc[r][0] = v_fmadd(v_load(ip), w0, acc[r][0]);
-                        acc[r][1] = v_fmadd(v_load(ip + kL), w1, acc[r][1]);
+                        const InT* ip = row[r * SH + kh] + at;
+                        acc[r][0] = v_fmadd(dw_src_load(ip, p), w0, acc[r][0]);
+                        acc[r][1] = v_fmadd(dw_src_load(ip + kL, p), w1, acc[r][1]);
                     }
                 }
             }
@@ -448,16 +478,16 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const T* in_img, const T* w_tap0,
         const V w0 = v_load(wsrc + ((KH) * 3 + (KW)) * 2 * kL);              \
         const V w1 = v_load(wsrc + ((KH) * 3 + (KW)) * 2 * kL + kL);         \
         if (TOP_OK || (KH) != 0) {                                           \
-            a00 = v_fmadd(v_load(row[(KH)] + (OFF)), w0, a00);               \
-            a01 = v_fmadd(v_load(row[(KH)] + (OFF) + kL), w1, a01);          \
+            a00 = v_fmadd(dw_src_load(row[(KH)] + (OFF), p), w0, a00);               \
+            a01 = v_fmadd(dw_src_load(row[(KH)] + (OFF) + kL, p), w1, a01);          \
         }                                                                    \
-        a10 = v_fmadd(v_load(row[SH + (KH)] + (OFF)), w0, a10);              \
-        a11 = v_fmadd(v_load(row[SH + (KH)] + (OFF) + kL), w1, a11);         \
-        a20 = v_fmadd(v_load(row[2 * SH + (KH)] + (OFF)), w0, a20);          \
-        a21 = v_fmadd(v_load(row[2 * SH + (KH)] + (OFF) + kL), w1, a21);     \
+        a10 = v_fmadd(dw_src_load(row[SH + (KH)] + (OFF), p), w0, a10);              \
+        a11 = v_fmadd(dw_src_load(row[SH + (KH)] + (OFF) + kL, p), w1, a11);         \
+        a20 = v_fmadd(dw_src_load(row[2 * SH + (KH)] + (OFF), p), w0, a20);          \
+        a21 = v_fmadd(dw_src_load(row[2 * SH + (KH)] + (OFF) + kL, p), w1, a21);     \
         if (BOT_OK || (KH) != 2) {                                           \
-            a30 = v_fmadd(v_load(row[3 * SH + (KH)] + (OFF)), w0, a30);      \
-            a31 = v_fmadd(v_load(row[3 * SH + (KH)] + (OFF) + kL), w1, a31); \
+            a30 = v_fmadd(dw_src_load(row[3 * SH + (KH)] + (OFF), p), w0, a30);      \
+            a31 = v_fmadd(dw_src_load(row[3 * SH + (KH)] + (OFF) + kL, p), w1, a31); \
         }                                                                    \
     }
 
@@ -470,11 +500,11 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const T* in_img, const T* w_tap0,
             v_store(dst, a##R##0);                                                                 \
             v_store(dst + kL, a##R##1);                                                            \
         } else if constexpr (ACT == kStoreRelu) {                                                  \
-            v_store(dst, v_relu(a##R##0, v_zero(in_img)));                                         \
-            v_store(dst + kL, v_relu(a##R##1, v_zero(in_img)));                                    \
+            v_store(dst, v_relu(a##R##0, v_zero(out_rows)));                                         \
+            v_store(dst + kL, v_relu(a##R##1, v_zero(out_rows)));                                    \
         } else if constexpr (ACT == kStoreRelu6) {                                                 \
-            const V v0 = v_zero(in_img);                                                           \
-            const V v6 = v_set1(in_img, 6.0f);                                                     \
+            const V v0 = v_zero(out_rows);                                                           \
+            const V v6 = v_set1(out_rows, 6.0f);                                                     \
             v_store(dst, v_min(v_max(a##R##0, v0), v6));                                           \
             v_store(dst + kL, v_min(v_max(a##R##1, v0), v6));                                      \
         } else {                                                                                   \
@@ -515,8 +545,8 @@ enum DwStore : int {
 /// eight accumulators to stack. A store-only body leaves eleven live vectors and the
 /// interior loop compiles clean. The two plain arms keep the store straight-line,
 /// so the register file the store-only path had survives.
-template <int SH, bool TOP_OK, bool BOT_OK, DwStore ACT, typename T>
-inline void dwconv_3x3_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
+template <int SH, bool TOP_OK, bool BOT_OK, DwStore ACT, typename T, typename InT = T>
+inline void dwconv_3x3_2v_4row(T* out_rows, const InT* in_img, const T* w_tap0,
                                          const T* bias_vec, const DwConvParams& p,
                                          const Epilogue& epilogue, bool add_to, bool pre_act)
 {
@@ -525,17 +555,17 @@ inline void dwconv_3x3_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
         (void)add_to;
         (void)pre_act;
     }
-    using V = decltype(v_load(in_img));
+    using V = decltype(dw_src_load(in_img, p));
     constexpr int64_t kL = kChannelLanes;
     constexpr int64_t kRows = 3 * SH + 3;
     const int64_t pix = p.pix_stride;
     const int64_t wtap = p.w_tap_stride;
     const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
 
-    const V vb0 = bias_vec ? v_load(bias_vec) : v_zero(in_img);
-    const V vb1 = bias_vec ? v_load(bias_vec + kL) : v_zero(in_img);
+    const V vb0 = bias_vec ? v_load(bias_vec) : v_zero(out_rows);
+    const V vb1 = bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows);
 
-    const T* row[kRows];
+    const InT* row[kRows];
     for (int64_t i = 0; i < kRows; ++i) {
         const int64_t ih = p.oh * SH + i - p.PH;
         row[i] = in_img + ih * p.in_row_stride - p.PW * pix;
@@ -578,7 +608,7 @@ inline void dwconv_3x3_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
     // stack accesses per column against 90 real loads. Constant indices let the
     // allocator keep the interior table in registers.
     const auto masked_col = [&](int64_t ow) {
-        const T* mrow[kRows];
+        const InT* mrow[kRows];
         for (int64_t i = 0; i < kRows; ++i) {
             const int64_t ih = p.oh * SH + i - p.PH;
             mrow[i] = in_img + ih * p.in_row_stride - p.PW * pix;
@@ -599,16 +629,16 @@ inline void dwconv_3x3_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
                 const V w0 = v_load(w_tap0 + (kh * 3 + kw) * wtap);
                 const V w1 = v_load(w_tap0 + (kh * 3 + kw) * wtap + kL);
                 if (TOP_OK || kh != 0) {
-                    a00 = v_fmadd(v_load(mrow[kh] + at), w0, a00);
-                    a01 = v_fmadd(v_load(mrow[kh] + at + kL), w1, a01);
+                    a00 = v_fmadd(dw_src_load(mrow[kh] + at, p), w0, a00);
+                    a01 = v_fmadd(dw_src_load(mrow[kh] + at + kL, p), w1, a01);
                 }
-                a10 = v_fmadd(v_load(mrow[SH + kh] + at), w0, a10);
-                a11 = v_fmadd(v_load(mrow[SH + kh] + at + kL), w1, a11);
-                a20 = v_fmadd(v_load(mrow[2 * SH + kh] + at), w0, a20);
-                a21 = v_fmadd(v_load(mrow[2 * SH + kh] + at + kL), w1, a21);
+                a10 = v_fmadd(dw_src_load(mrow[SH + kh] + at, p), w0, a10);
+                a11 = v_fmadd(dw_src_load(mrow[SH + kh] + at + kL, p), w1, a11);
+                a20 = v_fmadd(dw_src_load(mrow[2 * SH + kh] + at, p), w0, a20);
+                a21 = v_fmadd(dw_src_load(mrow[2 * SH + kh] + at + kL, p), w1, a21);
                 if (BOT_OK || kh != 2) {
-                    a30 = v_fmadd(v_load(mrow[3 * SH + kh] + at), w0, a30);
-                    a31 = v_fmadd(v_load(mrow[3 * SH + kh] + at + kL), w1, a31);
+                    a30 = v_fmadd(dw_src_load(mrow[3 * SH + kh] + at, p), w0, a30);
+                    a31 = v_fmadd(dw_src_load(mrow[3 * SH + kh] + at + kL, p), w1, a31);
                 }
             }
         }
@@ -663,48 +693,48 @@ inline void dwconv_3x3_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
 /// The (top, bottom) matrix for the straight-line four-row body. Written once
 /// here so every caller reads as a single kernel choice instead of four nested
 /// template branches.
-template <int SH, DwStore ACT, typename T>
-inline void dwconv_3x3_2v_4row_topbot(bool top_ok, bool bot_ok, T* out_rows, const T* in_img,
+template <int SH, DwStore ACT, typename T, typename InT = T>
+inline void dwconv_3x3_2v_4row_topbot(bool top_ok, bool bot_ok, T* out_rows, const InT* in_img,
                                       const T* w_tap0, const T* bias_vec, const DwConvParams& p,
                                       const Epilogue& epilogue, bool add_to, bool pre_act)
 {
     if (top_ok) {
         if (bot_ok) {
-            dwconv_3x3_2v_4row<SH, true, true, ACT>(out_rows, in_img, w_tap0, bias_vec, p,
-                                                    epilogue, add_to, pre_act);
+            dwconv_3x3_2v_4row<SH, true, true, ACT, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                           epilogue, add_to, pre_act);
         } else {
-            dwconv_3x3_2v_4row<SH, true, false, ACT>(out_rows, in_img, w_tap0, bias_vec, p,
-                                                     epilogue, add_to, pre_act);
+            dwconv_3x3_2v_4row<SH, true, false, ACT, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                            epilogue, add_to, pre_act);
         }
     } else if (bot_ok) {
-        dwconv_3x3_2v_4row<SH, false, true, ACT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
-                                                 add_to, pre_act);
+        dwconv_3x3_2v_4row<SH, false, true, ACT, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                        epilogue, add_to, pre_act);
     } else {
-        dwconv_3x3_2v_4row<SH, false, false, ACT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
-                                                  add_to, pre_act);
+        dwconv_3x3_2v_4row<SH, false, false, ACT, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                         epilogue, add_to, pre_act);
     }
 }
 
 /// The same matrix for the masked multi-row body.
-template <int R, int SH, typename T>
-inline void dwconv_3x3_2v_masked_topbot(bool top_ok, bool bot_ok, T* out_rows, const T* in_img,
+template <int R, int SH, typename T, typename InT = T>
+inline void dwconv_3x3_2v_masked_topbot(bool top_ok, bool bot_ok, T* out_rows, const InT* in_img,
                                         const T* w_tap0, const T* bias_vec, const DwConvParams& p,
                                         const Epilogue& epilogue, bool add_to, bool pre_act)
 {
     if (top_ok) {
         if (bot_ok) {
-            dwconv_3x3_2v_masked<R, SH, true, true>(out_rows, in_img, w_tap0, bias_vec, p,
-                                                    epilogue, add_to, pre_act);
+            dwconv_3x3_2v_masked<R, SH, true, true, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                           epilogue, add_to, pre_act);
         } else {
-            dwconv_3x3_2v_masked<R, SH, true, false>(out_rows, in_img, w_tap0, bias_vec, p,
-                                                     epilogue, add_to, pre_act);
+            dwconv_3x3_2v_masked<R, SH, true, false, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                            epilogue, add_to, pre_act);
         }
     } else if (bot_ok) {
-        dwconv_3x3_2v_masked<R, SH, false, true>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
-                                                 add_to, pre_act);
+        dwconv_3x3_2v_masked<R, SH, false, true, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                        epilogue, add_to, pre_act);
     } else {
-        dwconv_3x3_2v_masked<R, SH, false, false>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
-                                                  add_to, pre_act);
+        dwconv_3x3_2v_masked<R, SH, false, false, T, InT>(out_rows, in_img, w_tap0, bias_vec, p,
+                                                         epilogue, add_to, pre_act);
     }
 }
 
@@ -713,8 +743,8 @@ inline void dwconv_3x3_2v_masked_topbot(bool top_ok, bool bot_ok, T* out_rows, c
 /// eighteen of them plus eight accumulators is twenty-six registers — but one
 /// weight load then feeds four rows and both halves, so a tap is ten loads for
 /// eight FMAs.
-template <int R, int SH, typename T>
-inline void dwconv_3x3_2v(T* out_rows, const T* in_img, const T* w_tap0,
+template <int R, int SH, typename T, typename InT = T>
+inline void dwconv_3x3_2v(T* out_rows, const InT* in_img, const T* w_tap0,
                                        const T* bias_vec, const DwConvParams& p,
                                        const Epilogue& epilogue, bool add_to, bool pre_act)
 {
@@ -764,17 +794,17 @@ inline void dwconv_3x3_2v(T* out_rows, const T* in_img, const T* w_tap0,
         return;
     }
 
-    using V = decltype(v_load(in_img));
+    using V = decltype(dw_src_load(in_img, p));
     constexpr int64_t kL = kChannelLanes;
     const int64_t pix = p.pix_stride;
     const int64_t wtap = p.w_tap_stride;
     const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
 
-    const V vbias[2] = {bias_vec ? v_load(bias_vec) : v_zero(in_img),
-                        bias_vec ? v_load(bias_vec + kL) : v_zero(in_img)};
+    const V vbias[2] = {bias_vec ? v_load(bias_vec) : v_zero(out_rows),
+                        bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows)};
 
     constexpr int64_t kRows = R * SH + 2;
-    const T* row[kRows];
+    const InT* row[kRows];
     bool all_rows = true;
     for (int64_t i = 0; i < kRows; ++i) {
         const int64_t ih = p.oh * SH + i - p.PH;
@@ -805,9 +835,9 @@ inline void dwconv_3x3_2v(T* out_rows, const T* in_img, const T* w_tap0,
                     const V w0 = v_load(wp);
                     const V w1 = v_load(wp + kL);
                     for (int r = 0; r < R; ++r) {
-                        const T* ip = row[r * SH + kh] + at;
-                        acc[r][0] = v_fmadd(v_load(ip), w0, acc[r][0]);
-                        acc[r][1] = v_fmadd(v_load(ip + kL), w1, acc[r][1]);
+                        const InT* ip = row[r * SH + kh] + at;
+                        acc[r][0] = v_fmadd(dw_src_load(ip, p), w0, acc[r][0]);
+                        acc[r][1] = v_fmadd(dw_src_load(ip + kL, p), w1, acc[r][1]);
                     }
                 }
             }
@@ -827,9 +857,9 @@ inline void dwconv_3x3_2v(T* out_rows, const T* in_img, const T* w_tap0,
                         if (row[r * SH + kh] == nullptr) {
                             continue;
                         }
-                        const T* ip = row[r * SH + kh] + at;
-                        acc[r][0] = v_fmadd(v_load(ip), w0, acc[r][0]);
-                        acc[r][1] = v_fmadd(v_load(ip + kL), w1, acc[r][1]);
+                        const InT* ip = row[r * SH + kh] + at;
+                        acc[r][0] = v_fmadd(dw_src_load(ip, p), w0, acc[r][0]);
+                        acc[r][1] = v_fmadd(dw_src_load(ip + kL, p), w1, acc[r][1]);
                     }
                 }
             }
@@ -918,14 +948,43 @@ inline void dwconv_block(T* out_rows, const T* in_img, const T* w_tap0, const T*
     }
 }
 
+/// The quantized fast path: sixteen channels of a 3x3 with the plane read as
+/// raw codes. The driver folds the input scale into the weight block and the
+/// input zero point into the bias, so a tap costs one conversion and one FMA.
+/// Returns false for a shape the straight-line kernels do not cover, and the
+/// caller stages the plane instead.
+template <int R, typename InT, typename T>
+inline bool dwconv_block_src(T* out_rows, const InT* in_img, const T* w_tap0, const T* bias_vec,
+                             const DwConvParams& p, const Epilogue& epilogue, bool add_to,
+                             bool pre_act, int64_t lanes)
+{
+    if (lanes != 2 * kChannelLanes || !dwconv_3x3_ok(p)) {
+        return false;
+    }
+    if (p.SH == 1) {
+        dwconv_3x3_2v<R, 1, T, InT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue, add_to,
+                                    pre_act);
+    } else {
+        dwconv_3x3_2v<R, 2, T, InT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue, add_to,
+                                    pre_act);
+    }
+    return true;
+}
+
 constexpr int64_t kMaxQuantTaps = 9 * 9 * 9; // 729
 
 /// Dequantize this block's taps once per call into a staging block, then run the
-/// f32 kernel. Pad lanes get scale 0.
-template <int R, typename InT, typename OutT>
-inline void dwconv_block_quant(OutT* out_rows, const InT* in_img, const InT* w_tap0,
+/// f32 kernel. Pad lanes get scale 0. The activation and the weight have their
+/// own integer types (`InT` / `WT`) — a QDQ graph pairs a u8 activation with an
+/// s8 weight — and each dequantizes through its own scale and zero point. The
+/// destination is either an integer (requantized with @p out_scale /
+/// @p out_zero) or an fp type, which takes the f32 accumulate directly; the bias
+/// follows: f32 on an integer destination, the output's own fp type on an fp
+/// one.
+template <int R, typename InT, typename WT, typename OutT, typename BiasT>
+inline void dwconv_block_quant(OutT* out_rows, const InT* in_img, const WT* w_tap0,
                                       const float* w_scale, const int32_t* w_zero,
-                                      const float* bias_vec, const DwConvParams& p,
+                                      const BiasT* bias_vec, const DwConvParams& p,
                                       const Epilogue& epilogue, bool add_to, bool pre_act,
                                       int64_t lanes, float in_scale, float in_zero, float out_scale,
                                       float out_zero)
@@ -946,8 +1005,8 @@ inline void dwconv_block_quant(OutT* out_rows, const InT* in_img, const InT* w_t
 
     alignas(32) float wq[kMaxQuantTaps * kChannelLanes];
     for (int64_t t = 0; t < taps; ++t) {
-        InT wt[kChannelLanes] = {};
-        std::memcpy(wt, w_tap0 + t * C, static_cast<size_t>(lanes) * sizeof(InT));
+        WT wt[kChannelLanes] = {};
+        std::memcpy(wt, w_tap0 + t * C, static_cast<size_t>(lanes) * sizeof(WT));
         v_store(&wq[t * kChannelLanes], dequantize_channel(wt, w_scale8, w_zero8));
     }
 
@@ -956,18 +1015,117 @@ inline void dwconv_block_quant(OutT* out_rows, const InT* in_img, const InT* w_t
     DwConvParams pq = p;
     pq.w_tap_stride = kChannelLanes;
 
-    const v_f32x8 vbias[1] = {bias_vec ? load_lanes(bias_vec, lanes) : v_zero_f32x8()};
-    if (lanes == kChannelLanes) {
-        const QuantSrc<InT, true> src[1] = {QuantSrc<InT, true>{in_img, in_scale, in_zero, lanes}};
-        const QuantDst<OutT, true> dst[1] = {QuantDst<OutT, true>{
-            out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
-        dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+    // The bias is one vector in the f32 domain whatever its storage is: an fp
+    // destination's bias is its own type, the integer one's is f32.
+    v_f32x8 vb0;
+    if (bias_vec == nullptr) {
+        vb0 = v_zero_f32x8();
+    } else if constexpr (std::is_same_v<BiasT, float>) {
+        vb0 = load_lanes(bias_vec, lanes);
     } else {
-        const QuantSrc<InT, false> src[1] = {
-            QuantSrc<InT, false>{in_img, in_scale, in_zero, lanes}};
-        const QuantDst<OutT, false> dst[1] = {QuantDst<OutT, false>{
-            out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
-        dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        BiasT tmp[kChannelLanes] = {};
+        std::memcpy(tmp, bias_vec, static_cast<size_t>(lanes) * sizeof(BiasT));
+        vb0 = v_load_f32(tmp);
+    }
+    const v_f32x8 vbias[1] = {vb0};
+
+    constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
+    if constexpr (kFpOut) {
+        if (lanes == kChannelLanes) {
+            const QuantSrc<InT, true> src[1] = {
+                QuantSrc<InT, true>{in_img, in_scale, in_zero, lanes}};
+            const DeqDst<OutT, true> dst[1] = {DeqDst<OutT, true>{
+                out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        } else {
+            const QuantSrc<InT, false> src[1] = {
+                QuantSrc<InT, false>{in_img, in_scale, in_zero, lanes}};
+            const DeqDst<OutT, false> dst[1] = {DeqDst<OutT, false>{
+                out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        }
+    } else {
+        if (lanes == kChannelLanes) {
+            const QuantSrc<InT, true> src[1] = {
+                QuantSrc<InT, true>{in_img, in_scale, in_zero, lanes}};
+            const QuantDst<OutT, true> dst[1] = {QuantDst<OutT, true>{
+                out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        } else {
+            const QuantSrc<InT, false> src[1] = {
+                QuantSrc<InT, false>{in_img, in_scale, in_zero, lanes}};
+            const QuantDst<OutT, false> dst[1] = {QuantDst<OutT, false>{
+                out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        }
+    }
+}
+
+
+/// The staged route: the activation was dequantized to f32 once per call, so a
+/// tap is one load instead of a u8 load plus three conversion instructions on
+/// every use, and the block can be sixteen lanes wide. Same row kernel and
+/// destination forms as the quantized block — only the source is already float.
+template <int R, typename OutT, typename BiasT>
+inline void dwconv_block_staged(OutT* out_rows, const float* in_img, const float* wq,
+                                const BiasT* bias_vec, const DwConvParams& p,
+                                const Epilogue& epilogue, bool add_to, bool pre_act,
+                                int64_t lanes, float out_scale, float out_zero)
+{
+    constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
+    constexpr int64_t kVec = kChannelLanes;
+
+    // One f32 vector per lane vector whatever the bias's own type holds.
+    alignas(32) BiasT bias_tmp[2 * kVec] = {};
+    if (bias_vec != nullptr) {
+        std::memcpy(bias_tmp, bias_vec, static_cast<size_t>(lanes) * sizeof(BiasT));
+    }
+    const v_f32x8 vb_lo = v_load_f32(bias_tmp);
+    const v_f32x8 vb_hi = v_load_f32(bias_tmp + kVec);
+    const v_f32x8 vbias[2] = {vb_lo, vb_hi};
+    const v_f32x8 vbias1[1] = {vb_lo};
+
+    if (lanes > kVec) {
+        const FpSrc<float, true> src[2] = {FpSrc<float, true>{in_img, kVec},
+                                           FpSrc<float, true>{in_img + kVec, kVec}};
+        if constexpr (kFpOut) {
+            const DeqDst<OutT, true> dst[2] = {
+                DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
+                DeqDst<OutT, true>{out_rows + kVec, p.out_row_stride, add_to, p.pix_stride,
+                                   kVec}};
+            dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        } else {
+            const QuantDst<OutT, true> dst[2] = {
+                QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
+                                     p.pix_stride, kVec},
+                QuantDst<OutT, true>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
+                                     add_to, p.pix_stride, kVec}};
+            dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        }
+    } else if (lanes == kVec) {
+        const FpSrc<float, true> src[1] = {FpSrc<float, true>{in_img, kVec}};
+        if constexpr (kFpOut) {
+            const DeqDst<OutT, true> dst[1] = {
+                DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec}};
+            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
+        } else {
+            const QuantDst<OutT, true> dst[1] = {
+                QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
+                                     p.pix_stride, kVec}};
+            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
+        }
+    } else {
+        const FpSrc<float, false> src[1] = {FpSrc<float, false>{in_img, lanes}};
+        if constexpr (kFpOut) {
+            const DeqDst<OutT, false> dst[1] = {
+                DeqDst<OutT, false>{out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
+        } else {
+            const QuantDst<OutT, false> dst[1] = {
+                QuantDst<OutT, false>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
+                                      p.pix_stride, lanes}};
+            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
+        }
     }
 }
 

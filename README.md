@@ -122,6 +122,10 @@ Two patterns worth knowing:
 | Detection / ROI | `roi_align` (bilinear, 2D), `non_max_suppression` (greedy IoU with fused TopK) |
 | Positional | `rope` (rotary position embeddings) |
 
+The convolution, GEMM/linear and attention families have a detailed API reference
+— shapes, attributes, routes, prepack and fusion seams — in
+[docs/README.md](docs/README.md).
+
 ### Fusion and accumulation
 
 - **Epilogue** — Conv/MatMul/Linear accept an `Epilogue` (ReLU, GELU, SiLU, …) applied during output write-back, fusing the activation into the kernel with no extra launch.

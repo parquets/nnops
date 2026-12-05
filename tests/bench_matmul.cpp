@@ -1795,6 +1795,14 @@ NNOPS_BENCH(matmul_i8_nn_large) {
     bench_i8_case({"i8 nn 1024x512x1024", 1024, 512, 1024});
 }
 
+NNOPS_BENCH(matmul_i8_layer1) {
+    // ResNet-18's layer1 3x3 as a bare GEMM: 56x56 pixels by 64 output
+    // channels, K = 64 input channels x 9 taps. The implicit-GEMM conv on the
+    // same dims runs about 0.68 ms at 1T; this row says whether the kernel or
+    // the gather in front of it is the loss.
+    bench_i8_case({"i8 nn 3136x576x64", 3136, 576, 64});
+}
+
 NNOPS_BENCH(matmul_i8_nn_256) {
     bench_i8_case({"i8 nn 256^3", 256, 256, 256});
 }

@@ -973,9 +973,18 @@ bool conv_plan_dtypes_ok(const Conv2DAttributes& attrs, std::span<const TensorDe
         if (!int_out && (dt == DataType::f32 || dt == DataType::f16) && out_dt != dt) {
             return false;
         }
-        const DataType bias_dt = int_out ? DataType::s32 : out_dt;
-        if (inputs.size() > 2 && inputs[2].dtype != bias_dt) {
-            return false;
+        if (inputs.size() > 2) {
+            const DataType bias_dt = inputs[2].dtype;
+            if (int_out) {
+                // s32 is the accumulate-domain bias; f32 is the value the fp
+                // write-back adds. Both reach the epilogue: the int32 one is
+                // scaled into the float by the row's (s_a·s_b).
+                if (bias_dt != DataType::s32 && bias_dt != DataType::f32) {
+                    return false;
+                }
+            } else if (bias_dt != out_dt) {
+                return false;
+            }
         }
         // Only the reference implements add_to's fold on the quantized route.
         return !attrs.add_to;
@@ -1149,6 +1158,21 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
 
     const int64_t nr_max = pg.nr;
     const int64_t kdim_max = pg.kdim_max;
+
+#if !defined(NNOPS_ARCH_SME)
+    // The integer route's A tile was the fp route's 24 pixels, but its kernel
+    // is 8x16 and its packed B panel is re-walked once per tile: at K = 576 a
+    // 24-pixel tile streams the whole 36 KiB panel 21 times a pass. Size the
+    // tile by the panel instead — about 64 KiB of A — which is what the SME
+    // route already does (128-256 pixels). Large-K shapes clamp to the old
+    // tile, where B no longer fits anyway.
+    if (quant) {
+        const int64_t kdim4 = (kdim_max + 3) & ~int64_t{3};
+        const int64_t by_panel = 65536 / std::max<int64_t>(kdim4, 1);
+        const int64_t m_block = std::clamp<int64_t>(by_panel, kMBlock, 128);
+        plan.m_block = m_block & ~int64_t{7};
+    }
+#endif
     const int64_t panels_per_oc = pg.panels_oc;
 
     // The panels: the caller's blob, or one store per call written by this

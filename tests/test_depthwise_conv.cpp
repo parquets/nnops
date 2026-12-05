@@ -16,6 +16,7 @@
 
 #include "nnops/ops/conv2d.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
+#include "nnops/detail/simd/simd.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
@@ -29,6 +30,7 @@
 #include <cstdint>
 
 using namespace nnops;
+using backend::cpu::half;
 
 // The reference kernel is defined in the backend, so declare it here.
 namespace nnops::backend::cpu::reference {
@@ -258,6 +260,26 @@ NNOPS_TEST(dwconv_vs_ref_partial_block) {
         false, 1e-4f);
 }
 
+NNOPS_TEST(dwconv_2d_rejects_a_depth_axis) {
+    // A rank-4 activation has one depth plane: a KD or D pad makes the kernel's
+    // tap lookup miss it, so the call is refused rather than returning the bias.
+    DepthwiseConvAttributes kd{{2, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    DepthwiseConvAttributes pd{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    float in_buf[8 * 4 * 4] = {};
+    float w_buf[8 * 9] = {};
+    float out_buf[8 * 4 * 4] = {};
+    const int64_t ish[] = {1, 4, 4, 8};
+    const int64_t wsh[] = {3, 3, 1, 8};
+    const int64_t osh[] = {1, 4, 4, 8};
+    for (const DepthwiseConvAttributes* a : {&kd, &pd}) {
+        TensorView in_v(ish, DataType::f32, in_buf, TensorLayout::NHWC);
+        TensorView w_v(wsh, DataType::f32, w_buf, TensorLayout::HWCM);
+        TensorView out_v(osh, DataType::f32, out_buf, TensorLayout::NHWC);
+        NNOPS_EXPECT_EQ(depthwise_conv(*a, out_v, in_v, w_v, TensorView{}),
+                        Status::invalid_argument);
+    }
+}
+
 NNOPS_TEST(dwconv_vs_ref_stride2_padding) {
     test_vs_ref<float>({1, 6, 14, 13}, {6, 1, 3, 3},
         DepthwiseConvAttributes{{1, 3, 3}, {1, 2, 2}, {1, 1, 1}, {0, 1, 1}},
@@ -380,7 +402,7 @@ NNOPS_TEST(dwconv_ndhwc_vs_ref_3d) {
 
 // ---- Quantized: same task grid, HWCM weight ------------------------------
 
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, typename WT = InT>
 static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                                const std::vector<int64_t>& w_shape,
                                const DepthwiseConvAttributes& attrs,
@@ -389,8 +411,17 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                                const QuantParams& out_qp,
                                bool has_bias)
 {
+    // An integer destination requantizes; an fp one takes the dequantizing
+    // store, whose bias is the destination's own type (see depthwise_conv.hpp).
+    constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
     constexpr DataType in_dt  = std::is_same_v<InT, int8_t> ? DataType::s8 : DataType::u8;
-    constexpr DataType out_dt = std::is_same_v<OutT, int8_t> ? DataType::s8 : DataType::u8;
+    constexpr DataType w_dt   = std::is_same_v<WT, int8_t> ? DataType::s8 : DataType::u8;
+    constexpr DataType out_dt = std::is_same_v<OutT, int8_t>   ? DataType::s8
+                              : std::is_same_v<OutT, uint8_t> ? DataType::u8
+                              : std::is_same_v<OutT, float>   ? DataType::f32
+                                                              : DataType::f16;
+    using BiasT = std::conditional_t<kFpOut, OutT, float>;
+    constexpr DataType bias_dt = kFpOut ? out_dt : DataType::f32;
 
     auto numel = [](const std::vector<int64_t>& s) {
         int64_t n = 1;
@@ -405,7 +436,7 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
     const TensorLayout cl = (srank == 3) ? TensorLayout::NDHWC : TensorLayout::NHWC;
 
     std::vector<InT> in_data(static_cast<size_t>(numel(in_shape)));
-    std::vector<InT> w_data(static_cast<size_t>(numel(w_shape)));
+    std::vector<WT> w_data(static_cast<size_t>(numel(w_shape)));
     for (size_t i = 0; i < in_data.size(); ++i) {
         int32_t v = static_cast<int32_t>((i * 7 + 3) % 9) - 4;
         if constexpr (std::is_same_v<InT, uint8_t>) { v += 4; }
@@ -413,25 +444,30 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
     }
     for (size_t i = 0; i < w_data.size(); ++i) {
         int32_t v = static_cast<int32_t>((i * 5 + 1) % 5) - 2;
-        if constexpr (std::is_same_v<InT, uint8_t>) { v += 2; }
-        w_data[i] = static_cast<InT>(v);
+        if constexpr (std::is_same_v<WT, uint8_t>) { v += 2; }
+        w_data[i] = static_cast<WT>(v);
     }
-    std::vector<float> bias_data;
+    std::vector<BiasT> bias_data;
     if (has_bias) {
-        bias_data.resize(static_cast<size_t>(C));
+        std::vector<float> bf(static_cast<size_t>(C));
         for (int64_t c = 0; c < C; ++c) {
-            bias_data[static_cast<size_t>(c)] = (c % 5) * 0.25f;
+            bf[static_cast<size_t>(c)] = (c % 5) * 0.25f;
+        }
+        if constexpr (std::is_same_v<BiasT, half>) {
+            bias_data = test::f32_to_f16(bf);
+        } else {
+            bias_data.assign(bf.begin(), bf.end());
         }
     }
 
     TensorView in_channel_first(std::span<const int64_t>(in_shape), in_dt, in_data.data(),
                        TensorLayout::Dense, in_qp);
-    TensorView w_channel_first(std::span<const int64_t>(w_shape), in_dt, w_data.data(),
+    TensorView w_channel_first(std::span<const int64_t>(w_shape), w_dt, w_data.data(),
                       TensorLayout::Dense, w_qp);
     TensorView b_channel_first;
     if (has_bias) {
         const int64_t bsh[] = {C};
-        b_channel_first = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32,
+        b_channel_first = TensorView(std::span<const int64_t>(bsh, 1), bias_dt,
                             bias_data.data());
     }
 
@@ -445,15 +481,26 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                     Status::ok);
     const TensorDesc ref_dense = dense_from_cl(ref_cl_desc, N, C);
     const int64_t outS = ref_dense.numel() / (N * C);
-    std::vector<OutT> ref_buf(static_cast<size_t>(N * C * outS));
-    // A signed shortcut in the output's domain, so the pre- and post-epilogue
-    // orders give different answers under a clamp or a ReLU.
-    const auto residual_at = [&](int64_t i) {
-        const int32_t z = out_qp.zero_point;
-        return static_cast<OutT>(z + static_cast<int32_t>(i % 5) - 2);
-    };
-    for (int64_t i = 0; attrs.add_to && i < N * C * outS; ++i) {
-        ref_buf[static_cast<size_t>(i)] = residual_at(i);
+    const int64_t n_out = N * C * outS;
+    // A shortcut in the output's domain, so the pre- and post-epilogue orders
+    // give different answers under a clamp or a ReLU.
+    std::vector<OutT> residual_buf(static_cast<size_t>(n_out));
+    for (int64_t i = 0; i < n_out; ++i) {
+        if constexpr (kFpOut) {
+            const float v = static_cast<float>(i % 5) * 0.5f - 1.0f;
+            if constexpr (std::is_same_v<OutT, half>) {
+                residual_buf[static_cast<size_t>(i)] = nnops::backend::cpu::float_to_half(v);
+            } else {
+                residual_buf[static_cast<size_t>(i)] = v;
+            }
+        } else {
+            residual_buf[static_cast<size_t>(i)] = static_cast<OutT>(
+                out_qp.zero_point + static_cast<int32_t>(i % 5) - 2);
+        }
+    }
+    std::vector<OutT> ref_buf(static_cast<size_t>(n_out));
+    if (attrs.add_to) {
+        ref_buf = residual_buf;
     }
     TensorView ref_out(std::span<const int64_t>(ref_dense.dims.data(),
                                                 static_cast<size_t>(ref_dense.rank)),
@@ -468,7 +515,7 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
 
     // ---- The run: NHWC activation, HWCM filter ------------------------------------
     auto in_cl = test::to_channel_last<InT>(in_data, N, C, inS);
-    auto w_cl  = test::depthwise_to_hwcm<InT>(w_data, C, taps);
+    auto w_cl  = test::depthwise_to_hwcm<WT>(w_data, C, taps);
 
     int64_t in_shape_cl[8] = {};
     cl_dims_from(in_shape, in_shape_cl);
@@ -478,13 +525,13 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
     const int64_t KH = w_shape[w_shape.size() - 2];
     const int64_t KW = w_shape.back();
     const int64_t wsh[] = {KD, KH, KW, C};
-    TensorView w_v(std::span<const int64_t>(wsh, 4), in_dt, w_cl.data(),
+    TensorView w_v(std::span<const int64_t>(wsh, 4), w_dt, w_cl.data(),
                    TensorLayout::HWCM, w_qp);
 
     TensorView b_v;
     if (has_bias) {
         const int64_t bsh[] = {C};
-        b_v = TensorView(std::span<const int64_t>(bsh, 1), DataType::f32,
+        b_v = TensorView(std::span<const int64_t>(bsh, 1), bias_dt,
                          bias_data.data());
     }
 
@@ -495,25 +542,30 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                     Status::ok);
     NNOPS_EXPECT_TRUE(out_desc.layout == cl);
 
-    std::vector<OutT> res_cf(static_cast<size_t>(N * C * outS));
-    for (int64_t i = 0; attrs.add_to && i < N * C * outS; ++i) {
-        res_cf[static_cast<size_t>(i)] = residual_at(i);
-    }
     std::vector<OutT> out_buf(attrs.add_to
-                                  ? test::to_channel_last<OutT>(res_cf, N, C, outS)
-                                  : std::vector<OutT>(static_cast<size_t>(N * C * outS)));
+                                  ? test::to_channel_last<OutT>(residual_buf, N, C, outS)
+                                  : std::vector<OutT>(static_cast<size_t>(n_out)));
     TensorView out_v(std::span<const int64_t>(out_desc.dims.data(), static_cast<size_t>(out_desc.rank)), out_dt, out_buf.data(), cl, out_qp);
     NNOPS_EXPECT_TRUE(is_ok(depthwise_conv(attrs, out_v, in_v, w_v, b_v)));
 
-    // ---- Compare dequantized, within one output step ----------------------
+    // ---- Compare in the output's domain -----------------------------------
     const auto got = test::to_channel_first<OutT>(out_buf, N, C, outS);
     const float out_scale = out_qp.scale;
     const float out_zero  = static_cast<float>(out_qp.zero_point);
-    const int64_t n = N * C * outS;
-    for (int64_t i = 0; i < n; ++i) {
-        const float fa = (static_cast<float>(ref_buf[static_cast<size_t>(i)]) - out_zero) * out_scale;
-        const float fb = (static_cast<float>(got[static_cast<size_t>(i)]) - out_zero) * out_scale;
-        NNOPS_EXPECT_NEAR(fa, fb, out_scale * 1.001f);
+    for (int64_t i = 0; i < n_out; ++i) {
+        float fa, fb;
+        if constexpr (kFpOut) {
+            // The kernel and the reference accumulate the taps in the same
+            // order but form the bias first here, so allow a few f32 steps (and
+            // one half rounding at the store).
+            fa = nnops::simd::s_load(&ref_buf[static_cast<size_t>(i)]);
+            fb = nnops::simd::s_load(&got[static_cast<size_t>(i)]);
+            NNOPS_EXPECT_NEAR(fa, fb, 1e-4f + 1e-3f * std::fabs(fa));
+        } else {
+            fa = (static_cast<float>(ref_buf[static_cast<size_t>(i)]) - out_zero) * out_scale;
+            fb = (static_cast<float>(got[static_cast<size_t>(i)]) - out_zero) * out_scale;
+            NNOPS_EXPECT_NEAR(fa, fb, out_scale * 1.001f);
+        }
     }
 }
 
@@ -572,6 +624,105 @@ NNOPS_TEST(dwconv_q_multi_block_s8) {
     dwconv_q_test<int8_t, int8_t>({1, 17, 5, 5}, {17, 1, 2, 2}, attrs,
         make_per_tensor(1.0f, 0), make_per_channel(wscales, wzps),
         make_per_tensor(1.0f, 0), false);
+}
+
+NNOPS_TEST(dwconv_q_u8_wide_direct_path) {
+    // C=32 is whole sixteen-lane blocks, which routes the activation through
+    // the raw-code 3x3 kernels: the input scale folds into the weight and the
+    // input zero point into the bias, with border taps corrected in the store.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu6;
+    std::vector<float> wscales(32);
+    std::vector<int32_t> wzps(32);
+    for (int c = 0; c < 32; ++c) {
+        wscales[static_cast<size_t>(c)] = 0.01f * static_cast<float>(1 + c % 5);
+        wzps[static_cast<size_t>(c)] = (c % 3) - 1;
+    }
+    dwconv_q_test<uint8_t, uint8_t>({1, 32, 8, 9}, {32, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f / 64.0f, 128), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f / 50.0f, 120), true);
+}
+
+// ---- The dequantizing store: an fp destination ---------------------------
+
+NNOPS_TEST(dwconv_q_s8_to_f32) {
+    // The quantized Conv2D's layer output: an s8 activation against per-channel
+    // s8 weights, dequantized into f32 rather than requantized.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales = {0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 0.25f, 1.25f, 0.625f};
+    std::vector<int32_t> wzps = {-1, 0, 2, 0, -3, 1, 0, 4};
+    dwconv_q_test<int8_t, float>({1, 8, 7, 7}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.125f, 3), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_u8_to_f32_pre_act_clamp) {
+    // A pre-activation residual on the fp destination: the shortcut is an f32
+    // value and joins the sum before the clamp.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.add_to = true;
+    attrs.residual_pre_activation = true;
+    attrs.epilogue.min_clip = -0.25f;
+    attrs.epilogue.max_clip = 1.5f;
+    std::vector<float> wscales(5, 0.5f);
+    std::vector<int32_t> wzps(5, 0);
+    dwconv_q_test<uint8_t, float>({1, 5, 6, 6}, {5, 1, 3, 3}, attrs,
+        make_per_tensor(0.25f, 128), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_s8_to_f32_add_to) {
+    // Plain add_to: epilogue(conv) + residual, both in f32.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.add_to = true;
+    std::vector<float> wscales(8, 0.5f);
+    std::vector<int32_t> wzps(8, 0);
+    dwconv_q_test<int8_t, float>({1, 8, 6, 5}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.5f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false);
+}
+
+NNOPS_TEST(dwconv_q_s8_to_f16) {
+    // The f16 destination narrows once at the store; the bias is f16 too.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}};
+    std::vector<float> wscales(8, 0.5f);
+    std::vector<int32_t> wzps(8, 0);
+    dwconv_q_test<int8_t, half>({1, 8, 8, 8}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.25f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_s8_to_f32_tail) {
+    // C=17 leaves a one-lane tail, so the masked DeqDst path runs.
+    DepthwiseConvAttributes attrs{{1, 2, 2}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}};
+    std::vector<float> wscales(17, 0.5f);
+    std::vector<int32_t> wzps(17, 0);
+    dwconv_q_test<int8_t, float>({1, 17, 5, 5}, {17, 1, 2, 2}, attrs,
+        make_per_tensor(0.25f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false);
+}
+
+NNOPS_TEST(dwconv_q_u8_act_s8_weight_to_f32) {
+    // A u8 activation against an s8 weight: the QDQ pair an ONNX importer
+    // produces. Each operand keeps its own type through the staging path.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales = {0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 0.25f, 1.25f, 0.625f};
+    std::vector<int32_t> wzps = {-1, 0, 2, 0, -3, 1, 0, 4};
+    dwconv_q_test<uint8_t, float, int8_t>({1, 8, 7, 7}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.125f, 128), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_s8_to_f32_3d) {
+    // The 3D volume shares the kernel and the store.
+    DepthwiseConvAttributes attrs{{3, 3, 3}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    std::vector<float> wscales(6, 0.5f);
+    std::vector<int32_t> wzps(6, 0);
+    dwconv_q_test<int8_t, float>({1, 6, 4, 5, 5}, {6, 1, 3, 3, 3}, attrs,
+        make_per_tensor(0.25f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
 }
 
 // ============================================================
@@ -703,4 +854,143 @@ NNOPS_TEST(conv2d_group_eq_channels_depthwise_add_to) {
     DepthwiseConvAttributes dw{{1, 2, 2}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}};
     dw.add_to = true;
     conv2d_depthwise_vs_ref({1, 17, 7, 6}, dw, false);
+}
+
+/// The quantized pair through Conv2D: an s8 activation and an s8 HWIO filter
+/// with an fp destination (the dequantizing store). The recommendation must
+/// name Depthwise and compute() must reproduce the depthwise reference.
+template <typename InT = int8_t, typename WT = int8_t>
+static void conv2d_q_depthwise_vs_ref(int64_t C, bool epilogue)
+{
+    const int64_t N = 1, H = 7, W = 6, KH = 3, KW = 3;
+    const int64_t OH = H, OW = W;  // pad 1
+    const int64_t taps = KH * KW;
+
+    std::vector<InT> in_cf(static_cast<size_t>(N * C * H * W));
+    for (size_t i = 0; i < in_cf.size(); ++i) {
+        int32_t v = static_cast<int32_t>((i * 7 + 3) % 9) - 4;
+        if constexpr (std::is_same_v<InT, uint8_t>) { v += 4; }
+        in_cf[i] = static_cast<InT>(v);
+    }
+    std::vector<WT> w_cf(static_cast<size_t>(C * taps));
+    for (size_t i = 0; i < w_cf.size(); ++i) {
+        int32_t v = static_cast<int32_t>((i * 5 + 1) % 5) - 2;
+        if constexpr (std::is_same_v<WT, uint8_t>) { v += 2; }
+        w_cf[i] = static_cast<WT>(v);
+    }
+    std::vector<float> wscales(static_cast<size_t>(C));
+    std::vector<int32_t> wzps(static_cast<size_t>(C));
+    for (int64_t c = 0; c < C; ++c) {
+        wscales[static_cast<size_t>(c)] = 0.25f + 0.125f * static_cast<float>(c % 4);
+        wzps[static_cast<size_t>(c)] = static_cast<int32_t>(c % 3) - 1;
+    }
+    std::vector<float> bias(static_cast<size_t>(C));
+    for (int64_t c = 0; c < C; ++c) {
+        bias[static_cast<size_t>(c)] = (c % 5) * 0.25f;
+    }
+
+    const QuantParams in_qp = make_per_tensor(
+        0.125f, std::is_same_v<InT, uint8_t> ? 128 : 2);
+    const QuantParams w_qp = make_per_channel(wscales, wzps);
+    constexpr DataType in_dt = std::is_same_v<InT, int8_t> ? DataType::s8 : DataType::u8;
+    constexpr DataType w_dt = std::is_same_v<WT, int8_t> ? DataType::s8 : DataType::u8;
+
+    // ---- Reference: dense activation, HWCM filter, fp output ---------------
+    const int64_t in_cf_shape[] = {N, C, H, W};
+    const int64_t w_cf_shape[] = {C, 1, KH, KW};
+    TensorView in_ref(std::span<const int64_t>(in_cf_shape, 4), in_dt, in_cf.data(),
+                      TensorLayout::Dense, in_qp);
+    TensorView w_ref(std::span<const int64_t>(w_cf_shape, 4), w_dt, w_cf.data(),
+                     TensorLayout::Dense, w_qp);
+    const int64_t b_shape[] = {C};
+    TensorView b_ref(std::span<const int64_t>(b_shape, 1), DataType::f32, bias.data());
+
+    DepthwiseConvAttributes dw;
+    dw.kernel_size = {1, KH, KW};
+    dw.stride = {1, 1, 1};
+    dw.dilation = {1, 1, 1};
+    dw.padding = {0, 1, 1};
+    if (epilogue) {
+        dw.epilogue.type = EpilogueActivateType::Relu;
+    }
+    const TensorDesc ref_in[] = {cl_desc_of(in_ref.desc(), {N, C, H, W}), w_ref.desc(),
+                                 b_ref.desc()};
+    TensorDesc ref_cl_desc;
+    NNOPS_EXPECT_EQ(depthwise_conv_output_desc(dw, std::span<const TensorDesc>(ref_in, 3),
+                                               ref_cl_desc), Status::ok);
+    TensorDesc ref_desc = dense_from_cl(ref_cl_desc, N, C);
+    // The depthwise op's descriptor query reports the input's dtype (the
+    // destination is the caller's view); this call writes f32.
+    ref_desc.dtype = DataType::f32;
+    const int64_t n_out = ref_cl_desc.numel();
+    std::vector<float> ref_buf(static_cast<size_t>(n_out));
+    auto ref_v = test::make_channel_first(ref_desc, ref_buf.data());
+    {
+        ComputeContext cctx;
+        const TensorView r[] = {in_ref, w_ref, b_ref};
+        backend::cpu::reference::depthwise_conv_ref(dw, ref_v,
+                                                    std::span<const TensorView>(r, 3), cctx);
+    }
+
+    // ---- The call: channel-last activation, HWIO filter, f32 output --------
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {KH, KW};
+    attrs.stride = {1, 1};
+    attrs.dilation = {1, 1};
+    attrs.padding = {1, 1};
+    attrs.groups = C;
+    if (epilogue) {
+        attrs.epilogue.type = EpilogueActivateType::Relu;
+    }
+
+    auto in_cl = test::to_channel_last<InT>(in_cf, N, C, H * W);
+    auto w_cl = test::depthwise_to_hwcm<WT>(w_cf, C, taps);
+    const int64_t in_cl_shape[] = {N, H, W, C};
+    const int64_t w_cl_shape[] = {KH, KW, 1, C};
+    TensorView in_v(in_cl_shape, in_dt, in_cl.data(), TensorLayout::NHWC, in_qp);
+    TensorView w_v(w_cl_shape, w_dt, w_cl.data(), TensorLayout::HWIO, w_qp);
+    TensorView b_v(std::span<const int64_t>(b_shape, 1), DataType::f32, bias.data());
+
+    // The recommendation must name the route compute() will take.
+    Conv2DAttributes rec = attrs;
+    conv2d_recommend_attrs(rec, in_v.desc(), w_v.desc(), ComputeContext{});
+    NNOPS_EXPECT_TRUE(rec.algorithm == ConvAlgorithm::Depthwise);
+    attrs = rec;
+
+    const TensorDesc cl_in[] = {in_v.desc(), w_v.desc(), b_v.desc()};
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(conv2d_output_desc(attrs, std::span<const TensorDesc>(cl_in, 3), out_desc),
+                    Status::ok);
+    NNOPS_EXPECT_TRUE(out_desc.dtype == DataType::f32);
+    NNOPS_EXPECT_TRUE(out_desc.layout == TensorLayout::NHWC);
+
+    std::vector<float> out_buf(static_cast<size_t>(n_out));
+    TensorView out_v(std::span<const int64_t>(out_desc.dims.data(),
+                                              static_cast<size_t>(out_desc.rank)),
+                     out_desc.dtype, out_buf.data(), TensorLayout::NHWC);
+    NNOPS_EXPECT_TRUE(is_ok(conv2d(attrs, out_v, in_v, w_v, b_v)));
+
+    const auto got = test::to_channel_first<float>(out_buf, N, C, n_out / (N * C));
+    for (int64_t i = 0; i < n_out; ++i) {
+        const float fa = ref_buf[static_cast<size_t>(i)];
+        const float fb = got[static_cast<size_t>(i)];
+        NNOPS_EXPECT_NEAR(fa, fb, 1e-4f + 1e-3f * std::fabs(fa));
+    }
+    NNOPS_EXPECT_TRUE(OH * OW == n_out / (N * C));
+}
+
+NNOPS_TEST(conv2d_depthwise_quantized_fp_out) {
+    conv2d_q_depthwise_vs_ref(8, true);
+}
+
+NNOPS_TEST(conv2d_depthwise_quantized_fp_out_tail) {
+    // C=17 exercises the masked store and the split channel axis.
+    conv2d_q_depthwise_vs_ref(17, false);
+}
+
+NNOPS_TEST(conv2d_depthwise_quantized_u8_act_s8_weight) {
+    // The ONNX QDQ pairing: a u8 activation against an s8 per-channel weight,
+    // dequantizing into an f32 output. The kernels read each operand through
+    // its own integer type.
+    conv2d_q_depthwise_vs_ref<uint8_t, int8_t>(8, true);
 }

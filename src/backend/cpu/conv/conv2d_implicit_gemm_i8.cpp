@@ -216,6 +216,11 @@ template <class TAct, class TOut> struct I8ConvCtx {
     const QuantParams* qc = nullptr;
     const TOut* b_ptr = nullptr;
     const int32_t* b_i32 = nullptr;
+    /// An integer destination whose epilogue needs a float value (a Q→DQ round
+    /// trip, a clip bound, an activation, or simply an f32 bias): the store
+    /// dequantizes, applies the epilogue and requantizes.
+    const float* b_f32 = nullptr;
+    bool fp_stage = false;
     TOut* out_ptr = nullptr;
     const int8_t* w_ptr = nullptr;
     const uint8_t* in_base = nullptr;
@@ -516,7 +521,18 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
 
     c.w_ptr = weight.ptr<int8_t>();
     c.b_ptr = (has_bias && !I8ConvCtx<TAct, TOut>::kIntOut) ? inputs[2].ptr<TOut>() : nullptr;
-    c.b_i32 = (has_bias && I8ConvCtx<TAct, TOut>::kIntOut) ? inputs[2].ptr<int32_t>() : nullptr;
+    c.b_i32 = (has_bias && I8ConvCtx<TAct, TOut>::kIntOut &&
+               inputs[2].data_type() == DataType::s32)
+                  ? inputs[2].ptr<int32_t>()
+                  : nullptr;
+    // An integer destination takes the fp write-back when the epilogue needs a
+    // float, or when the caller handed an fp bias (the QDQ graph's Conv bias is
+    // f32, the value the graph's quantize really sees).
+    c.fp_stage = I8ConvCtx<TAct, TOut>::kIntOut &&
+                 (epilogue_needs_fp(attrs.epilogue) || (has_bias && inputs[2].data_type() == DataType::f32));
+    c.b_f32 = (has_bias && c.fp_stage && inputs[2].data_type() == DataType::f32)
+                  ? inputs[2].ptr<float>()
+                  : nullptr;
     c.out_ptr = output.ptr<TOut>();
 
     // ---- block geometry ----------------------------------------------------
@@ -570,13 +586,16 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     c.epi_fused = c.use_sme && !I8ConvCtx<TAct, TOut>::kIntOut && !c.comp && !c.col_term &&
                   plan.orig_size == 0 && c.icn_block >= c.ic_per_group &&
                   attrs.epilogue.quant == EpilogueQuantType::None &&
+                  attrs.epilogue.qdq_scale <= 0.0f &&
                   (attrs.epilogue.type == EpilogueActivateType::None ||
                    attrs.epilogue.type == EpilogueActivateType::Relu ||
                    attrs.epilogue.type == EpilogueActivateType::Relu6);
     // The 8-bit requantizing store: same preconditions, but the destination is
-    // quantized, so the epilogue's requantize rides the write-back too.
+    // quantized, so the epilogue's requantize rides the write-back too. Only a
+    // Relu is representable in the int32 accumulate domain; anything else (and
+    // any f32 bias) takes the fp write-back below.
     c.epi_i8 = c.use_sme && I8ConvCtx<TAct, TOut>::kIntOut && !c.comp && !c.col_term &&
-               plan.orig_size == 0 && c.icn_block >= c.ic_per_group &&
+               plan.orig_size == 0 && c.icn_block >= c.ic_per_group && !c.fp_stage &&
                (attrs.epilogue.quant != EpilogueQuantType::Requantize ||
                 attrs.epilogue.quant_param_count == 0) &&
                (attrs.epilogue.type == EpilogueActivateType::None ||
@@ -590,7 +609,7 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     // kernel reads — but the per-pixel compensation (a weight zero point) does.
 #if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
     c.epi_i8_kern = !c.use_sme && I8ConvCtx<TAct, TOut>::kIntOut && !c.comp &&
-                    plan.orig_size == 0 && c.icn_block >= c.ic_per_group &&
+                    plan.orig_size == 0 && c.icn_block >= c.ic_per_group && !c.fp_stage &&
                     (attrs.epilogue.quant != EpilogueQuantType::Requantize ||
                      attrs.epilogue.quant_param_count == 0) &&
                     (attrs.epilogue.type == EpilogueActivateType::None ||
@@ -829,7 +848,8 @@ const int32_t* compute_i8_ra(const I8ConvCtx<TAct, TOut>& c, const uint8_t* in_g
 template <class TAct, class TOut>
 void i8_epilogue(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t ocn, int64_t ocnc,
                  int mc, int32_t* acc_tile, const int32_t* ra_ptr, TOut* dst,
-                 const TOut* bias_g, const int32_t* ibias_g, bool epi_done)
+                 const TOut* bias_g, const float* bias_fp, const int32_t* ibias_g,
+                 bool epi_done)
 {
     if (epi_done) {
         return;
@@ -841,6 +861,45 @@ void i8_epilogue(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t ocn, int64_t
     const int32_t* const r_b = c.col_term ? c.r_b_all.data() + off : nullptr;
 
     if constexpr (I8ConvCtx<TAct, TOut>::kIntOut) {
+        if (c.fp_stage) {
+            // The fp write-back with a requantizing store: dequantize, add the
+            // f32 bias, run the epilogue (round trip, clip, activation), then
+            // store through the destination's QuantParams. `dst` is the
+            // integer destination; DqEpilogueParams stores it byte for byte.
+            DqEpilogueParams<TOut, float> ip{};
+            ip.r_a = ra_ptr;
+            ip.s_a = nullptr;
+            ip.zp_a = nullptr;
+            ip.r_b = r_b;
+            ip.s_b = s_b;
+            ip.zp_b = zp_b;
+            ip.row_off = nullptr;
+            ip.s_a_scalar = c.s_x;
+            ip.s_b_scalar = c.qw->scale;
+            ip.zp_a_scalar = c.zp_x;
+            ip.zp_b_scalar = c.qw->zero_point;
+            ip.a_bias_offset = c.d;
+            ip.k = static_cast<int32_t>(c.k_full);
+            ip.compensate = c.comp;
+            ip.col_term = c.col_term;
+            ip.act_u8 = c.u8a;
+            ip.ep = &c.attrs->epilogue;
+            ip.bias = nullptr;
+            ip.col_bias = bias_fp ? bias_fp + ocn : nullptr;
+            ip.col_bias_i32 = ibias_g ? ibias_g + ocn : nullptr;
+            ip.out_scale = quant_scale_at(*c.qc, 0);
+            ip.out_zp = quant_zp_at(*c.qc, 0);
+            if (c.attrs->epilogue.quant == EpilogueQuantType::Requantize &&
+                c.attrs->epilogue.quant_param_count > 0) {
+                ip.out_scale = epilogue_quant_scale(c.attrs->epilogue, 0);
+                ip.out_zp = epilogue_quant_zero(c.attrs->epilogue, 0);
+            }
+            ip.out = dst;
+            ip.ldc_out = static_cast<int>(c.OC);
+            dq_epilogue_tile<TOut, float>(ip, acc_tile, static_cast<int>(c.ocn_block), 0, 0, mc,
+                                          static_cast<int>(ocnc));
+            return;
+        }
         Int8EpilogueParams ip{};
         ip.r_a = ra_ptr;
         ip.s_a = nullptr; // per-tensor activation
@@ -939,6 +998,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
     const uint8_t* const in_g = c.in_base + n * c.ib_step + g * c.ic_per_group;
     const TOut* const bias_g = c.b_ptr ? c.b_ptr + g * c.oc_per_group : nullptr;
     const int32_t* const ibias_g = c.b_i32 ? c.b_i32 + g * c.oc_per_group : nullptr;
+    const float* const bias_fp = c.b_f32 ? c.b_f32 + g * c.oc_per_group : nullptr;
 
     const int64_t r0 = chunk * c.OH / c.oh_chunks;
     const int64_t r1 = (chunk + 1) * c.OH / c.oh_chunks;
@@ -1066,8 +1126,8 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
                     const int32_t* const ra_ptr =
                         compute_i8_ra(c, in_g, in_row, ow0, p, mc, flat, direct_a, a_buf,
                                       ra_tile);
-                    i8_epilogue(c, g, ocn, ocnc, mc, acc_tile, ra_ptr, dst, bias_g, ibias_g,
-                                epi_done);
+                    i8_epilogue(c, g, ocn, ocnc, mc, acc_tile, ra_ptr, dst, bias_g, bias_fp,
+                                ibias_g, epi_done);
                 }
             }
         }

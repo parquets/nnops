@@ -286,6 +286,20 @@ Status conv3d_prepack_weight(const Conv3DAttributes& attrs, const TensorView& we
         dst.shape(1) != d.dims[1]) {
         return Status::invalid_argument;
     }
+    // The blob holds the panels only: compute() reads the scales back off the
+    // destination view, so it must carry the source weight's QuantParams.
+    if (is_quantized_conv3d(weight.data_type())) {
+        const QuantParams& src = weight.quant_params();
+        const QuantParams& qd = dst.quant_params();
+        const bool carried = qd.granularity == src.granularity &&
+                             qd.num_scales == src.num_scales && qd.scale == src.scale &&
+                             qd.zero_point == src.zero_point &&
+                             (src.scale_data == nullptr || qd.scale_data != nullptr) &&
+                             (src.zero_point_data == nullptr || qd.zero_point_data != nullptr);
+        if (!carried) {
+            return Status::invalid_argument;
+        }
+    }
     backend::cpu::conv3d_packed_weight_pack(attrs, weight, dst, ctx);
     return Status::ok;
 }

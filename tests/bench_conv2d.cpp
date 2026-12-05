@@ -363,7 +363,7 @@ struct AbFp : AbLayer {
 // ============================================================
 
 struct AbI8 : AbLayer {
-    explicit AbI8(const Shape& c) : s(c) {
+    explicit AbI8(const Shape& c, bool folded = false) : s(c) {
         icg = c.IC / c.groups;
         const int64_t ish[] = {c.N, c.IH, c.IW, c.IC};  // channel-last
         const int64_t wsh[] = {c.OC, icg, c.KH, c.KW};        // OIHW
@@ -409,6 +409,18 @@ struct AbI8 : AbLayer {
         attrs.stride = {c.SH, c.SW};
         attrs.padding = {c.PH, c.PW};
         attrs.groups = c.groups;
+        if (folded) {
+            // What a QDQ graph's conv looks like after the fold: the quantize /
+            // dequantize round trip and the clip ride the epilogue, and the
+            // destination is Q2's u8 grid.
+            attrs.output_dtype = DataType::u8;
+            attrs.epilogue.qdq_scale = 0.05f;
+            attrs.epilogue.qdq_zero_point = 128;
+            attrs.epilogue.qdq_min = 0;
+            attrs.epilogue.qdq_max = 255;
+            attrs.epilogue.min_clip = 0.0f;
+            attrs.epilogue.max_clip = 6.0f;
+        }
 
         QuantParams qa;
         qa.granularity = QuantGranularity::PerTensor;
@@ -432,9 +444,20 @@ struct AbI8 : AbLayer {
         OW = od[0].dims[2];
         work = 2.0 * static_cast<double>(c.N) * c.OC * OH * OW * icg * c.KH * c.KW;
 
-        out_nhwc_buf.assign(static_cast<size_t>(od[0].numel()), 0.0f);
-        out_nhwc = TensorView(std::span<const int64_t>(od[0].dims.data(), 4), DataType::f32,
-                              out_nhwc_buf.data(), TensorLayout::NHWC);
+        if (folded) {
+            QuantParams qo;
+            qo.granularity = QuantGranularity::PerTensor;
+            qo.scale = 0.02f;
+            qo.zero_point = 128;
+            out_u8.assign(static_cast<size_t>(od[0].numel()), 0);
+            out_nhwc = TensorView(std::span<const int64_t>(od[0].dims.data(), 4), DataType::u8,
+                                  out_u8.data(), TensorLayout::NHWC, qo);
+        } else {
+            out_nhwc_buf.assign(static_cast<size_t>(od[0].numel()), 0.0f);
+            out_nhwc = TensorView(std::span<const int64_t>(od[0].dims.data(), 4), DataType::f32,
+                                  out_nhwc_buf.data(), TensorLayout::NHWC);
+        }
+        folded_ = folded;
     }
 
     static int32_t quant_u8(float x, float inv, int32_t zp) {
@@ -460,8 +483,10 @@ struct AbI8 : AbLayer {
     std::vector<float> w_s, bias;
     std::vector<int32_t> w_zp;
     std::vector<float> out_nhwc_buf;
+    std::vector<uint8_t> out_u8;
     TensorView in_nhwc, w_nhwc, b_v;
     TensorView out_nhwc;
+    bool folded_ = false;
 };
 
 // ============================================================
@@ -1107,13 +1132,17 @@ struct AbPacked {
 /// Same buffers as AbI8: the s8 blob is the weight panels plus the per-channel
 /// sums the epilogue compensates with.
 struct AbPackedI8 : AbI8 {
-    explicit AbPackedI8(const Shape& c) : AbI8(c) {
+    explicit AbPackedI8(const Shape& c, bool folded = false) : AbI8(c, folded) {
         Conv2DAttributes pattrs{};
         pattrs.kernel_size = {c.KH, c.KW};
         pattrs.stride = {c.SH, c.SW};
         pattrs.padding = {c.PH, c.PW};
         pattrs.groups = c.groups;
         pattrs.algorithm = ConvAlgorithm::ImplicitGemm;
+        if (folded_) {
+            pattrs.output_dtype = attrs.output_dtype;
+            pattrs.epilogue = attrs.epilogue;
+        }
         p_attrs = pattrs;
 
         in  = &in_nhwc;
@@ -1358,6 +1387,45 @@ NNOPS_BENCH(conv2d_filter_prepacked_f16) {
 NNOPS_BENCH(conv2d_filter_prepacked_int8) {
     run_filter_table<AbPackedI8>(
         "int8: the raw s8 HWIO filter vs the same filter through prepackWeights");
+}
+
+NNOPS_BENCH(conv2d_i8_layer1_probe) {
+    // One shape in a loop, so it can be compared like-for-like against
+    // matmul_i8_layer1 (same M/N/K): the two GOPS say where the conv's gather
+    // and epilogue take what the kernel does not.
+    const Shape c{"conv 3x3 s1 56x56 64->64", 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1};
+    AbPackedI8 l(c);
+    const ComputeContext ctx = nnops::test::bench_context();
+    for (int i = 0; i < 5; ++i) {
+        l.run_packed(ctx);
+    }
+    constexpr int iters = 100;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        l.run_packed(ctx);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    std::printf("  conv i8 layer1: %.3f ms  %.1f GOPS\n", ms, l.work / ms / 1e6);
+}
+
+NNOPS_BENCH(conv2d_i8_layer1_folded_probe) {
+    // The QDQ-folded twin: u8 destination, the quantize/dequantize round trip
+    // and the clip in the epilogue — what a quantized model actually runs.
+    const Shape c{"conv 3x3 s1 56x56 64->64", 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1};
+    AbPackedI8 l(c, /*folded=*/true);
+    const ComputeContext ctx = nnops::test::bench_context();
+    for (int i = 0; i < 5; ++i) {
+        l.run_packed(ctx);
+    }
+    constexpr int iters = 100;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        l.run_packed(ctx);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    std::printf("  conv i8 layer1 folded: %.3f ms  %.1f GOPS\n", ms, l.work / ms / 1e6);
 }
 
 // ============================================================

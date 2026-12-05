@@ -198,6 +198,13 @@ inline v_f32x8 v_rcp(const v_f32x8& a)
 inline v_f32x8 v_rsqrt(const v_f32x8& a)
     { return v_f32x8(_mm256_rsqrt_ps(a.val)); }
 
+/// Round to nearest, ties to even — the ONNX QuantizeLinear rule. Matches
+/// std::nearbyintf and the conversion inside requantize_8.
+inline v_f32x8 v_round_even(const v_f32x8& a)
+{
+    return v_f32x8(_mm256_round_ps(a.val, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+
 // exp/log/sin/cos/tan/tanh delegate to avx2_mathfunc
 inline v_f32x8 v_exp(const v_f32x8& a) {
     return v_f32x8(exp256_ps(a.val));

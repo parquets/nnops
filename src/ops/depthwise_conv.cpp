@@ -73,6 +73,14 @@ Status depthwise_conv_validate(const DepthwiseConvAttributes& attrs, const Tenso
         dt != DataType::s8 && dt != DataType::u8) {
         return Status::unsupported;
     }
+    // A rank-4 call has one depth plane, so the D axis must be the no-op: a
+    // KD of more than one (or a D pad) makes the kernel's tap lookup miss the
+    // plane and silently keep the bias alone, while the reference just ignores
+    // the entries. Refused here rather than computed as two different answers.
+    if (static_cast<int64_t>(in.rank) == 4 &&
+        (attrs.kernel_size[0] != 1 || attrs.padding[0] != 0)) {
+        return Status::invalid_argument;
+    }
     return Status::ok;
 }
 

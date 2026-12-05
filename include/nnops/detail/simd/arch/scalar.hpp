@@ -232,6 +232,11 @@ inline v_f32x8 v_sqrt(const v_f32x8& a) {
     for (int i = 0; i < 8; ++i) { r[i] = std::sqrt(a[i]); }
     return r;
 }
+inline v_f32x8 v_round_even(const v_f32x8& a) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = std::nearbyintf(a[i]); }
+    return r;
+}
 inline v_f32x8 v_exp(const v_f32x8& a) {
     v_f32x8 r;
     for (int i = 0; i < 8; ++i) { r[i] = std::exp(a[i]); }

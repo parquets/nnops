@@ -19,10 +19,14 @@
 /// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 (dilation 1)
 /// and only when conv2d() is handed the transform-domain U from
 /// conv2d_prepack_weight(), not the raw weight. Depthwise is the groups == OC == IC/G
-/// case and reads the raw [KH][KW][1][OC] weight. A weight that does not belong
-/// to the named route is refused at the call's entry, never silently rerouted.
-/// Shape inference is unaffected: conv2d_output_desc reads the raw weight, so
-/// the caller passes the raw weight there and U only to compute.
+/// case and reads the raw [KH][KW][1][OC] weight; it serves the fp pair and,
+/// on the CPU, an s8/u8 weight against a pre-quantized u8/s8 activation of the
+/// same type with an fp destination (the dequantizing store — an integer
+/// destination would need a bias in the int32 accumulate domain, so it stays on
+/// the implicit GEMM). A weight that does not belong to the named route is
+/// refused at the call's entry, never silently rerouted. Shape inference is
+/// unaffected: conv2d_output_desc reads the raw weight, so the caller passes the
+/// raw weight there and U only to compute.
 ///
 /// winograd_applicable() is the library's recommendation, not a validity gate:
 /// a caller that wants Winograd anyway sets algorithm = Winograd. It requires
@@ -98,9 +102,17 @@ struct Conv2DAttributes {
     };
     AutoPad auto_pad = AutoPad::NOTSET;
 
-    /// Write-back post-processing. On an s8/u8 destination only Relu applies,
-    /// to the int32 accumulate before the requant; the clip range and the other
-    /// activations are fp-epilogue only and are ignored there.
+    /// Write-back post-processing: the Q→DQ round trip when the caller folded
+    /// one, the clip, the activation, then the requantize.
+    ///
+    /// On an s8/u8 destination a *plain* epilogue (None, or Relu alone) runs on
+    /// the int32 accumulate before the requant, which is the cheapest form.
+    /// Anything else — a round trip, a clip bound, another activation — needs
+    /// the value as a float, so the write-back dequantizes, applies the
+    /// epilogue and requantizes through the destination's QuantParams; a bias
+    /// may then be f32 as well as int32 (see the bias rules under
+    /// output_dtype). It is the same sequence the fp destination applies, and
+    /// the route stays the same one.
     Epilogue epilogue{};
 
     /// Accumulate into the existing output instead of overwriting (residual
@@ -112,9 +124,10 @@ struct Conv2DAttributes {
     ///   true:  y = epilogue(conv + residual)
     /// The pre-activation form is the ResNet block's `relu(conv + shortcut)`,
     /// which otherwise needs a separate add and activation. Only meaningful with
-    /// add_to; the fp routes — implicit-GEMM in both layouts, the depthwise
-    /// reroute and Winograd — and the reference implement it (the quantized and
-    /// CUDA routes refuse it rather than ignore it).
+    /// add_to. The routes that hold a float at that point implement it — the fp
+    /// ones, Winograd's dynamic-quant route and the depthwise store into an fp
+    /// destination — while the integer-output quantized GEMM and the CUDA routes
+    /// refuse it rather than apply the residual on the wrong side.
     bool residual_pre_activation = false;
 
     // ---- quantized route (is_quantized_conv2d(weight): s8 weights) ----------
@@ -130,10 +143,13 @@ struct Conv2DAttributes {
     ///                        converted. With a pre-quantized (u8/s8) activation
     ///                        this value is honoured.
     ///   s8 / u8:             requantize with the output's QuantParams (scale
-    ///                        s_w·s_x/out_scale, round half away from zero,
+    ///                        s_w·s_x/out_scale, rounded to nearest-even,
     ///                        clamped to the storage range; the product is f32).
-    ///                        Honoured for every activation dtype; the bias is
-    ///                        then int32 rather than the output dtype.
+    ///                        Honoured for every activation dtype. The bias is
+    ///                        int32 (the raw accumulate) for a plain epilogue,
+    ///                        or f32 when the epilogue needs a float (a round
+    ///                        trip, a clip bound, another activation) — the
+    ///                        value the bias joins is then float.
     /// Any other value is refused by the kernel plan (s32 included: the raw
     /// MatMulInteger destination exists on MatMul, not on Conv2D).
     DataType output_dtype = DataType::f32;
@@ -257,9 +273,12 @@ ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& 
 /// flag kept; otherwise the flag is cleared (the dq route was not chosen) and
 /// the fallback decides — the fp policy for an fp filter, ImplicitGemm for an
 /// s8 one (a quantized filter has no fp Winograd, so its im2col GEMM is the
-/// route that reads it). The result is always a route/flag pair validate()
-/// accepts. `input` and `weight` are the raw, channel-last descriptors the call
-/// itself uses, and @p ctx's worker count is the team the fence is priced for.
+/// route that reads it). The result is always a route/flag pair the call
+/// accepts: the depthwise and Winograd branches read the dtypes the kernels
+/// run, and @p ctx's backend (only the CPU has Winograd, and only it runs the
+/// quantized depthwise). `input` and `weight` are the raw, channel-last
+/// descriptors the call itself uses, and @p ctx's worker count is the team the
+/// fence is priced for.
 void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
                             const TensorDesc& weight, const ComputeContext& ctx);
 
@@ -283,7 +302,10 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
 
 /// Fill the caller's buffer from the raw weight. The Winograd order is read
 /// back from `dst`'s leading dimension, so the query and the fill cannot
-/// disagree.
+/// disagree. For a quantized ImplicitGemm weight the blob holds the panels and
+/// the R_b sums only, so `dst` must carry the source weight's QuantParams —
+/// compute() reads the scales back off the blob's view, and a default-built one
+/// would dequantize with scale 1.
 Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& weight,
                              TensorView& dst, const ComputeContext& ctx);
 

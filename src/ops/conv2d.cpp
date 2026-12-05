@@ -64,6 +64,36 @@ bool dense_weight_run(const TensorDesc& w) noexcept
     return w.row_stride_elems * unit == static_cast<int64_t>(data_type_row_bytes(w.dtype, cols));
 }
 
+/// The dtype triples the Depthwise route runs. The fp kernel reads the
+/// activation and the weight through one element type and writes that same type.
+/// The quantized one takes any pre-quantized 8-bit pair — a QDQ graph's u8
+/// activation against its s8 weight — and either destination: the fp
+/// dequantizing store, or an integer one whose bias is f32 (this kernel
+/// accumulates in f32, so that is the domain the bias lives in).
+bool depthwise_dtypes_ok(DataType in, DataType weight, DataType out) noexcept
+{
+    if (is_fp(weight)) {
+        return is_fp(in) && in == weight && out == in;
+    }
+    if (!is_quantized_conv2d(weight)) {
+        return false;
+    }
+    const bool in_int = in == DataType::s8 || in == DataType::u8;
+    const bool w_int = weight == DataType::s8 || weight == DataType::u8;
+    return in_int && w_int &&
+           (out == DataType::f32 || out == DataType::f16 || out == DataType::s8 ||
+            out == DataType::u8);
+}
+
+/// The dtype a quantized Conv2D writes, from the activation and output_dtype
+/// alone — the rule conv2d_output_desc() applies and the recommendation reads.
+DataType quant_conv_out_dtype(const Conv2DAttributes& attrs, DataType act) noexcept
+{
+    const bool fp_act = act == DataType::f32 || act == DataType::f16;
+    const bool int_out = attrs.output_dtype == DataType::s8 || attrs.output_dtype == DataType::u8;
+    return (int_out || !fp_act) ? attrs.output_dtype : act;
+}
+
 /// Pack HWIO ([KH][KW][IC/G][OC], OC contiguous) into the B panels:
 /// the same G g Gᵀ, one 3×3 gather per (ic, oc), written [pos][kb][g·jb + j][ldd]
 /// k-major. The oc padding must arrive zeroed. Scalar per element because the
@@ -187,7 +217,14 @@ bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs, int64_t ic
 void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
                             const TensorDesc& weight, const ComputeContext& ctx)
 {
-    if (depthwise_applicable(attrs, weight)) {
+    const bool cpu = ctx.backend == Backend::CPU;
+    const bool quant_w = is_quantized_conv2d(weight.dtype);
+    // The route the descriptors name, so the recommendation is always one the
+    // call accepts: depthwise geometry only when its dtype triple runs there
+    // (the quantized depthwise is a CPU route), and Winograd only on the CPU.
+    const DataType out_dt = quant_w ? quant_conv_out_dtype(attrs, input.dtype) : input.dtype;
+    if (depthwise_applicable(attrs, weight) && dense_weight_run(weight) &&
+        depthwise_dtypes_ok(input.dtype, weight.dtype, out_dt) && (!quant_w || cpu)) {
         attrs.algorithm = ConvAlgorithm::Depthwise;
         attrs.winograd_dynamic_quant = false;
         return;
@@ -197,7 +234,7 @@ void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
         weight.rank >= 4 ? weight.dims[3] / std::max<int64_t>(attrs.groups, 1) : 0;
     const int64_t ih = input.rank >= 3 ? input.dims[1] : 0;
     const int64_t iw = input.rank >= 3 ? input.dims[2] : 0;
-    if (attrs.winograd_dynamic_quant &&
+    if (cpu && attrs.winograd_dynamic_quant &&
         winograd_dynamic_quant_applicable(attrs, icg, ocg, ih, iw,
                                           ctx.cpu.worker_count())) {
         attrs.algorithm = ConvAlgorithm::Winograd;
@@ -208,12 +245,12 @@ void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
     // which has no fp Winograd to fall back to; its im2col GEMM is the route
     // that reads an s8 weight.
     attrs.winograd_dynamic_quant = false;
-    if (weight.dtype == DataType::s8) {
+    if (quant_w) {
         attrs.algorithm = ConvAlgorithm::ImplicitGemm;
         return;
     }
-    attrs.algorithm = winograd_applicable(attrs, icg, ih, iw) ? ConvAlgorithm::Winograd
-                                                              : ConvAlgorithm::ImplicitGemm;
+    attrs.algorithm = (cpu && winograd_applicable(attrs, icg, ih, iw)) ? ConvAlgorithm::Winograd
+                                                                     : ConvAlgorithm::ImplicitGemm;
 }
 
 ConvAlgorithm conv2d_recommend(const Conv2DAttributes& attrs, const TensorDesc& input,
@@ -250,11 +287,7 @@ Status conv2d_output_desc(const Conv2DAttributes& attrs, const TensorDesc& input
     // activation's dtype (output_dtype for a pre-quantized one); an unsupported
     // request passes through for the kernel plan to refuse.
     if (is_quantized_conv2d(inputs[1].dtype)) {
-        const DataType act = inputs[0].dtype;
-        const bool fp_act = (act == DataType::f32 || act == DataType::f16);
-        const DataType odt = attrs.output_dtype;
-        const bool int_out = odt == DataType::s8 || odt == DataType::u8;
-        outs[0].dtype = (int_out || !fp_act) ? odt : act;
+        outs[0].dtype = quant_conv_out_dtype(attrs, inputs[0].dtype);
     }
     out = outs[0];
     return Status::ok;
@@ -324,8 +357,18 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
         NNOPS_TRY(detail::require(!u && is_channel_last_weight(wl)));
         NNOPS_TRY(detail::require(depthwise_applicable(attrs, inputs[1])));
         NNOPS_TRY(detail::require(dense_weight_run(inputs[1])));
-        NNOPS_TRY(detail::require(is_fp(inputs[0].dtype) && is_fp(inputs[1].dtype),
-                                  Status::unsupported));
+        // fp reads one element type throughout; the quantized pair takes a
+        // pre-quantized activation and an fp destination (see the helper).
+        NNOPS_TRY(detail::require(
+            depthwise_dtypes_ok(inputs[0].dtype, inputs[1].dtype, outputs[0].dtype),
+            Status::unsupported));
+        if (inputs.size() > 2) {
+            // The bias lives in the destination's domain: its own fp type on an
+            // fp destination, f32 on an integer one (the standalone op's).
+            const DataType odt = outputs[0].dtype;
+            const DataType bdt = (odt == DataType::s8 || odt == DataType::u8) ? DataType::f32 : odt;
+            NNOPS_TRY(detail::require(inputs[2].dtype == bdt, Status::unsupported));
+        }
         break;
     case ConvAlgorithm::ImplicitGemm:
         NNOPS_TRY(detail::require(!u));
@@ -357,11 +400,14 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
     }
 
     // A pre-activation residual is implemented by every fp CPU route (both
-    // layouts, the depthwise route and Winograd) and the reference. The
-    // quantized route refuses it outright — but Winograd's dynamic route
-    // dequantizes before the epilogue, so it follows the fp rules there.
-    const bool quant_route_no_pre_act =
-        is_quantized_conv2d(inputs[1].dtype) && !attrs.winograd_dynamic_quant;
+    // layouts, the depthwise route and Winograd) and the reference. The plain
+    // quantized GEMM refuses it outright — its accumulate is an integer — but
+    // the two routes that dequantize before the epilogue (Winograd's dynamic
+    // route and the depthwise store, whose destination the Depthwise branch
+    // above just required to be fp) follow the fp rules.
+    const bool quant_route_no_pre_act = is_quantized_conv2d(inputs[1].dtype) &&
+                                        !attrs.winograd_dynamic_quant &&
+                                        attrs.algorithm != ConvAlgorithm::Depthwise;
     if (attrs.add_to && attrs.residual_pre_activation && quant_route_no_pre_act) {
         return Status::unsupported;
     }
@@ -589,6 +635,25 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
     }
     if (attrs.winograd_dynamic_quant && attrs.algorithm != ConvAlgorithm::Winograd) {
         return Status::invalid_argument;
+    }
+
+    // The GEMM and CUDA blobs hold the panels only: compute() reads the scales
+    // and zero points back off the destination view, so the caller's buffer must
+    // carry the source weight's QuantParams (the contract matmul_prepack_weight
+    // documents). Without it the epilogue dequantizes with scale 1 and the call
+    // is silently wrong. Winograd's s8 U embeds its own per-(position, oc)
+    // scales, so that route is exempt.
+    if (is_quantized_conv2d(weight.data_type()) && attrs.algorithm == ConvAlgorithm::ImplicitGemm) {
+        const QuantParams& src = weight.quant_params();
+        const QuantParams& qd = dst.quant_params();
+        const bool carried = qd.granularity == src.granularity &&
+                             qd.num_scales == src.num_scales && qd.scale == src.scale &&
+                             qd.zero_point == src.zero_point &&
+                             (src.scale_data == nullptr || qd.scale_data != nullptr) &&
+                             (src.zero_point_data == nullptr || qd.zero_point_data != nullptr);
+        if (!carried) {
+            return Status::invalid_argument;
+        }
     }
 
     if (ctx.backend != Backend::CPU) {

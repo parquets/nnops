@@ -181,6 +181,101 @@ void run_case(const DepthwiseCase& c, const std::vector<int>& threads, int iters
     }
 }
 
+/// The quantized route the QDQ graphs take: u8 activation against an s8
+/// per-channel weight, requantized into a u8 destination (the epilogue a
+/// quantized graph's depthwise carries is relu6 between the two Q/DQ pairs).
+void run_quant_case(const DepthwiseCase& c, const std::vector<int>& threads, int iters,
+                    int rounds) {
+    const int64_t ishape[] = {1, c.IH, c.IW, c.C};   // NHWC, the storage order
+    const int64_t wshape[] = {1, c.KH, c.KW, c.C};   // HWCM
+    const int64_t bshape[] = {c.C};
+
+    std::vector<uint8_t> in_u8(static_cast<size_t>(1 * c.IH * c.IW * c.C));
+    std::vector<int8_t> w_s8(static_cast<size_t>(c.KH * c.KW * c.C));
+    std::vector<float> bias(static_cast<size_t>(c.C));
+    std::vector<float> w_s(static_cast<size_t>(c.C));
+    std::vector<int32_t> w_zp(static_cast<size_t>(c.C), 0);
+    {
+        test::XorShift128 rng(41);
+        for (auto& v : in_u8) {
+            v = static_cast<uint8_t>(std::min(std::max(
+                static_cast<int32_t>(std::nearbyintf(rng.next_float(-1.0f, 1.0f) * 64.0f)) +
+                    128, 0), 255));
+        }
+        for (auto& v : w_s8) {
+            v = static_cast<int8_t>(std::min(std::max(
+                static_cast<int32_t>(std::nearbyintf(rng.next_float(-1.0f, 1.0f) * 64.0f)),
+                -128), 127));
+        }
+        for (int64_t oc = 0; oc < c.C; ++oc) {
+            w_s[static_cast<size_t>(oc)] = 1.0f / 32.0f * static_cast<float>(1 + oc % 3);
+            bias[static_cast<size_t>(oc)] = rng.next_float(-0.5f, 0.5f);
+        }
+    }
+
+    QuantParams qa;
+    qa.granularity = QuantGranularity::PerTensor;
+    qa.scale = 1.0f / 64.0f;
+    qa.zero_point = 128;
+    QuantParams qw;
+    qw.granularity = QuantGranularity::PerChannel;
+    qw.scale_data = w_s.data();
+    qw.zero_point_data = w_zp.data();
+    qw.num_scales = c.C;
+    QuantParams qo;
+    qo.granularity = QuantGranularity::PerTensor;
+    qo.scale = 1.0f / 64.0f;
+    qo.zero_point = 128;
+
+    TensorView in(ishape, DataType::u8, in_u8.data(), TensorLayout::NHWC, qa);
+    TensorView w(std::span<const int64_t>(wshape, 4), DataType::s8, w_s8.data(),
+                 TensorLayout::HWCM, qw);
+    TensorView b_v(std::span<const int64_t>(bshape, 1), DataType::f32, bias.data());
+
+    DepthwiseConvAttributes attrs{};
+    attrs.kernel_size = {1, c.KH, c.KW};
+    attrs.stride      = {1, c.SH, c.SW};
+    attrs.dilation    = {1, 1, 1};
+    attrs.padding     = {0, c.PH, c.PW};
+    attrs.epilogue.type = nnops::EpilogueActivateType::Relu6;
+
+    const TensorDesc descs[] = {in.desc(), w.desc(), b_v.desc()};
+    TensorDesc out_desc;
+    nnops::test::check_ok(depthwise_conv_output_desc(attrs, descs, out_desc), "descriptor");
+    const int64_t OH = out_desc.dims[1];
+    const int64_t OW = out_desc.dims[2];
+    std::vector<uint8_t> out_buf(static_cast<size_t>(out_desc.numel()));
+    TensorView out(std::span<const int64_t>(out_desc.dims.data(), 4), DataType::u8,
+                   out_buf.data(), TensorLayout::NHWC, qo);
+    const auto call = [&](const ComputeContext& ctx) {
+        depthwise_conv(attrs, out, in, w, b_v, ctx);
+    };
+
+    const double flops = 2.0 * static_cast<double>(c.C) * OH * OW * c.KH * c.KW;
+    std::printf("  %s (u8 act, s8 w, u8 out)\n", c.name);
+    std::printf("    in[1,%lld,%lld,%lld] w[1,%lldx%lld,%lld] s%lld -> out[1,%lld,%lld,%lld]\n",
+                (long long)c.C, (long long)c.IH, (long long)c.IW,
+                (long long)c.KH, (long long)c.KW, (long long)c.C,
+                (long long)c.SH, (long long)c.C, (long long)OH, (long long)OW);
+
+    for (int nt : threads) {
+        BenchPool pool(nt);
+        ComputeContext ctx = nnops::test::bench_context();
+        ctx.cpu = pool.cpu;
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
+
+        call(use_ctx);
+
+        std::vector<double> cl;
+        for (int r = 0; r < rounds; ++r) {
+            cl.push_back(time_us([&] { call(use_ctx); }, iters));
+        }
+        const double tc = median_of(cl);
+        std::printf("    %2dT  i8   %8.1f us (%6.1f GFLOPS)\n",
+                    nt, tc, flops / (tc * 1e3));
+    }
+}
+
 
 }  // namespace
 
@@ -244,5 +339,29 @@ NNOPS_BENCH(depthwise_mobilenetv2_shapes) {
 
     for (const auto& c : cases) {
         run_case(c, threads, iters, rounds);
+    }
+}
+
+NNOPS_BENCH(depthwise_quantized_mobilenetv2_shapes) {
+    const std::vector<int> threads = {1};
+    const int iters = 20;
+    const int rounds = 5;
+
+    std::printf("depthwise 3x3, quantized: MobileNetV2's own layer shapes\n");
+
+    const DepthwiseCase cases[] = {
+        {"mnv2 dw @112 C=32  s1",  32, 112, 112},
+        {"mnv2 dw @112 C=96  s2",  96, 112, 112, 3, 3, 2, 2},
+        {"mnv2 dw @56  C=144 s1", 144,  56,  56},
+        {"mnv2 dw @56  C=144 s2", 144,  56,  56, 3, 3, 2, 2},
+        {"mnv2 dw @28  C=192 s1", 192,  28,  28},
+        {"mnv2 dw @28  C=192 s2", 192,  28,  28, 3, 3, 2, 2},
+        {"mnv2 dw @14  C=384 s1", 384,  14,  14},
+        {"mnv2 dw @14  C=576 s2", 576,  14,  14, 3, 3, 2, 2},
+        {"mnv2 dw @7   C=576 s1", 576,   7,   7},
+    };
+
+    for (const auto& c : cases) {
+        run_quant_case(c, threads, iters, rounds);
     }
 }

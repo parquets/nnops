@@ -13,11 +13,15 @@
 /// The route reads the raw HWCM weight: every tap is a contiguous run of C
 /// channels, the pattern the channel-lane kernel loads as one vector. It covers
 /// f32/f16 and the quantized s8/u8 pairs (PerTensor activation, PerChannel
-/// weight).
+/// weight), whose destination is either integer (requantized with the output
+/// QuantParams) or fp (the dequantizing store, which keeps the f32 accumulate
+/// and converts once).
 ///
 /// The bias, the epilogue and the add_to residual all run in the output's domain,
 /// and `residual_pre_activation` folds the destination's old contents into the
-/// sum before the clamp and the activation on every route.
+/// sum before the clamp and the activation on every route. The quantized pair's
+/// bias is f32 on an integer destination and the destination's own fp type on an
+/// fp one.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

@@ -223,6 +223,11 @@ inline v_f32x8 v_div(const v_f32x8& a, const v_f32x8& b) {
     return v_f32x8(lo_ret.val, hi_ret.val);
 }
 
+/// Round to nearest, ties to even — the ONNX QuantizeLinear rule.
+inline v_f32x8 v_round_even(const v_f32x8& a) {
+    return v_f32x8(vrndnq_f32(a.lo), vrndnq_f32(a.hi));
+}
+
 inline v_f32x8 v_rcp(const v_f32x8& a) {
     v_f32x4 lo_ret = v_rcp(v_f32x4(a.lo));
     v_f32x4 hi_ret = v_rcp(v_f32x4(a.hi));

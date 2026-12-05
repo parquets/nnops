@@ -4,7 +4,9 @@
 ///
 /// Fp* is fp (the element type is the accumulator); Quant* is s8/u8, dequantized
 /// to f32 on load and requantized on store, so a kernel templated on these needs
-/// no per-type copy.
+/// no per-type copy. DeqDst is the mixed case: a quantized kernel whose
+/// accumulator is f32 and whose destination is an fp type — the store converts,
+/// so a half destination rounds once at the end.
 ///
 /// @c Full says the channel block is a whole vector. A plane's last
 /// block holds C % 8 channels, and an 8-wide load there takes in the neighbouring
@@ -115,6 +117,48 @@ template <typename T, bool Full = true> struct FpDst {
             return v_load(p);
         } else {
             return load_lanes(p, lanes);
+        }
+    }
+};
+
+/// The fp destination of a kernel whose accumulator is f32 (the quantized
+/// route's dequantizing store). Same shape as FpDst, but the lanes convert at
+/// the boundary, so an f16 destination keeps the f32 accumulate until the store.
+template <typename T, bool Full = true> struct DeqDst {
+    T* out;
+    int64_t row_stride;
+    bool add_to;
+    int64_t pix = kChannelLanes;
+    int64_t lanes = kChannelLanes;
+
+    /// The destination's current contents in the accumulate's (f32) domain, for
+    /// the pre-activation residual.
+    v_f32x8 load(int64_t r, int64_t ow) const
+    {
+        const T* p = out + r * row_stride + ow * pix;
+        if constexpr (Full) {
+            return v_load_f32(p);
+        } else {
+            T tmp[kChannelLanes] = {};
+            std::memcpy(tmp, p, static_cast<size_t>(lanes) * sizeof(T));
+            return v_load_f32(tmp);
+        }
+    }
+
+    template <typename V> void store(int64_t r, int64_t ow, const V& v) const
+    {
+        T* p = out + r * row_stride + ow * pix;
+        if constexpr (Full) {
+            v_store_f32(p, add_to ? v_add(load(r, ow), v) : v);
+        } else {
+            // Stage the vector, then copy back the live lanes only: the dead
+            // lanes must not reach the neighbouring pixel's channels.
+            T tmp[kChannelLanes] = {};
+            if (add_to) {
+                std::memcpy(tmp, p, static_cast<size_t>(lanes) * sizeof(T));
+            }
+            v_store_f32(tmp, add_to ? v_add(v_load_f32(tmp), v) : v);
+            std::memcpy(p, tmp, static_cast<size_t>(lanes) * sizeof(T));
         }
     }
 };

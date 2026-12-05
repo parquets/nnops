@@ -6,12 +6,14 @@
 ///
 /// f32/f16 accumulate in float through s_load/s_store. The s8/u8 path
 /// dequantizes on load (activation PerTensor, weight PerChannel — asserted at
-/// entry), accumulates in float, runs the epilogue in float and requantizes on
-/// store with round-to-nearest-even, mirroring the SIMD backend's
-/// float-accumulate strategy so the two agree exactly. add_to stays in the
-/// output's own domain: fp adds, the quantized path dequantizes the existing
-/// value, adds and requantizes. `residual_pre_activation` folds the same old
-/// value into the sum before the epilogue instead of after it.
+/// entry), accumulates in float, runs the epilogue in float and either
+/// requantizes on store with round-to-nearest-even (integer destination) or
+/// writes the float straight out (f32/f16 destination, the dequantizing store),
+/// mirroring the SIMD backend's float-accumulate strategy so the two agree
+/// exactly. add_to stays in the output's own domain: fp adds, the quantized path
+/// dequantizes the existing value, adds and writes it back in the same domain.
+/// `residual_pre_activation` folds the same old value into the sum before the
+/// epilogue instead of after it.
 
 #include "nnops/ops/depthwise_conv.hpp"
 #include "nnops/detail/assert.hpp"
@@ -41,6 +43,44 @@ inline OutT quantize_float(float val, float out_scale, float out_zero) {
         std::nearbyintf(val / out_scale + out_zero));
     qi = std::min(std::max(qi, qmin), qmax);
     return static_cast<OutT>(qi);
+}
+
+/// The quantized route's destination: an integer one requantizes, an fp one
+/// takes the f32 sum directly (the dequantizing store).
+template <typename T>
+inline constexpr bool kFpStore = std::is_same_v<T, float> || std::is_same_v<T, half>;
+
+template <typename OutT>
+inline float load_out_val(const OutT* p, float out_scale, float out_zero) {
+    if constexpr (kFpStore<OutT>) {
+        (void)out_scale;
+        (void)out_zero;
+        return s_load(p);
+    } else {
+        return (static_cast<float>(*p) - out_zero) * out_scale;
+    }
+}
+
+template <typename OutT>
+inline void store_out_val(OutT* p, float val, float out_scale, float out_zero) {
+    if constexpr (kFpStore<OutT>) {
+        (void)out_scale;
+        (void)out_zero;
+        s_store(p, val);
+    } else {
+        *p = quantize_float<OutT>(val, out_scale, out_zero);
+    }
+}
+
+/// The bias follows the destination: its own fp type on an fp one, f32 on an
+/// integer one.
+template <typename OutT>
+inline float load_bias_val(const TensorView& bias, int64_t c) {
+    if constexpr (kFpStore<OutT>) {
+        return s_load(&bias.ptr<OutT>()[c]);
+    } else {
+        return bias.ptr<float>()[c];
+    }
 }
 
 }  // anonymous namespace
@@ -252,7 +292,7 @@ void dwconv_impl_3d_ref(const DepthwiseConvAttributes& attrs,
 // Quantized reference (s8/u8 input/output, f32 bias)
 // ============================================================
 
-template <typename InT, typename OutT>
+template <typename InT, typename WT, typename OutT>
 void dwconv_impl_2d_ref_quant(const DepthwiseConvAttributes& attrs,
                           TensorView& output,
                           std::span<const TensorView> inputs,
@@ -295,8 +335,8 @@ void dwconv_impl_2d_ref_quant(const DepthwiseConvAttributes& attrs,
 
     auto* out_ptr = output.ptr<OutT>();
     const auto* in_ptr  = input.ptr<InT>();
-    const auto* w_ptr   = weight.ptr<InT>();
-    const auto* b_ptr   = has_bias ? inputs[2].ptr<float>() : nullptr;
+    const auto* w_ptr   = weight.ptr<WT>();
+    const TensorView& bias = has_bias ? inputs[2] : inputs[1];
 
     const auto compute_channel = [&](int64_t n, int64_t c) {
         const float w_scale = w_qp.scale_data[c];
@@ -326,21 +366,19 @@ void dwconv_impl_2d_ref_quant(const DepthwiseConvAttributes& attrs,
                 }
 
                 if (has_bias) {
-                    sum += b_ptr[c];
+                    sum += load_bias_val<OutT>(bias, c);
                 }
 
                 const int64_t out_idx =
                     ((n * C + c) * OH + oh) * out_row_stride + ow;
                 if (attrs.add_to && attrs.residual_pre_activation) {
-                    sum += (static_cast<float>(out_ptr[out_idx]) - out_zero) * out_scale;
+                    sum += load_out_val(&out_ptr[out_idx], out_scale, out_zero);
                 }
                 float val = apply_epilogue(attrs.epilogue, sum, c);
                 if (attrs.add_to && !attrs.residual_pre_activation) {
-                    const float existing =
-                        (static_cast<float>(out_ptr[out_idx]) - out_zero) * out_scale;
-                    val += existing;
+                    val += load_out_val(&out_ptr[out_idx], out_scale, out_zero);
                 }
-                out_ptr[out_idx] = quantize_float<OutT>(val, out_scale, out_zero);
+                store_out_val(&out_ptr[out_idx], val, out_scale, out_zero);
             }
         }
     };
@@ -354,7 +392,7 @@ void dwconv_impl_2d_ref_quant(const DepthwiseConvAttributes& attrs,
             });
 }
 
-template <typename InT, typename OutT>
+template <typename InT, typename WT, typename OutT>
 void dwconv_impl_3d_ref_quant(const DepthwiseConvAttributes& attrs,
                           TensorView& output,
                           std::span<const TensorView> inputs,
@@ -405,8 +443,8 @@ void dwconv_impl_3d_ref_quant(const DepthwiseConvAttributes& attrs,
 
     auto* out_ptr = output.ptr<OutT>();
     const auto* in_ptr  = input.ptr<InT>();
-    const auto* w_ptr   = weight.ptr<InT>();
-    const auto* b_ptr   = has_bias ? inputs[2].ptr<float>() : nullptr;
+    const auto* w_ptr   = weight.ptr<WT>();
+    const TensorView& bias = has_bias ? inputs[2] : inputs[1];
 
     const auto compute_channel = [&](int64_t n, int64_t c) {
         const float w_scale = w_qp.scale_data[c];
@@ -452,22 +490,20 @@ void dwconv_impl_3d_ref_quant(const DepthwiseConvAttributes& attrs,
                     }
 
                     if (has_bias) {
-                        sum += b_ptr[c];
+                        sum += load_bias_val<OutT>(bias, c);
                     }
 
                     const int64_t out_idx =
                         ((n * C + c) * OD + od) * out_d_stride
                         + oh * out_row_stride + ow;
                     if (attrs.add_to && attrs.residual_pre_activation) {
-                        sum += (static_cast<float>(out_ptr[out_idx]) - out_zero) * out_scale;
+                        sum += load_out_val(&out_ptr[out_idx], out_scale, out_zero);
                     }
                     float val = apply_epilogue(attrs.epilogue, sum, c);
                     if (attrs.add_to && !attrs.residual_pre_activation) {
-                        const float existing =
-                            (static_cast<float>(out_ptr[out_idx]) - out_zero) * out_scale;
-                        val += existing;
+                        val += load_out_val(&out_ptr[out_idx], out_scale, out_zero);
                     }
-                    out_ptr[out_idx] = quantize_float<OutT>(val, out_scale, out_zero);
+                    store_out_val(&out_ptr[out_idx], val, out_scale, out_zero);
                 }
             }
         }
@@ -480,6 +516,48 @@ void dwconv_impl_3d_ref_quant(const DepthwiseConvAttributes& attrs,
                 int64_t c = tid % C;
                 compute_channel(n, c);
             });
+}
+
+/// The quantized reference's output half: an integer destination requantizes,
+/// an fp one takes the dequantized store. The activation and the weight keep
+/// their own integer types, as the kernel's do.
+template <typename InT, typename WT>
+void ref_quant_out(const DepthwiseConvAttributes& attrs, TensorView& output,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx,
+                   int64_t srank)
+{
+    switch (output.data_type()) {
+    case DataType::s8:
+        if (srank == 3) {
+            dwconv_impl_3d_ref_quant<InT, WT, int8_t>(attrs, output, inputs, ctx);
+        } else {
+            dwconv_impl_2d_ref_quant<InT, WT, int8_t>(attrs, output, inputs, ctx);
+        }
+        return;
+    case DataType::u8:
+        if (srank == 3) {
+            dwconv_impl_3d_ref_quant<InT, WT, uint8_t>(attrs, output, inputs, ctx);
+        } else {
+            dwconv_impl_2d_ref_quant<InT, WT, uint8_t>(attrs, output, inputs, ctx);
+        }
+        return;
+    case DataType::f32:
+        if (srank == 3) {
+            dwconv_impl_3d_ref_quant<InT, WT, float>(attrs, output, inputs, ctx);
+        } else {
+            dwconv_impl_2d_ref_quant<InT, WT, float>(attrs, output, inputs, ctx);
+        }
+        return;
+    case DataType::f16:
+        if (srank == 3) {
+            dwconv_impl_3d_ref_quant<InT, WT, half>(attrs, output, inputs, ctx);
+        } else {
+            dwconv_impl_2d_ref_quant<InT, WT, half>(attrs, output, inputs, ctx);
+        }
+        return;
+    default:
+        NNOPS_ASSERT(!"depthwise_conv_ref: s8/u8 input requires s8/u8/f32/f16 output");
+    }
 }
 
 // ============================================================
@@ -496,7 +574,6 @@ void depthwise_conv_ref(const DepthwiseConvAttributes& attrs,
     const int64_t srank = DepthwiseConvAttributes::spatial_rank(rank);
 
     const auto dtype = input.data_type();
-    const auto odtype = output.data_type();
     switch (dtype) {
     case DataType::f32:
         if (srank == 3) {
@@ -515,39 +592,26 @@ void depthwise_conv_ref(const DepthwiseConvAttributes& attrs,
         }
         return;
     case DataType::s8:
-        if (odtype == DataType::s8) {
-            if (srank == 3) {
-                dwconv_impl_3d_ref_quant<int8_t, int8_t>(attrs, output, inputs, ctx);
-            } else {
-                dwconv_impl_2d_ref_quant<int8_t, int8_t>(attrs, output, inputs, ctx);
-            }
-        } else if (odtype == DataType::u8) {
-            if (srank == 3) {
-                dwconv_impl_3d_ref_quant<int8_t, uint8_t>(attrs, output, inputs, ctx);
-            } else {
-                dwconv_impl_2d_ref_quant<int8_t, uint8_t>(attrs, output, inputs, ctx);
-            }
-        } else {
-            NNOPS_ASSERT(!"depthwise_conv_ref: s8 input requires s8/u8 output");
-        }
-        return;
     case DataType::u8:
-        if (odtype == DataType::s8) {
-            if (srank == 3) {
-                dwconv_impl_3d_ref_quant<uint8_t, int8_t>(attrs, output, inputs, ctx);
+        switch (inputs[1].data_type()) {
+        case DataType::s8:
+            if (dtype == DataType::s8) {
+                ref_quant_out<int8_t, int8_t>(attrs, output, inputs, ctx, srank);
             } else {
-                dwconv_impl_2d_ref_quant<uint8_t, int8_t>(attrs, output, inputs, ctx);
+                ref_quant_out<uint8_t, int8_t>(attrs, output, inputs, ctx, srank);
             }
-        } else if (odtype == DataType::u8) {
-            if (srank == 3) {
-                dwconv_impl_3d_ref_quant<uint8_t, uint8_t>(attrs, output, inputs, ctx);
+            return;
+        case DataType::u8:
+            if (dtype == DataType::s8) {
+                ref_quant_out<int8_t, uint8_t>(attrs, output, inputs, ctx, srank);
             } else {
-                dwconv_impl_2d_ref_quant<uint8_t, uint8_t>(attrs, output, inputs, ctx);
+                ref_quant_out<uint8_t, uint8_t>(attrs, output, inputs, ctx, srank);
             }
-        } else {
-            NNOPS_ASSERT(!"depthwise_conv_ref: u8 input requires s8/u8 output");
+            return;
+        default:
+            NNOPS_ASSERT(!"depthwise_conv_ref: the quantized route needs an 8-bit weight");
+            return;
         }
-        return;
     default:
         NNOPS_ASSERT(!"depthwise_conv_ref: unsupported data type (only f32, f16, s8, u8)");
     }

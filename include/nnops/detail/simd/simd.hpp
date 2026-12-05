@@ -272,26 +272,15 @@ inline v_f32x8 v_load_stride2_odd(const bfloat16* p) { return v_load_odd(p); }
 // ---- int8 / uint8 → f32 (8 lanes) ----
 
 #if defined(NNOPS_ARCH_X86_64)
+// AVX2 widens eight codes to eight int32 in one instruction; the unpack chain
+// this replaced took four and split the halves into two 128-bit converts.
 inline v_f32x8 v_cvt_s8_to_f32(const int8_t* p) {
-    __m128i i8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
-    __m128i i16 = _mm_cvtepi8_epi16(i8);
-    __m128i i32_lo = _mm_cvtepi16_epi32(i16);
-    __m128i i32_hi = _mm_cvtepi16_epi32(_mm_unpackhi_epi64(i16, i16));
-    __m256 f32 = _mm256_insertf128_ps(
-        _mm256_castps128_ps256(_mm_cvtepi32_ps(i32_lo)),
-        _mm_cvtepi32_ps(i32_hi), 1);
-    return v_f32x8(f32);
+    const __m128i i8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    return v_f32x8(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(i8)));
 }
 inline v_f32x8 v_cvt_u8_to_f32(const uint8_t* p) {
-    __m128i u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
-    __m128i z  = _mm_setzero_si128();
-    __m128i u16     = _mm_unpacklo_epi8(u8, z);
-    __m128i u32_lo  = _mm_unpacklo_epi16(u16, z);
-    __m128i u32_hi  = _mm_unpackhi_epi16(u16, z);
-    __m256 f32 = _mm256_insertf128_ps(
-        _mm256_castps128_ps256(_mm_cvtepi32_ps(u32_lo)),
-        _mm_cvtepi32_ps(u32_hi), 1);
-    return v_f32x8(f32);
+    const __m128i u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    return v_f32x8(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)));
 }
 
 #elif defined(NNOPS_ARCH_AARCH64)

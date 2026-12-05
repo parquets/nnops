@@ -1006,6 +1006,82 @@ NNOPS_TEST(conv2d_recommend_prepack_follows_the_order_policy) {
     }
 }
 
+// A recommendation must be a route the call accepts. The depthwise branch used
+// to name Depthwise for an s8 filter — which the quantized route refuses — and
+// Winograd for a backend that has no kernel; this sweep runs the recommend →
+// compute chain over the activation/output dtype pairs.
+NNOPS_TEST(conv2d_recommendation_is_executable) {
+    struct Case {
+        DataType in, wt, out;
+        int64_t groups;
+    };
+    const DataType f32 = DataType::f32, f16 = DataType::f16, s8 = DataType::s8, u8 = DataType::u8;
+    const Case cases[] = {
+        {f32, f32, f32, 1},
+        {f16, f16, f16, 1},
+        {s8, s8, f32, 1},   // fused QDQ: integer activation, float layer output
+        {s8, s8, s8, 1},    // output-boundary fusion
+        {u8, s8, u8, 1},
+        {f32, s8, f32, 1},  // w8a32: the dq GEMM
+        // The depthwise geometry. The quantized pair is reachable now that the
+        // route serves an fp destination; the integer destinations stay on the
+        // grouped GEMM (their bias is the int32 accumulate's).
+        {s8, s8, f32, 8},
+        {u8, s8, f32, 8},
+        {s8, s8, s8, 8},
+        {f32, s8, f32, 8},
+        {f32, f32, f32, 8},
+    };
+    const int64_t N = 1, H = 7, W = 7, IC = 8;
+    for (const Case& c : cases) {
+        const int64_t OC = c.groups > 1 ? c.groups : 8;
+        const int64_t ICG = IC / c.groups;
+        const int64_t in_n = N * H * W * IC;
+        const int64_t w_n = 3 * 3 * ICG * OC;
+
+        std::vector<float> in_buf(static_cast<size_t>(in_n), 0.0f);
+        std::vector<float> w_buf(static_cast<size_t>(w_n), 0.0f);
+        std::vector<float> w_scales(static_cast<size_t>(OC), 0.5f);
+        std::vector<int32_t> w_zps(static_cast<size_t>(OC), 0);
+
+        const bool int_act = c.in == s8 || c.in == u8;
+        const QuantParams qa = int_act || c.wt == s8
+                                   ? per_tensor(0.5f, c.in == u8 ? 128 : 0)
+                                   : QuantParams{};
+        const QuantParams qw = c.wt == s8 ? per_channel(w_scales.data(), w_zps.data(), OC)
+                                          : QuantParams{};
+        const bool int_out = c.out == s8 || c.out == u8;
+
+        const int64_t in_sh[] = {N, H, W, IC};
+        const int64_t w_sh[] = {3, 3, ICG, OC};
+        TensorView in_v(in_sh, c.in, in_buf.data(), TensorLayout::NHWC, qa);
+        TensorView w_v(w_sh, c.wt, w_buf.data(), TensorLayout::HWIO, qw);
+
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {3, 3};
+        attrs.padding = {1, 1};
+        attrs.groups = c.groups;
+        if (int_out) {
+            attrs.output_dtype = c.out;
+        }
+        Conv2DAttributes rec = attrs;
+        conv2d_recommend_attrs(rec, in_v.desc(), w_v.desc(), ComputeContext{});
+
+        TensorDesc od;
+        NNOPS_EXPECT_EQ(conv2d_output_desc(rec, in_v.desc(), w_v.desc(), TensorDesc{}, od),
+                        Status::ok);
+        NNOPS_EXPECT_TRUE(od.dtype == c.out);
+        std::vector<float> out_buf(static_cast<size_t>(od.numel()), 0.0f);
+        const QuantParams qo = int_out ? per_tensor(0.25f, c.out == u8 ? 128 : 0)
+                                       : QuantParams{};
+        TensorView out_v(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)),
+                         od.dtype, out_buf.data(), od.layout, qo);
+        const Status st = conv2d(rec, out_v, in_v, w_v, TensorView{}, ComputeContext{});
+        NNOPS_EXPECT_TRUE(st != Status::unsupported);
+        NNOPS_EXPECT_TRUE(is_ok(st));
+    }
+}
+
 // The Recommend → U → Winograd chain end to end: the prepack query is handed the
 // plane, the order it bakes is F(4,3) for a 28x28 plane at any team size, and
 // compute() reads that order back off the blob.
@@ -2449,6 +2525,183 @@ NNOPS_TEST(conv2d_i8_fused_store_matches_ref) {
         c.ep = s.relu ? EpilogueActivateType::Relu : EpilogueActivateType::None;
         c.seed = 8100 + i;
         expect_q_match(c, static_cast<int>(i), {}, /*exact=*/true);
+    }
+}
+
+
+// The quantized route's output-boundary fold: a QDQ graph puts
+// QuantizeLinear -> DequantizeLinear -> Clip -> QuantizeLinear between a conv
+// and its consumer. Folding that chain into the conv's epilogue (its integer
+// destination plus the round trip and the clip) must reproduce the separate
+// passes bit for bit. The oracle is the conv's own fp destination — covered by
+// the rest of this file — followed by the chain written out in scalar code.
+NNOPS_TEST(conv2d_i8_folded_output_matches_chain) {
+    struct Case {
+        int64_t IC, IH, IW, OC, K;
+        bool u8in, bias, bias_i32;
+        int32_t zp_x;
+        float s1;
+        int32_t z1;
+        float s2;
+        int32_t z2;
+        float lo, hi;
+    };
+    const Case cases[] = {
+        // A plain relu6 chain on a full-vector output.
+        {16, 9, 9, 32, 3, true, true, false, 128, 0.05f, 120, 0.02f, 110, 0.0f, 6.0f},
+        // An oc tail (13 channels, one panel plus five) and a wider clip.
+        {8, 7, 7, 13, 3, false, true, false, 0, 0.04f, 118, 0.06f, 100, 0.0f, 4.5f},
+        // No bias, a 1x1, and a clip that is not grid-aligned.
+        {32, 5, 5, 24, 1, true, false, false, 130, 0.02f, 90, 0.008f, 12, -0.5f, 2.5f},
+        // An fp bias is one form; the int32 accumulate-domain bias is the other.
+        {12, 6, 6, 20, 3, true, true, true, 117, 0.03f, 100, 0.01f, 50, 0.0f, 6.0f},
+    };
+
+    for (size_t ci = 0; ci < std::size(cases); ++ci) {
+        const Case& s = cases[ci];
+        const int64_t N = 1;
+        test::XorShift128 rng(9000 + static_cast<uint64_t>(ci));
+
+        // NHWC u8/s8 activation, HWIO s8 weight, per-channel weight scales.
+        std::vector<uint8_t> act(static_cast<size_t>(s.IH * s.IW * s.IC));
+        for (auto& v : act) {
+            const float x = rng.next_float(-1.0f, 1.0f);
+            v = static_cast<uint8_t>(quant_int(x, 1.0f / 0.02f, s.zp_x, s.u8in));
+        }
+        const int64_t wcount = s.OC * s.IC * s.K * s.K;
+        std::vector<int8_t> w(static_cast<size_t>(wcount));
+        for (auto& v : w) {
+            v = static_cast<int8_t>(quant_int(rng.next_float(-1.0f, 1.0f), 127.0f, 0, false));
+        }
+        std::vector<float> w_s(static_cast<size_t>(s.OC));
+        std::vector<int32_t> w_zp(static_cast<size_t>(s.OC), 0);
+        std::vector<float> w_scale(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            w_scale[static_cast<size_t>(oc)] = 0.004f + 0.0003f * static_cast<float>(oc % 7);
+            w_s[static_cast<size_t>(oc)] = w_scale[static_cast<size_t>(oc)];
+        }
+
+        std::vector<float> bias_f32(static_cast<size_t>(s.OC));
+        std::vector<int32_t> bias_i32(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            bias_f32[static_cast<size_t>(oc)] = rng.next_float(-0.4f, 0.4f);
+            bias_i32[static_cast<size_t>(oc)] = static_cast<int32_t>(rng.next_float(-900.0f, 900.0f));
+        }
+
+        const float s_x = 0.02f;
+        const int64_t ish[] = {N, s.IH, s.IW, s.IC};
+        const int64_t wsh[] = {s.K, s.K, s.IC, s.OC};
+        const int64_t bsh[] = {s.OC};
+
+        const QuantParams qa = per_tensor(s_x, s.zp_x);
+        const QuantParams qw = per_channel(w_s.data(), w_zp.data(), s.OC);
+        const QuantParams qo = per_tensor(s.s2, s.z2);
+
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {s.K, s.K};
+        attrs.padding = {s.K / 2, s.K / 2};
+
+        // The int32 bias feeds the fold as its accumulate-domain offset; the
+        // fp form the oracle sees is the same product the kernel forms.
+        std::vector<float> bias_equiv(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            bias_equiv[static_cast<size_t>(oc)] =
+                s.bias_i32 ? static_cast<float>(bias_i32[static_cast<size_t>(oc)]) *
+                                 (s_x * w_scale[static_cast<size_t>(oc)])
+                           : bias_f32[static_cast<size_t>(oc)];
+        }
+
+        // ---- the oracle: the fp destination, then the chain in scalars ------
+        TensorView in_desc(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                           TensorLayout::NHWC, qa);
+        TensorView w_desc(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+        const TensorDesc fp_descs[] = {in_desc.desc(), w_desc.desc()};
+        Conv2DAttributes fp_attrs = attrs;
+        fp_attrs.output_dtype = DataType::f32;
+        const std::vector<TensorDesc> od = conv_out_desc(fp_attrs, fp_descs);
+        NNOPS_EXPECT_TRUE(!od.empty());
+        const int64_t out_n = od[0].numel();
+        const int64_t OH = od[0].dims[1];
+        const int64_t OW = od[0].dims[2];
+
+        std::vector<float> y(static_cast<size_t>(out_n), 0.0f);
+        {
+            TensorView in(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                          TensorLayout::NHWC, qa);
+            TensorView wt(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+            TensorView bs(bsh, DataType::f32, bias_equiv.data(), TensorLayout::Dense);
+            TensorView out(std::span<const int64_t>(od[0].dims.data(), 4), DataType::f32,
+                           y.data(), TensorLayout::NHWC, qo);
+            const TensorView no_bias[] = {in, wt};
+            const TensorView with_bias[] = {in, wt, bs};
+            const std::span<const TensorView> ins =
+                s.bias ? std::span<const TensorView>(with_bias, 3)
+                       : std::span<const TensorView>(no_bias, 2);
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(fp_attrs, out, ins)));
+        }
+
+        // The chain, spelled exactly as the folded kernel computes it: the
+        // quantize's fma and nearest-even, the clip, the requantize.
+        auto chain = [&](float x) {
+            float q = std::nearbyintf(std::fma(x, 1.0f / s.s1, static_cast<float>(s.z1)));
+            q = std::min(std::max(q, 0.0f), 255.0f);
+            float v = (q - static_cast<float>(s.z1)) * s.s1;
+            v = std::min(std::max(v, s.lo), s.hi);
+            float r = std::nearbyintf(std::fma(v, 1.0f / s.s2, static_cast<float>(s.z2)));
+            r = std::min(std::max(r, 0.0f), 255.0f);
+            return static_cast<uint8_t>(r);
+        };
+        std::vector<uint8_t> want(static_cast<size_t>(out_n));
+        // The fp output is NHWC; walk it in that order.
+        for (int64_t i = 0; i < out_n; ++i) {
+            want[static_cast<size_t>(i)] = chain(y[static_cast<size_t>(i)]);
+        }
+
+        // ---- the folded call ------------------------------------------------
+        Conv2DAttributes folded = attrs;
+        folded.output_dtype = DataType::u8;
+        folded.epilogue.qdq_scale = s.s1;
+        folded.epilogue.qdq_zero_point = s.z1;
+        folded.epilogue.qdq_min = 0;
+        folded.epilogue.qdq_max = 255;
+        folded.epilogue.min_clip = s.lo;
+        folded.epilogue.max_clip = s.hi;
+
+        std::vector<uint8_t> got(static_cast<size_t>(out_n), 0);
+        {
+            TensorView in(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                          TensorLayout::NHWC, qa);
+            TensorView wt(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+            TensorView out(std::span<const int64_t>(od[0].dims.data(), 4), DataType::u8,
+                           got.data(), TensorLayout::NHWC, qo);
+            const TensorView no_bias[] = {in, wt};
+            TensorView bf(bsh, DataType::f32, bias_equiv.data(), TensorLayout::Dense);
+            TensorView bi(bsh, DataType::s32, bias_i32.data(), TensorLayout::Dense);
+            const TensorView with_f32[] = {in, wt, bf};
+            const TensorView with_i32[] = {in, wt, bi};
+            std::span<const TensorView> ins;
+            if (!s.bias) {
+                ins = std::span<const TensorView>(no_bias, 2);
+            } else if (s.bias_i32) {
+                ins = std::span<const TensorView>(with_i32, 3);
+            } else {
+                ins = std::span<const TensorView>(with_f32, 3);
+            }
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(folded, out, ins)));
+        }
+
+        for (int64_t i = 0; i < out_n; ++i) {
+            if (got[static_cast<size_t>(i)] != want[static_cast<size_t>(i)]) {
+                throw std::runtime_error("conv2d folded output (case " +
+                                         std::to_string(ci) + ") differs at element " +
+                                         std::to_string(i) + ": got " +
+                                         std::to_string(static_cast<int>(got[static_cast<size_t>(i)])) +
+                                         ", want " +
+                                         std::to_string(static_cast<int>(want[static_cast<size_t>(i)])));
+            }
+        }
+        (void)OH;
+        (void)OW;
     }
 }
 

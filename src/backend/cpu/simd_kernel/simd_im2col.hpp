@@ -25,6 +25,12 @@
 
 #include <type_traits>
 
+#if defined(NNOPS_ARCH_X86_64)
+#include <immintrin.h>
+#elif defined(NNOPS_ARCH_AARCH64)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -334,7 +340,29 @@ inline void tiled_im2col_i8(int8_t* NNOPS_RESTRICT a, int lda,
             }
             std::memcpy(dst, &a0, 8);
         } else if (src) {
-            for (int j = 0; j < icnc; ++j) {
+            // Grouped and odd channel counts: the same without overrun, a
+            // vector at a time (the per-tap gather of a grouped 3x3 lands here).
+            int j = 0;
+#if defined(NNOPS_ARCH_X86_64)
+            const __m256i xv = _mm256_set1_epi8(static_cast<char>(xr));
+            for (; j + 32 <= icnc; j += 32) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + j));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j), _mm256_xor_si256(v, xv));
+            }
+#elif defined(NNOPS_ARCH_AARCH64)
+            const uint8x16_t xv = vdupq_n_u8(xr);
+            for (; j + 16 <= icnc; j += 16) {
+                const uint8x16_t v = vld1q_u8(src + j);
+                vst1q_u8(reinterpret_cast<uint8_t*>(dst + j), veorq_u8(v, xv));
+            }
+#endif
+            for (; j + 8 <= icnc; j += 8) {
+                uint64_t v = 0;
+                std::memcpy(&v, src + j, 8);
+                v ^= xr64;
+                std::memcpy(dst + j, &v, 8);
+            }
+            for (; j < icnc; ++j) {
                 dst[j] = static_cast<int8_t>(src[j] ^ xr);
             }
         } else {
@@ -353,9 +381,25 @@ inline void tiled_im2col_i8(int8_t* NNOPS_RESTRICT a, int lda,
         std::memcpy(dst, &v0, 8);
         std::memcpy(dst + 8, &v1, 8);
     };
-    // A run copied without overrun: an 8-byte body and a scalar tail.
+    // A run copied without overrun, a full vector at a time — the whole-run
+    // interior of a 3x3 above 32 channels lands here (192 bytes for 64), so the
+    // 8-byte body this used to have was the gather's cost. The tail steps down
+    // to 8 bytes and then one.
     const auto copy_run_exact = [xr, xr64](int8_t* dst, const uint8_t* src, int n) noexcept {
         int j = 0;
+#if defined(NNOPS_ARCH_X86_64)
+        const __m256i xv = _mm256_set1_epi8(static_cast<char>(xr));
+        for (; j + 32 <= n; j += 32) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + j));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j), _mm256_xor_si256(v, xv));
+        }
+#elif defined(NNOPS_ARCH_AARCH64)
+        const uint8x16_t xv = vdupq_n_u8(xr);
+        for (; j + 16 <= n; j += 16) {
+            const uint8x16_t v = vld1q_u8(src + j);
+            vst1q_u8(reinterpret_cast<uint8_t*>(dst + j), veorq_u8(v, xv));
+        }
+#endif
         for (; j + 8 <= n; j += 8) {
             uint64_t v = 0;
             std::memcpy(&v, src + j, 8);
