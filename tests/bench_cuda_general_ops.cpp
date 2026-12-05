@@ -425,6 +425,13 @@ NNOPS_BENCH(cuda_general_reduce_select) {
         tk1.k = 1;
         bench_op_multi("topk k=1 f32", "4096x32000", topk_op(tk1), {&b},
                        b.bytes.size() * 2.0);
+        for (int64_t kk : {int64_t(2), int64_t(4), int64_t(8)}) {
+            TopKAttributes tk;
+            tk.k = kk;
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "topk k=%lld f32", static_cast<long long>(kk));
+            bench_op_multi(tag, "4096x32000", topk_op(tk), {&b}, b.bytes.size() * 2.0);
+        }
         TopKAttributes tb;
         tb.k = 10;
         bench_op_multi("topk k=10 f32", "4096x32000", topk_op(tb), {&b},

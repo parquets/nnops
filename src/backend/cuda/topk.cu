@@ -174,11 +174,6 @@ template <class T, bool IsMax, int K>
 __global__ void topk_reg_kernel(const T* __restrict__ x, T* __restrict__ v_out,
                                 int64_t* __restrict__ i_out, TopKWalk w)
 {
-    // One slot per thread per output, so the merge reads exactly what the row
-    // can produce rather than the full register capacity.
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    float* s_val = reinterpret_cast<float*>(smem_raw);
-    int32_t* s_idx = reinterpret_cast<int32_t*>(s_val + int64_t(blockDim.x) * K);
     __shared__ Cand smem[kTopKMaxThreads / kCudaWarpSize];
 
     for (int64_t row = blockIdx.x; row < w.rows; row += gridDim.x) {
@@ -186,9 +181,13 @@ __global__ void topk_reg_kernel(const T* __restrict__ x, T* __restrict__ v_out,
         const int64_t i = row - o * w.inner;
         const T* p = x + axis_group_offset(o, w.pre) + axis_group_offset(i, w.post);
 
-        // A sorted run of exactly k in registers. `K` is the operator's k, not
-        // a capacity: the insert below costs K compares, and a fixed 16-slot
-        // capacity measured 4x the running time at k = 1.
+        // k slots in registers, held **unsorted**, plus the slot holding the
+        // least-good candidate. A new candidate replaces that slot; the scan
+        // that finds the next one is K independent compares, where the sorted
+        // insert was a K-long chain of dependent compare-and-shift steps. The
+        // chain is what a warp pays whenever *any* lane inserts -- and with k
+        // slots the chance any of 32 lanes qualifies stays near one for most of
+        // the row, so the chain's latency, not its lane count, is the cost.
         float tv[K];
         int32_t ti[K];
 #pragma unroll
@@ -198,50 +197,76 @@ __global__ void topk_reg_kernel(const T* __restrict__ x, T* __restrict__ v_out,
         }
 
         Cand worst{0.0f, -1};
-        int64_t count = 0;
+        int worst_slot = 0;
+        int count = 0;
         for (int64_t t = int64_t(threadIdx.x); t < w.axis_dim; t += int64_t(blockDim.x)) {
-            Cand c{s_load(&p[t * w.axis_stride]), t};
+            const Cand c{s_load(&p[t * w.axis_stride]), t};
             if (count == K && !cand_beats<IsMax>(c, worst)) {
                 continue;
             }
-            // Insert and push the displaced candidate down. Unrolled with
-            // constant indices, so the run stays in registers.
-#pragma unroll
-            for (int q = 0; q < K; ++q) {
-                if (cand_beats<IsMax>(c, Cand{tv[q], ti[q]})) {
-                    const Cand displaced{tv[q], ti[q]};
-                    tv[q] = c.val;
-                    ti[q] = static_cast<int32_t>(c.idx);
-                    c = displaced;
-                }
-            }
-            worst = Cand{tv[K - 1], ti[K - 1]};
+            // `slot` is written through constant indices, which is what keeps
+            // the run in registers: an indexed store into a register array
+            // sends it to local memory.
+            const int slot = (count < K) ? count : worst_slot;
             if (count < K) {
                 ++count;
             }
-        }
-
-        const int64_t base = int64_t(threadIdx.x) * K;
 #pragma unroll
-        for (int q = 0; q < K; ++q) {
-            s_val[base + q] = tv[q];
-            s_idx[base + q] = ti[q];
+            for (int q = 0; q < K; ++q) {
+                if (q == slot) {
+                    tv[q] = c.val;
+                    ti[q] = static_cast<int32_t>(c.idx);
+                }
+            }
+            Cand w{tv[0], ti[0]};
+            int ws = 0;
+#pragma unroll
+            for (int q = 1; q < K; ++q) {
+                if (cand_beats<IsMax>(w, Cand{tv[q], ti[q]})) {
+                    w = Cand{tv[q], ti[q]};
+                    ws = q;
+                }
+            }
+            worst = w;
+            worst_slot = ws;
         }
-        __syncthreads();
 
-        const int64_t total = int64_t(blockDim.x) * K;
         const int64_t out_base = topk_out_base(row, w.inner, K);
         const int64_t out_step = w.inner;
         T* vrow = v_out + out_base;
         int64_t* irow = i_out + out_base;
-        // Captured by value: a reference capture would materialize the walk
-        // parameter in local memory for every thread.
-        select_k<IsMax>(total, K, smem, [=](int64_t t) { return Cand{s_val[t], s_idx[t]}; },
-                        [=](int64_t j, const Cand& best) {
-                            s_store(&vrow[j * out_step], best.val);
-                            irow[j * out_step] = best.idx;
-                        });
-        __syncthreads();
+
+        // k-way merge without staging. Each pass reduces every thread's own
+        // best remaining slot and advances the block winner; the alternative
+        // staged blockDim x K candidates in shared memory, which is 20 KB at
+        // k = 10 and caps occupancy at a fraction of the machine. The scan of
+        // each thread's slots uses constant indices, so the lists stay in
+        // registers (a dynamic index would send them to local memory).
+        for (int j = 0; j < K; ++j) {
+            Cand mine{0.0f, -1};
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+                const Cand s{tv[q], ti[q]};
+                if (cand_beats<IsMax>(s, mine)) {
+                    mine = s;
+                }
+            }
+            Cand best = mine;
+            block_best<IsMax>(best, smem);
+            if (threadIdx.x == 0) {
+                s_store(&vrow[int64_t(j) * out_step], best.val);
+                irow[int64_t(j) * out_step] = best.idx;
+            }
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+                if (ti[q] >= 0 && ti[q] == best.idx) {
+                    ti[q] = -1;
+                }
+            }
+            // The next pass writes the warp scratch again; no warp may still be
+            // reading block_best's broadcast.
+            __syncthreads();
+        }
     }
 }
 
@@ -462,29 +487,24 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
 
     // Wide rows with a small k: one pass, then a merge inside the block.
     if (w.k <= kTopKReg && w.axis_dim >= 512) {
-        // One row is one block, so a single-row selection is one SM wide: give
-        // it the widest block whose shared candidate list still fits.
+        // One row is one block, so a single-row selection is one SM wide: a
+        // few-row call gets the widest block. The merge is a k-way one now, so
+        // no candidate staging sizes the block.
         int threads = kCudaBlockSize;
-        if (w.rows * kCudaBlockSize <= kFewRows * kCudaBlockSize) {
-            constexpr int kMaxShare = 48 * 1024;
+        if (w.rows <= kFewRows) {
             for (int cand : {kTopKMaxThreads, kTopKMaxThreads / 2}) {
-                if (cand > threads &&
-                    int64_t(cand) * w.k * (4 + 4) <= kMaxShare) {
+                if (cand > threads && int64_t(cand) * w.k * (4 + 4) <= 48 * 1024) {
                     threads = cand;
                 }
             }
         }
-        const size_t shared =
-            static_cast<size_t>(threads * w.k) * (sizeof(float) + sizeof(int32_t));
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>(w.rows, 65535));
 #define NNOPS_TOPK_REG(K)                                                                     \
     do {                                                                                      \
         if (want_max) {                                                                       \
-            topk_reg_kernel<T, true, K><<<grid, kCudaBlockSize, shared, stream>>>(xp, vp, ip, \
-                                                                                  w);         \
+            topk_reg_kernel<T, true, K><<<grid, threads, 0, stream>>>(xp, vp, ip, w);         \
         } else {                                                                              \
-            topk_reg_kernel<T, false, K><<<grid, kCudaBlockSize, shared, stream>>>(xp, vp, ip, \
-                                                                                   w);        \
+            topk_reg_kernel<T, false, K><<<grid, threads, 0, stream>>>(xp, vp, ip, w);        \
         }                                                                                     \
         return Status::ok;                                                                    \
     } while (false)
