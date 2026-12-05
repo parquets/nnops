@@ -94,6 +94,93 @@ cumsum_kernel(const T* __restrict__ input, T* __restrict__ output,
 }
 
 // ============================================================
+// Innermost-axis scan — one block per row
+// ============================================================
+
+/// Inclusive block scan across the per-thread chunk sums. 256 threads, so the
+/// warp masks are full; `smem` holds one entry per warp.
+__device__ inline float block_scan(float v, float* smem) noexcept
+{
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned nwarps = (blockDim.x + 31u) >> 5;
+
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float o = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= unsigned(off)) {
+            v += o;
+        }
+    }
+    if (lane == 31u) {
+        smem[wid] = v;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float w = lane < nwarps ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float o = __shfl_up_sync(0xffffffffu, w, off);
+            if (lane >= unsigned(off)) {
+                w += o;
+            }
+        }
+        if (lane < nwarps) {
+            smem[lane] = w;
+        }
+    }
+    __syncthreads();
+    if (wid > 0) {
+        v += smem[wid - 1];
+    }
+    return v;
+}
+
+/// The scan vector is one contiguous row (`axis_stride == 1`), so the block
+/// splits it into per-thread chunks: each thread sums its chunk, the block scans
+/// those sums, then each thread re-walks its chunk from the exclusive prefix.
+/// The old form put one thread on the whole row -- a 1024x4096 scan was 1024
+/// live threads on the device -- which is what the parallel cut removes.
+template <class T, bool Reverse>
+__global__ void cumsum_row_kernel(const T* __restrict__ input, T* __restrict__ output,
+                                  int64_t rows, int64_t dim, bool exclusive)
+{
+    __shared__ float warp_sums[kCudaBlockSize / kCudaWarpSize];
+    const int64_t tid = int64_t(threadIdx.x);
+    const int64_t nth = int64_t(blockDim.x);
+    const int64_t chunk = (dim + nth - 1) / nth;
+
+    for (int64_t row = int64_t(blockIdx.x); row < rows; row += gridDim.x) {
+        const T* const src = input + row * dim;
+        T* const dst = output + row * dim;
+
+        const int64_t begin = tid * chunk;
+        const int64_t end = (begin < dim) ? (begin + chunk < dim ? begin + chunk : dim) : dim;
+
+        float sum = 0.0f;
+        for (int64_t t = begin; t < end; ++t) {
+            const int64_t k = Reverse ? dim - 1 - t : t;
+            sum += s_load(&src[k]);
+        }
+        const float incl = block_scan(sum, warp_sums);
+        float running = incl - sum;
+
+        for (int64_t t = begin; t < end; ++t) {
+            const int64_t k = Reverse ? dim - 1 - t : t;
+            if (exclusive) {
+                s_store(&dst[k], running);
+                running += s_load(&src[k]);
+            } else {
+                running += s_load(&src[k]);
+                s_store(&dst[k], running);
+            }
+        }
+        // The next row reuses the warp-sum scratch.
+        __syncthreads();
+    }
+}
+
+// ============================================================
 // Host-side launcher
 // ============================================================
 
@@ -127,6 +214,22 @@ void cumsum_cuda_impl(const CumSumAttributes& attrs, TensorView& output,
     const int64_t axis_stride = input.stride_elems(axis);
 
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+
+    // The innermost axis is one contiguous run per outer slice, so a block can
+    // scan it in parallel. Every other pose keeps the vector-of-scans form,
+    // whose lower axis already supplies the parallelism.
+    if (axis_stride == 1 && lower_dim_size == 1) {
+        const unsigned grid =
+            static_cast<unsigned>(std::min<int64_t>(upper_dim_count, int64_t(1) << 20));
+        if (attrs.reverse) {
+            cumsum_row_kernel<T, true><<<grid, kCudaBlockSize, 0, stream>>>(
+                input.ptr<T>(), output.ptr<T>(), upper_dim_count, dim, attrs.exclusive);
+        } else {
+            cumsum_row_kernel<T, false><<<grid, kCudaBlockSize, 0, stream>>>(
+                input.ptr<T>(), output.ptr<T>(), upper_dim_count, dim, attrs.exclusive);
+        }
+        return;
+    }
 
     const int block_size = std::min(static_cast<int>(lower_dim_size), kCudaBlockSize);
     const int64_t lower_tiles = (lower_dim_size + block_size - 1) / block_size;

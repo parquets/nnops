@@ -416,6 +416,22 @@ NNOPS_TEST(cuda_cumsum_modes) {
             }
         }
     }
+    // A row wider than one block chunk, so the chunk prefix and its boundary
+    // are what the scan has to get right; the block scan reorders the addition,
+    // so the budget is the reassociation error, not bit identity.
+    HostTensor big = make_host_random(std::vector<int64_t>{3, 600}, DataType::f32, false, 333,
+                                      -1.0f, 1.0f);
+    for (bool reverse : {false, true}) {
+        for (bool exclusive : {false, true}) {
+            CumSumAttributes attrs;
+            attrs.axis = 1;
+            attrs.reverse = reverse;
+            attrs.exclusive = exclusive;
+            check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
+                [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&big}, 1e-3,
+                  "cumsum long row");
+        }
+    }
 }
 
 // =========================================================================
