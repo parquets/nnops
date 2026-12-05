@@ -503,6 +503,35 @@ NNOPS_BENCH(cuda_general_index_move) {
         HostTensor d = make_host_random(sh({1024, 1024}), DataType::f32, false, 163);
         bench_op("concat f32", "4 x 1024x1024 ax0", free_op(ConcatAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); }, [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }), {&a, &b, &c, &d}, a.bytes.size() * 8.0);
 
+        // ChannelShuffle reads as a concat plus a permutation: the ShuffleNet
+        // block's two NHWC branches, and the channel-first spelling where a
+        // whole plane is one run.
+        {
+            ChannelShuffleAttributes cs;
+            cs.groups = 2;
+            HostTensor a = make_host_random(sh({1, 56, 56, 58}), DataType::f16, false, 181,
+                                            -1.0f, 1.0f, TensorLayout::NHWC);
+            HostTensor b = make_host_random(sh({1, 56, 56, 58}), DataType::f16, false, 183,
+                                            -1.0f, 1.0f, TensorLayout::NHWC);
+            bench_op("channel_shuffle f16", "1x56x56x58 x2 NHWC",
+                     free_op(cs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return channel_shuffle_output_desc(at, d, o); },
+                             [](auto& a, auto o, auto i, auto& c) { return channel_shuffle(a, o[0], i, c); }),
+                     {&a, &b}, (a.bytes.size() + b.bytes.size()) * 2.0);
+
+            HostTensor nsh = make_host_random(sh({32, 56, 56, 116}), DataType::f32, false, 187,
+                                              -1.0f, 1.0f, TensorLayout::NHWC);
+            bench_op("channel_shuffle f32", "32x56x56x116 NHWC",
+                     free_op(cs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return channel_shuffle_output_desc(at, d, o); },
+                             [](auto& a, auto o, auto i, auto& c) { return channel_shuffle(a, o[0], i, c); }),
+                     {&nsh}, nsh.bytes.size() * 2.0);
+
+            HostTensor dsh = make_host_random(sh({32, 116, 56, 56}), DataType::f32, false, 185);
+            bench_op("channel_shuffle f32", "32x116x56x56 dense",
+                     free_op(cs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return channel_shuffle_output_desc(at, d, o); },
+                             [](auto& a, auto o, auto i, auto& c) { return channel_shuffle(a, o[0], i, c); }),
+                     {&dsh}, dsh.bytes.size() * 2.0);
+        }
+
         HostTensor s = make_host_random(sh({4096, 4096}), DataType::f32, false, 167);
         SplitAttributes sp;
         sp.axis = 1;

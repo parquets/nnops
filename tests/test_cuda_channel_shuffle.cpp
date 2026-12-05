@@ -127,6 +127,15 @@ NNOPS_TEST(cuda_channel_shuffle_nhwc) {
         s.layout = TensorLayout::NHWC;
         run(s, 2, "cuda_channel_shuffle_nhwc_concat");
     }
+    // groups == 2 with an odd half: the vector zip covers pairs two at a time,
+    // so the last pair takes the scalar tail.
+    {
+        ShuffleInputs s;
+        s.shapes = {{1, 5, 4, 29}, {1, 5, 4, 29}};
+        s.dtypes = {DataType::f32, DataType::f32};
+        s.layout = TensorLayout::NHWC;
+        run(s, 2, "cuda_channel_shuffle_nhwc_odd_half");
+    }
     // Three groups over a channel count that is not its multiple, and a
     // rank-3 pixel walk.
     {
