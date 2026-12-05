@@ -18,6 +18,7 @@
 #include "nnops/ops/argminmax.hpp"
 #include "nnops/ops/clamp.hpp"
 #include "nnops/ops/norm.hpp"
+#include "nnops/ops/channel_shuffle.hpp"
 #include "nnops/ops/concat.hpp"
 #include "nnops/ops/compare.hpp"
 #include "nnops/ops/conv2d.hpp"

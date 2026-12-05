@@ -201,6 +201,7 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/slice.cu
         backend/cuda/tile.cu
         backend/cuda/concat.cu
+        backend/cuda/channel_shuffle.cu
         backend/cuda/split.cu
         backend/cuda/pad.cu
         # Index-driven movement, where a layout cannot describe the mapping:
@@ -288,6 +289,7 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/slice.cu
         backend/cuda/tile.cu
         backend/cuda/concat.cu
+        backend/cuda/channel_shuffle.cu
         backend/cuda/split.cu
         backend/cuda/flatten.cu
         backend/cuda/gather.cu

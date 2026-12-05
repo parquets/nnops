@@ -139,6 +139,7 @@ if(NNOPS_BUILD_CUDA)
         test_cuda_norm.cpp
         test_cuda_topk.cpp
         test_cuda_move.cpp
+        test_cuda_channel_shuffle.cpp
         test_cuda_gather_scatter.cpp
         test_cuda_elementwise.cpp
         test_cuda_bf16.cpp

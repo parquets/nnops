@@ -10,6 +10,7 @@
 namespace nnops {
 
 NNOPS_DECLARE_CPU(ChannelShuffleAttributes, channel_shuffle_cpu)
+NNOPS_DECLARE_CUDA(ChannelShuffleAttributes, channel_shuffle_cuda)
 
 namespace {
 
@@ -116,6 +117,10 @@ Status channel_shuffle(const ChannelShuffleAttributes& attrs, TensorView& out,
     switch (ctx.backend) {
     case Backend::CPU:
         return backend::cpu::channel_shuffle_cpu(attrs, out, inputs, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::channel_shuffle_cuda(attrs, out, inputs, ctx);
+#endif
     default:
         return Status::unsupported;
     }
