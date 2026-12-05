@@ -448,6 +448,53 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
 /// the attributes, pick a family. Each family owns its operands, its plan-free
 /// routes and its own rejections: matmul_dispatch_quant and
 /// matmul_dispatch_fp above.
+/// A batched A against a batch-free B is one matrix product: [..., M, K] x
+/// [K, N] flattens to [batch·M, K] x [K, N], because every batch element
+/// multiplies the same B. The dense view model makes that a pure view change
+/// (a batch step is M row pitches), while the batch walk would run one M-row
+/// product per element and re-stream B each time — a transformer's
+/// [197, 1, 768] x [768, 2304] projection becomes 197 GEMVs against one GEMM
+/// (measured 5x at 1T).
+bool batch_flattenable(const MatMulAttributes& attrs, const TensorView& a, const TensorView& b,
+                       const TensorView& out) noexcept
+{
+    if (a.rank() <= 2 || attrs.transpose_a) {
+        return false;
+    }
+    if (a.layout() != TensorLayout::Dense || out.layout() != TensorLayout::Dense) {
+        return false;
+    }
+    // Per-token A parameters are one entry per row of a batch element, shared
+    // across the batch; the flat row index would run past them. The output's
+    // per-row requantize table has the same shape.
+    if (a.quant_params().granularity == QuantGranularity::PerToken ||
+        attrs.epilogue.quant_param_count > 1) {
+        return false;
+    }
+    // B contributes no batch dims: a packed blob carries none by construction,
+    // a dense one is rank two or has leading dims that broadcast to one.
+    if (!is_packed_matmul_b(b.layout())) {
+        if (b.layout() != TensorLayout::Dense) {
+            return false;
+        }
+        for (int64_t i = 0; i + 2 < b.rank(); ++i) {
+            if (b.shape(i) != 1) {
+                return false;
+            }
+        }
+    }
+    // A's batch dims are the output's, unchanged by the flatten.
+    if (out.rank() != a.rank()) {
+        return false;
+    }
+    for (int64_t i = 0; i + 2 < a.rank(); ++i) {
+        if (out.shape(i) != a.shape(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
@@ -463,6 +510,41 @@ Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
         if (!is_ok(st)) {
             return st;
         }
+    }
+
+    // One product instead of one per batch element (see batch_flattenable).
+    if (batch_flattenable(attrs, a, b, output)) {
+        const int64_t M = a.shape(a.rank() - 2);
+        const int64_t K = a.shape(a.rank() - 1);
+        const int64_t N = output.shape(output.rank() - 1);
+        int64_t batch = 1;
+        for (int64_t i = 0; i + 2 < a.rank(); ++i) {
+            batch *= a.shape(i);
+        }
+        const int64_t ashape[2] = {batch * M, K};
+        const int64_t oshape[2] = {batch * M, N};
+        TensorView a_flat(std::span<const int64_t>(ashape, 2), a.data_type(),
+                          const_cast<char*>(a.ptr<char>()), a.pitch(), a.layout(),
+                          a.quant_params());
+        // A packed B is already batch-free (its blob geometry is addressed from
+        // N and K); only a dense B with leading one-dims folds to rank two.
+        TensorView b_flat = b;
+        if (!is_packed_matmul_b(b.layout())) {
+            const int64_t bshape[2] = {b.shape(b.rank() - 2), b.shape(b.rank() - 1)};
+            b_flat = TensorView(std::span<const int64_t>(bshape, 2), b.data_type(),
+                                const_cast<char*>(b.ptr<char>()), b.pitch(), b.layout(),
+                                b.quant_params());
+        }
+        TensorView out_flat(std::span<const int64_t>(oshape, 2), output.data_type(),
+                            output.ptr<char>(), output.pitch(), output.layout(),
+                            output.quant_params());
+        TensorView flat_ins[3] = {a_flat, b_flat, TensorView{}};
+        const size_t n = inputs.size();
+        if (n > 2) {
+            flat_ins[2] = inputs[2];
+        }
+        return matmul_dispatch_impl(attrs, out_flat,
+                                    std::span<const TensorView>(flat_ins, n), ctx);
     }
 
     // Fold pure-clamp activations into min_clip/max_clip, which kblock_clamp

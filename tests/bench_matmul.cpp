@@ -1803,6 +1803,48 @@ NNOPS_BENCH(matmul_i8_layer1) {
     bench_i8_case({"i8 nn 3136x576x64", 3136, 576, 64});
 }
 
+NNOPS_BENCH(matmul_f32_vit_qkv) {
+    // timm's ViT keeps the batch axis second, so the QKV projection arrives as
+    // [197, 1, 768] x [768, 2304]. ONNX reads that as 197 batches of M = 1,
+    // each re-streaming the 7 MB weight; the same product written [197, 768]
+    // is one GEMM. This row prices the difference.
+    const int64_t S = 197, K = 768, N = 2304;
+    const auto run = [&](bool batched, const char* label) {
+        std::vector<float> a_buf(static_cast<size_t>(S * K), 1.0f);
+        std::vector<float> b_buf(static_cast<size_t>(K * N), 1.0f);
+        const int64_t a3[] = {S, 1, K};
+        const int64_t a2[] = {S, K};
+        const int64_t b2[] = {K, N};
+        TensorView a(batched ? std::span<const int64_t>(a3, 3) :
+                               std::span<const int64_t>(a2, 2),
+                      DataType::f32, a_buf.data());
+        TensorView b(std::span<const int64_t>(b2, 2), DataType::f32, b_buf.data());
+
+        MatMulAttributes attrs{};
+        auto op = MatMulOp::create(attrs, Backend::CPU);
+        const TensorDesc arr[] = {a.desc(), b.desc()};
+        auto descs = op->getOutputTensorDesc(arr);
+        std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+        auto output = test::make_channel_first(descs[0], out_buf.data());
+        const TensorView ins[] = {a, b};
+
+        const ComputeContext ctx = nnops::test::bench_context();
+        for (int i = 0; i < 2; ++i) {
+            op->compute(output, ins, ctx);
+        }
+        constexpr int iters = 5;
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            op->compute(output, ins, ctx);
+        }
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        std::printf("  %-12s %.3f ms  %.1f GFLOPS\n", label, ms, 2.0 * S * K * N / ms / 1e6);
+    };
+    run(true, "[197,1,768]");
+    run(false, "[197,768]");
+}
+
 NNOPS_BENCH(matmul_i8_nn_256) {
     bench_i8_case({"i8 nn 256^3", 256, 256, 256});
 }

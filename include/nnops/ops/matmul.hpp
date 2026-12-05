@@ -17,7 +17,10 @@
 /// BFMMLA operand layout. On CUDA a 16-bit activation against a block-packed B
 /// is the w4a16 kernel (the decode is fused into the B panel fill); a f32
 /// activation against one stays on the CPU. N-D batched with
-/// numpy-style broadcasting on the leading dims. alpha rides the RHS pack on the
+/// numpy-style broadcasting on the leading dims; a batch-free B (rank two,
+/// leading dims of one, or a packed blob) folds those axes into M — every batch
+/// element multiplies the same B, so [..., M, K] x [K, N] is one GEMM rather
+/// than one M-row product per element. alpha rides the RHS pack on the
 /// fp routes; the integer routes ignore it, since requantization belongs in the
 /// output QuantParams.
 ///
