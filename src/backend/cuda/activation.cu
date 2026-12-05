@@ -138,6 +138,48 @@ __device__ ActivationFn get_activation_fn(ActivationType type)
     return activation_relu;
 }
 
+/// The activation as a compile-time choice. The kernels used to call through
+/// `get_activation_fn(type)`, a device function pointer: that call cannot be
+/// inlined, so every element paid an indirect branch and the vector lane could
+/// not be scheduled around the function body. Templating the kernel on the type
+/// turns each into straight-line code. The quantized route keeps the pointer
+/// (its conversion work dwarfs the call).
+template <ActivationType Type>
+__device__ inline float activation_apply(float x, float alpha, float beta)
+{
+    if constexpr (Type == ActivationType::Relu) {
+        return activation_relu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::LeakyRelu) {
+        return activation_leaky_relu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Sigmoid) {
+        return activation_sigmoid(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Tanh) {
+        return activation_tanh(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Gelu) {
+        return activation_gelu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Silu) {
+        return activation_silu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::HardSwish) {
+        return activation_hard_swish(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Elu) {
+        return activation_elu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::HardSigmoid) {
+        return activation_hard_sigmoid(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Softplus) {
+        return activation_softplus(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Selu) {
+        return activation_selu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Mish) {
+        return activation_mish(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::GeluExact) {
+        return activation_gelu_exact(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::QuickGelu) {
+        return activation_quick_gelu(x, alpha, beta);
+    } else {
+        return x;
+    }
+}
+
 // ============================================================
 // Main activation CUDA kernel — row-by-row, pitch-aware
 // ============================================================
@@ -145,14 +187,12 @@ __device__ ActivationFn get_activation_fn(ActivationType type)
 /// One 128-bit lane per thread step. An unaligned row (a 2-byte dtype with an
 /// odd last dim leaves alternate rows off the 16 B bound) drops to the scalar
 /// loop instead, and so does the tail.
-template <typename T>
+template <typename T, ActivationType Type>
 __global__ void activation_kernel(const T* __restrict__ input, T* __restrict__ output,
                                   int64_t num_rows, int64_t last_dim, int64_t in_row_stride,
-                                  int64_t out_row_stride, ActivationType type, float alpha,
-                                  float beta, bool add_to)
+                                  int64_t out_row_stride, float alpha, float beta, bool add_to)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
-    const ActivationFn fn = get_activation_fn(type);
 
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
@@ -170,7 +210,7 @@ __global__ void activation_kernel(const T* __restrict__ input, T* __restrict__ o
         float r[VEC];
 #pragma unroll
         for (int k = 0; k < VEC; ++k) {
-            r[k] = fn(v[k], alpha, beta);
+            r[k] = activation_apply<Type>(v[k], alpha, beta);
         }
         if (add_to) {
             float o[VEC];
@@ -185,7 +225,7 @@ __global__ void activation_kernel(const T* __restrict__ input, T* __restrict__ o
 
     for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
         float x = s_load(&in_row[i]);
-        float rv = fn(x, alpha, beta);
+        float rv = activation_apply<Type>(x, alpha, beta);
         if (add_to) {
             s_store(&out_row[i], s_load(&out_row[i]) + rv);
         } else {
@@ -198,13 +238,11 @@ __global__ void activation_kernel(const T* __restrict__ input, T* __restrict__ o
 // Flat kernel for 1D / scalar tensors
 // ============================================================
 
-template <typename T>
+template <typename T, ActivationType Type>
 __global__ void activation_flat_kernel(const T* __restrict__ input, T* __restrict__ output,
-                                       int64_t total, ActivationType type, float alpha, float beta,
-                                       bool add_to)
+                                       int64_t total, float alpha, float beta, bool add_to)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
-    const ActivationFn fn = get_activation_fn(type);
 
     const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
@@ -216,7 +254,7 @@ __global__ void activation_flat_kernel(const T* __restrict__ input, T* __restric
         float r[VEC];
 #pragma unroll
         for (int k = 0; k < VEC; ++k) {
-            r[k] = fn(v[k], alpha, beta);
+            r[k] = activation_apply<Type>(v[k], alpha, beta);
         }
         if (add_to) {
             float o[VEC];
@@ -231,7 +269,7 @@ __global__ void activation_flat_kernel(const T* __restrict__ input, T* __restric
 
     for (int64_t i = vec_end + lane; i < total; i += step) {
         float x = s_load(&input[i]);
-        float rv = fn(x, alpha, beta);
+        float rv = activation_apply<Type>(x, alpha, beta);
         if (add_to) {
             s_store(&output[i], s_load(&output[i]) + rv);
         } else {
@@ -256,34 +294,54 @@ void activation_cuda_impl(const ActivationAttributes& attrs, TensorView& output,
     const int64_t rank = input.rank();
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 
-    if (rank <= 1) {
-        // Flat tensor — use flat kernel with grid-stride loop. The grid is sized
-        // in lanes, not elements: a block covers block_size × VEC of them, and
-        // sizing it per element would launch 4× (f32) or 8× (2-byte) the blocks
-        // the tensor needs and leave most of them empty.
-        constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
-        const int block_size = kCudaBlockSize;
-        const int64_t lane = static_cast<int64_t>(block_size) * VEC;
-        const int grid_size = std::min(static_cast<int>(ceil_div(total, lane)), 65535);
-        activation_flat_kernel<<<grid_size, block_size, 0, stream>>>(
-            input.ptr<T>(), output.ptr<T>(), total, attrs.type, attrs.alpha, attrs.beta,
-            attrs.add_to);
-    } else {
-        // Row-by-row processing, respecting pitch. An NHWC row is one
-        // spatial line — W pixels × C channels.
-        const int64_t last_dim = (rank >= 3 && is_channel_last(input.layout())) ?
-                                     input.shape(rank - 2) * input.shape(rank - 1) :
-                                     input.shape(rank - 1);
-        const int64_t num_rows = input.total_rows();
-        const int64_t in_row_stride = input.row_stride_elems();
-        const int64_t out_row_stride = output.row_stride_elems();
+    // Row geometry (only meaningful above rank 1) and the flat grid, both
+    // independent of the activation type, so the launch switch only picks the
+    // kernel instantiation.
+    const int64_t last_dim = rank >= 2
+                                 ? ((rank >= 3 && is_channel_last(input.layout()))
+                                        ? input.shape(rank - 2) * input.shape(rank - 1)
+                                        : input.shape(rank - 1))
+                                 : total;
+    const int64_t num_rows = input.total_rows();
+    const int64_t in_row_stride = input.row_stride_elems();
+    const int64_t out_row_stride = output.row_stride_elems();
+    const int row_block = std::max(1, std::min(static_cast<int>(last_dim), kCudaBlockSize));
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const int flat_grid = std::min(
+        static_cast<int>(ceil_div(total, static_cast<int64_t>(kCudaBlockSize) * VEC)), 65535);
 
-        const int block_size = std::min(static_cast<int>(last_dim), kCudaBlockSize);
+#define NNOPS_ACT_LAUNCH(TypeConst)                                                       \
+    do {                                                                                  \
+        if (rank <= 1) {                                                                  \
+            activation_flat_kernel<T, TypeConst><<<flat_grid, kCudaBlockSize, 0, stream>>>( \
+                input.ptr<T>(), output.ptr<T>(), total, attrs.alpha, attrs.beta, attrs.add_to); \
+        } else {                                                                          \
+            activation_kernel<T, TypeConst><<<num_rows, row_block, 0, stream>>>(          \
+                input.ptr<T>(), output.ptr<T>(), num_rows, last_dim, in_row_stride,        \
+                out_row_stride, attrs.alpha, attrs.beta, attrs.add_to);                    \
+        }                                                                                 \
+    } while (false)
 
-        activation_kernel<<<num_rows, block_size, 0, stream>>>(
-            input.ptr<T>(), output.ptr<T>(), num_rows, last_dim, in_row_stride, out_row_stride,
-            attrs.type, attrs.alpha, attrs.beta, attrs.add_to);
+    switch (attrs.type) {
+    case ActivationType::Relu: NNOPS_ACT_LAUNCH(ActivationType::Relu); break;
+    case ActivationType::LeakyRelu: NNOPS_ACT_LAUNCH(ActivationType::LeakyRelu); break;
+    case ActivationType::Sigmoid: NNOPS_ACT_LAUNCH(ActivationType::Sigmoid); break;
+    case ActivationType::Tanh: NNOPS_ACT_LAUNCH(ActivationType::Tanh); break;
+    case ActivationType::Gelu: NNOPS_ACT_LAUNCH(ActivationType::Gelu); break;
+    case ActivationType::Silu: NNOPS_ACT_LAUNCH(ActivationType::Silu); break;
+    case ActivationType::HardSwish: NNOPS_ACT_LAUNCH(ActivationType::HardSwish); break;
+    case ActivationType::Elu: NNOPS_ACT_LAUNCH(ActivationType::Elu); break;
+    case ActivationType::HardSigmoid: NNOPS_ACT_LAUNCH(ActivationType::HardSigmoid); break;
+    case ActivationType::Softplus: NNOPS_ACT_LAUNCH(ActivationType::Softplus); break;
+    case ActivationType::Selu: NNOPS_ACT_LAUNCH(ActivationType::Selu); break;
+    case ActivationType::Mish: NNOPS_ACT_LAUNCH(ActivationType::Mish); break;
+    case ActivationType::GeluExact: NNOPS_ACT_LAUNCH(ActivationType::GeluExact); break;
+    case ActivationType::QuickGelu: NNOPS_ACT_LAUNCH(ActivationType::QuickGelu); break;
+    case ActivationType::PRelu:
+        // Rejected by the operator's entry: the slope is a second input.
+        break;
     }
+#undef NNOPS_ACT_LAUNCH
 }
 
 // ============================================================
