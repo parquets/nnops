@@ -830,6 +830,12 @@ NNOPS_TEST(matmul_q4_1_fused_small_m_bf16) {
 /// kc, so the second k-block decodes from a nonzero origin. Both physical B
 /// layouts, f32 and f16.
 NNOPS_TEST(matmul_q4_1_sme_route) {
+    // The subject is the ZA route; an SME1 core or a non-SME build falls through
+    // to the NEON panels, whose f16 accumulation this test's tolerances were not
+    // set for. Nothing to check there.
+    if (!backend::cpu::aarch64::available_sme()) {
+        return;
+    }
     const SmePin sme_on(true);
     // f32: kc 1024, so K = 1050 takes a full block and a 26-value tail.
     run_case({40, 40, 1050, /*transpose_b=*/true, false, false});
@@ -855,6 +861,9 @@ NNOPS_TEST(matmul_q4_1_sme_route) {
 /// slice into its own scratch slot: the threaded product must equal the
 /// single-threaded one. Both physical B layouts, a column tail included.
 NNOPS_TEST(matmul_q4_1_sme_threaded) {
+    if (!backend::cpu::aarch64::available_sme()) {
+        return;
+    }
     const SmePin sme_on(true);
     for (bool tb : {false, true}) {
         constexpr int64_t M = 40, K = 1100, N = 300;
