@@ -46,10 +46,16 @@ struct CoordTable {
                 i1[static_cast<size_t>(o)] = idx;
                 w[static_cast<size_t>(o)] = 0.0f;
             } else {
+                // Both taps clamp independently, the way the ONNX reference
+                // (and onnxruntime) does: index clip after floor, weight from
+                // the unclamped fraction. Clamping the base and taking *its*
+                // successor instead would interpolate toward the interior when
+                // the coordinate is negative (half_pixel's upsampled border),
+                // where the reference replicates the edge sample.
                 const float floored = std::floor(src);
-                const int64_t lo = k::resize_clamp_idx(static_cast<int64_t>(floored), in_size);
-                i0[static_cast<size_t>(o)] = lo;
-                i1[static_cast<size_t>(o)] = k::resize_clamp_idx(lo + 1, in_size);
+                const int64_t base = static_cast<int64_t>(floored);
+                i0[static_cast<size_t>(o)] = k::resize_clamp_idx(base, in_size);
+                i1[static_cast<size_t>(o)] = k::resize_clamp_idx(base + 1, in_size);
                 w[static_cast<size_t>(o)] = src - floored;
             }
         }

@@ -359,6 +359,34 @@ NNOPS_TEST(resize_2d_linear_align_corners_corners_exact) {
     });
 }
 
+NNOPS_TEST(resize_2d_linear_half_pixel_border) {
+    // A 4x upsampling whose first output columns map to negative source
+    // coordinates. The reference (and onnxruntime) clamps each tap's index
+    // after the floor, so columns 0-1 replicate the edge sample; the weight is
+    // still the raw fraction, so the first interior column interpolates.
+    const std::vector<int64_t> ishape = {1, 1, 1, 2};
+    const std::vector<int64_t> oshape = {1, 1, 1, 8};
+    const std::vector<float> in_data = {10.0f, 20.0f};
+
+    ResizeAttributes attrs;
+    attrs.mode = ResizeMode::Linear;
+    attrs.coord_mode = CoordinateTransformMode::HalfPixel;
+    attrs.output_size = {0, 1, 8};
+
+    run_resize_roundtrip(ishape, oshape, in_data, attrs, [](const TensorView& result) {
+        const float* r = result.ptr<float>();
+        // src = (w + 0.5) / 4 - 0.5
+        NNOPS_EXPECT_NEAR(r[0], 10.0f, 1e-5f);   // src -0.375: both taps -> 0
+        NNOPS_EXPECT_NEAR(r[1], 10.0f, 1e-5f);   // src -0.125: both taps -> 0
+        NNOPS_EXPECT_NEAR(r[2], 11.25f, 1e-5f);  // src  0.125
+        NNOPS_EXPECT_NEAR(r[3], 13.75f, 1e-5f);  // src  0.375
+        NNOPS_EXPECT_NEAR(r[4], 16.25f, 1e-5f);  // src  0.625
+        NNOPS_EXPECT_NEAR(r[5], 18.75f, 1e-5f);  // src  0.875
+        NNOPS_EXPECT_NEAR(r[6], 20.0f, 1e-5f);   // src  1.125: both taps -> 1
+        NNOPS_EXPECT_NEAR(r[7], 20.0f, 1e-5f);   // src  1.375: both taps -> 1
+    });
+}
+
 NNOPS_TEST(resize_2d_linear_identity) {
     ResizeAttributes attrs;
     attrs.mode = ResizeMode::Linear;

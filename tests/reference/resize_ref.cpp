@@ -197,12 +197,15 @@ void resize_impl_ref(const ResizeAttributes& attrs,
                             float src_h = compute_src_coord(oh, eff_IH, OH, coord_mode);
                             float src_w = compute_src_coord(ow, eff_IW, OW, coord_mode);
 
-                            int64_t z0 = clamp_idx(static_cast<int64_t>(std::floor(src_d)), eff_ID);
-                            int64_t y0 = clamp_idx(static_cast<int64_t>(std::floor(src_h)), eff_IH);
-                            int64_t x0 = clamp_idx(static_cast<int64_t>(std::floor(src_w)), eff_IW);
-                            int64_t z1 = clamp_idx(z0 + 1, eff_ID);
-                            int64_t y1 = clamp_idx(y0 + 1, eff_IH);
-                            int64_t x1 = clamp_idx(x0 + 1, eff_IW);
+                            const int64_t zd = static_cast<int64_t>(std::floor(src_d));
+                            const int64_t yh = static_cast<int64_t>(std::floor(src_h));
+                            const int64_t xw = static_cast<int64_t>(std::floor(src_w));
+                            int64_t z0 = clamp_idx(zd, eff_ID);
+                            int64_t y0 = clamp_idx(yh, eff_IH);
+                            int64_t x0 = clamp_idx(xw, eff_IW);
+                            int64_t z1 = clamp_idx(zd + 1, eff_ID);
+                            int64_t y1 = clamp_idx(yh + 1, eff_IH);
+                            int64_t x1 = clamp_idx(xw + 1, eff_IW);
 
                             float wz = src_d - std::floor(src_d);
                             float wy = src_h - std::floor(src_h);
@@ -232,10 +235,12 @@ void resize_impl_ref(const ResizeAttributes& attrs,
                             float src_h = compute_src_coord(oh, eff_IH, OH, coord_mode);
                             float src_w = compute_src_coord(ow, eff_IW, OW, coord_mode);
 
-                            int64_t y0 = clamp_idx(static_cast<int64_t>(std::floor(src_h)), eff_IH);
-                            int64_t x0 = clamp_idx(static_cast<int64_t>(std::floor(src_w)), eff_IW);
-                            int64_t y1 = clamp_idx(y0 + 1, eff_IH);
-                            int64_t x1 = clamp_idx(x0 + 1, eff_IW);
+                            const int64_t yh = static_cast<int64_t>(std::floor(src_h));
+                            const int64_t xw = static_cast<int64_t>(std::floor(src_w));
+                            int64_t y0 = clamp_idx(yh, eff_IH);
+                            int64_t x0 = clamp_idx(xw, eff_IW);
+                            int64_t y1 = clamp_idx(yh + 1, eff_IH);
+                            int64_t x1 = clamp_idx(xw + 1, eff_IW);
 
                             float wy = src_h - std::floor(src_h);
                             float wx = src_w - std::floor(src_w);
