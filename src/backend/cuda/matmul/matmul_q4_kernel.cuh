@@ -808,6 +808,7 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
     q.epi.ep_beta = call.gemm.ep_beta;
     q.epi.min_clip = call.gemm.min_clip;
     q.epi.max_clip = call.gemm.max_clip;
+    q.epi.qdq = call.gemm.qdq;
     q.batch_rank = call.gemm.batch_rank;
     q.batch = call.gemm.batch > 0 ? call.gemm.batch : 1;
     q.vec = call.gemm.vec;

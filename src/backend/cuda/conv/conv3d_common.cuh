@@ -142,6 +142,7 @@ struct C3Params {
     const void* bias = nullptr;
 
     float min_clip = -3.4e38f, max_clip = 3.4e38f;
+    QdqStage qdq;
     float ep_alpha = 0.0f, ep_beta = 1.0f;
     EpilogueActivateType ep = EpilogueActivateType::None;
     int add_to = 0, pre_act = 0;
@@ -668,6 +669,7 @@ void conv3d_kernel_f(C3Params p)
             if (p.add_to && p.pre_act) {
                 v += *dst;
             }
+            v = gemm_apply_qdq(p.qdq, v);
             v = fminf(fmaxf(v, p.min_clip), p.max_clip);
             v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
             if (p.add_to && !p.pre_act) {
@@ -783,6 +785,7 @@ void conv3d_kernel_h(C3Params p)
                     if (p.add_to && p.pre_act) {
                         v += s_load(dst);
                     }
+                    v = gemm_apply_qdq(p.qdq, v);
                     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
                     v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
                     if (p.add_to && !p.pre_act) {

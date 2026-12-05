@@ -53,6 +53,7 @@ struct ConvParams {
     float ep_beta = 1.0f;
     float min_clip = -std::numeric_limits<float>::infinity();
     float max_clip = std::numeric_limits<float>::infinity();
+    QdqStage qdq;
     bool add_to = false;
     bool weight_vec = false;
     bool fill_vec = false;
@@ -86,6 +87,13 @@ struct ConvParams {
     int32_t out_zp = 0;
     int out_kind = 0;  ///< I8OutKind
     bool relu = false; ///< integer destinations: Relu before the store
+    /// An integer destination whose epilogue needs a float (a round trip, a clip
+    /// bound, or another activation) or whose bias is f32: dequantize, run the
+    /// epilogue, then requantize. The CPU's `fp_stage`.
+    bool epi_fp = false;
+    /// Under `epi_fp`, the bias is still int32 (the accumulate domain); it is
+    /// scaled by (s_x·s_w) into the float value. Otherwise it is f32.
+    bool bias_int = false;
 };
 
 /// The largest element offset the fills form inside one group slice of the

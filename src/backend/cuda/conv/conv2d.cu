@@ -393,6 +393,7 @@ void conv_gemm_h_kernel(ConvParams p)
                     if (bias != nullptr) {
                         v += float(bias[n]);
                     }
+                    v = gemm_apply_qdq(p.qdq, v);
                     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
                     v = conv_activate<Epi>(p, v);
                     conv_row_store<Elem>(p, row_base, n, v);
@@ -648,6 +649,7 @@ void conv_gemm_h_direct_kernel(ConvParams p)
                     if (bias != nullptr) {
                         v += float(bias[n]);
                     }
+                    v = gemm_apply_qdq(p.qdq, v);
                     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
                     v = conv_activate<Epi>(p, v);
                     conv_row_store<Elem>(p, row_base, n, v);
@@ -821,6 +823,7 @@ void conv_gemm_f_kernel(ConvParams p)
             if (bias != nullptr) {
                 v += bias[n];
             }
+            v = gemm_apply_qdq(p.qdq, v);
             v = fminf(fmaxf(v, p.min_clip), p.max_clip);
             v = conv_activate<Epi>(p, v);
             conv_row_store<float>(p, row_base, n, v);
@@ -864,6 +867,7 @@ template <class Elem> __global__ void conv_splitk_reduce_kernel(ConvParams p)
     if (p.bias != nullptr) {
         v += gemm_to_float(static_cast<const Elem*>(p.bias)[int64_t(g) * p.ocg + n]);
     }
+    v = gemm_apply_qdq(p.qdq, v);
     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
     v = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
     conv_store<Elem>(p, out_base, pixel, n, v);
@@ -1189,6 +1193,7 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     // add_to reads the destination back after the activation, which is exactly
     // what the dense epilogue's residual pointer does (CUDA refuses the
     // pre-activation form, so there is no other order to honour).
@@ -1288,6 +1293,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     // backend; the descriptor's bounds go through as-is.
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = attrs.add_to;
 
     // The weight's own strides. `w_k_dense` says the k axis (IC/G·KH·KW) is

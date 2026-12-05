@@ -304,6 +304,10 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
     // activation's, and folding over a clip would drop it.
     const bool clipped =
         attrs.epilogue.min_clip > -kInf || attrs.epilogue.max_clip < kInf;
+    // A live Q→DQ round trip is epilogue work: it cannot ride the folded clamp,
+    // and skipping it would drop the quantize boundary. epilogue_is_active()
+    // counts it; this local gate has to as well.
+    const bool qdq = attrs.epilogue.qdq_scale > 0.0f;
 
     FpFinish f;
     f.clamp_lo = -kInf;
@@ -312,12 +316,12 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
         switch (attrs.epilogue.type) {
         case EpilogueActivateType::Relu:
             f.clamp_lo = 0.0f;
-            f.epi_folded = !clipped;
+            f.epi_folded = !clipped && !qdq;
             break;
         case EpilogueActivateType::Relu6:
             f.clamp_lo = 0.0f;
             f.clamp_hi = 6.0f;
-            f.epi_folded = !clipped;
+            f.epi_folded = !clipped && !qdq;
             break;
         default:
             break;
@@ -325,8 +329,9 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
     }
     // The identity epilogue is the identity only when no bound is set: a
     // clip-only epilogue still has work to do, and it is the pass that does it.
+    // A round trip is work even with neither an activation nor a bound.
     const bool epi_active =
-        attrs.epilogue.type != EpilogueActivateType::None || clipped;
+        attrs.epilogue.type != EpilogueActivateType::None || clipped || qdq;
     f.epi_pass = epi_active && !f.epi_folded;
     // add_to folds the pre-existing output into the accumulator seed when the
     // epilogue is the identity, and the pre-activation order always does; the
@@ -1128,8 +1133,10 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     // pre-activation reorders it. Sizing must not decide this differently.
     constexpr float kInf = std::numeric_limits<float>::infinity();
     const bool clipped = attrs.epilogue.min_clip > -kInf || attrs.epilogue.max_clip < kInf;
-    const bool epi_active = attrs.epilogue.type != EpilogueActivateType::None || clipped;
-    const bool epi_folded = !attrs.add_to && !has_bias && !clipped &&
+    const bool qdq = attrs.epilogue.qdq_scale > 0.0f;
+    const bool epi_active =
+        attrs.epilogue.type != EpilogueActivateType::None || clipped || qdq;
+    const bool epi_folded = !attrs.add_to && !has_bias && !clipped && !qdq &&
                             (attrs.epilogue.type == EpilogueActivateType::Relu ||
                              attrs.epilogue.type == EpilogueActivateType::Relu6);
     const bool pre_act = attrs.add_to && attrs.residual_pre_activation;

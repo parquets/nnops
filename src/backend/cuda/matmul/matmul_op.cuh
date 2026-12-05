@@ -110,6 +110,7 @@ inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bo
     call.ep_beta = p.ep_beta;
     call.min_clip = p.min_clip;
     call.max_clip = p.max_clip;
+    call.qdq = p.qdq;
     call.batch_rank = p.batch_rank;
     call.batch = detail::gemm_batch_count(p);
     for (int d = 0; d < 4; ++d) {
@@ -148,6 +149,7 @@ inline F32Call make_f32_call(const GemmParams& p, bool trans_a, bool trans_b)
     call.ep_beta = p.ep_beta;
     call.min_clip = p.min_clip;
     call.max_clip = p.max_clip;
+    call.qdq = p.qdq;
     call.batch_rank = p.batch_rank;
     call.batch = detail::gemm_batch_count(p);
     for (int d = 0; d < 4; ++d) {

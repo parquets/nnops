@@ -11,6 +11,7 @@
 
 #include <nnops/core/epilogue.hpp>
 #include <detail/bench_knobs.hpp>
+#include "../qdq_stage.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -59,6 +60,9 @@ struct GemmParams {
     float ep_beta = 1.0f;
     float min_clip = -std::numeric_limits<float>::infinity();
     float max_clip = std::numeric_limits<float>::infinity();
+    /// The folded Q→DQ round trip, applied before the clip (identity when the
+    /// scale is not positive), exactly as the CPU epilogue does.
+    QdqStage qdq;
 
     bool bias_row = false;
 
@@ -124,6 +128,16 @@ __device__ inline float gemm_apply_epilogue(EpilogueActivateType ep, float alpha
         return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
     }
     return x;
+}
+
+/// The whole epilogue chain in its contract order: round trip, clip, activation.
+__device__ inline float gemm_finish_epilogue(const QdqStage& q, EpilogueActivateType ep,
+                                             float alpha, float beta, float min_clip,
+                                             float max_clip, float x)
+{
+    x = gemm_apply_qdq(q, x);
+    x = fminf(fmaxf(x, min_clip), max_clip);
+    return gemm_apply_epilogue(ep, alpha, beta, x);
 }
 
 template <class Elem> __device__ inline float gemm_to_float(Elem x) { return float(x); }

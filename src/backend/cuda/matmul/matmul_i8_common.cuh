@@ -221,8 +221,8 @@ __device__ inline float i8_fp_value(const GemmI8Params& q, int32_t raw, int m, i
     if (b != 0.0f) {
         f += b;
     }
-    f = fminf(fmaxf(f, p.min_clip), p.max_clip);
-    return gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, f);
+    return gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
+                                p.max_clip, f);
 }
 
 /// One output element from its compensated accumulate: the value path its

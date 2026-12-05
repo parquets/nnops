@@ -9,6 +9,7 @@
 #pragma once
 
 #include <nnops/core/epilogue.hpp>
+#include "../qdq_stage.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -45,6 +46,7 @@ struct GemmEpilogue {
     float ep_beta = 1.0f;
     float min_clip = -INFINITY;
     float max_clip = INFINITY;
+    QdqStage qdq;
 };
 
 __device__ inline float gemm_apply_activation(EpilogueActivateType ep, float a, float b, float x)
@@ -122,6 +124,7 @@ __device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, fl
     if (e.beta != 0.0f) {
         x += e.beta * gemm_epilogue_load<Elem>(dst, n);
     }
+    x = gemm_apply_qdq(e.qdq, x);
     x = fminf(fmaxf(x, e.min_clip), e.max_clip);
     x = gemm_apply_activation(e.type, e.ep_alpha, e.ep_beta, x);
     if (e.residual != nullptr) {

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include "../qdq_stage.hpp"
 #include <cstdint>
 
 namespace nnops::backend::cuda {
@@ -46,6 +47,8 @@ struct F32Call {
     float ep_beta = 1.0f;
     float min_clip = -3.402823466e+38f;
     float max_clip = 3.402823466e+38f;
+    /// The folded Q→DQ round trip, applied before the clip.
+    QdqStage qdq;
     /// Tile index into the compiled candidate list (-1 = the automatic pick).
     int tile = -1;
     /// 1 when a 16 B cp.async can address both operands; 0 takes the fill's

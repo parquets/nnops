@@ -65,6 +65,7 @@ Status matmul_i8_cuda(const MatMulAttributes& attrs, TensorView& output,
     q.g.ep_beta = attrs.epilogue.beta;
     q.g.min_clip = attrs.epilogue.min_clip;
     q.g.max_clip = attrs.epilogue.max_clip;
+    q.g.qdq = make_qdq_stage(attrs.epilogue);
 
     if (!gemm_batch_layout(a, b, output, nullptr, q.g)) {
         return Status::unsupported;
@@ -166,6 +167,7 @@ Status matmul_q4_cuda(const MatMulAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
 
     if (!gemm_batch_layout(a, b, output, nullptr, p)) {
         return Status::unsupported;
@@ -248,6 +250,7 @@ Status matmul_cuda(const MatMulAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
 
     if (!gemm_batch_layout(a, b, output, nullptr, p)) {
         return Status::unsupported;

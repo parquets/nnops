@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include "../qdq_stage.hpp"
 #include <cstdint>
 
 namespace nnops::backend::cuda {
@@ -39,6 +40,8 @@ struct F16Call {
     float ep_beta = 1.0f;
     float min_clip = -3.402823466e+38f;
     float max_clip = 3.402823466e+38f;
+    /// The folded Q→DQ round trip, applied before the clip.
+    QdqStage qdq;
     /// Up to four leading batch axes as (size, stride) pairs; a broadcast axis
     /// carries stride 0.
     int batch_rank = 0;

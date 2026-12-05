@@ -49,6 +49,7 @@ struct DqCall {
     float ep_beta = 1.0f;
     float min_clip = -std::numeric_limits<float>::infinity();
     float max_clip = std::numeric_limits<float>::infinity();
+    QdqStage qdq;
 };
 
 /// The same walk `gemm_batch_offset` does, on the host.
@@ -176,6 +177,7 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
         q.g.ep_beta = call.ep_beta;
         q.g.min_clip = call.min_clip;
         q.g.max_clip = call.max_clip;
+        q.g.qdq = call.qdq;
 
         const int64_t row_base = a_off / K;
         q.sc_a = row_scale ? sc_dev + row_base : nullptr;

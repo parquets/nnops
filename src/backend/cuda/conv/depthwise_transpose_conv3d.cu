@@ -69,6 +69,7 @@ __device__ __forceinline__ void d3_store(const C3Params& p, Elem* dst, const flo
         if (p.add_to && p.pre_act) {
             x += s_load(dst + v);
         }
+        x = gemm_apply_qdq(p.qdq, x);
         x = fminf(fmaxf(x, p.min_clip), p.max_clip);
         x = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, x);
         if (p.add_to && !p.pre_act) {
@@ -241,6 +242,7 @@ __global__ void dw3_scalar_kernel(C3Params p, int64_t total)
         if (p.add_to && p.pre_act) {
             v += s_load(dst);
         }
+        v = gemm_apply_qdq(p.qdq, v);
         v = fminf(fmaxf(v, p.min_clip), p.max_clip);
         v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
         if (p.add_to && !p.pre_act) {

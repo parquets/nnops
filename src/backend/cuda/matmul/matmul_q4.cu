@@ -47,6 +47,7 @@ GemmParams q4_gemm_params(const Q4Call& call)
     p.ep_beta = c.ep_beta;
     p.min_clip = c.min_clip;
     p.max_clip = c.max_clip;
+    p.qdq = c.qdq;
     p.batch_rank = c.batch_rank;
     for (int d = 0; d < 4; ++d) {
         p.batch_size[d] = c.bsize[d];

@@ -682,6 +682,7 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = attrs.add_to;
     p.pre_act = attrs.add_to && attrs.residual_pre_activation;
 

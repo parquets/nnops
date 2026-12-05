@@ -592,10 +592,12 @@ inline int f16_splits(const F16Call& call, const TileDesc& tile)
         return 1;
     }
     // The reduce pass sums the planes and applies alpha; the rest of the
-    // epilogue (bias, beta·C, the residual, the activation) only runs on the
-    // single-pass write-back, so a call that asks for any of it stays whole.
+    // epilogue (bias, beta·C, the residual, the activation, the Q→DQ round trip)
+    // only runs on the single-pass write-back, so a call that asks for any of it
+    // stays whole.
     const bool plain_epi = call.bias == nullptr && call.beta == 0.0f &&
-                           call.residual == nullptr && call.epilogue == 0;
+                           call.residual == nullptr && call.epilogue == 0 &&
+                           !(call.qdq.scale > 0.0f);
     if (!plain_epi) {
         return 1;
     }
@@ -718,6 +720,7 @@ template <class S, class Elem> bool f16_run(const F16Call& call, cudaStream_t st
     q.epi.ep_beta = call.ep_beta;
     q.epi.min_clip = call.min_clip;
     q.epi.max_clip = call.max_clip;
+    q.epi.qdq = call.qdq;
     q.batch_rank = call.batch_rank;
     q.batch = call.batch > 0 ? call.batch : 1;
     q.vec = call.vec;

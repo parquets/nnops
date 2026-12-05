@@ -58,6 +58,7 @@ struct ConvParams {
     float ep_beta = 1.0f;
     float min_clip = -std::numeric_limits<float>::infinity();
     float max_clip = std::numeric_limits<float>::infinity();
+    QdqStage qdq;
     bool add_to = false;
     bool pre_act = false;
     bool fill_vec = false;
@@ -174,6 +175,7 @@ __device__ inline void tconv_store(const ConvParams& p, Elem* dst, float v, int 
     if (p.add_to && p.pre_act) {
         v += float(*dst);
     }
+    v = gemm_apply_qdq(p.qdq, v);
     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
     v = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
     if (p.add_to && !p.pre_act) {

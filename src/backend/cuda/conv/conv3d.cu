@@ -119,6 +119,7 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = attrs.add_to ? 1 : 0;
     p.pre_act = 0; // Conv3D has one add_to order: the residual after the epilogue
 

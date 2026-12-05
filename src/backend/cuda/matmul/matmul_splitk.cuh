@@ -66,6 +66,7 @@ template <class Elem> __global__ void dense_gemm_splitk_reduce_kernel(GemmParams
     if (p.beta != 0.0f) {
         v += p.beta * gemm_to_float(C[off]);
     }
+    v = gemm_apply_qdq(p.qdq, v);
     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
     v = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
     if (p.residual != nullptr) {

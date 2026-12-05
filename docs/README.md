@@ -100,6 +100,15 @@ carry `(scale, zero_point)` in the attributes instead of on the tensor. The
 per-row table is `quant_scales` / `quant_zero_points` with
 `quant_param_count` entries; count 0 or 1 is per-tensor.
 
+A QDQ graph's QuantizeLinear→DequantizeLinear pair folds into the same
+write-back: `qdq_scale` / `qdq_zero_point` / `qdq_min` / `qdq_max` carry the
+round trip, which runs *before* the clip and the activation. The CPU attaches it
+to every epilogue route (fp and quantized); the CUDA routes apply the identical
+stage (a fused fma into the quantize grid, a nearest-even round, the storage
+clamp, then back out), including the dequantize→epilogue→requantize write-back
+an integer destination takes when the epilogue needs a float or the bias is
+f32.
+
 Accumulation into an existing destination has two spellings:
 
 | Attribute | Semantics |

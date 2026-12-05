@@ -137,7 +137,14 @@ void run_case(const MatmulCase& c, const char* what)
     cuda_run_fn(matmul_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
-    const auto [tol_abs, tol_rel] = tolerance(c.dtype);
+    auto [tol_abs, tol_rel] = tolerance(c.dtype);
+    // A folded Q→DQ round trip is a quantizer: the two engines sum K in
+    // different orders, so a product a few ulp either side of a code boundary
+    // lands one step apart. One step is the contract's own resolution, not a
+    // disagreement.
+    if (c.epilogue.qdq_scale > 0.0f) {
+        tol_abs = std::max(tol_abs, 1.5f * c.epilogue.qdq_scale);
+    }
     expect_same(out_dev, out_ref, tol_abs, tol_rel, what);
 }
 
@@ -429,6 +436,22 @@ NNOPS_TEST(cuda_matmul_epilogue) {
     Epilogue gelu;
     gelu.type = EpilogueActivateType::Gelu;
     run_case(make(1.0f, 0.0f, false, gelu), "cuda_matmul_epilogue");
+
+    // The folded Q→DQ round trip, alone and with a clip and an activation: the
+    // epilogue runs in the tile kernel's element pass, so this is the f16 and
+    // f32 GEMMs' stage.
+    Epilogue qdq;
+    qdq.qdq_scale = 0.009f;
+    qdq.qdq_zero_point = 7;
+    qdq.qdq_min = 0;
+    qdq.qdq_max = 255;
+    run_case(make(1.0f, 0.0f, true, qdq), "cuda_matmul_qdq");
+
+    Epilogue qdq_full = qdq;
+    qdq_full.min_clip = -0.4f;
+    qdq_full.max_clip = 0.4f;
+    qdq_full.type = EpilogueActivateType::HardSwish;
+    run_case(make(1.0f, 0.0f, true, qdq_full), "cuda_matmul_qdq");
 
     Epilogue act16;
     act16.type = EpilogueActivateType::Relu;

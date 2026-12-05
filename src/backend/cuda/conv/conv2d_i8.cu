@@ -355,6 +355,40 @@ __global__ void conv_i8_pack_kernel(ConvI8PackParams q)
     }
 }
 
+/// An integer destination that needs the value as a float (`ConvParams::epi_fp`):
+/// dequantize, run the epilogue, then requantize with the destination's own
+/// grid. Mirrors the CPU's fp_stage store — the fma into the output grid is
+/// nearest-even, then saturated to the storage range. The bias is the fp one,
+/// indexed by the global output channel.
+__device__ inline int32_t conv_i8_out_code(const ConvParams& p, int gi, int n, int32_t v,
+                                           const void* bias_all)
+{
+    const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
+    const float scale = s_w * p.sc_x;
+    float f = float(v) * scale;
+    if (bias_all != nullptr) {
+        if (p.bias_int) {
+            // The accumulate-domain bias, scaled into the value the epilogue
+            // sees — the CPU's col_bias_i32 rule.
+            f += float(static_cast<const int32_t*>(bias_all)[gi + n]) * scale;
+        } else {
+            const float b = static_cast<const float*>(bias_all)[gi + n];
+            if (b != 0.0f) {
+                f += b;
+            }
+        }
+    }
+    f = gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
+                             p.max_clip, f);
+    int32_t qi = int32_t(nearbyintf(__fmaf_rn(f, 1.0f / p.out_scale, float(p.out_zp))));
+    if (p.out_kind == int(I8OutKind::U8)) {
+        qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
+    } else {
+        qi = qi < -128 ? -128 : (qi > 127 ? 127 : qi);
+    }
+    return qi;
+}
+
 template <class S, class AElem>
 __global__ __launch_bounds__(S::threads, S::MinBlocks)
 void conv_gemm_i8_kernel(ConvParams p)
@@ -577,8 +611,9 @@ void conv_gemm_i8_kernel(ConvParams p)
     // ---- output ---------------------------------------------------------
     const I8OutKind kind = static_cast<I8OutKind>(p.out_kind);
     const bool int_out = kind == I8OutKind::S32 || kind == I8OutKind::S8 || kind == I8OutKind::U8;
-    const int32_t* bias32 =
-        int_out && p.bias != nullptr ? static_cast<const int32_t*>(p.bias) + gi : nullptr;
+    const int32_t* bias32 = int_out && !p.epi_fp && p.bias != nullptr ?
+                                static_cast<const int32_t*>(p.bias) + gi :
+                                nullptr;
     const float* biasf32 = kind == I8OutKind::F32 && p.bias != nullptr ?
                                static_cast<const float*>(p.bias) + gi :
                                nullptr;
@@ -646,20 +681,29 @@ void conv_gemm_i8_kernel(ConvParams p)
                         break;
                     case I8OutKind::S8:
                     case I8OutKind::U8: {
-                        if (bias32 != nullptr) {
-                            v += bias32[n];
-                        }
-                        if (p.relu) {
-                            v = v < 0 ? 0 : v;
-                        }
-                        const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
-                        const float row_k = s_w / p.out_scale;
-                        if (kind == I8OutKind::S8) {
-                            reinterpret_cast<int8_t*>(srow)[cs + cc] = detail::i8_requant<int8_t>(
-                                v, row_k, p.sc_x, float(p.out_zp));
+                        int32_t code;
+                        if (p.epi_fp) {
+                            code = conv_i8_out_code(p, gi, n, v, p.bias);
                         } else {
-                            reinterpret_cast<uint8_t*>(srow)[cs + cc] = detail::i8_requant<uint8_t>(
-                                v, row_k, p.sc_x, float(p.out_zp));
+                            if (bias32 != nullptr) {
+                                v += bias32[n];
+                            }
+                            if (p.relu) {
+                                v = v < 0 ? 0 : v;
+                            }
+                            const float s_w =
+                                p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
+                            const float row_k = s_w / p.out_scale;
+                            code = kind == I8OutKind::S8
+                                       ? int32_t(detail::i8_requant<int8_t>(
+                                             v, row_k, p.sc_x, float(p.out_zp)))
+                                       : int32_t(detail::i8_requant<uint8_t>(
+                                             v, row_k, p.sc_x, float(p.out_zp)));
+                        }
+                        if (kind == I8OutKind::S8) {
+                            reinterpret_cast<int8_t*>(srow)[cs + cc] = int8_t(code);
+                        } else {
+                            reinterpret_cast<uint8_t*>(srow)[cs + cc] = uint8_t(code);
                         }
                         break;
                     }
@@ -676,8 +720,8 @@ void conv_gemm_i8_kernel(ConvParams p)
                         if (b != 0.0f) {
                             f += b;
                         }
-                        f = fminf(fmaxf(f, p.min_clip), p.max_clip);
-                        f = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, f);
+                        f = gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta,
+                                                 p.min_clip, p.max_clip, f);
                         if (kind == I8OutKind::F32) {
                             reinterpret_cast<float*>(srow)[cs + cc] = f;
                         } else {
@@ -774,8 +818,8 @@ __device__ inline float conv_i8_out_f32(const ConvParams& p, int gi, int n, int3
     if (b != 0.0f) {
         f += b;
     }
-    f = fminf(fmaxf(f, p.min_clip), p.max_clip);
-    return gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, f);
+    return gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
+                                p.max_clip, f);
 }
 
 /// The int8 split's second pass: sum the planes, apply the whole-K weight
@@ -813,17 +857,23 @@ __global__ void conv_i8_splitk_reduce_kernel(ConvParams p)
         break;
     case I8OutKind::S8:
     case I8OutKind::U8: {
-        const int32_t* bias32 =
-            p.bias != nullptr ? static_cast<const int32_t*>(p.bias) + gi : nullptr;
-        const int32_t q = conv_i8_out_int(p, n, v, bias32);
-        const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
-        const float row_k = s_w / p.out_scale;
-        if (kind == I8OutKind::S8) {
-            *conv_out_addr<int8_t>(p, out_base, pixel, n) =
-                detail::i8_requant<int8_t>(q, row_k, p.sc_x, float(p.out_zp));
+        int32_t code;
+        if (p.epi_fp) {
+            code = conv_i8_out_code(p, gi, n, v, p.bias);
         } else {
-            *conv_out_addr<uint8_t>(p, out_base, pixel, n) =
-                detail::i8_requant<uint8_t>(q, row_k, p.sc_x, float(p.out_zp));
+            const int32_t* bias32 =
+                p.bias != nullptr ? static_cast<const int32_t*>(p.bias) + gi : nullptr;
+            const int32_t q = conv_i8_out_int(p, n, v, bias32);
+            const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
+            const float row_k = s_w / p.out_scale;
+            code = kind == I8OutKind::S8
+                       ? int32_t(detail::i8_requant<int8_t>(q, row_k, p.sc_x, float(p.out_zp)))
+                       : int32_t(detail::i8_requant<uint8_t>(q, row_k, p.sc_x, float(p.out_zp)));
+        }
+        if (kind == I8OutKind::S8) {
+            *conv_out_addr<int8_t>(p, out_base, pixel, n) = int8_t(code);
+        } else {
+            *conv_out_addr<uint8_t>(p, out_base, pixel, n) = uint8_t(code);
         }
         break;
     }
@@ -984,6 +1034,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = false;
 
     // HWIO [KH][KW][IC/G][OC]: n is innermost, k is not contiguous. A blob has
@@ -1032,7 +1083,13 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.sc_w_scalar = qw.scale;
 
     const bool int_out = kind == I8OutKind::S32 || kind == I8OutKind::S8 || kind == I8OutKind::U8;
-    p.relu = int_out && attrs.epilogue.type == EpilogueActivateType::Relu;
+    // The CPU's fp_stage: an integer destination that has to see the value as a
+    // float takes the dequantize → epilogue → requantize write-back, and its
+    // bias is then f32 rather than the int32 accumulate domain.
+    p.epi_fp = int_out && (epilogue_needs_fp(attrs.epilogue) ||
+                           (bias != nullptr && bias->data_type() == DataType::f32));
+    p.bias_int = p.epi_fp && bias != nullptr && bias->data_type() == DataType::s32;
+    p.relu = int_out && !p.epi_fp && attrs.epilogue.type == EpilogueActivateType::Relu;
     if (int_out) {
         const QuantParams& qc = output.quant_params();
         p.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;

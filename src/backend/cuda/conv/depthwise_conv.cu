@@ -26,6 +26,7 @@
 /// Supports f32, f16 and bf16. Workspace: not used.
 
 #include "../cuda_common.cuh"
+#include "../qdq_stage.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
 #include "nnops/detail/padding.hpp"
 #include "nnops/detail/assert.hpp"
@@ -38,10 +39,12 @@ namespace nnops::backend::cuda {
 // Device-side epilogue apply (mirrors host apply_epilogue)
 // ============================================================
 
-__device__ inline float device_apply_epilogue(EpilogueActivateType ep_type, float alpha, float beta,
-                                              float min_clip, float max_clip, float x)
+__device__ inline float device_apply_epilogue(const QdqStage& qdq, EpilogueActivateType ep_type,
+                                              float alpha, float beta, float min_clip,
+                                              float max_clip, float x)
 {
-    // activate(clamp(x)) — the same contract as the CPU's apply_epilogue.
+    // The CPU's contract order: Q→DQ round trip, clip, activation.
+    x = gemm_apply_qdq(qdq, x);
     x = fminf(fmaxf(x, min_clip), max_clip);
     switch (ep_type) {
     case EpilogueActivateType::None:
@@ -98,6 +101,7 @@ struct DwGeom {
     float ep_beta;
     float ep_min;
     float ep_max;
+    QdqStage qdq;
     bool has_bias;
     bool add_to;
 };
@@ -183,7 +187,8 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
         acc[i] =
-            device_apply_epilogue(g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max, acc[i]);
+            device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
+                                  acc[i]);
     }
 
     T* out = out_img + od * g.out_d_stride + oh * g.out_row_stride + ow * g.out_pix_stride;
@@ -294,7 +299,7 @@ __global__ void depthwise_conv_last_rows_kernel(const T* __restrict__ input,
         float res[Vec];
 #pragma unroll
         for (int i = 0; i < Vec; ++i) {
-            res[i] = device_apply_epilogue(g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
+            res[i] = device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
                                            acc[r][i]);
         }
         T* out = out_plane + (oh0 + r) * g.out_row_stride;
@@ -412,6 +417,7 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     g.ep_beta = attrs.epilogue.beta;
     g.ep_min = attrs.epilogue.min_clip;
     g.ep_max = attrs.epilogue.max_clip;
+    g.qdq = make_qdq_stage(attrs.epilogue);
     g.add_to = attrs.add_to;
 
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);

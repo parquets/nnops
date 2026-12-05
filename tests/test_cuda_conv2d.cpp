@@ -45,6 +45,7 @@ struct ConvCase {
     DataType dtype = DataType::f32;
     bool use_bias = false;
     bool add_to = false;
+    ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
     Epilogue epilogue{};
 };
 
@@ -63,6 +64,7 @@ Outputs run_case(const ConvCase& c, const char* what)
     attrs.dilation = {c.dh, c.dw};
     attrs.padding = {c.ph, c.pw};
     attrs.groups = c.groups;
+    attrs.algorithm = c.algorithm;
     attrs.epilogue = c.epilogue;
     attrs.add_to = c.add_to;
 
@@ -125,8 +127,14 @@ Outputs run_case(const ConvCase& c, const char* what)
     cuda_run_fn(call, dout.view, dev_ins);
     from_device(dout, out_dev);
 
-    const float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol : 1e-3f;
+    float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol : 1e-3f;
     const float tol_rel = c.dtype == DataType::f16 ? 2e-2f : 1e-4f;
+    // A folded Q→DQ round trip is a quantizer: the two engines sum K in
+    // different orders, so a product a few ulp either side of a code boundary
+    // lands one step apart. One step is the contract's own resolution.
+    if (c.epilogue.qdq_scale > 0.0f) {
+        tol_abs = std::max(tol_abs, 1.5f * c.epilogue.qdq_scale);
+    }
     expect_same(out_dev, out_ref, tol_abs, tol_rel, what);
 
     res.tensor = std::move(out_ref);
@@ -203,6 +211,44 @@ NNOPS_TEST(cuda_conv2d_f16_add_to) {
     run_case(q, "cuda_conv2d_f16_add_to");
 }
 
+NNOPS_TEST(cuda_conv2d_qdq_epilogue) {
+    // The QDQ output boundary folds into the write-back: the round trip runs
+    // before the clip, then the activation — the CPU's order, on both the
+    // implicit-GEMM and the depthwise routes.
+    Epilogue rt;
+    rt.qdq_scale = 0.011f;
+    rt.qdq_zero_point = 5;
+    rt.qdq_min = 0;
+    rt.qdq_max = 255;
+
+    ConvCase c;
+    c.ic = 16; c.oc = 24;
+    c.use_bias = true;
+    c.epilogue = rt;
+    run_case(c, "cuda_conv2d_qdq");
+
+    // A round trip plus a clip and a non-Relu activation (what an integer
+    // destination used to drop).
+    Epilogue full = rt;
+    full.min_clip = -1.5f;
+    full.max_clip = 2.5f;
+    full.type = EpilogueActivateType::HardSwish;
+
+    ConvCase f;
+    f.ic = 16; f.oc = 24; f.dtype = DataType::f16;
+    f.use_bias = true;
+    f.epilogue = full;
+    run_case(f, "cuda_conv2d_qdq");
+
+    // The depthwise route has its own epilogue helper; pin it too.
+    ConvCase d;
+    d.ic = 16; d.oc = 16; d.groups = 16;
+    d.algorithm = ConvAlgorithm::Depthwise;
+    d.use_bias = true;
+    d.epilogue = full;
+    run_case(d, "cuda_conv2d_qdq_depthwise");
+}
+
 NNOPS_TEST(cuda_conv2d_wide_channels) {
     // More than 64 output channels and more than 64 pixels: this is the shape
     // that exercises the second piece of a CTA tile wider than the 64-wide MMA
@@ -276,7 +322,20 @@ NNOPS_TEST(cuda_conv2d_i8) {
         bool cl = true;    // NHWC activation + HWIO filter
         int32_t zp_x = 999;  // 999 keeps the default; else an explicit value
         bool sym_w = false;  // all-zero per-channel weight zero points
+        Epilogue epi{};      // a plain/Relu epilogue unless set below
+        bool fp_bias = false; // an integer destination's f32 bias (fp_stage)
     };
+    // The QDQ boundary: an integer destination takes the dequantize → epilogue →
+    // requantize write-back, and its bias is f32.
+    Epilogue qdq_epi;
+    qdq_epi.qdq_scale = 0.011f;
+    qdq_epi.qdq_zero_point = 5;
+    qdq_epi.qdq_min = 0;
+    qdq_epi.qdq_max = 255;
+    qdq_epi.min_clip = -1.0f;
+    qdq_epi.max_clip = 2.0f;
+    qdq_epi.type = EpilogueActivateType::HardSwish;
+
     // Every (activation, destination) pair the quantized route resolves,
     // (NHWC activation + HWIO filter).
     const I8Conv cases[] = {
@@ -326,6 +385,13 @@ NNOPS_TEST(cuda_conv2d_i8) {
         // produce the answer; the second one leaves through the dequant path.
         {1, 256, 14, 14, 256, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::s8, true, true, 311, true, 0, false},
         {1, 128, 7, 7, 128, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::f32, false, false, 313, true, 0, false},
+
+        // The QDQ output boundary on an integer destination, with the f32 bias
+        // the folded chain carries: both storage signs, a clip and a non-Relu
+        // activation, and an oc tail that leaves the 16 B copy-out unit (the
+        // scalar copy-out has to carry the required codes too).
+        {1, 16, 8, 8, 24, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::u8, true, false, 401, true, 128, false, qdq_epi, true},
+        {1, 16, 8, 8, 32, 3, 3, 1, 1, 1, 1, 1, 1, 2, DataType::s8, DataType::s8, true, false, 403, true, 0, false, qdq_epi, true},
     };
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
@@ -364,7 +430,7 @@ NNOPS_TEST(cuda_conv2d_i8) {
 
         const bool int_out = c.odt == DataType::s32 || c.odt == DataType::s8 ||
                              c.odt == DataType::u8;
-        const DataType bdt = int_out ? DataType::s32 : c.odt;
+        const DataType bdt = int_out ? (c.fp_bias ? DataType::f32 : DataType::s32) : c.odt;
         std::vector<uint8_t> bias_bytes;
         if (c.bias) {
             bias_bytes.resize(static_cast<size_t>(c.oc) *
@@ -392,6 +458,7 @@ NNOPS_TEST(cuda_conv2d_i8) {
         attrs.padding = {c.ph, c.pw};
         attrs.groups = c.groups;
         attrs.output_dtype = c.odt;
+        attrs.epilogue = c.epi;
         if (c.relu) { attrs.epilogue.type = EpilogueActivateType::Relu; }
 
         const auto view = [](const std::vector<int64_t>& sh, DataType dt,

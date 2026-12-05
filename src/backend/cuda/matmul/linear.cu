@@ -60,6 +60,7 @@ Status linear_i8_cuda(const LinearAttributes& attrs, TensorView& output,
     q.g.ep_beta = attrs.epilogue.beta;
     q.g.min_clip = attrs.epilogue.min_clip;
     q.g.max_clip = attrs.epilogue.max_clip;
+    q.g.qdq = make_qdq_stage(attrs.epilogue);
 
     if (!gemm_batch_layout(x, w, output, nullptr, q.g)) {
         return Status::unsupported;
@@ -126,6 +127,7 @@ Status linear_dq_cuda(const LinearAttributes& attrs, TensorView& output,
     call.ep_beta = attrs.epilogue.beta;
     call.min_clip = attrs.epilogue.min_clip;
     call.max_clip = attrs.epilogue.max_clip;
+    call.qdq = make_qdq_stage(attrs.epilogue);
     return detail::dense_gemm_dq_status(call, static_cast<cudaStream_t>(ctx.cuda_stream));
 }
 
@@ -164,6 +166,7 @@ Status linear_q4_cuda(const LinearAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
 
     if (attrs.add_to) {
         p.residual = output.ptr<void>();
@@ -252,6 +255,7 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
 
     if (attrs.add_to) {
         p.residual = output.ptr<void>();

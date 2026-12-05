@@ -54,6 +54,7 @@ __device__ inline void dw_store(const ConvParams& p, Elem* dst, const float* acc
         if (bias != nullptr) {
             x += float(bias[c0 + v]);
         }
+        x = gemm_apply_qdq(p.qdq, x);
         x = fminf(fmaxf(x, p.min_clip), p.max_clip);
         x = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, x);
         os[v] = Elem(x);
@@ -354,6 +355,7 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
     p.ep_beta = attrs.epilogue.beta;
     p.min_clip = attrs.epilogue.min_clip;
     p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = attrs.add_to;
     p.pre_act = attrs.add_to && attrs.residual_pre_activation;
     p.classes = p.sh * p.sw;
