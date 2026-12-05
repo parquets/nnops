@@ -496,8 +496,8 @@ i8mm_tail(int32_t* C, int ldc, int mr, int live, int kg, const int8_t* A, const 
 template <int MRT, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_store_pair_epi(TOut* ce, TOut* co, int col, int live, int32x4_t ca, int32x4_t cb,
-                    float32x4_t vscale, int32x4_t vbias, int32x4_t vlo,
-                    int32x4_t vzp) noexcept
+                    float32x4_t vscale, int32x4_t vbias, int32x4_t vlo, int32x4_t vzp,
+                    float32x4_t vtb, const Int8EpiTail* tail) noexcept
 {
     int32x4_t ve, vo;
     i8mm_tail_pair4<MRT>(ca, cb, ve, vo);
@@ -505,15 +505,15 @@ i8mm_store_pair_epi(TOut* ce, TOut* co, int col, int live, int32x4_t ca, int32x4
     const int32x4_t bi = vbias;
     const bool full = col + 4 <= live;
     if (full) {
-        i8_store4q<TOut>(ce + col, ve, sc, bi, vlo, vzp);
+        i8_store4q<TOut>(ce + col, ve, sc, bi, vlo, vzp, vtb, tail);
     } else {
-        i8_store4q_lanes<TOut>(ce + col, live - col, ve, sc, bi, vlo, vzp);
+        i8_store4q_lanes<TOut>(ce + col, live - col, ve, sc, bi, vlo, vzp, vtb, tail);
     }
     if constexpr (MRT > 1) {
         if (full) {
-            i8_store4q<TOut>(co + col, vo, sc, bi, vlo, vzp);
+            i8_store4q<TOut>(co + col, vo, sc, bi, vlo, vzp, vtb, tail);
         } else {
-            i8_store4q_lanes<TOut>(co + col, live - col, vo, sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(co + col, live - col, vo, sc, bi, vlo, vzp, vtb, tail);
         }
     }
 }
@@ -523,12 +523,13 @@ template <int MRT, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_store12_epi(TOut* NNOPS_RESTRICT ce, TOut* NNOPS_RESTRICT co, int32x4_t c0, int32x4_t c1,
                  int32x4_t c2, int32x4_t c3, int32x4_t c4, int32x4_t c5,
-                 const float32x4_t (&sc)[3], const int32x4_t (&bi)[3], int32x4_t vlo,
-                 int32x4_t vzp) noexcept
+                 const float32x4_t (&sc)[3], const int32x4_t (&bi)[3],
+                 const float32x4_t (&tb)[3], int32x4_t vlo, int32x4_t vzp,
+                 const Int8EpiTail* tail) noexcept
 {
-    i8mm_store_pair_epi<MRT, TOut>(ce, co, 0, 12, c0, c1, sc[0], bi[0], vlo, vzp);
-    i8mm_store_pair_epi<MRT, TOut>(ce, co, 4, 12, c2, c3, sc[1], bi[1], vlo, vzp);
-    i8mm_store_pair_epi<MRT, TOut>(ce, co, 8, 12, c4, c5, sc[2], bi[2], vlo, vzp);
+    i8mm_store_pair_epi<MRT, TOut>(ce, co, 0, 12, c0, c1, sc[0], bi[0], vlo, vzp, tb[0], tail);
+    i8mm_store_pair_epi<MRT, TOut>(ce, co, 4, 12, c2, c3, sc[1], bi[1], vlo, vzp, tb[1], tail);
+    i8mm_store_pair_epi<MRT, TOut>(ce, co, 8, 12, c4, c5, sc[2], bi[2], vlo, vzp, tb[2], tail);
 }
 
 /// The narrow panel through one rung, requantized.
@@ -536,8 +537,9 @@ template <int MRT, int NB, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_tail_store_epi(TOut* C, int64_t ldm, int mr, int live,
                     int32x4_t (&acc)[i8mm_tail_pairs<MRT>][NB], float32x4_t vk,
-                    float32x4_t vreq, const float* s_b, const int32_t* col_bias, int32x4_t vlo,
-                    int32x4_t vzp) noexcept
+                    float32x4_t vreq, const float* s_b, const int32_t* col_bias,
+                    const float* tail_bias, int32x4_t vlo, int32x4_t vzp,
+                    const Int8EpiTail* tail) noexcept
 {
     constexpr int kPairs = i8mm_tail_pairs<MRT>;
     TOut* row[MRT];
@@ -546,13 +548,14 @@ i8mm_tail_store_epi(TOut* C, int64_t ldm, int mr, int live,
     }
     float32x4_t sc[NB / 2];
     int32x4_t bi[NB / 2];
-    i8_col_q_live<NB / 2>(sc, bi, vk, vreq, s_b, col_bias, live);
+    float32x4_t tb[NB / 2];
+    i8_col_q_live<NB / 2>(sc, bi, tb, vk, vreq, s_b, col_bias, tail_bias, live);
     for (int g = 0; g < NB / 2; ++g) {
         const int col = 4 * g;
         for (int p = 0; p < kPairs; ++p) {
             i8mm_store_pair_epi<MRT, TOut>(row[2 * p], row[(MRT > 1) ? 2 * p + 1 : 2 * p], col,
                                            live, acc[p][2 * g], acc[p][2 * g + 1], sc[g], bi[g],
-                                           vlo, vzp);
+                                           vlo, vzp, tb[g], tail);
         }
     }
 }
@@ -562,7 +565,8 @@ template <int MRT, int NB, int SLIT, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_tail_epi_nb(TOut* C, int64_t ldm, int mr, int live, int kg, const int8_t* A,
                  const int8_t* B, float32x4_t vk, float32x4_t vreq, const float* s_b,
-                 const int32_t* col_bias, int32x4_t vlo, int32x4_t vzp) noexcept
+                 const int32_t* col_bias, const float* tail_bias, int32x4_t vlo,
+                 int32x4_t vzp, const Int8EpiTail* tail) noexcept
 {
     int32x4_t acc[SLIT][i8mm_tail_pairs<MRT>][NB];
     for (int h = 0; h < SLIT; ++h) {
@@ -573,8 +577,8 @@ i8mm_tail_epi_nb(TOut* C, int64_t ldm, int mr, int live, int kg, const int8_t* A
         }
     }
     i8mm_tail_mma<MRT, NB, SLIT>(A, B, kg, acc);
-    i8mm_tail_store_epi<MRT, NB, TOut>(C, ldm, mr, live, acc[0], vk, vreq, s_b, col_bias, vlo,
-                                       vzp);
+    i8mm_tail_store_epi<MRT, NB, TOut>(C, ldm, mr, live, acc[0], vk, vreq, s_b, col_bias,
+                                       tail_bias, vlo, vzp, tail);
 }
 
 /// The narrow panel's requantizing store, dispatched on the live width.
@@ -582,20 +586,21 @@ template <int MRT, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_tail_epi(TOut* C, int64_t ldm, int mr, int live, int kg, const int8_t* A, const int8_t* B,
               float32x4_t vk, float32x4_t vreq, const float* s_b, const int32_t* col_bias,
-              int32x4_t vlo, int32x4_t vzp) noexcept
+              const float* tail_bias, int32x4_t vlo, int32x4_t vzp,
+              const Int8EpiTail* tail) noexcept
 {
     if (live <= 0) {
         return;
     }
     if (live <= 4) {
         i8mm_tail_epi_nb<MRT, 2, 2, TOut>(C, ldm, mr, live, kg, A, B, vk, vreq, s_b, col_bias,
-                                          vlo, vzp);
+                                          tail_bias, vlo, vzp, tail);
     } else if (live <= 8) {
         i8mm_tail_epi_nb<MRT, 4, 1, TOut>(C, ldm, mr, live, kg, A, B, vk, vreq, s_b, col_bias,
-                                          vlo, vzp);
+                                          tail_bias, vlo, vzp, tail);
     } else {
         i8mm_tail_epi_nb<MRT, 6, 1, TOut>(C, ldm, mr, live, kg, A, B, vk, vreq, s_b, col_bias,
-                                          vlo, vzp);
+                                          tail_bias, vlo, vzp, tail);
     }
 }
 
@@ -877,25 +882,26 @@ template <int MR, class TOut>
 __attribute__((target("i8mm"), always_inline)) inline void
 i8mm_store_all_epi(TOut* const (&row)[MR], int col0,
                    const int32x4_t (&acc)[i8mm_tail_pairs<MR>][6], const float32x4_t (&sc)[3],
-                   const int32x4_t (&bi)[3], int32x4_t vlo, int32x4_t vzp) noexcept
+                   const int32x4_t (&bi)[3], const float32x4_t (&tb)[3], int32x4_t vlo,
+                   int32x4_t vzp, const Int8EpiTail* tail) noexcept
 {
     i8mm_store12_epi<MR, TOut>(row[0] + col0, row[i8mm_odd_row<MR, 0>] + col0, acc[0][0],
                                acc[0][1], acc[0][2], acc[0][3], acc[0][4], acc[0][5], sc, bi,
-                               vlo, vzp);
+                               tb, vlo, vzp, tail);
     if constexpr (MR > 2) {
         i8mm_store12_epi<MR, TOut>(row[2] + col0, row[i8mm_odd_row<MR, 1>] + col0, acc[1][0],
                                    acc[1][1], acc[1][2], acc[1][3], acc[1][4], acc[1][5], sc, bi,
-                                   vlo, vzp);
+                                   tb, vlo, vzp, tail);
     }
     if constexpr (MR > 4) {
         i8mm_store12_epi<MR, TOut>(row[4] + col0, row[i8mm_odd_row<MR, 2>] + col0, acc[2][0],
                                    acc[2][1], acc[2][2], acc[2][3], acc[2][4], acc[2][5], sc, bi,
-                                   vlo, vzp);
+                                   tb, vlo, vzp, tail);
     }
     if constexpr (MR > 6) {
         i8mm_store12_epi<MR, TOut>(row[6] + col0, row[i8mm_odd_row<MR, 3>] + col0, acc[3][0],
                                    acc[3][1], acc[3][2], acc[3][3], acc[3][4], acc[3][5], sc, bi,
-                                   vlo, vzp);
+                                   tb, vlo, vzp, tail);
     }
 }
 
@@ -944,7 +950,8 @@ __attribute__((target("i8mm"))) inline void
 mma_pack_mr_nr12_i8mm_epi(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t ldc,
                           const int8_t* NNOPS_RESTRICT A, const int8_t* NNOPS_RESTRICT B, int ldb,
                           const float* s_b, float s_b_scalar, float row_k,
-                          const int32_t* col_bias, int32_t zp_out, bool relu) noexcept
+                          const int32_t* col_bias, int32_t zp_out, bool relu,
+                          const Int8EpiTail* tail) noexcept
 {
     TOut* row[MR];
     i8mm_rows<MR>(C, ldc, mr, row);
@@ -963,13 +970,16 @@ mma_pack_mr_nr12_i8mm_epi(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_
         i8mm_mma<MR>(A, B, kg, acc);
         float32x4_t sc[3];
         int32x4_t bi[3];
-        i8_col_q<3>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr,
-                    col_bias ? col_bias + n : nullptr);
-        i8mm_store_all_epi<MR, TOut>(row, n, acc, sc, bi, vlo, vzp);
+        float32x4_t tb[3];
+        i8_col_q<3>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                    col_bias ? col_bias + n : nullptr,
+                    (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr);
+        i8mm_store_all_epi<MR, TOut>(row, n, acc, sc, bi, tb, vlo, vzp, tail);
         B += ldb_panel;
     }
     i8mm_tail_epi<MR, TOut>(row[0] + n, ldc, std::min(mr, MR), nc - n, kg, A, B, vk, vreq,
-                            s_b ? s_b + n : nullptr, col_bias ? col_bias + n : nullptr, vlo, vzp);
+                            s_b ? s_b + n : nullptr, col_bias ? col_bias + n : nullptr,
+                            (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, vlo, vzp, tail);
 }
 
 /// The requantizing rungs, consumed by matmul_helper.cpp; rows are {8,4,1}.

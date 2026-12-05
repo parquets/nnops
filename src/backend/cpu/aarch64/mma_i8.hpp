@@ -676,54 +676,54 @@ template <int MR, class TOut>
 __attribute__((always_inline)) inline void
 i8_sdot_store_col(TOut* const (&row)[MR], int col0, int col, int live,
                   const int32x4_t (&col_acc)[MR], float32x4_t sc, int32x4_t bi, int32x4_t vlo,
-                  int32x4_t vzp) noexcept
+                  int32x4_t vzp, float32x4_t tb, const Int8EpiTail* tail) noexcept
 {
     const int l = live - col;
     if (l >= 4) {
-        i8_store4q<TOut>(row[0] + col0 + col, col_acc[0], sc, bi, vlo, vzp);
+        i8_store4q<TOut>(row[0] + col0 + col, col_acc[0], sc, bi, vlo, vzp, tb, tail);
         if constexpr (MR > 1) {
-            i8_store4q<TOut>(row[1] + col0 + col, col_acc[1], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[1] + col0 + col, col_acc[1], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 2) {
-            i8_store4q<TOut>(row[2] + col0 + col, col_acc[2], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[2] + col0 + col, col_acc[2], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 3) {
-            i8_store4q<TOut>(row[3] + col0 + col, col_acc[3], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[3] + col0 + col, col_acc[3], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 4) {
-            i8_store4q<TOut>(row[4] + col0 + col, col_acc[4], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[4] + col0 + col, col_acc[4], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 5) {
-            i8_store4q<TOut>(row[5] + col0 + col, col_acc[5], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[5] + col0 + col, col_acc[5], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 6) {
-            i8_store4q<TOut>(row[6] + col0 + col, col_acc[6], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[6] + col0 + col, col_acc[6], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 7) {
-            i8_store4q<TOut>(row[7] + col0 + col, col_acc[7], sc, bi, vlo, vzp);
+            i8_store4q<TOut>(row[7] + col0 + col, col_acc[7], sc, bi, vlo, vzp, tb, tail);
         }
     } else if (l > 0) {
-        i8_store4q_lanes<TOut>(row[0] + col0 + col, l, col_acc[0], sc, bi, vlo, vzp);
+        i8_store4q_lanes<TOut>(row[0] + col0 + col, l, col_acc[0], sc, bi, vlo, vzp, tb, tail);
         if constexpr (MR > 1) {
-            i8_store4q_lanes<TOut>(row[1] + col0 + col, l, col_acc[1], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[1] + col0 + col, l, col_acc[1], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 2) {
-            i8_store4q_lanes<TOut>(row[2] + col0 + col, l, col_acc[2], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[2] + col0 + col, l, col_acc[2], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 3) {
-            i8_store4q_lanes<TOut>(row[3] + col0 + col, l, col_acc[3], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[3] + col0 + col, l, col_acc[3], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 4) {
-            i8_store4q_lanes<TOut>(row[4] + col0 + col, l, col_acc[4], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[4] + col0 + col, l, col_acc[4], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 5) {
-            i8_store4q_lanes<TOut>(row[5] + col0 + col, l, col_acc[5], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[5] + col0 + col, l, col_acc[5], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 6) {
-            i8_store4q_lanes<TOut>(row[6] + col0 + col, l, col_acc[6], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[6] + col0 + col, l, col_acc[6], sc, bi, vlo, vzp, tb, tail);
         }
         if constexpr (MR > 7) {
-            i8_store4q_lanes<TOut>(row[7] + col0 + col, l, col_acc[7], sc, bi, vlo, vzp);
+            i8_store4q_lanes<TOut>(row[7] + col0 + col, l, col_acc[7], sc, bi, vlo, vzp, tb, tail);
         }
     }
 }
@@ -732,16 +732,17 @@ i8_sdot_store_col(TOut* const (&row)[MR], int col0, int col, int live,
 template <int MR, int NG, class TOut>
 __attribute__((always_inline)) inline void
 i8_sdot_store(TOut* const (&row)[MR], int col0, int live, int32x4_t (&acc)[NG][MR],
-              const float32x4_t (&sc)[NG], const int32x4_t (&bi)[NG], int32x4_t vlo,
-              int32x4_t vzp) noexcept
+              const float32x4_t (&sc)[NG], const int32x4_t (&bi)[NG],
+              const float32x4_t (&tb)[NG], int32x4_t vlo, int32x4_t vzp,
+              const Int8EpiTail* tail) noexcept
 {
     static_assert(NG >= 1 && NG <= 3, "a panel is one to three column groups");
-    i8_sdot_store_col<MR, TOut>(row, col0, 0, live, acc[0], sc[0], bi[0], vlo, vzp);
+    i8_sdot_store_col<MR, TOut>(row, col0, 0, live, acc[0], sc[0], bi[0], vlo, vzp, tb[0], tail);
     if constexpr (NG > 1) {
-        i8_sdot_store_col<MR, TOut>(row, col0, 4, live, acc[1], sc[1], bi[1], vlo, vzp);
+        i8_sdot_store_col<MR, TOut>(row, col0, 4, live, acc[1], sc[1], bi[1], vlo, vzp, tb[1], tail);
     }
     if constexpr (NG > 2) {
-        i8_sdot_store_col<MR, TOut>(row, col0, 8, live, acc[2], sc[2], bi[2], vlo, vzp);
+        i8_sdot_store_col<MR, TOut>(row, col0, 8, live, acc[2], sc[2], bi[2], vlo, vzp, tb[2], tail);
     }
 }
 
@@ -750,15 +751,18 @@ template <int MR, int NG, class TOut>
 __attribute__((always_inline)) inline void
 i8_sdot_tail(TOut* const (&row)[MR], int n, int live, int kg, const int8_t* A, const int8_t* B,
              float32x4_t vk, float32x4_t vreq, const float* s_b, const int32_t* col_bias,
-             int32x4_t vlo, int32x4_t vzp) noexcept
+             const float* tail_bias, int32x4_t vlo, int32x4_t vzp,
+             const Int8EpiTail* tail) noexcept
 {
     int32x4_t acc[NG][MR];
     i8_sdot_mma<MR, NG>(A, B, kg, acc);
     float32x4_t sc[NG];
     int32x4_t bi[NG];
-    i8_col_q_live<NG>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr,
-                      col_bias ? col_bias + n : nullptr, live);
-    i8_sdot_store<MR, NG, TOut>(row, n, live, acc, sc, bi, vlo, vzp);
+    float32x4_t tb[NG];
+    i8_col_q_live<NG>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                      col_bias ? col_bias + n : nullptr, tail_bias ? tail_bias + n : nullptr,
+                      live);
+    i8_sdot_store<MR, NG, TOut>(row, n, live, acc, sc, bi, tb, vlo, vzp, tail);
 }
 
 template <int MR, class TOut>
@@ -766,7 +770,8 @@ __attribute__((always_inline)) inline void
 mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t ldm,
                         const int8_t* NNOPS_RESTRICT A, const int8_t* NNOPS_RESTRICT B, int ldb,
                         const float* s_b, float s_b_scalar, float row_k,
-                        const int32_t* col_bias, int32_t zp_out, bool relu) noexcept
+                        const int32_t* col_bias, int32_t zp_out, bool relu,
+                        const Int8EpiTail* tail) noexcept
 {
     TOut* row[MR];
     i8_sdot_row_ptrs<MR, TOut>(C, ldm, mr, row);
@@ -784,19 +789,22 @@ mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         i8_sdot_mma<MR, 3>(A, B, kg, acc);
         float32x4_t sc[3];
         int32x4_t bi[3];
-        i8_col_q<3>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr, col_bias ? col_bias + n : nullptr);
-        i8_sdot_store<MR, 3, TOut>(row, n, 12, acc, sc, bi, vlo, vzp);
+        float32x4_t tb[3];
+        i8_col_q<3>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                    col_bias ? col_bias + n : nullptr,
+                    (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr);
+        i8_sdot_store<MR, 3, TOut>(row, n, 12, acc, sc, bi, tb, vlo, vzp, tail);
         B += ldb_panel;
     }
 
     // The live remainder narrows to the groups it needs: 4, 8 or 12 columns.
     const int live = nc - n;
     if (live > 8) {
-        i8_sdot_tail<MR, 3, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, vlo, vzp);
+        i8_sdot_tail<MR, 3, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     } else if (live > 4) {
-        i8_sdot_tail<MR, 2, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, vlo, vzp);
+        i8_sdot_tail<MR, 2, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     } else if (live > 0) {
-        i8_sdot_tail<MR, 1, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, vlo, vzp);
+        i8_sdot_tail<MR, 1, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     }
 }
 

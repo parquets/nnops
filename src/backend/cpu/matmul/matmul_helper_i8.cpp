@@ -503,7 +503,8 @@ template <class TOut>
 void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
                                const int8_t* packed_a, const int8_t* packed_b, int ldb,
                                const float* s_b, float s_b_scalar, float row_k,
-                               const int32_t* col_bias, int32_t zp_out, bool relu)
+                               const int32_t* col_bias, int32_t zp_out, bool relu,
+                               const Int8EpiTail* tail)
 {
 #ifdef NNOPS_ARCH_I8MM
     // Both aarch64 routes carry the requantizing store; the SMMLA one is the
@@ -517,7 +518,7 @@ void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
     int m = 0;
     walk_levels_exact(m, mc, MR_I8, [&](int level, int s) {
         fns[level](s, nc, kc, out + m * ldm, ldm, packed_a, packed_b, ldb, s_b, s_b_scalar,
-                   row_k, col_bias, zp_out, relu);
+                   row_k, col_bias, zp_out, relu, tail);
         packed_a += ldd_a;
     });
 }
@@ -526,19 +527,21 @@ void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, int8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
                           const float* s_b, float s_b_scalar, float row_k,
-                          const int32_t* col_bias, int32_t zp_out, bool relu)
+                          const int32_t* col_bias, int32_t zp_out, bool relu,
+                          const Int8EpiTail* tail)
 {
     tile_mma_pack_i8_epi_impl<int8_t>(mc, nc, kc, out, ldm, packed_a, packed_b, ldb, s_b,
-                                      s_b_scalar, row_k, col_bias, zp_out, relu);
+                                      s_b_scalar, row_k, col_bias, zp_out, relu, tail);
 }
 
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
                           const float* s_b, float s_b_scalar, float row_k,
-                          const int32_t* col_bias, int32_t zp_out, bool relu)
+                          const int32_t* col_bias, int32_t zp_out, bool relu,
+                          const Int8EpiTail* tail)
 {
     tile_mma_pack_i8_epi_impl<uint8_t>(mc, nc, kc, out, ldm, packed_a, packed_b, ldb, s_b,
-                                       s_b_scalar, row_k, col_bias, zp_out, relu);
+                                       s_b_scalar, row_k, col_bias, zp_out, relu, tail);
 }
 #endif
 

@@ -796,15 +796,20 @@ void tile_mma_direct_i8(int mc, int nc, int kc, int32_t* c, int ldc, const int8_
 // accumulators go straight to the 8-bit destination, so no int32 tile reaches
 // memory. `row_k` is s_a / s_out, `s_b` (or `s_b_scalar`) the per-column weight
 // scale, `col_bias` the per-column int32 bias with the A-side shift already
-// folded in, and `relu` a floor of zero before the scale.
+// folded in, and `relu` a floor of zero before the scale. `tail`, when non-null,
+// folds the epilogue's Q->DQ round trip and clip into the same write-back (the
+// clip and the relu as a trap on the output code); it moves the store into the
+// value domain, so `row_k` is then s_a itself.
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, int8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
                           const float* s_b, float s_b_scalar, float row_k,
-                          const int32_t* col_bias, int32_t zp_out, bool relu);
+                          const int32_t* col_bias, int32_t zp_out, bool relu,
+                          const Int8EpiTail* tail);
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
                           const float* s_b, float s_b_scalar, float row_k,
-                          const int32_t* col_bias, int32_t zp_out, bool relu);
+                          const int32_t* col_bias, int32_t zp_out, bool relu,
+                          const Int8EpiTail* tail);
 #endif
 
 #if defined(NNOPS_ARCH_SME)

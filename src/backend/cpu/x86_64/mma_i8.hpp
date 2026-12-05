@@ -860,8 +860,9 @@ inline __m256 i8_round_away_ps(__m256 x) noexcept
 /// lanes of a ragged last group instead of reading past the table.
 template <int NG>
 NNOPS_FORCEINLINE void
-i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 vk, __m256 vreq, const float* s_b,
-             const int32_t* col_bias, int live) noexcept
+i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 (&tb)[NG], __m256 vk, __m256 vreq,
+             const float* s_b, const int32_t* col_bias, const float* tail_bias,
+             int live) noexcept
 {
     for (int g = 0; g < NG; ++g) {
         const int col = 8 * g;
@@ -887,6 +888,17 @@ i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 vk, __m256 vreq, const 
             }
             bi[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bv));
         }
+        if (tail_bias == nullptr) {
+            tb[g] = _mm256_setzero_ps();
+        } else if (col + 8 <= live) {
+            tb[g] = _mm256_loadu_ps(tail_bias + col);
+        } else {
+            alignas(32) float bv[8] = {};
+            for (int c = 0; c < 8 && col + c < live; ++c) {
+                bv[c] = tail_bias[col + c];
+            }
+            tb[g] = _mm256_loadu_ps(bv);
+        }
     }
 }
 
@@ -895,13 +907,45 @@ i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 vk, __m256 vreq, const 
 template <class TOut>
 NNOPS_FORCEINLINE void
 i8_storeq_x86(TOut* dst, int live, __m256i v, __m256 vscale, __m256i vbias, __m256i vlo,
-              __m256i vzp, __m256 vfmin, __m256 vfmax) noexcept
+              __m256i vzp, __m256 vfmin, __m256 vfmax, __m256 vtb,
+              const Int8EpiTail* tail) noexcept
 {
+    const bool tailed = tail != nullptr && (tail->qdq_scale > 0.0f || tail->clip);
     v = _mm256_add_epi32(v, vbias);
-    v = _mm256_max_epi32(v, vlo);
+    if (!tailed) {
+        v = _mm256_max_epi32(v, vlo);
+    }
     __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), vscale);
-    f = _mm256_min_ps(_mm256_max_ps(f, vfmin), vfmax);
-    const __m256i q = _mm256_add_epi32(_mm256_cvttps_epi32(i8_round_away_ps(f)), vzp);
+    __m256i q;
+    // A live tail puts the store in the value domain, the fp row pass's own
+    // arithmetic: fma into the round trip's grid, nearest-even, and the same
+    // fma into the destination's grid. A plain store stays in the f domain with
+    // the int8 row pass's round-away. The clip and relu are `out_lo`/`out_hi`,
+    // the trap on the final code — clamping the code is clamping the value.
+    if (tailed) {
+        if (tail->bias != nullptr) {
+            f = _mm256_add_ps(f, vtb);
+        }
+        if (tail->qdq_scale > 0.0f) {
+            const __m256 z = _mm256_set1_ps(static_cast<float>(tail->qdq_zp));
+            __m256 k = _mm256_fmadd_ps(f, _mm256_set1_ps(tail->inv_qdq_scale), z);
+            k = _mm256_round_ps(k, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            k = _mm256_min_ps(
+                _mm256_max_ps(k, _mm256_set1_ps(static_cast<float>(tail->qdq_min))),
+                _mm256_set1_ps(static_cast<float>(tail->qdq_max)));
+            f = _mm256_mul_ps(_mm256_sub_ps(k, z), _mm256_set1_ps(tail->qdq_scale));
+        }
+        __m256 d = _mm256_fmadd_ps(f, _mm256_set1_ps(tail->inv_out_scale),
+                                   _mm256_set1_ps(static_cast<float>(tail->out_zp)));
+        d = _mm256_min_ps(
+            _mm256_max_ps(d, _mm256_set1_ps(static_cast<float>(tail->out_lo))),
+            _mm256_set1_ps(static_cast<float>(tail->out_hi)));
+        q = _mm256_cvttps_epi32(
+            _mm256_round_ps(d, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    } else {
+        f = _mm256_min_ps(_mm256_max_ps(f, vfmin), vfmax);
+        q = _mm256_add_epi32(_mm256_cvttps_epi32(i8_round_away_ps(f)), vzp);
+    }
     const __m128i i16 =
         _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
     const __m128i v8 = std::is_same_v<TOut, uint8_t> ? _mm_packus_epi16(i16, i16)
@@ -959,7 +1003,8 @@ NNOPS_FORCEINLINE void
 mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t ldm,
                         const int8_t* NNOPS_RESTRICT A, const int8_t* NNOPS_RESTRICT B, int ldb,
                         const float* s_b, float s_b_scalar, float row_k,
-                        const int32_t* col_bias, int32_t zp_out, bool relu) noexcept
+                        const int32_t* col_bias, int32_t zp_out, bool relu,
+                        const Int8EpiTail* tail) noexcept
 {
     TOut* row[MR];
     for (int r = 0; r < MR; ++r) {
@@ -985,12 +1030,15 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         i8_x86_mma<MR, 2>(A, B, kbytes, kg, acc);
         __m256 sc[2];
         __m256i bi[2];
-        i8_col_q_x86<2>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr,
-                        col_bias ? col_bias + n : nullptr, 16);
+        __m256 tb[2];
+        i8_col_q_x86<2>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                        col_bias ? col_bias + n : nullptr,
+                        (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, 16);
         for (int r = 0; r < MR; ++r) {
-            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin, vfmax);
+            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
+                                vfmax, tb[0], tail);
             i8_storeq_x86<TOut>(row[r] + n + 8, 8, acc[r][1], sc[1], bi[1], vlo, vzp, vfmin,
-                                vfmax);
+                                vfmax, tb[1], tail);
         }
         B += ldb_panel;
     }
@@ -1001,12 +1049,15 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         i8_x86_mma<MR, 2>(A, B, kbytes, kg, acc);
         __m256 sc[2];
         __m256i bi[2];
-        i8_col_q_x86<2>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr,
-                        col_bias ? col_bias + n : nullptr, live);
+        __m256 tb[2];
+        i8_col_q_x86<2>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                        col_bias ? col_bias + n : nullptr,
+                        (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
-            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin, vfmax);
+            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
+                                vfmax, tb[0], tail);
             i8_storeq_x86<TOut>(row[r] + n + 8, live - 8, acc[r][1], sc[1], bi[1], vlo, vzp,
-                                vfmin, vfmax);
+                                vfmin, vfmax, tb[1], tail);
         }
     } else if (live > 0) {
         // One eight-column half is all the remainder can use.
@@ -1014,11 +1065,13 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         i8_x86_mma<MR, 1>(A, B, kbytes, kg, acc);
         __m256 sc[1];
         __m256i bi[1];
-        i8_col_q_x86<1>(sc, bi, vk, vreq, s_b ? s_b + n : nullptr,
-                        col_bias ? col_bias + n : nullptr, live);
+        __m256 tb[1];
+        i8_col_q_x86<1>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+                        col_bias ? col_bias + n : nullptr,
+                        (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
             i8_storeq_x86<TOut>(row[r] + n, live, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
-                                vfmax);
+                                vfmax, tb[0], tail);
         }
     }
 }
@@ -1026,7 +1079,8 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
 /// The kernel signature the requantizing rungs are dispatched through.
 template <class TOut>
 using MmaI8EpiFn = void (*)(int, int, int, TOut*, int64_t, const int8_t*, const int8_t*, int,
-                            const float*, float, float, const int32_t*, int32_t, bool);
+                            const float*, float, float, const int32_t*, int32_t, bool,
+                            const Int8EpiTail*);
 
 /// The requantizing rungs, consumed by matmul_helper.cpp; rows are {6,4,1}.
 template <class TOut>

@@ -2705,6 +2705,175 @@ NNOPS_TEST(conv2d_i8_folded_output_matches_chain) {
     }
 }
 
+// The same chain through the *fused* write-back: an int32 bias keeps the layer
+// off the fp stage, so the round trip, the clip and the destination clamp are
+// the requantizing store's own arithmetic (value domain, nearest-even, the same
+// fma into the destination's grid). Bit-exact against the scalar chain on every
+// arch, including the aarch64 store the SME-off device runs.
+NNOPS_TEST(conv2d_i8_tailed_store_matches_chain) {
+    const int prev = nnops::detail::disable_sme.exchange(1, std::memory_order_relaxed);
+    struct SmeRestore {
+        int previous;
+        ~SmeRestore() { nnops::detail::disable_sme.store(previous, std::memory_order_relaxed); }
+    } restore{prev};
+
+    struct Case {
+        int64_t IC, IH, IW, OC, K;
+        bool u8in;
+        int32_t zp_x;
+        float s1;
+        int32_t z1;
+        float s2;
+        int32_t z2;
+        float lo, hi;
+        bool relu;
+    };
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    const Case cases[] = {
+        // A plain relu6 chain on a full-panel output.
+        {16, 9, 9, 32, 3, true, 128, 0.05f, 120, 0.02f, 110, 0.0f, 6.0f, false},
+        // An oc tail (13 channels: one panel plus five), an s8 activation.
+        {8, 7, 7, 13, 3, false, 0, 0.04f, 118, 0.06f, 100, 0.0f, 4.5f, false},
+        // A 1x1 and a clip that is not grid-aligned.
+        {32, 5, 5, 24, 1, true, 130, 0.02f, 90, 0.008f, 12, -0.5f, 2.5f, false},
+        // No bias at all.
+        {12, 6, 6, 20, 3, true, 117, 0.03f, 100, 0.01f, 50, 0.0f, 6.0f, false},
+        // Relu with no clip, on an oc tail: the floor must land after the round
+        // trip (`out_lo = out_zp`), not on the raw accumulate.
+        {8, 7, 7, 13, 3, true, 120, 0.04f, 118, 0.06f, 100, -inf, inf, true},
+    };
+
+    for (size_t ci = 0; ci < std::size(cases); ++ci) {
+        const Case& s = cases[ci];
+        const int64_t N = 1;
+        test::XorShift128 rng(9100 + static_cast<uint64_t>(ci));
+
+        std::vector<uint8_t> act(static_cast<size_t>(s.IH * s.IW * s.IC));
+        for (auto& v : act) {
+            const float x = rng.next_float(-1.0f, 1.0f);
+            v = static_cast<uint8_t>(quant_int(x, 1.0f / 0.02f, s.zp_x, s.u8in));
+        }
+        const int64_t wcount = s.OC * s.IC * s.K * s.K;
+        std::vector<int8_t> w(static_cast<size_t>(wcount));
+        for (auto& v : w) {
+            v = static_cast<int8_t>(quant_int(rng.next_float(-1.0f, 1.0f), 127.0f, 0, false));
+        }
+        std::vector<float> w_s(static_cast<size_t>(s.OC));
+        std::vector<int32_t> w_zp(static_cast<size_t>(s.OC), 0);
+        std::vector<float> w_scale(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            w_scale[static_cast<size_t>(oc)] = 0.004f + 0.0003f * static_cast<float>(oc % 7);
+            w_s[static_cast<size_t>(oc)] = w_scale[static_cast<size_t>(oc)];
+        }
+        std::vector<int32_t> bias_i32(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            bias_i32[static_cast<size_t>(oc)] = static_cast<int32_t>(rng.next_float(-900.0f, 900.0f));
+        }
+        const bool with_bias = ci != 3;
+
+        const float s_x = 0.02f;
+        const int64_t ish[] = {N, s.IH, s.IW, s.IC};
+        const int64_t wsh[] = {s.K, s.K, s.IC, s.OC};
+        const int64_t bsh[] = {s.OC};
+
+        const QuantParams qa = per_tensor(s_x, s.zp_x);
+        const QuantParams qw = per_channel(w_s.data(), w_zp.data(), s.OC);
+        const QuantParams qo = per_tensor(s.s2, s.z2);
+
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {s.K, s.K};
+        attrs.padding = {s.K / 2, s.K / 2};
+
+        std::vector<float> bias_equiv(static_cast<size_t>(s.OC));
+        for (int64_t oc = 0; oc < s.OC; ++oc) {
+            bias_equiv[static_cast<size_t>(oc)] =
+                static_cast<float>(bias_i32[static_cast<size_t>(oc)]) *
+                (s_x * w_scale[static_cast<size_t>(oc)]);
+        }
+
+        TensorView in_desc(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                           TensorLayout::NHWC, qa);
+        TensorView w_desc(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+        const TensorDesc fp_descs[] = {in_desc.desc(), w_desc.desc()};
+        Conv2DAttributes fp_attrs = attrs;
+        fp_attrs.output_dtype = DataType::f32;
+        const std::vector<TensorDesc> od = conv_out_desc(fp_attrs, fp_descs);
+        NNOPS_EXPECT_TRUE(!od.empty());
+        const int64_t out_n = od[0].numel();
+
+        std::vector<float> y(static_cast<size_t>(out_n), 0.0f);
+        {
+            TensorView in(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                          TensorLayout::NHWC, qa);
+            TensorView wt(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+            TensorView bs(bsh, DataType::f32, bias_equiv.data(), TensorLayout::Dense);
+            TensorView out(std::span<const int64_t>(od[0].dims.data(), 4), DataType::f32,
+                           y.data(), TensorLayout::NHWC, qo);
+            const TensorView no_bias[] = {in, wt};
+            const TensorView with_bias_v[] = {in, wt, bs};
+            const std::span<const TensorView> ins =
+                with_bias ? std::span<const TensorView>(with_bias_v, 3)
+                          : std::span<const TensorView>(no_bias, 2);
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(fp_attrs, out, ins)));
+        }
+
+        auto chain = [&](float x) {
+            float q = std::nearbyintf(std::fma(x, 1.0f / s.s1, static_cast<float>(s.z1)));
+            q = std::min(std::max(q, 0.0f), 255.0f);
+            float v = (q - static_cast<float>(s.z1)) * s.s1;
+            v = std::min(std::max(v, s.lo), s.hi);
+            if (s.relu) {
+                v = std::max(v, 0.0f);
+            }
+            float r = std::nearbyintf(std::fma(v, 1.0f / s.s2, static_cast<float>(s.z2)));
+            r = std::min(std::max(r, 0.0f), 255.0f);
+            return static_cast<uint8_t>(r);
+        };
+        std::vector<uint8_t> want(static_cast<size_t>(out_n));
+        for (int64_t i = 0; i < out_n; ++i) {
+            want[static_cast<size_t>(i)] = chain(y[static_cast<size_t>(i)]);
+        }
+
+        Conv2DAttributes folded = attrs;
+        folded.output_dtype = DataType::u8;
+        folded.epilogue.qdq_scale = s.s1;
+        folded.epilogue.qdq_zero_point = s.z1;
+        folded.epilogue.qdq_min = 0;
+        folded.epilogue.qdq_max = 255;
+        folded.epilogue.min_clip = s.lo;
+        folded.epilogue.max_clip = s.hi;
+        folded.epilogue.type = s.relu ? nnops::EpilogueActivateType::Relu
+                                      : nnops::EpilogueActivateType::None;
+
+        std::vector<uint8_t> got(static_cast<size_t>(out_n), 0);
+        {
+            TensorView in(ish, s.u8in ? DataType::u8 : DataType::s8, act.data(),
+                          TensorLayout::NHWC, qa);
+            TensorView wt(wsh, DataType::s8, w.data(), TensorLayout::HWIO, qw);
+            TensorView out(std::span<const int64_t>(od[0].dims.data(), 4), DataType::u8,
+                           got.data(), TensorLayout::NHWC, qo);
+            TensorView bi(bsh, DataType::s32, bias_i32.data(), TensorLayout::Dense);
+            const TensorView no_bias[] = {in, wt};
+            const TensorView with_i32[] = {in, wt, bi};
+            const std::span<const TensorView> ins =
+                with_bias ? std::span<const TensorView>(with_i32, 3)
+                          : std::span<const TensorView>(no_bias, 2);
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(folded, out, ins)));
+        }
+
+        for (int64_t i = 0; i < out_n; ++i) {
+            if (got[static_cast<size_t>(i)] != want[static_cast<size_t>(i)]) {
+                throw std::runtime_error("conv2d tailed store (case " +
+                                         std::to_string(ci) + ") differs at element " +
+                                         std::to_string(i) + ": got " +
+                                         std::to_string(static_cast<int>(got[static_cast<size_t>(i)])) +
+                                         ", want " +
+                                         std::to_string(static_cast<int>(want[static_cast<size_t>(i)])));
+            }
+        }
+    }
+}
+
 NNOPS_TEST(conv2d_i8_threaded_matches_serial) {
     // Two shapes: a narrow-oc 20x20 plane, and a wide-output one on a plane too
     // small to fill the pool — 64 channels into 512, where the filter axis has

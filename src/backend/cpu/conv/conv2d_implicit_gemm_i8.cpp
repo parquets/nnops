@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -255,6 +256,11 @@ template <class TAct, class TOut> struct I8ConvCtx {
     bool shared = false;
     const int8_t* panels = nullptr;
     ScratchArray<int32_t> r_b_all;
+    /// The fused store's round-trip/clip tail (see Int8EpiTail).
+    Int8EpiTail epi_tail{};
+    /// The activation's scale for the fused store: s_a when the tail is live
+    /// (value domain), else s_a / s_out.
+    float epi_row_k = 0.0f;
 
     int64_t a_pack_stride = 0; ///< packed-A panels at the front of the A region
     int64_t acc_size = 0; ///< per-slot int32 accumulator elements
@@ -413,6 +419,17 @@ template <class TAct, class TOut> void pack_i8_sme_weight_shared(I8ConvCtx<TAct,
 #else
     (void)c;
 #endif
+}
+
+/// The final code a value maps to: nearest-even(fma(v, 1/s_out, zp)) — the
+/// tailed store's own last fma, so a clip bound's code is exactly where the
+/// store lands when the bound is hit. Clamped to the type's codes here, so an
+/// extreme bound cannot overflow the cast.
+inline int32_t i8_out_code(float v, float inv_scale, int32_t zp, int32_t lo, int32_t hi)
+{
+    const float c = std::nearbyintf(std::fma(v, inv_scale, static_cast<float>(zp)));
+    return static_cast<int32_t>(std::min(std::max(c, static_cast<float>(lo)),
+                                         static_cast<float>(hi)));
 }
 
 template <class TAct, class TOut>
@@ -604,16 +621,24 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     c.epi_fused = false;
     c.epi_i8 = false;
 #endif
-    // The same requantizing store on the NEON route. The column term does not
+    // The same requantizing store on the NEON route. It carries every stage the
+    // epilogue has when each one is a per-tensor constant: the activation
+    // (None/Relu), the Q->DQ round trip a folded quantizer pair leaves behind,
+    // the clip between them, and the requantize. The column term does not
     // disqualify it — it is a per-column constant that folds into the bias the
-    // kernel reads — but the per-pixel compensation (a weight zero point) does.
+    // kernel reads — but a per-row requant table, a per-pixel weight zero
+    // point, or a float bias still take the row pass.
 #if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
+    const auto& epi = attrs.epilogue;
+    const bool epi_per_tensor =
+        epi.quant != EpilogueQuantType::Requantize || epi.quant_param_count <= 1;
     c.epi_i8_kern = !c.use_sme && I8ConvCtx<TAct, TOut>::kIntOut && !c.comp &&
-                    plan.orig_size == 0 && c.icn_block >= c.ic_per_group && !c.fp_stage &&
-                    (attrs.epilogue.quant != EpilogueQuantType::Requantize ||
-                     attrs.epilogue.quant_param_count == 0) &&
-                    (attrs.epilogue.type == EpilogueActivateType::None ||
-                     attrs.epilogue.type == EpilogueActivateType::Relu);
+                    plan.orig_size == 0 && c.icn_block >= c.ic_per_group &&
+                    attrs.groups == 1 &&
+                    !(has_bias && inputs[2].data_type() == DataType::f32) &&
+                    epi_per_tensor &&
+                    (epi.type == EpilogueActivateType::None ||
+                     epi.type == EpilogueActivateType::Relu);
 #else
     c.epi_i8_kern = false;
 #endif
@@ -636,6 +661,50 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     } else if (attrs.epilogue.type == EpilogueActivateType::Relu6) {
         c.epi_lo = std::max(c.epi_lo, 0.0f);
         c.epi_hi = std::min(c.epi_hi, 6.0f);
+    }
+
+    // The fused store's tail. A live tail moves the store into the value
+    // domain (the fp row pass's own arithmetic), so the caller's `row_k` is the
+    // activation's scale instead of scale / s_out.
+    c.epi_tail = {};
+    c.epi_row_k = c.s_x / c.out_scale;
+    if (c.epi_i8_kern) {
+        if (attrs.epilogue.qdq_scale > 0.0f) {
+            c.epi_tail.qdq_scale = attrs.epilogue.qdq_scale;
+            c.epi_tail.inv_qdq_scale = 1.0f / attrs.epilogue.qdq_scale;
+            c.epi_tail.qdq_zp = attrs.epilogue.qdq_zero_point;
+            c.epi_tail.qdq_min = attrs.epilogue.qdq_min;
+            c.epi_tail.qdq_max = attrs.epilogue.qdq_max;
+        }
+        const bool has_clip =
+            attrs.epilogue.min_clip > -std::numeric_limits<float>::infinity() ||
+            attrs.epilogue.max_clip < std::numeric_limits<float>::infinity();
+        c.epi_tail.clip = has_clip;
+        if (c.epi_tail.qdq_scale > 0.0f || has_clip) {
+            constexpr int32_t kLo = std::is_same_v<TOut, uint8_t> ? 0 : -128;
+            constexpr int32_t kHi = std::is_same_v<TOut, uint8_t> ? 255 : 127;
+            c.epi_tail.inv_out_scale = 1.0f / c.out_scale;
+            c.epi_tail.out_zp = c.out_zp;
+            // The clip and the relu become the trap on the final code: the
+            // value -> code map is monotone, so a bound's code is where the
+            // store lands when the bound is hit. Relu is the code of zero.
+            int32_t lo = kLo;
+            int32_t hi = kHi;
+            if (attrs.epilogue.min_clip > -std::numeric_limits<float>::infinity()) {
+                lo = std::max(lo, i8_out_code(attrs.epilogue.min_clip, c.epi_tail.inv_out_scale,
+                                              c.out_zp, kLo, kHi));
+            }
+            if (attrs.epilogue.max_clip < std::numeric_limits<float>::infinity()) {
+                hi = std::min(hi, i8_out_code(attrs.epilogue.max_clip, c.epi_tail.inv_out_scale,
+                                              c.out_zp, kLo, kHi));
+            }
+            if (attrs.epilogue.type == EpilogueActivateType::Relu) {
+                lo = std::max(lo, c.out_zp);
+            }
+            c.epi_tail.out_lo = std::max(kLo, std::min(kHi, lo));
+            c.epi_tail.out_hi = std::max(kLo, std::min(kHi, hi));
+            c.epi_row_k = c.s_x;
+        }
     }
 }
 
@@ -742,7 +811,7 @@ template <class TAct, class TOut>
 bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int64_t ocn,
             int64_t ocnc, int kdim4, int32_t* acc_tile, int8_t* a_pack, const I8ATile& a,
             const int8_t* b_panel, int8_t* sme_a, TOut* fdst, const float* sb_ptr,
-            const float* col_bias_f, const int32_t* col_bias_i32)
+            const float* col_bias_f, const int32_t* col_bias_i32, const Int8EpiTail* tail)
 {
 #if defined(NNOPS_ARCH_SME)
     if (c.use_sme) {
@@ -783,8 +852,9 @@ bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int6
                              c.a_biased);
             tile_mma_pack_i8_epi(mc, static_cast<int>(ocnc), kdim4, fdst,
                                  static_cast<int64_t>(c.OC), a_pack, b_panel, /*ldb=*/0, sb_ptr,
-                                 c.qw->scale, c.s_x / c.out_scale, col_bias_i32, c.out_zp,
-                                 c.attrs->epilogue.type == EpilogueActivateType::Relu);
+                                 c.qw->scale, c.epi_row_k, col_bias_i32, c.out_zp,
+                                 c.attrs->epilogue.type == EpilogueActivateType::Relu,
+                                 tail);
             return true;
         }
     }
@@ -1021,6 +1091,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
     [[maybe_unused]] std::vector<float> bias_f;
     // The fused int8 store's per-column bias, rebuilt per oc block.
     [[maybe_unused]] std::vector<int32_t> epi_bias;
+    [[maybe_unused]] std::vector<float> epi_bias_f;
     // Same block-end clamp and step as the fp route: the blob holds one oc
     // block at a time and the kernel walks its panels at `slot` apart.
     const auto block_end = [&](int64_t ocn) {
@@ -1055,22 +1126,43 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
             }
         }
 #endif
-        // The fused int8 store's per-column bias, with the column term folded:
-        // bias[n] − (a_bias_offset + zp_a)·r_b[n]. A per-column constant across
-        // the tile and across pixels, so it is built once per oc block.
+        // The fused int8 store's per-column bias. A plain store folds the
+        // column term into the integer bias (the int8 row pass's form); a
+        // tailed store keeps the term in the accumulate and hands the bias
+        // over already scaled into the value domain, the fp row pass's
+        // `float(b[n]) * (s_a*s_b[n])`.
         const int32_t* col_bias_i32 = nullptr;
+        Int8EpiTail tail = c.epi_tail;
+        const bool tailed = c.epi_tail.qdq_scale > 0.0f || c.epi_tail.clip;
         if (c.epi_i8_kern) {
             if (epi_bias.size() < static_cast<size_t>(ocnc)) {
                 epi_bias.resize(static_cast<size_t>(ocnc));
             }
             const int64_t off = g * c.oc_per_group + ocn;
             const int32_t coef_rb = c.d + c.zp_x;
-            for (int64_t j = 0; j < ocnc; ++j) {
-                int32_t bv = ibias_g ? ibias_g[ocn + j] : 0;
-                if (c.col_term) {
-                    bv -= coef_rb * c.r_b_all[static_cast<size_t>(off + j)];
+            if (tailed) {
+                if (epi_bias_f.size() < static_cast<size_t>(ocnc)) {
+                    epi_bias_f.resize(static_cast<size_t>(ocnc));
                 }
-                epi_bias[static_cast<size_t>(j)] = bv;
+                for (int64_t j = 0; j < ocnc; ++j) {
+                    const int32_t cterm =
+                        c.col_term ? coef_rb * c.r_b_all[static_cast<size_t>(off + j)] : 0;
+                    epi_bias[static_cast<size_t>(j)] = -cterm;
+                    const float sw = c.qw->scale_data != nullptr
+                                         ? c.qw->scale_data[static_cast<size_t>(off + j)]
+                                         : c.qw->scale;
+                    epi_bias_f[static_cast<size_t>(j)] =
+                        static_cast<float>(ibias_g ? ibias_g[ocn + j] : 0) * (c.s_x * sw);
+                }
+                tail.bias = epi_bias_f.data();
+            } else {
+                for (int64_t j = 0; j < ocnc; ++j) {
+                    int32_t bv = ibias_g ? ibias_g[ocn + j] : 0;
+                    if (c.col_term) {
+                        bv -= coef_rb * c.r_b_all[static_cast<size_t>(off + j)];
+                    }
+                    epi_bias[static_cast<size_t>(j)] = bv;
+                }
             }
             col_bias_i32 = epi_bias.data();
         }
@@ -1117,7 +1209,7 @@ template <class TAct, class TOut> void run_i8_task(const I8ConvCtx<TAct, TOut>& 
 
                     const bool epi_done =
                         i8_mma(c, g, icn, mc, ocn, ocnc, kdim4, acc_tile, a_pack, a, b_panel,
-                               sme_a.data(), dst, sb_ptr, col_bias_f, col_bias_i32);
+                               sme_a.data(), dst, sb_ptr, col_bias_f, col_bias_i32, &tail);
                     if (!is_last_icn) {
                         continue;
                     }

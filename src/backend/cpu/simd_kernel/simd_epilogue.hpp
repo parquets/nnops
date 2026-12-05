@@ -1022,7 +1022,7 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         if (vec_epi) {
             if (ep.qdq_scale > 0.0f) {
                 const float32x4_t z = vdupq_n_f32(static_cast<float>(ep.qdq_zero_point));
-                f = vaddq_f32(vrndnq_f32(vfmaq_f32(z, f, vdupq_n_f32(1.0f / ep.qdq_scale))), z);
+                f = vrndnq_f32(vfmaq_f32(z, f, vdupq_n_f32(1.0f / ep.qdq_scale)));
                 f = vminq_f32(vmaxq_f32(f, vdupq_n_f32(static_cast<float>(ep.qdq_min))),
                               vdupq_n_f32(static_cast<float>(ep.qdq_max)));
                 f = vmulq_f32(vsubq_f32(f, z), vdupq_n_f32(ep.qdq_scale));
@@ -1035,6 +1035,13 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
             } else if (ep.type == EpilogueActivateType::LeakyRelu) {
                 const float32x4_t slope = vmulq_f32(f, vdupq_n_f32(ep.alpha));
                 f = vbslq_f32(vcgtq_f32(f, vdupq_n_f32(0.0f)), f, slope);
+            } else if (ep.type == EpilogueActivateType::HardSwish) {
+                // x * relu6(x + 3) * (beta / 6), the scalar's and the x86
+                // helper's operation order.
+                const float32x4_t relu6 = vminq_f32(
+                    vmaxq_f32(vaddq_f32(f, vdupq_n_f32(3.0f)), vdupq_n_f32(0.0f)),
+                    vdupq_n_f32(6.0f));
+                f = vmulq_f32(vmulq_f32(f, relu6), vdupq_n_f32(ep.beta / 6.0f));
             }
         } else {
             f = vminq_f32(vmaxq_f32(f, vmin), vmax);
