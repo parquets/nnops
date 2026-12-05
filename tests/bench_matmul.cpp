@@ -72,6 +72,7 @@
 #include "backend/cpu/aarch64/sme/mma_sme.hpp"    // cpu::aarch64::available_sme — the SME A/B gate
 #include "detail/bench_knobs.hpp"                 // disable_sme — the A/B pin
 #include "backend/cpu/simd_kernel/simd_quant.hpp" // quant_kernel::quantization (the dq quantize pass)
+#include "backend/cpu/simd_kernel/simd_epilogue.hpp" // epilogue_inplace — the packed-arm activation
 #include "common/bench_harness.hpp"
 #include "common/free_bench_op.hpp"
 #include "common/cpu_pool.hpp"
@@ -620,7 +621,7 @@ struct RouteAB {
     bool pack_a;
 
     RouteAB(int64_t m, int64_t k, int64_t n, bool transpose_a, uint64_t seed,
-            int64_t pad_a = 0)
+            int64_t pad_a = 0, EpilogueActivateType epi = EpilogueActivateType::None)
         : M(m), N(n), K(k) {
         const int64_t a_rows = transpose_a ? k : m;
         const int64_t a_cols = transpose_a ? m : k;
@@ -634,6 +635,7 @@ struct RouteAB {
 
         MatMulAttributes attrs{};
         attrs.transpose_a = transpose_a;
+        attrs.epilogue.type = epi;
         op = MatMulOp::create(attrs, Backend::CPU);
 
         const TensorDesc arr[] = {a.desc(), b.desc()};
@@ -1855,26 +1857,20 @@ NNOPS_BENCH(matmul_f32_vit_qkv) {
     run(false, "[197,768]");
 }
 
-NNOPS_BENCH(matmul_f32_vit_mlp) {
-    // The transformer block's GEMMs at the shapes the ViT/DepthAnything graphs
-    // run them, with the weight prepacked the way MatMulLayer prepares it at
-    // plan time. Both arms are the same kernel; the difference is the per-call
-    // B pack the packed blob saves.
-    const struct {
-        const char* tag;
-        int64_t M, K, N;
-    } shapes[] = {
-        {"vit qkv ", 197, 768, 2304},
-        {"vit mlp1", 197, 768, 3072},
-        {"vit mlp2", 197, 3072, 768},
-        {"vit proj", 197, 768, 768},
-        {"da qkv  ", 1370, 384, 1152},
-        {"da proj ", 1370, 384, 384},
-        {"da mlp1 ", 1370, 384, 1536},
-        {"da mlp2 ", 1370, 1536, 384},
-    };
-    for (const auto& s : shapes) {
-        RouteAB<float> r(s.M, s.K, s.N, /*transpose_a=*/false, 7);
+namespace {
+
+struct GemmShape {
+    const char* tag;
+    int64_t M, K, N;
+    EpilogueActivateType epi = EpilogueActivateType::None;
+};
+
+/// The packed-B arm for a table of point shapes: prepack the weight the way
+/// MatMulLayer prepares a constant one, then time op->compute against it.
+void bench_prepacked_shapes(const GemmShape* shapes, int64_t count) {
+    for (int64_t si = 0; si < count; ++si) {
+        const GemmShape& s = shapes[si];
+        RouteAB<float> r(s.M, s.K, s.N, /*transpose_a=*/false, 7, /*pad_a=*/0, s.epi);
         const TensorView bq[] = {r.b};
         TensorView q;
         TensorView oq[] = {q};
@@ -1915,10 +1911,96 @@ NNOPS_BENCH(matmul_f32_vit_mlp) {
             std::sort(v.begin(), v.end());
             return v[v.size() / 2];
         };
-        std::printf("  %s %5lldx%5lldx%5lld  raw=%7.1f  packed=%7.1f GFLOPS  p/r=%.3f\n",
+        std::printf("  %s %5lldx%5lldx%5lld epi=%d  raw=%7.1f  packed=%7.1f GFLOPS  p/r=%.3f\n",
                     s.tag, static_cast<long long>(s.M),
                     static_cast<long long>(s.K), static_cast<long long>(s.N),
-                    median(raw), median(pk), median(pk) / median(raw));
+                    static_cast<int>(s.epi), median(raw), median(pk),
+                    median(pk) / median(raw));
+    }
+}
+
+}  // namespace
+
+NNOPS_BENCH(matmul_f32_vit_mlp) {
+    // The transformer block's GEMMs at the shapes the ViT/DepthAnything graphs
+    // run them, with the weight prepacked the way MatMulLayer prepares it at
+    // plan time. Both arms are the same kernel; the difference is the per-call
+    // B pack the packed blob saves.
+    static const GemmShape shapes[] = {
+        {"vit qkv ", 197, 768, 2304},
+        {"vit mlp1", 197, 768, 3072},
+        {"vit mlp2", 197, 3072, 768},
+        {"vit proj", 197, 768, 768},
+        {"da qkv  ", 1370, 384, 1152},
+        {"da proj ", 1370, 384, 384},
+        {"da mlp1 ", 1370, 384, 1536},
+        {"da mlp2 ", 1370, 1536, 384},
+    };
+    bench_prepacked_shapes(shapes, static_cast<int64_t>(sizeof(shapes) / sizeof(shapes[0])));
+}
+
+NNOPS_BENCH(matmul_f32_swin) {
+    // Swin-T's block GEMMs at the shapes nninfer runs them: the window batch
+    // flattens into one M, so stage k is (windows*49) rows. Every shape lands
+    // at the plan's square-shape rate except the M=49 tail (B streamed once per
+    // panel at a 49-row A), which both we and MLAS lose.
+    static const GemmShape shapes[] = {
+        {"s1 mlp1 ", 3136, 96, 384},
+        {"s1 mlp2 ", 3136, 384, 96},
+        {"s1 qkv  ", 3136, 96, 288},
+        {"s1 proj ", 3136, 96, 96},
+        {"s2 mlp1 ", 784, 192, 768},
+        {"s2 mlp2 ", 784, 768, 192},
+        {"s2 qkv  ", 784, 192, 576},
+        {"s2 proj ", 784, 192, 192},
+        {"s3 mlp1 ", 196, 384, 1536},
+        {"s3 mlp2 ", 196, 1536, 384},
+        {"s3 qkv  ", 196, 384, 1152},
+        {"s3 proj ", 196, 384, 384},
+        {"s4 mlp1 ", 49, 768, 3072},
+        {"s4 mlp2 ", 49, 3072, 768},
+        {"s4 qkv  ", 49, 768, 2304},
+        {"s4 proj ", 49, 768, 768},
+    };
+    bench_prepacked_shapes(shapes, static_cast<int64_t>(sizeof(shapes) / sizeof(shapes[0])));
+
+    // The graph folds the exact GELU into mlp.0's write-back (epi=10), so that
+    // node's time is the GEMM plus an elementwise pass over the full output.
+    // ORT bills the same work as a separate Gelu node; the pair of rows below
+    // splits the epilogue out of the in-graph comparison.
+    static const GemmShape gelu[] = {
+        {"s1 mlp1g", 3136, 96, 384, EpilogueActivateType::GeluExact},
+        {"s2 mlp1g", 784, 192, 768, EpilogueActivateType::GeluExact},
+        {"s3 mlp1g", 196, 384, 1536, EpilogueActivateType::GeluExact},
+        {"s4 mlp1g", 49, 768, 3072, EpilogueActivateType::GeluExact},
+    };
+    bench_prepacked_shapes(gelu, static_cast<int64_t>(sizeof(gelu) / sizeof(gelu[0])));
+}
+
+NNOPS_BENCH(matmul_epilogue_erf) {
+    // The exact-GELU pass over a value sweep: v_erf's exp falls in the f32
+    // denormal band for an input of ~13.2-14.4 (u = |x|/√2 ≈ 9.3-10.2), and
+    // denormal arithmetic is 30-100x slower without FTZ/DAZ. The exponent floor
+    // at -80 should make every row read the same ns/elt; a cliff at 13.5 is the
+    // regression this row exists to catch.
+    Epilogue ep{};
+    ep.type = EpilogueActivateType::GeluExact;
+    constexpr int64_t M = 196, N = 1536;
+    std::vector<float> buf(static_cast<size_t>(M * N), 0.5f);
+    for (float fill : {0.5f, 5.0f, 10.0f, 12.0f, 13.0f, 13.5f, 14.0f, 14.5f, 15.0f, 16.0f, 20.0f, 30.0f}) {
+        std::fill(buf.begin(), buf.end(), fill);
+        const auto pass = [&] {
+            nnops::backend::cpu::epilogue_inplace(
+                static_cast<int>(M), static_cast<int>(N), buf.data(), static_cast<int>(N),
+                static_cast<const float*>(nullptr), ep);
+        };
+        for (int i = 0; i < 2; ++i) pass();
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < 5; ++i) pass();
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 5;
+        std::printf("  fill %5.1f  %7.3f ms  %.3f ns/elt\n", fill, ms,
+                    ms * 1e6 / static_cast<double>(M * N));
     }
 }
 

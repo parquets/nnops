@@ -613,6 +613,17 @@ NNOPS_TEST(unary_erfc) {
                     [](float x) { return std::erfc(x); });
 }
 
+NNOPS_TEST(unary_erf_denormal_band) {
+    // erf feeds the exact-GELU epilogue. Around |x| = 13.2-14.4 the erfc
+    // approximation's exp() argument (p - u²) falls in the f32 denormal range;
+    // the exponent floor at -80 in v_erf exists so those lanes stay fast, and
+    // the value must still be ±1 to the last f32 bit.
+    check_unary_f32(UnaryType::Erf,
+                    {12.0f, 13.0f, 13.2f, 13.5f, 14.0f, 14.4f, 14.5f, 15.0f, 20.0f,
+                     -13.5f, -14.0f},
+                    [](float x) { return std::erf(x); }, 1e-7f);
+}
+
 NNOPS_TEST(unary_new_types_random_sweep) {
     // A width that is not a multiple of the lane count, so the scalar tail runs
     // after the vector body.

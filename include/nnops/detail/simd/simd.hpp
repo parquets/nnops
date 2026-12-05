@@ -206,7 +206,16 @@ inline v_f32x8 v_erf(const v_f32x8& x)
     p = v_fmadd(p, t, v_set1_f32x8(-1.26551223f));
 
     // t·exp(-u² + p), with the u² term folded in: exp(-u*u + p).
-    const v_f32x8 erfc = v_mul(t, v_exp(v_fmadd(v_neg(u), u, p)));
+    //
+    // The argument is floored at -80, for the reason the softmax row has the
+    // same floor (see simd_softmax.hpp): for u in ~(9.3, 10.2) — an input
+    // magnitude of ~13.2-14.4 — exp lands in the f32 denormal range, and an
+    // x86 without FTZ/DAZ runs those lanes 30-100x slower. exp(-80) is a
+    // normal number, erfc is then at most 1.8e-35, and 1 - erfc rounds to
+    // exactly 1.0f, which is what the denormal band produced anyway: the
+    // output is unchanged, the cliff is gone (measured 52.3 -> 0.70 ns/elt at
+    // the worst input).
+    const v_f32x8 erfc = v_mul(t, v_exp(v_max(v_fmadd(v_neg(u), u, p), v_set1_f32x8(-80.0f))));
     const v_f32x8 magnitude = v_sub(v_set1_f32x8(1.0f), erfc);
     return v_or(v_and(x, v_set1_f32x8(-0.0f)), v_abs(magnitude));
 }
