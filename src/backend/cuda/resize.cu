@@ -100,9 +100,12 @@ __device__ inline int64_t rsz_nearest(int64_t o, int64_t in_size, int64_t out_si
     return rsz_clamp(i, in_size);
 }
 
-/// The two neighbours and the weight of the upper/right one. Clamping the near
-/// index *before* the step is what folds an outside tap's weight into the border
-/// pixel; doing it the other way round moves the edge pixel.
+/// The two neighbours and the weight of the upper/right one. Both taps clamp
+/// independently, the way the ONNX reference (and onnxruntime) does: index clip
+/// after the floor, weight from the unclamped fraction. Clamping the base and
+/// taking *its* successor instead would interpolate toward the interior when
+/// the coordinate is negative (half_pixel's upsampled border), where the
+/// reference replicates the edge sample.
 struct LinearTap {
     int64_t i0, i1;
     float w;
@@ -112,9 +115,10 @@ __device__ inline LinearTap rsz_linear_tap(int64_t o, int64_t in_size, int64_t o
 {
     const float src = rsz_src(o, in_size, out_size, mode);
     const float floored = floorf(src);
+    const int64_t base = int64_t(floored);
     LinearTap t;
-    t.i0 = rsz_clamp(int64_t(floored), in_size);
-    t.i1 = rsz_clamp(t.i0 + 1, in_size);
+    t.i0 = rsz_clamp(base, in_size);
+    t.i1 = rsz_clamp(base + 1, in_size);
     t.w = src - floored;
     return t;
 }

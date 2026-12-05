@@ -152,6 +152,17 @@ NNOPS_TEST(cuda_resize_3d) {
     run_case(c, "cuda_resize_3d");
 }
 
+NNOPS_TEST(cuda_resize_linear_half_pixel_border) {
+    // Half-pixel upsampling puts the first output taps at negative source
+    // coordinates; the CPU (and ONNX) clamp each tap after the floor, so the
+    // border replicates the edge sample. This case is what pins the CUDA tap
+    // walk to it.
+    RszCase c;
+    c.c = 32; c.mode = ResizeMode::Linear;
+    c.ih = 2; c.iw = 2; c.oh = 8; c.ow = 8;
+    run_case(c, "cuda_resize_linear_half_pixel_border");
+}
+
 NNOPS_TEST(cuda_resize_add_to) {
     RszCase c;
     c.add_to = true;     c.c = 32;
