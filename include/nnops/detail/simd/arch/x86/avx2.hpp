@@ -304,6 +304,15 @@ inline v_f32x8x2_t v_deinterleave_f32x8(const float* src) {
     return {v_f32x8(even), v_f32x8(odd)};
 }
 
+/// Interleave two 8-lane vectors: lane 2i is a[i], lane 2i+1 is b[i]. The
+/// result spans 16 lanes, returned as {first 8, second 8}.
+inline v_f32x8x2_t v_interleave_f32x8(v_f32x8 a, v_f32x8 b) {
+    const __m256 lo = _mm256_unpacklo_ps(a.val, b.val);
+    const __m256 hi = _mm256_unpackhi_ps(a.val, b.val);
+    return {v_f32x8(_mm256_permute2f128_ps(lo, hi, 0x20)),
+            v_f32x8(_mm256_permute2f128_ps(lo, hi, 0x31))};
+}
+
 inline v_f32x4 v_load_even_f32x4(const float* src) {
     return v_deinterleave_f32x4(src).even;
 }

@@ -31,6 +31,7 @@ set(NNOPS_CPU_SOURCES
     ops/multi_latent_attention.cpp
     ops/quant_linear.cpp
     ops/concat.cpp
+    ops/channel_shuffle.cpp
     ops/argminmax.cpp
     ops/topk.cpp
     ops/rope.cpp
@@ -73,6 +74,7 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/grid_sample.cpp
     backend/cpu/quant_linear.cpp
     backend/cpu/concat.cpp
+    backend/cpu/channel_shuffle.cpp
     backend/cpu/argminmax.cpp
     backend/cpu/topk.cpp
     backend/cpu/rope.cpp

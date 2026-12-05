@@ -220,6 +220,12 @@ inline v_f16x8x2_t v_deinterleave(const half* p) {
     return v_deinterleave_f16x8(reinterpret_cast<const uint16_t*>(p));
 }
 
+/// The deinterleave inverse: the 16 lanes of {a0,b0,a1,b1,...} split into
+/// the first 8 and the last 8.
+inline v_f32x8x2_t v_interleave(v_f32x8 a, v_f32x8 b) {
+    return v_interleave_f32x8(a, b);
+}
+
 inline v_f32x8 v_load_even(const float* p) {
     return v_load_even_f32x8(p);
 }

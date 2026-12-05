@@ -38,6 +38,7 @@ set(TEST_SOURCES
     test_grid_sample.cpp
     test_quant_linear.cpp
     test_concat.cpp
+    test_channel_shuffle.cpp
     test_argminmax.cpp
     test_topk.cpp
     test_rope.cpp

@@ -505,6 +505,13 @@ inline v_f16x8x2_t v_deinterleave_f16x8(const uint16_t* src) {
     return {v_f16x8(v.val[0]), v_f16x8(v.val[1])};
 }
 
+/// Interleave two 8-lane vectors: lane 2i is a[i], lane 2i+1 is b[i]. The
+/// result spans 16 lanes, returned as {first 8, second 8}.
+inline v_f32x8x2_t v_interleave_f32x8(v_f32x8 a, v_f32x8 b) {
+    return {v_f32x8(vzip1q_f32(a.lo, b.lo), vzip2q_f32(a.lo, b.lo)),
+            v_f32x8(vzip1q_f32(a.hi, b.hi), vzip2q_f32(a.hi, b.hi))};
+}
+
 inline v_f32x4 v_load_even_f32x4(const float* src) {
     return v_deinterleave_f32x4(src).even;
 }
