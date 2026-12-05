@@ -27,7 +27,7 @@
 /// difference between ~700 and ~1125 GFLOPS f32. Padding past @p nc is zeroed
 /// by the pack; the kernel's predicates keep it out of the accumulator anyway.
 ///
-/// Only SVL 64 bytes (16 f32 lanes) is supported; available_sme() says so.
+/// Only SVL 64 bytes (16 f32 lanes) and SME2 are supported; available_sme() says so.
 ///
 /// The kernels compile only when the build enabled SME (`NNOPS_ENABLE_SME`
 /// defines `NNOPS_ARCH_SME`), and every entry point is called behind
@@ -69,7 +69,7 @@ inline constexpr int sme_fp_nr = 2 * sme_za_n;
 namespace sme_detail {
 
 /// The streaming vector length, asked of the hardware in streaming mode. Safe
-/// only after cpu_has_sme().
+/// only after cpu_has_sme2().
 __arm_locally_streaming __attribute__((target("+sme2")))
 inline size_t probe_svl() noexcept
 {
@@ -85,13 +85,18 @@ inline svfloat32_t clamp_v(svbool_t pg, svfloat32_t v, svfloat32_t lo, svfloat32
 
 } // namespace sme_detail
 
-/// True when the binary carries the kernels, the CPU has SME, and the streaming
-/// vector length is the 64 bytes the kernels are written for.
+/// True when the binary carries the kernels, the CPU has SME2, and the
+/// streaming vector length is the 64 bytes the kernels are written for.
+///
+/// SME2, not SME: the kernels use the four-tile ZA forms and the multi-vector
+/// SME2 instructions (`target("+sme2")` throughout), which an SME1-only core
+/// does not implement — gating on FEAT_SME alone put them on such a core and
+/// faulted inside the first ZA kernel.
 inline bool available_sme() noexcept
 {
     // Device-wide verdict, cached; the experiment knob below is read per call.
     static const bool on = [] {
-        if (!simd::cpu_has_sme()) {
+        if (!simd::cpu_has_sme2()) {
             return false;
         }
         // The kernels assume 16 f32 lanes; a wider SVL needs a retiled kernel.
