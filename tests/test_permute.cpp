@@ -148,6 +148,77 @@ NNOPS_TEST(permute_4d_nchw_to_nhwc) {
     NNOPS_EXPECT_NEAR(out_buf[5], 10.0f, 1e-5f);
 }
 
+NNOPS_TEST(permute_4d_nhwc_to_nchw) {
+    // [2, 3, 5, 4] → [2, 4, 3, 5], perm = [0, 3, 1, 2]: the channel move with
+    // the spatial dims in order, i.e. the (H·W, C) → (C, H·W) matrix per batch.
+    // Uneven dims keep the tiled path's partial tiles live.
+    const int64_t N = 2, H = 3, W = 5, C = 4;
+    auto [in_vec, input] = test::make_random_tensor({N, H, W, C}, -1.0f, 1.0f, 515);
+
+    PermuteAttributes attrs;
+    const int64_t p[] = {0, 3, 1, 2};
+    attrs.perm = std::span<const int64_t>(p, 4);
+
+    const TensorDesc in_arr[] = {input.desc()};
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[1], C);
+    NNOPS_EXPECT_EQ(desc0.dims[2], H);
+    NNOPS_EXPECT_EQ(desc0.dims[3], W);
+
+    std::vector<float> out_buf(static_cast<size_t>(N * C * H * W));
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
+    const TensorView ins[] = {input};
+    permute(attrs, output, ins[0]);
+
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t c = 0; c < C; ++c) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t w = 0; w < W; ++w) {
+                    const float expected = in_vec[static_cast<size_t>(
+                        n * (H * W * C) + h * (W * C) + w * C + c)];
+                    const float result = out_buf[static_cast<size_t>(
+                        n * (C * H * W) + c * (H * W) + h * W + w)];
+                    NNOPS_EXPECT_NEAR(result, expected, 1e-5f);
+                }
+            }
+        }
+    }
+}
+
+NNOPS_TEST(permute_3d_chw_to_hwc) {
+    // [3, 2, 4] → [2, 4, 3], perm = [1, 2, 0]: the inverse channel move at
+    // rank 3, a single (C, H·W) → (H·W, C) matrix.
+    const int64_t C = 3, H = 2, W = 4;
+    auto [in_vec, input] = test::make_random_tensor({C, H, W}, -1.0f, 1.0f, 616);
+
+    PermuteAttributes attrs;
+    const int64_t p[] = {1, 2, 0};
+    attrs.perm = std::span<const int64_t>(p, 3);
+
+    const TensorDesc in_arr[] = {input.desc()};
+    TensorDesc desc0;
+    permute_output_desc(attrs, in_arr, desc0);
+    NNOPS_EXPECT_EQ(desc0.dims[0], H);
+    NNOPS_EXPECT_EQ(desc0.dims[1], W);
+    NNOPS_EXPECT_EQ(desc0.dims[2], C);
+
+    std::vector<float> out_buf(static_cast<size_t>(C * H * W));
+    TensorView output = test::make_channel_first(desc0, out_buf.data());
+    const TensorView ins[] = {input};
+    permute(attrs, output, ins[0]);
+
+    for (int64_t c = 0; c < C; ++c) {
+        for (int64_t h = 0; h < H; ++h) {
+            for (int64_t w = 0; w < W; ++w) {
+                const float expected = in_vec[static_cast<size_t>(c * H * W + h * W + w)];
+                const float result = out_buf[static_cast<size_t>(h * W * C + w * C + c)];
+                NNOPS_EXPECT_NEAR(result, expected, 1e-5f);
+            }
+        }
+    }
+}
+
 NNOPS_TEST(permute_identity) {
     const int64_t shape[] = {2, 3, 4, 5};
     auto [in_vec, input] = test::make_random_tensor(shape, -1.0f, 1.0f, 222);

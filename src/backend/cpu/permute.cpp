@@ -3,15 +3,22 @@
 ///
 /// Dense data: each output element comes from a permuted input position. Two
 /// routes, picked from `perm`:
-///   1. Last-two-dims swap (perm[i]==i for i<rank-2, and the last two
-///      exchanged): tiled 8x8 SIMD transpose via kernel::tiled_transpose_2d,
-///      batched over all leading dims. Covers 2D transpose and
-///      batched (B,M,K)->(B,K,M).
+///   1. A batched matrix transpose (tiled 8x8 SIMD via
+///      kernel::tiled_transpose_2d). Two spellings, both dense slices of a
+///      (batch, M, K) view:
+///        - last-two-dims swap: perm[i]==i for i<rank-2 and the last two
+///          exchanged. Covers 2D transpose and batched (B,M,K)->(B,K,M).
+///        - channel move with the spatial dims in order: (…,H,W,C) ->
+///          (…,C,H,W), i.e. perm[] = …,(rank-1),(rank-2),(rank-3), and its
+///          inverse (…,C,H,W) -> (…,H,W,C). As a matrix the two are
+///          (H·W, C) -> (C, H·W) and back. This is the relayout a channel-last
+///          conv needs at a channel-first boundary; the scalar walk it used to
+///          take was 6x slower on a 600x800 output.
 ///   2. General n-D: scalar strided copy, parallel over the outer index; a row
 ///      whose innermost output dim maps to input stride 1 is a memcpy.
 ///
-/// The batch stride between slices is M*K: dense data makes dims rank-2 and
-/// rank-1 the innermost and contiguous. A pitched row or a spatial view
+/// The batch stride between slices is M*K: dense data makes the two
+/// transposed dims innermost and contiguous. A pitched row or a spatial view
 /// breaks that, so the tiled route is gated on both operands being compact and
 /// such a call falls through to the stride-driven walk.
 
@@ -32,31 +39,20 @@ bool is_compact(const TensorView& v) { return is_compact_view(v); }
 
 } // anonymous namespace
 
+/// Transpose `batch` dense [M × K] slices to [K × M]: the tiled kernel, one
+/// matrix per task.
 template <typename T>
-void permute_last_two_swap_impl(TensorView& output, std::span<const TensorView> inputs,
-                                const ComputeContext& ctx)
+void permute_batched_transpose_impl(TensorView& output, std::span<const TensorView> inputs,
+                                    int64_t batch, int64_t M, int64_t K,
+                                    const ComputeContext& ctx)
 {
-    const auto& input = inputs[0];
-    const int64_t rank = input.rank();
-
-    int64_t batch = 1;
-    for (int64_t i = 0; i < rank - 2; ++i) {
-        batch *= input.shape(i);
-    }
-
-    const int64_t M = input.shape(rank - 2);
-    const int64_t K = input.shape(rank - 1);
+    const T* in_ptr = inputs[0].ptr<T>();
+    T* out_ptr = output.ptr<T>();
     const int64_t slice_elems = M * K;
 
-    const T* in_ptr = input.ptr<T>();
-    T* out_ptr = output.ptr<T>();
-
-    const int64_t in_batch_stride = slice_elems;
-    const int64_t out_batch_stride = slice_elems;
-
     auto body = [&](int64_t b) {
-        kernel::tiled_transpose_2d<T>(in_ptr + b * in_batch_stride, out_ptr + b * out_batch_stride,
-                                      M, K, K, M);
+        kernel::tiled_transpose_2d<T>(in_ptr + b * slice_elems, out_ptr + b * slice_elems, M, K,
+                                      K, M);
     };
 
     ctx.cpu.run(0, batch, body);
@@ -140,21 +136,53 @@ Status permute_cpu(const PermuteAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto dtype = inputs[0].data_type();
-    const int64_t rank = inputs[0].rank();
+    const auto& input = inputs[0];
+    const int64_t rank = input.rank();
 
-    bool is_last_two_swap = (rank >= 2);
-    if (is_last_two_swap) {
+    // A batched matrix transpose, in either spelling. `batch == 0` means the
+    // stored copy no longer indexes as dense (batch, M, K) slices.
+    int64_t batch = 0, M = 0, K = 0;
+    if (rank >= 2 && attrs.perm[static_cast<size_t>(rank - 2)] == rank - 1 &&
+        attrs.perm[static_cast<size_t>(rank - 1)] == rank - 2) {
+        bool outer_identity = true;
         for (int64_t i = 0; i < rank - 2; ++i) {
-            if (attrs.perm[static_cast<size_t>(i)] != i) {
-                is_last_two_swap = false;
-                break;
+            outer_identity = outer_identity && attrs.perm[static_cast<size_t>(i)] == i;
+        }
+        if (outer_identity) {
+            batch = 1;
+            for (int64_t i = 0; i < rank - 2; ++i) {
+                batch *= input.shape(i);
             }
+            M = input.shape(rank - 2);
+            K = input.shape(rank - 1);
         }
-        if (is_last_two_swap) {
-            is_last_two_swap = (attrs.perm[static_cast<size_t>(rank - 2)] == rank - 1 &&
-                                attrs.perm[static_cast<size_t>(rank - 1)] == rank - 2) &&
-                               is_compact(inputs[0]) && is_compact(output);
+    }
+    if (batch == 0 && rank >= 3) {
+        bool outer_identity = true;
+        for (int64_t i = 0; i < rank - 3; ++i) {
+            outer_identity = outer_identity && attrs.perm[static_cast<size_t>(i)] == i;
         }
+        const int64_t p0 = attrs.perm[static_cast<size_t>(rank - 3)];
+        const int64_t p1 = attrs.perm[static_cast<size_t>(rank - 2)];
+        const int64_t p2 = attrs.perm[static_cast<size_t>(rank - 1)];
+        if (outer_identity &&
+            ((p0 == rank - 1 && p1 == rank - 3 && p2 == rank - 2) ||
+             (p0 == rank - 2 && p1 == rank - 1 && p2 == rank - 3))) {
+            batch = 1;
+            for (int64_t i = 0; i < rank - 3; ++i) {
+                batch *= input.shape(i);
+            }
+            // (…,H,W,C) -> (…,C,H,W): rows H·W, columns C; the inverse is the
+            // same matrix the other way round.
+            const bool last_to_rank3 = p0 == rank - 1;
+            M = last_to_rank3 ? input.shape(rank - 3) * input.shape(rank - 2)
+                              : input.shape(rank - 3);
+            K = last_to_rank3 ? input.shape(rank - 1)
+                              : input.shape(rank - 2) * input.shape(rank - 1);
+        }
+    }
+    if (batch > 0 && !(is_compact(input) && is_compact(output))) {
+        batch = 0;
     }
 
     // The tiled 8x8 transpose is an fp kernel; every other dtype (and every
@@ -162,10 +190,10 @@ Status permute_cpu(const PermuteAttributes& attrs, TensorView& output,
     // dtype-generic.
     const bool fp = dtype == DataType::f32 || dtype == DataType::f16 ||
                     (dtype == DataType::bf16 && nnops::detail::bf16_cpu_enabled);
-    if (is_last_two_swap && fp) {
+    if (batch > 0 && fp) {
         dispatch_f32_f16(dtype, "permute_cpu", [&](auto tag) {
             using T = typename decltype(tag)::type;
-            permute_last_two_swap_impl<T>(output, inputs, ctx);
+            permute_batched_transpose_impl<T>(output, inputs, batch, M, K, ctx);
         });
         return Status::ok;
     }
