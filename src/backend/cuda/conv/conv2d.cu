@@ -1098,20 +1098,20 @@ __global__ void conv_weight_transpose_kernel(const Elem* __restrict__ src, Elem*
 /// sliced one.
 ///
 /// Returns false when the call is outside the pose; the conv kernel runs then.
-bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
-                         const TensorView& wgt, TensorView& output,
-                         const TensorView* bias, cudaStream_t stream)
+Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
+                           const TensorView& wgt, TensorView& output,
+                           const TensorView* bias, cudaStream_t stream)
 {
     if (attrs.kernel_size[0] != 1 || attrs.kernel_size[1] != 1 ||
         attrs.stride[0] != 1 || attrs.stride[1] != 1 ||
         attrs.dilation[0] != 1 || attrs.dilation[1] != 1 ||
         pad_begin(attrs, 0) != 0 || pad_end(attrs, 0) != 0 ||
         pad_begin(attrs, 1) != 0 || pad_end(attrs, 1) != 0 || attrs.groups != 1) {
-        return false;
+        return Status::unsupported;
     }
     const int knob = ::nnops::detail::cuda_conv_pw.load(std::memory_order_relaxed);
     if (knob == 0) {
-        return false;
+        return Status::unsupported;
     }
 
     const int64_t ic = act.shape(3);
@@ -1123,20 +1123,20 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     // A: pixels x channels, one row per pixel; C: the same rows of the output.
     if (act.stride_elems(3) != 1 || act.stride_elems(2) != ic ||
         act.stride_elems(1) != iw * ic || act.stride_elems(0) != ih * iw * ic) {
-        return false;
+        return Status::unsupported;
     }
     if (output.stride_elems(3) != 1 || output.stride_elems(2) != oc ||
         output.stride_elems(1) != ow * oc || output.stride_elems(0) != oh * ow * oc) {
-        return false;
+        return Status::unsupported;
     }
     // B n-major: HWIO's oc axis contiguous and its ic row OC long.
     if (wgt.stride_elems(3) != 1 || wgt.stride_elems(2) != oc) {
-        return false;
+        return Status::unsupported;
     }
 
     const int64_t m = act.shape(0) * ih * iw;
     if (m <= 0 || m > (int64_t(1) << 30) || ic <= 0 || oc <= 0) {
-        return false;
+        return Status::unsupported;
     }
     // The knob's 1 forces the arm through this gate so a bench can price both
     // engines on a shape the rule declines; the automatic route stops here.
@@ -1146,7 +1146,7 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
                           (fp32 || ic >= kConvPointwiseF16DeepIc ||
                            (ic >= 256 && m >= kConvPointwiseF16WidePixels));
         if (!take) {
-            return false;
+            return Status::unsupported;
         }
     }
 
@@ -1204,10 +1204,15 @@ bool conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
 
     const Status st = dense_gemm_status(p, act.data_type(), /*transpose_a=*/false,
                                         /*transpose_b=*/fws.ptr != nullptr, stream);
+    if (st != Status::ok && std::getenv("NNOPS_CONV_LOG") != nullptr) {
+        std::fprintf(stderr,
+                     "conv2d: pointwise gemm declined: m=%d n=%d k=%d lda=%d ldb=%d st=%s\n",
+                     int(p.m), int(p.n), int(p.k), int(p.lda), int(p.ldb), to_string(st));
+    }
     if (fws.ptr != nullptr) {
         detail::gemm_workspace_free(fws, stream);
     }
-    return st == Status::ok;
+    return st;
 }
 
 } // namespace
@@ -1247,8 +1252,10 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
 
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    if (conv_pointwise_gemm(attrs, act, wgt, output, bias, stream)) {
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    const Status pointwise =
+        conv_pointwise_gemm(attrs, act, wgt, output, bias, stream);
+    if (pointwise != Status::unsupported) {
+        return pointwise;
     }
 
     ConvParams p;
@@ -1338,7 +1345,19 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     } else {
         launch_conv_f(p, stream);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        if (std::getenv("NNOPS_CONV_LOG") != nullptr) {
+            std::fprintf(stderr,
+                         "conv2d: cuda %s (n=%d ic=%d oc=%d hw=%dx%d k=%dx%d g=%d stride=%d,%d "
+                         "pad=%d,%d has_bias=%d add_to=%d epi=%d)\n",
+                         cudaGetErrorString(err), p.batch, p.ic, p.oc, p.ih, p.iw, p.kh, p.kw,
+                         p.groups, p.sh, p.sw, p.ph, p.pw, int(p.bias != nullptr),
+                         int(p.add_to), int(p.epilogue));
+        }
+        return Status::internal;
+    }
+    return Status::ok;
 }
 
 } // namespace nnops::backend::cuda
