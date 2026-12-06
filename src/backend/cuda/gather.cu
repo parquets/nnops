@@ -98,6 +98,43 @@ __global__ void gather_rows_kernel(const T* __restrict__ data, const I* __restri
     }
 }
 
+/// The rows kernel with one 16-byte unit per thread. A row of a few dozen
+/// elements leaves a block's threads idle in the row form above, and one block
+/// per row is launch-bound for the small-row shapes (a QKV split, an embedding
+/// lookup with a narrow width); here the whole output is a flat walk and every
+/// thread moves one vector. Requires contiguous rows on both sides.
+template <class T, class I>
+__global__ void gather_rows_vec_kernel(const T* __restrict__ data, const I* __restrict__ idx,
+                                       T* __restrict__ out, GatherGeom g)
+{
+    constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+    const int64_t units = (g.rows * g.cols) / kVec;
+    const int64_t per_row = g.cols / kVec;
+    for (int64_t u = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; u < units;
+         u += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t r = u / per_row;
+        const int64_t flat = u * kVec;
+        int64_t c[8] = {};
+        decode_row(r, g.odims, g.outer_rank, c);
+        int64_t dofs = 0, iofs = 0;
+        for (int64_t d = 0; d < g.outer_rank; ++d) {
+            dofs += c[d] * g.dstep[d];
+            iofs += c[d] * g.istep[d];
+        }
+        const int64_t k = gather_index(int64_t(idx[iofs]), g.axis_dim);
+        const T* src = data + dofs + k * g.axis_stride + (flat - r * g.cols);
+        T* dst = out + flat;
+        if (((reinterpret_cast<uintptr_t>(src) |
+              reinterpret_cast<uintptr_t>(dst)) & 15u) == 0) {
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        } else {
+            for (int64_t i = 0; i < kVec; ++i) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
 /// One index per element.
 template <class T, class I>
 __global__ void gather_elems_kernel(const T* __restrict__ data, const I* __restrict__ idx,
@@ -187,7 +224,16 @@ Status launch_gather(const TensorView& data, const TensorView& indices, TensorVi
 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
     const bool row_form = !elements_form && !scalar_out && (axis + irank < orank);
-    if (row_form) {
+    constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+    const bool vec_form = row_form && g.dst_compact && g.src_step == 1 &&
+                          g.out_step == 1 && g.cols % kVec == 0;
+    if (vec_form) {
+        const int64_t units = total / kVec;
+        const unsigned grid_v = static_cast<unsigned>(std::min<int64_t>(
+            (units + kCudaBlockSize - 1) / kCudaBlockSize, int64_t(1) << 20));
+        gather_rows_vec_kernel<T, I><<<grid_v, kCudaBlockSize, 0, stream>>>(
+            data.ptr<T>(), indices.ptr<I>(), output.ptr<T>(), g);
+    } else if (row_form) {
         gather_rows_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(
             data.ptr<T>(), indices.ptr<I>(), output.ptr<T>(), g);
     } else {

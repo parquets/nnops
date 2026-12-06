@@ -34,6 +34,38 @@ Status slice_entry(const SliceAttributes& attrs, TensorView& output, const Tenso
     fill_view_strides(input, src_strides);
     fill_view_strides(output, dst_strides);
 
+    // One axis, unit step, both sides dense: the slice is `outer` contiguous
+    // runs, so it is a handful of copies and not a walk. The shifted-window
+    // exports slice exactly like this before concatenating the two halves back.
+    if (attrs.axes.size() == 1 && view_is_compact(input) && view_is_compact(output)) {
+        int64_t ax = attrs.axes[0] < 0 ? attrs.axes[0] + rank : attrs.axes[0];
+        const int64_t step = attrs.steps.empty() ? 1 : attrs.steps[0];
+        if (ax >= 0 && ax < rank && step == 1) {
+            int64_t s = attrs.starts[0];
+            if (s < 0) {
+                s += input.shape(ax);
+            }
+            s = std::clamp<int64_t>(s, 0, input.shape(ax));
+            int64_t outer = 1;
+            for (int64_t d = 0; d < ax; ++d) {
+                outer *= output.shape(d);
+            }
+            const int64_t run = total / outer;
+            if (outer <= 8 && static_cast<size_t>(run) * sizeof(T) >= (1u << 14)) {
+                const int64_t src_slab = input.numel() / outer;
+                const int64_t src_off = s * input.stride_elems(ax);
+                for (int64_t o = 0; o < outer; ++o) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        output.ptr<T>() + o * run,
+                        input.ptr<T>() + src_off + o * src_slab,
+                        static_cast<size_t>(run) * sizeof(T),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+                return Status::ok;
+            }
+        }
+    }
+
     int64_t base = 0;
     for (size_t a = 0; a < attrs.axes.size(); ++a) {
         int64_t ax = attrs.axes[a] < 0 ? attrs.axes[a] + rank : attrs.axes[a];

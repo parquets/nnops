@@ -510,6 +510,30 @@ NNOPS_BENCH(cuda_general_index_move) {
         HostTensor d = make_host_random(sh({1024, 1024}), DataType::f32, false, 163);
         bench_op("concat f32", "4 x 1024x1024 ax0", free_op(ConcatAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); }, [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }), {&a, &b, &c, &d}, a.bytes.size() * 8.0);
 
+        // The shifted-window roll swin exports: two slices of one activation,
+        // re-concatenated along the height axis.
+        {
+            HostTensor r0 = make_host_random(sh({1, 53, 56, 96}), DataType::f16, false, 193);
+            HostTensor r1 = make_host_random(sh({1, 3, 56, 96}), DataType::f16, false, 195);
+            ConcatAttributes rc;
+            rc.axis = 1;
+            bench_op("concat f16", "1x53x56x96 + 1x3x56x96 ax1",
+                     free_op(rc, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                             [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                     {&r0, &r1}, (r0.bytes.size() + r1.bytes.size()) * 2.0);
+
+            HostTensor big = make_host_random(sh({1, 56, 56, 96}), DataType::f16, false, 197);
+            SliceAttributes sw;
+            sw.starts = {0};
+            sw.ends = {53};
+            sw.axes = {1};
+            sw.steps = {1};
+            bench_op("slice f16", "1x56x56x96 -> 1x53x56x96 ax1",
+                     free_op(sw, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                             [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }),
+                     {&big}, big.bytes.size() * 2.0);
+        }
+
         // ChannelShuffle reads as a concat plus a permutation: the ShuffleNet
         // block's two NHWC branches, and the channel-first spelling where a
         // whole plane is one run.

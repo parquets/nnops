@@ -76,6 +76,29 @@ NNOPS_TEST(cuda_permute_last_two) {
     }
 }
 
+NNOPS_TEST(cuda_permute_channel_order) {
+    // NHWC <-> NCHW is [N][H*W][C] <-> [N][C][H*W] once the axes are grouped,
+    // so it takes the tile as well. Both directions, both float dtypes, and a
+    // batch above one so the slice index is exercised.
+    auto check = [](std::vector<int64_t> axes, DataType dt) {
+        HostTensor a = rnd({2, 5, 6, 7}, dt);
+        const HostTensor in[] = {std::move(a)};
+        nnops::PermuteAttributes attrs;
+        for (const int64_t axis : axes) {
+            attrs.perm.push_back(axis);
+        }
+        run_op_both(
+            free_op(attrs,
+                    [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+            std::span<const HostTensor>(in), "cuda_permute_channel_order");
+    };
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        check({0, 3, 1, 2}, dt);
+        check({0, 2, 3, 1}, dt);
+    }
+}
+
 NNOPS_TEST(cuda_permute_general) {
     {
         HostTensor a = rnd({2, 3, 4, 5});

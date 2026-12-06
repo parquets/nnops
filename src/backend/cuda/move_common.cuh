@@ -58,6 +58,9 @@ static __host__ __device__ __forceinline__ int64_t move_offset(const MoveLayout&
 {
     int64_t off = 0;
     for (int i = 0; i < 8; ++i) {
+        if (flat == 0) {
+            break;  // every remaining mode contributes a zero multiple
+        }
         const int64_t q = flat / l.dims[i];
         off += (flat - q * l.dims[i]) * l.strides[i];
         flat = q;
@@ -210,6 +213,38 @@ __global__ void move_rows_kernel(const T* __restrict__ src, T* __restrict__ dst,
     }
 }
 
+/// The row copy with one 16 B unit per thread. The row kernel gives a block one
+/// row and its whole thread array to that row, so a narrow row (a head split, a
+/// 64-wide channel block) leaves most lanes idle and the grid is one block per
+/// row. Here the output is a flat walk — every thread moves one vector — which
+/// is what the same shapes want when both sides are unit-stride.
+template <class T>
+__global__ void move_rows_vec_kernel(const T* __restrict__ src, T* __restrict__ dst, MovePlan p)
+{
+    constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+    const int64_t per_row = p.cols / kVec;
+    const int64_t units = p.rows * per_row;
+    for (int64_t u = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; u < units;
+         u += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t r = u / per_row;
+        const int64_t flat = u * kVec;
+        const int64_t in_row = flat - r * p.cols;
+        const T* s = src + p.src_base + move_offset(p.src, r * p.cols) + in_row;
+        const int64_t dof = p.dst_base +
+                            (p.dst_compact ? flat
+                                           : move_offset(p.dst, r * p.cols) + in_row);
+        T* d = dst + dof;
+        if (((reinterpret_cast<uintptr_t>(s) |
+              reinterpret_cast<uintptr_t>(d)) & 15u) == 0) {
+            *reinterpret_cast<uint4*>(d) = *reinterpret_cast<const uint4*>(s);
+        } else {
+            for (int64_t i = 0; i < kVec; ++i) {
+                d[i] = s[i];
+            }
+        }
+    }
+}
+
 template <class T>
 Status launch_move(const T* src, T* dst, const MovePlan& plan, cudaStream_t stream)
 {
@@ -220,6 +255,15 @@ Status launch_move(const T* src, T* dst, const MovePlan& plan, cudaStream_t stre
     if (move_plan_is_linear(plan)) {
         const size_t bytes = static_cast<size_t>(plan.rows * plan.cols) * sizeof(T);
         CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
+        return Status::ok;
+    }
+
+    constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+    if (plan.src_step == 1 && plan.dst_step == 1 && plan.cols % kVec == 0) {
+        const int64_t units = plan.rows * (plan.cols / kVec);
+        const unsigned grid = static_cast<unsigned>(std::min<int64_t>(
+            (units + kCudaBlockSize - 1) / kCudaBlockSize, int64_t(1) << 20));
+        move_rows_vec_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(src, dst, plan);
         return Status::ok;
     }
 

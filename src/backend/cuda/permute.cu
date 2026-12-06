@@ -1,18 +1,20 @@
 /// @file permute.cu
 /// @brief CUDA Permute — a layout walk, plus a tiled transpose for the
-///        one permutation that has no contiguous run to walk.
+///        permutations that have no contiguous run to walk.
 ///
 /// The general case is `move_common.cuh`: output axis d reads input axis
 /// perm[d], so the source layout is the input's stride array reordered and the
 /// destination is compact. A row of the output is a run at one source stride,
 /// which is why the walk stays cheap even when no axis lines up.
 ///
-/// The last-two swap is the exception that matters — it is the transpose
-/// MatMul weights arrive in — because then the innermost output axis has the
-/// input's *row* stride, so every element of a row lands in a different 128 B
-/// line. Those take a 32x32 shared-memory tile instead, one block per tile per
-/// batch slice. The tile route needs both operands dense (it indexes slices as
-/// `m*k`), and falls back to the walk when they are not.
+/// The exception is any permutation that groups into [prefix][A][B] ->
+/// [prefix][B][A]: the innermost output axis then has the input's *row* stride,
+/// so every element of a row lands in a different 128 B line. The last-two swap
+/// (the transpose MatMul weights arrive in) and the [N,H,W,C] <-> [N,C,H,W]
+/// pair the importer wraps around a convolution's channel-first view both have
+/// that shape, and take a 32x32 shared-memory tile instead, one block per tile
+/// per batch slice. The tile route needs both operands dense (it indexes slices
+/// as `m*k`), and falls back to the walk when they are not.
 ///
 /// f32, f16, bf16, s8, u8, s32 and s64 in, out at the same dtype — the
 /// whole-element set the CPU's movement kernels carry. The transpose tile is a
@@ -62,28 +64,75 @@ __global__ void transpose_tile_kernel(const T* __restrict__ src, T* __restrict__
     }
 }
 
-/// The last-two-swap route, when both operands are dense and the tile grid
-/// fits CUDA's limits. Returns false to mean "use the layout walk".
-template <class T>
-bool try_transpose(const TensorView& input, TensorView& output, cudaStream_t stream)
+/// The permutation as a 2-D transpose once its axes are grouped: a prefix of
+/// axes that stay in place, then two consecutive runs of the input's axes that
+/// the output swaps as whole blocks ([prefix][A][B] -> [prefix][B][A]).
+///
+/// This is the last-two swap, and also the channel-order pair the importer's
+/// wrappers use — [N,H,W,C] -> [N,C,H,W] is [N][H*W][C] -> [N][C][H*W], where
+/// grouping the axes is what turns a strided walk into one tile pass.
+bool transpose_split(const PermuteAttributes& attrs, const TensorView& input,
+                     int64_t& batch, int64_t& a, int64_t& b)
 {
     const int64_t rank = input.rank();
-    if (rank < 2) {
+    if (rank < 2 || static_cast<int64_t>(attrs.perm.size()) != rank) {
+        return false;
+    }
+    int64_t p = 0;
+    while (p < rank && attrs.perm[static_cast<size_t>(p)] == p) {
+        ++p;
+    }
+    if (rank - p < 2) {
+        return false;  // at most one axis moves: no transpose
+    }
+    for (int64_t s = p + 1; s < rank; ++s) {
+        int64_t j = p;
+        bool ok = true;
+        for (int64_t i = s; i < rank && ok; ++i, ++j) {
+            ok = attrs.perm[static_cast<size_t>(j)] == i;
+        }
+        for (int64_t i = p; i < s && ok; ++i, ++j) {
+            ok = attrs.perm[static_cast<size_t>(j)] == i;
+        }
+        if (!ok) {
+            continue;
+        }
+        batch = 1;
+        for (int64_t i = 0; i < p; ++i) {
+            batch *= input.shape(i);
+        }
+        a = 1;
+        for (int64_t i = p; i < s; ++i) {
+            a *= input.shape(i);
+        }
+        b = 1;
+        for (int64_t i = s; i < rank; ++i) {
+            b *= input.shape(i);
+        }
+        return a > 0 && b > 0;
+    }
+    return false;
+}
+
+/// The tiled route, when both operands are dense and the tile grid fits CUDA's
+/// limits. Returns false to mean "use the layout walk".
+template <class T>
+bool try_transpose(const PermuteAttributes& attrs, const TensorView& input,
+                   TensorView& output, cudaStream_t stream)
+{
+    if (input.rank() < 2) {
         return false;
     }
     if (!view_is_compact(input) || !view_is_compact(output)) {
         return false;
     }
 
-    const int64_t m = input.shape(rank - 2);
-    const int64_t k = input.shape(rank - 1);
+    int64_t batch = 1, m = 0, k = 0;
+    if (!transpose_split(attrs, input, batch, m, k)) {
+        return false;
+    }
     if (m == 0 || k == 0) {
         return true;
-    }
-
-    int64_t batch = 1;
-    for (int64_t d = 0; d < rank - 2; ++d) {
-        batch *= input.shape(d);
     }
     if (batch > 65535) {
         return false;
@@ -95,20 +144,6 @@ bool try_transpose(const TensorView& input, TensorView& output, cudaStream_t str
     const dim3 block(kTransposeTile, kTransposeRows);
     transpose_tile_kernel<T><<<grid, block, 0, stream>>>(input.ptr<T>(), output.ptr<T>(), m, k);
     return true;
-}
-
-bool is_last_two_swap(const PermuteAttributes& attrs, int64_t rank)
-{
-    if (rank < 2) {
-        return false;
-    }
-    for (int64_t i = 0; i < rank - 2; ++i) {
-        if (attrs.perm[static_cast<size_t>(i)] != i) {
-            return false;
-        }
-    }
-    return attrs.perm[static_cast<size_t>(rank - 2)] == rank - 1 &&
-           attrs.perm[static_cast<size_t>(rank - 1)] == rank - 2;
 }
 
 // ============================================================
@@ -129,7 +164,7 @@ Status permute_entry(const PermuteAttributes& attrs, TensorView& output, const T
         return Status::ok;
     }
 
-    if (is_last_two_swap(attrs, rank) && try_transpose<T>(input, output, stream)) {
+    if (try_transpose<T>(attrs, input, output, stream)) {
         return Status::ok;
     }
 
