@@ -26,6 +26,7 @@
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 
+#include <array>
 #include <vector>
 #include <cstdint>
 
@@ -955,4 +956,131 @@ NNOPS_TEST(shape_linear_1d) {
     // in_rank 1 takes the else branch (out.dims[0] = N); only storage is pinned.
     (void)descs;
     check_storage_consistent(descs[0]);
+}
+
+// ============================================================
+// Unknown extents stay unknown
+//
+// A descriptor may carry -1 for an extent the model does not fix at import
+// time. Shape arithmetic must not treat it as a number: (-1 + 2 - 3) / 2 + 1
+// is 0, not "unknown", and that 0 used to leak into Model::outputs().
+// ============================================================
+
+NNOPS_TEST(shape_conv2d_unknown_spatial) {
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {3, 3};
+    attrs.stride  = {2, 2};  // the stride that used to turn -1 into 0
+    attrs.padding = {1, 1};
+
+    TensorDesc in_desc = td({-1, -1, -1, 3}, DataType::f32, TensorLayout::NHWC);
+    TensorDesc wt_desc = td({3, 3, 3, 8}, DataType::f32, TensorLayout::HWIO);
+    const TensorDesc desc_arr[] = {in_desc, wt_desc};
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(conv2d_output_desc(attrs, desc_arr, out_desc), Status::ok);
+
+    NNOPS_EXPECT_EQ(out_desc.rank, int64_t(4));
+    NNOPS_EXPECT_EQ(out_desc.dims[0], int64_t(-1));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], int64_t(-1));
+    NNOPS_EXPECT_EQ(out_desc.dims[2], int64_t(-1));
+    NNOPS_EXPECT_EQ(out_desc.dims[3], int64_t(8));
+}
+
+NNOPS_TEST(shape_conv3d_unknown_spatial) {
+    Conv3DAttributes attrs;
+    attrs.kernel_size = {3, 3, 3};
+    attrs.stride  = {2, 2, 2};
+    attrs.padding = {0, 0, 0};
+
+    TensorDesc in_desc = td({-1, -1, -1, -1, 3}, DataType::f32, TensorLayout::NDHWC);
+    TensorDesc wt_desc = td({3, 3, 3, 3, 8}, DataType::f32, TensorLayout::DHWIO);
+    const TensorDesc desc_arr[] = {in_desc, wt_desc};
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(conv3d_output_desc(attrs, desc_arr, out_desc), Status::ok);
+
+    NNOPS_EXPECT_EQ(out_desc.rank, int64_t(5));
+    for (int i = 1; i <= 3; ++i) {
+        NNOPS_EXPECT_EQ(out_desc.dims[static_cast<size_t>(i)], int64_t(-1));
+    }
+    NNOPS_EXPECT_EQ(out_desc.dims[4], int64_t(8));
+}
+
+NNOPS_TEST(shape_pooling_unknown_spatial) {
+    PoolingAttributes attrs;
+    attrs.kernel_shape = {2, 3, 3};
+    attrs.stride   = {1, 2, 2};
+    attrs.padding  = {0, 1, 1};
+
+    TensorDesc in_desc = td({-1, -1, -1, 8}, DataType::f32, TensorLayout::NHWC);
+    const TensorDesc desc_arr[] = {in_desc};
+    auto descs = pooling_desc(attrs, desc_arr);
+
+    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[2], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[3], int64_t(8));
+}
+
+NNOPS_TEST(shape_transpose_conv_unknown_spatial) {
+    std::array<int64_t, 2> kernel{3, 3};
+    std::array<int64_t, 2> stride{2, 2};
+    std::array<int64_t, 2> dilation{1, 1};
+    std::array<int64_t, 2> padding{1, 1};
+    std::array<int64_t, 2> output_padding{0, 0};
+
+    TensorDesc in_desc = td({-1, -1, -1, 4}, DataType::f32, TensorLayout::NHWC);
+    TensorDesc wt_desc = td({4, 8, 3, 3});  // [IC, OC/G, KH, KW]
+    const TensorDesc desc_arr[] = {in_desc, wt_desc};
+    auto descs = transpose_conv2d_output_shape(
+        kernel, stride, dilation, padding, padding, output_padding, 1, desc_arr);
+
+    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[2], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[3], int64_t(8));
+}
+
+NNOPS_TEST(shape_concat_unknown_axis) {
+    TensorDesc a_desc = td({-1, 4});
+    TensorDesc b_desc = td({5, 4});
+    const TensorDesc desc_arr[] = {a_desc, b_desc};
+
+    // Summing a -1 into the concatenated axis must stay unknown.
+    auto descs = concat_output_shape(0, desc_arr);
+    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(4));
+
+    // On the other axis the extent is concrete.
+    auto side = concat_output_shape(1, desc_arr);
+    NNOPS_EXPECT_EQ(side[0].dims[0], int64_t(-1));
+    NNOPS_EXPECT_EQ(side[0].dims[1], int64_t(8));
+}
+
+NNOPS_TEST(shape_slice_unknown_axis) {
+    const std::array<int64_t, 1> starts{0};
+    const std::array<int64_t, 1> ends{4};
+    const std::array<int64_t, 1> axes{1};
+    const std::array<int64_t, 1> steps{1};
+
+    TensorDesc in_desc = td({-1, 8});
+    const TensorDesc desc_arr[] = {in_desc};
+    auto descs = slice_output_shape(starts, ends, axes, steps, desc_arr);
+    NNOPS_EXPECT_EQ(descs[0].dims[0], int64_t(-1));
+    NNOPS_EXPECT_EQ(descs[0].dims[1], int64_t(4));
+
+    // Slicing the unknown axis cannot produce a concrete extent.
+    const std::array<int64_t, 1> axis0{0};
+    const std::array<int64_t, 1> end1{1};
+    auto unknown = slice_output_shape(starts, end1, axis0, steps, desc_arr);
+    NNOPS_EXPECT_EQ(unknown[0].dims[0], int64_t(-1));
+}
+
+NNOPS_TEST(shape_broadcast_unknown) {
+    EltwiseAttributes attrs;
+    TensorDesc a_desc = td({1, -1, 4});
+    TensorDesc b_desc = td({1, 5, 1});
+    TensorDesc out_desc;
+    NNOPS_EXPECT_EQ(eltwise_output_desc(attrs, a_desc, b_desc, out_desc),
+                    Status::ok);
+
+    NNOPS_EXPECT_EQ(out_desc.dims[0], int64_t(1));
+    NNOPS_EXPECT_EQ(out_desc.dims[1], int64_t(-1));
+    NNOPS_EXPECT_EQ(out_desc.dims[2], int64_t(4));
 }

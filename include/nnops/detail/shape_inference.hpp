@@ -70,6 +70,12 @@ inline int64_t compute_spatial_output_size(
     int64_t padding_end,
     int auto_pad) noexcept
 {
+    // An unknown extent stays unknown: doing the arithmetic on -1 produced
+    // values like 0 for stride 2, which the importer wrote into model metadata
+    // and the optimizer passes then treated as a real size.
+    if (input_size < 0) {
+        return -1;
+    }
     const int64_t effective_kernel = dilation * (kernel - 1) + 1;
 
     switch (auto_pad) {
@@ -120,6 +126,9 @@ inline int64_t compute_pooling_output_size(
     int auto_pad,
     bool ceil_mode) noexcept
 {
+    if (input_size < 0) {
+        return -1;
+    }
     if (!ceil_mode || auto_pad != 0) {
         return compute_spatial_output_size(input_size, kernel, stride, dilation, padding_begin,
                                            padding_end, auto_pad);
@@ -197,6 +206,10 @@ inline detail::SmallVector<int64_t, TensorDesc::kMaxRank> compute_broadcast_shap
             result[static_cast<size_t>(rmax - 1 - i)] = dim_b;
         } else if (dim_b == 1) {
             result[static_cast<size_t>(rmax - 1 - i)] = dim_a;
+        } else if (dim_a < 0 || dim_b < 0) {
+            // One side is unknown; the broadcast's extent is unknown too (it
+            // could be 1 here and the other size there).
+            result[static_cast<size_t>(rmax - 1 - i)] = -1;
         } else {
             // Incompatible broadcast: keep dim_a; the caller validates.
             result[static_cast<size_t>(rmax - 1 - i)] = dim_a;
@@ -370,6 +383,9 @@ inline std::vector<TensorDesc> transpose_conv2d_output_shape(
     // output, the trailing pad its end.
     auto compute_output = [](int64_t I, int64_t K, int64_t S,
                               int64_t D, int64_t PB, int64_t PE, int64_t OP) {
+        if (I < 0) {
+            return int64_t(-1);
+        }
         return (I - 1) * S - PB - PE + D * (K - 1) + OP + 1;
     };
 
@@ -408,6 +424,9 @@ inline std::vector<TensorDesc> transpose_conv3d_output_shape(
 
     auto compute_output = [](int64_t I, int64_t K, int64_t S,
                               int64_t D, int64_t P, int64_t OP) {
+        if (I < 0) {
+            return int64_t(-1);
+        }
         return (I - 1) * S - 2 * P + D * (K - 1) + OP + 1;
     };
 
@@ -444,6 +463,9 @@ inline std::vector<TensorDesc> depthwise_transpose_conv_output_shape(
 
     auto compute_output = [](int64_t I, int64_t K, int64_t S,
                               int64_t D, int64_t P, int64_t OP) {
+        if (I < 0) {
+            return int64_t(-1);
+        }
         return (I - 1) * S - 2 * P + D * (K - 1) + OP + 1;
     };
 
@@ -838,8 +860,14 @@ inline std::vector<TensorDesc> concat_output_shape(
     const int64_t ax = resolve_axis(axis, rank);
 
     int64_t axis_sum = 0;
+    bool axis_unknown = false;
     for (const auto& in : inputs) {
-        axis_sum += in.dims[static_cast<size_t>(ax)];
+        const int64_t dim = in.dims[static_cast<size_t>(ax)];
+        if (dim < 0) {
+            axis_unknown = true;
+        } else {
+            axis_sum += dim;
+        }
     }
 
     TensorDesc out;
@@ -849,7 +877,8 @@ inline std::vector<TensorDesc> concat_output_shape(
     out.dims.resize(static_cast<size_t>(rank));
     for (int64_t i = 0; i < rank; ++i) {
         out.dims[static_cast<size_t>(i)] =
-            (i == ax) ? axis_sum : in0.dims[static_cast<size_t>(i)];
+            (i == ax) ? (axis_unknown ? int64_t(-1) : axis_sum)
+                      : in0.dims[static_cast<size_t>(i)];
     }
 
     return {out};
@@ -996,6 +1025,10 @@ inline std::vector<TensorDesc> slice_output_shape(
             ax += rank;
         }
         int64_t dim = in.dims[static_cast<size_t>(ax)];
+        if (dim < 0) {
+            out.dims[static_cast<size_t>(ax)] = -1;
+            continue;
+        }
         int64_t s = starts[a];
         int64_t e = ends[a];
         int64_t step = (a < steps.size()) ? steps[a] : int64_t(1);
