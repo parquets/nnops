@@ -211,20 +211,22 @@ void scatter_nd_impl(const ScatterNDAttributes& attrs, TensorView& output, const
     }
     const int64_t tuples = indices.numel() / k;
 
-    int64_t istr[8], dstr[8], ostr[8];
+    int64_t istr[8], ostr[8];
     logical_strides(indices, istr);
-    logical_strides(data, dstr);
+    // The writes land in `output`, whose strides need not be `data`'s: a pitched
+    // source and a compact output describe the same logical tensor but not the
+    // same offsets.
     logical_strides(output, ostr);
     const int64_t last_stride = istr[qr - 1];
 
-    // The inner slice of the data and of the updates share the same index math:
-    // both have data[k:] trailing axes with the same extents.
-    int64_t inner_dstr[8], inner_ustr[8];
+    // The inner slice of the output and of the updates share the same index
+    // math: both have data[k:] trailing axes with the same extents.
+    int64_t inner_ostr[8], inner_ustr[8];
     int64_t trailing_dims[8];
     const int64_t inner_rank = data.rank() - k;
     logical_strides(updates, inner_ustr);
     for (int64_t d = 0; d < inner_rank; ++d) {
-        inner_dstr[d] = dstr[k + d];
+        inner_ostr[d] = ostr[k + d];
         trailing_dims[d] = data.shape(k + d);
     }
 
@@ -254,7 +256,7 @@ void scatter_nd_impl(const ScatterNDAttributes& attrs, TensorView& output, const
             if (v < 0) {
                 v += data.shape(j);
             }
-            ds += v * dstr[j];
+            ds += v * ostr[j];
         }
         const int64_t us = flat_offset(idx, inner_ustr, tuple_rank);
 
@@ -267,13 +269,13 @@ void scatter_nd_impl(const ScatterNDAttributes& attrs, TensorView& output, const
                 apply_reduction(&optr[ds + io], &uptr[us + uo], attrs.reduction);
                 for (int64_t d = inner_rank - 1; d >= 0; --d) {
                     ++inner_idx[d];
-                    io += inner_dstr[d];
+                    io += inner_ostr[d];
                     uo += inner_ustr[tuple_rank + d];
                     if (inner_idx[d] < trailing_dims[d]) {
                         break;
                     }
                     inner_idx[d] = 0;
-                    io -= inner_dstr[d] * trailing_dims[d];
+                    io -= inner_ostr[d] * trailing_dims[d];
                     uo -= inner_ustr[tuple_rank + d] * trailing_dims[d];
                 }
             }

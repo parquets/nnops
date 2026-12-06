@@ -250,7 +250,7 @@ struct ScatterNDGeom {
     int64_t odims[8] = {};
     int64_t tstep[8] = {};
     int64_t ustep[8] = {};
-    int64_t data_stride[8] = {};
+    int64_t out_stride[8] = {}; ///< output step per gathered axis
     int64_t data_dim[8] = {};
     int64_t tuple_step = 1;
     int64_t out_step = 1;
@@ -273,7 +273,7 @@ __global__ void scatter_nd_kernel(const I* __restrict__ idx, const T* __restrict
         int64_t ds = 0;
         for (int64_t j = 0; j < g.k; ++j) {
             const int64_t v = scatter_index(int64_t(idx[iofs + j * g.tuple_step]), g.data_dim[j]);
-            ds += v * g.data_stride[j];
+            ds += v * g.out_stride[j];
         }
         for (int64_t i = int64_t(threadIdx.x); i < g.inner; i += int64_t(blockDim.x)) {
             scatter_apply(out + ds + i * g.out_step, updates + uofs + i * g.upd_step, g.red);
@@ -305,7 +305,9 @@ Status run_scatter_nd(TensorView& output, const TensorView& data, const TensorVi
     g.rows = tuples;
     g.row_rank = qr - 1;
     g.tuple_step = indices.stride_elems(qr - 1);
-    g.out_step = data.stride_elems(data.rank() - 1);
+    // The writes land in `output`, which may be compact where a pitched `data`
+    // is not: its own strides are the ones that address it.
+    g.out_step = output.stride_elems(output.rank() - 1);
     g.upd_step = updates.stride_elems(updates.rank() - 1);
     g.red = red;
 
@@ -321,7 +323,7 @@ Status run_scatter_nd(TensorView& output, const TensorView& data, const TensorVi
         g.ustep[d] = updates.stride_elems(d);
     }
     for (int64_t j = 0; j < k; ++j) {
-        g.data_stride[j] = data.stride_elems(j);
+        g.out_stride[j] = output.stride_elems(j);
         g.data_dim[j] = data.shape(j);
     }
 
