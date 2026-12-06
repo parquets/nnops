@@ -871,6 +871,8 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
                         cuda_gflops(ms, flops));
         };
         run(0, 0.0f, "plain");
+        run(int(EpilogueActivateType::Relu), 0.0f, "relu");
+        run(int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid");
         run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
         run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
         run(0, 1.0f, "residual");

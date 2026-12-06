@@ -47,7 +47,29 @@ struct GemmEpilogue {
     float min_clip = -INFINITY;
     float max_clip = INFINITY;
     QdqStage qdq;
+    /// When set, GeluExact reads this table of Phi(x) = 0.5(1+erf(x/√2))
+    /// (1024 nodes over [-6, 6], linear interpolation) instead of libdevice's
+    /// `erff`. The f16 GEMM sets it; the f32 engine leaves it null and keeps
+    /// libdevice parity. One entry costs a gather plus an fma; `erff` in this
+    /// epilogue costs a third of a 1370x3072x768 product.
+    const float* act_lut = nullptr;
 };
+
+/// Phi(x) from a 1024-node table over [-6, 6] with linear interpolation.
+///
+/// The nodes hold intervals of 12/1023, so the interpolation error is under
+/// 4e-6 for Phi and under 2.5e-5 for x·Phi at the ends -- two orders below the
+/// f16 these kernels write (one ulp at 6 is 3.9e-3). Past the ends Phi is 0 or
+/// 1 to within 1e-9, which the clamp delivers exactly.
+__device__ inline float gelu_phi_at(const float* lut, float x)
+{
+    constexpr float kScale = 1023.0f / 12.0f;
+    const float u = fminf(fmaxf(x * kScale + 6.0f * kScale, 0.0f), 1023.0f);
+    const int i = int(u);
+    const int j = i < 1023 ? i + 1 : i;
+    const float a = __ldg(lut + i);
+    return a + (u - float(i)) * (__ldg(lut + j) - a);
+}
 
 __device__ inline float gemm_apply_activation(EpilogueActivateType ep, float a, float b, float x)
 {
@@ -126,7 +148,9 @@ __device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, fl
     }
     x = gemm_apply_qdq(e.qdq, x);
     x = fminf(fmaxf(x, e.min_clip), e.max_clip);
-    x = gemm_apply_activation(e.type, e.ep_alpha, e.ep_beta, x);
+    x = (e.act_lut != nullptr && e.type == EpilogueActivateType::GeluExact)
+            ? x * gelu_phi_at(e.act_lut, x)
+            : gemm_apply_activation(e.type, e.ep_alpha, e.ep_beta, x);
     if (e.residual != nullptr) {
         const auto* r = static_cast<const Elem*>(e.residual);
         x += gemm_epilogue_load<Elem>(r, m * e.ldr + n);

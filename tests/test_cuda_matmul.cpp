@@ -378,6 +378,19 @@ NNOPS_TEST(cuda_matmul_epilogue_forced) {
         g.use_bias = true;
         g.epilogue.type = EpilogueActivateType::Gelu;
         run_case(g, "cuda_matmul_epilogue_forced_gelu");
+
+        // The exact GELU runs the f32-accurate polynomial erf, not libdevice's
+        // erff: the two differ by ~1e-7, a rounding step of the result. The
+        // alpha pushes products past the polynomial's 3.9 saturation, so the
+        // constant tail is checked as well as the body.
+        MatmulCase e;
+        e.dtype = dt;
+        e.a_shape = {517, 263};
+        e.b_shape = {263, 129};
+        e.alpha = 4.0f;
+        e.use_bias = true;
+        e.epilogue.type = EpilogueActivateType::GeluExact;
+        run_case(e, "cuda_matmul_epilogue_forced_gelu_exact");
     }
 }
 
