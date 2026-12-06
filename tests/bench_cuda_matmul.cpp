@@ -828,6 +828,55 @@ NNOPS_BENCH(cuda_matmul_f32_split_onnx) {
     }
 }
 
+/// What the ONNX MLP poses cost on top of the product: the ViT mlp.0 carries a
+/// GELU epilogue and mlp.3 carries the residual as beta = 1 (nninfer folds the
+/// Add into the destination). Both are measured here against the plain call at
+/// the same geometry.
+NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
+    print_cuda_header("CUDA MatMul f16: the ONNX MLP epilogues (fc1 GELU, fc2 residual)");
+    struct Sh { int64_t m, n, k; const char* name; };
+    const Sh shapes[] = {
+        {1370, 3072, 768, "vitb fc1"}, {1370, 768, 3072, "vitb fc2"},
+        {197, 3072, 768, "vit fc1"},   {197, 768, 3072, "vit fc2"},
+    };
+    for (const Sh& s : shapes) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
+                                         false, 17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{s.k, s.n}, DataType::f16,
+                                         false, 29, -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16,
+                                         false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+
+        const auto run = [&](int act, float beta, const char* tag) {
+            nnops::backend::cuda::F16Call call;
+            call.a = da.view.ptr<void>();
+            call.b = db.view.ptr<void>();
+            call.c = dc.view.ptr<void>();
+            call.m = int(s.m);
+            call.n = int(s.n);
+            call.k = int(s.k);
+            call.lda = s.k;
+            call.ldb = s.n;
+            call.ldc = s.n;
+            call.trans_b = false;
+            call.epilogue = act;
+            call.beta = beta;
+            const double ms = cuda_median_ms(
+                [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); }, 3, 11);
+            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS\n", s.name, tag, ms,
+                        cuda_gflops(ms, flops));
+        };
+        run(0, 0.0f, "plain");
+        run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
+        run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
+        run(0, 1.0f, "residual");
+    }
+}
+
 NNOPS_BENCH(cuda_matmul_k_scaling) {
     print_cuda_header("CUDA MatMul f16 NN: 16440x1370 at K = 64..1024");
     for (int64_t k : {64, 128, 256, 512, 1024}) {
