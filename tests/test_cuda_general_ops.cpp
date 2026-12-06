@@ -337,6 +337,54 @@ NNOPS_TEST(cuda_reduce_axes) {
         }
     }
 
+    // More than one axis: a consecutive run that is contiguous in memory
+    // collapses into one reduction (a global spatial mean). The last case is
+    // the NHWC pool whose channel axis stays behind the run.
+    const struct {
+        std::vector<int64_t> shape;
+        std::vector<int64_t> axes;
+        TensorLayout layout;
+    } multi[] = {
+        {{2, 3, 4, 5}, {2, 3}, TensorLayout::Dense},
+        {{2, 3, 4, 5}, {1, 2}, TensorLayout::Dense},
+        {{2, 3, 4, 5}, {1, 2, 3}, TensorLayout::Dense},
+        {{4, 7, 7, 16}, {1, 2}, TensorLayout::NHWC},
+    };
+    for (const auto& mcase : multi) {
+        for (ReduceType type : {ReduceType::Sum, ReduceType::Mean}) {
+            for (bool keepdims : {false, true}) {
+                HostTensor a = make_host_random(mcase.shape, DataType::f32, false, 317, -1.0f,
+                                                1.0f, mcase.layout);
+                ReduceAttributes attrs;
+                attrs.type = type;
+                attrs.axes = mcase.axes;
+                attrs.keepdims = keepdims;
+                char what[96];
+                std::snprintf(what, sizeof(what), "reduce multi ax%lld r%lld kd%d",
+                              static_cast<long long>(mcase.axes.size()),
+                              static_cast<long long>(mcase.shape.size()), keepdims ? 1 : 0);
+                check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                                  [](auto& a, auto o, auto i, auto& c) {
+                                      return reduce(a, o[0], i[0], c);
+                                  }), {&a}, 4e-6,
+                      what);
+            }
+        }
+    }
+
+    // The empty axis list means every axis.
+    {
+        HostTensor a = make_host_random(std::vector<int64_t>{2, 3, 4}, DataType::f32, false, 319,
+                                        -1.0f, 1.0f);
+        ReduceAttributes attrs;
+        attrs.type = ReduceType::Mean;
+        attrs.keepdims = true;
+        check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return reduce(a, o[0], i[0], c);
+                          }), {&a}, 4e-6, "reduce all axes");
+    }
+
     // A padded pitch and f16 exercise the row-stride and half paths.
     HostTensor h = make_host_random(std::vector<int64_t>{4, 33}, DataType::f16, true, 311, -1.0f,
                                     1.0f);

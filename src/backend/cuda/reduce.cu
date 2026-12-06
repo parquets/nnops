@@ -297,31 +297,40 @@ void launch_inner(const T* x, T* y, int64_t outer, int64_t d, int64_t inner, int
         x, y, outer, d, inner, axis_stride, in_outer_stride, out_outer_stride, w);
 }
 
+/// `axis` is the closed range [first, last]; a single axis has first == last.
+/// Consecutive axes that form one contiguous run in memory collapse into one
+/// reduction axis of `n` elements with stride `stride_elems(last)`, which is
+/// what a global spatial mean over an NHWC [N, H, W, C] or a Dense [N, C, H, W]
+/// is: the group's offset is its flat index times that stride.
 template <class T>
 void reduce_cuda_impl(const ReduceAttributes& attrs, TensorView& output, const TensorView& input,
-                      int64_t axis, cudaStream_t stream)
+                      int64_t first, int64_t last, cudaStream_t stream)
 {
     const int64_t rank = input.rank();
-    const int64_t n = input.shape(axis);
+    int64_t n = 1;
+    for (int64_t d = first; d <= last; ++d) {
+        n *= input.shape(d);
+    }
 
     int64_t outer = 1;
-    for (int64_t d = 0; d < axis; ++d) {
+    for (int64_t d = 0; d < first; ++d) {
         outer *= input.shape(d);
     }
     int64_t inner = 1;
-    for (int64_t d = axis + 1; d < rank; ++d) {
+    for (int64_t d = last + 1; d < rank; ++d) {
         inner *= input.shape(d);
     }
 
     const T* x = input.ptr<T>();
     T* y = output.ptr<T>();
-    const int64_t axis_stride = input.stride_elems(axis);
+    const int64_t axis_stride = input.stride_elems(last);
+    const int64_t removed = last - first + 1;
 
     if (inner == 1) {
-        // Rows are the axis-1 pitch apart: one spatial line of a channel-last
-        // view, or one row of a padded Dense one.
-        const int64_t row_stride = axis > 0 ? input.stride_elems(axis - 1) : n;
-        const int64_t out_stride = axis > 0 ? output.stride_elems(axis - 1) : 1;
+        // Rows are the pitch of the axis before the group apart: one spatial
+        // line of a channel-last view, or one row of a padded Dense one.
+        const int64_t row_stride = first > 0 ? input.stride_elems(first - 1) : n;
+        const int64_t out_stride = first > 0 ? output.stride_elems(first - 1) : 1;
         switch (to_op(attrs.type)) {
         case kRedSum:
             launch_rows<T, kRedSum>(x, y, outer, n, row_stride, out_stride, stream);
@@ -339,19 +348,19 @@ void reduce_cuda_impl(const ReduceAttributes& attrs, TensorView& output, const T
         return;
     }
 
-    // The axes after the reduced one are one odometer on each side: the input's
-    // outer stride past the axis is the run between consecutive inner blocks,
-    // and the output's is the same axis minus the one the reduce removed.
+    // The axes after the group are one odometer on each side: the input's
+    // outer stride past the group is the run between consecutive inner blocks,
+    // and the output's is the same axis minus the axes the reduce removed.
     InnerWalk w;
-    for (int64_t d = axis + 1; d < rank; ++d) {
+    for (int64_t d = last + 1; d < rank; ++d) {
         w.dims[w.rank] = input.shape(d);
         w.in_stride[w.rank] = input.stride_elems(d);
         w.out_stride[w.rank] =
-            output.stride_elems(attrs.keepdims ? d : d - 1);
+            output.stride_elems(attrs.keepdims ? d : d - removed);
         ++w.rank;
     }
-    const int64_t out_outer_stride = axis > 0 ? output.stride_elems(axis - 1) : 0;
-    const int64_t in_outer_stride = axis > 0 ? input.stride_elems(axis - 1) : 0;
+    const int64_t out_outer_stride = first > 0 ? output.stride_elems(first - 1) : 0;
+    const int64_t in_outer_stride = first > 0 ? input.stride_elems(first - 1) : 0;
 
     switch (to_op(attrs.type)) {
     case kRedSum:
@@ -380,29 +389,57 @@ Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
 {
     const auto& input = inputs[0];
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-
-    // Single-axis only; multi-axis and the empty-means-all default fall back to
-    // the caller.
-    if (attrs.axes.size() != 1) {
-        return Status::unsupported;
-    }
-    int64_t axis = attrs.axes[0];
-    if (axis < 0) {
-        axis += input.rank();
-    }
-    if (axis < 0 || axis >= input.rank()) {
+    const int64_t rank = input.rank();
+    if (rank <= 0) {
         return Status::invalid_argument;
+    }
+
+    // Resolve the axes, then require them to be one consecutive run whose
+    // strides chain (a group that is contiguous in memory). Anything else --
+    // two separated axes, a reversed layout -- would need the walk to carry two
+    // odometers, so it stays for the caller to fall back on.
+    constexpr int64_t kMaxAxes = 16;
+    int64_t axes[kMaxAxes];
+    const size_t count = attrs.axes.empty() ? static_cast<size_t>(rank) : attrs.axes.size();
+    if (count > kMaxAxes || count > static_cast<size_t>(rank)) {
+        return Status::invalid_argument;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        int64_t axis = attrs.axes.empty() ? static_cast<int64_t>(i) : attrs.axes[i];
+        if (axis < 0) {
+            axis += rank;
+        }
+        if (axis < 0 || axis >= rank) {
+            return Status::invalid_argument;
+        }
+        axes[i] = axis;
+    }
+    std::sort(axes, axes + count);
+    for (size_t i = 1; i < count; ++i) {
+        if (axes[i] == axes[i - 1]) {
+            return Status::invalid_argument;
+        }
+        if (axes[i] != axes[i - 1] + 1) {
+            return Status::unsupported;
+        }
+    }
+    const int64_t first = axes[0];
+    const int64_t last = axes[count - 1];
+    for (int64_t d = first; d < last; ++d) {
+        if (input.stride_elems(d) != input.shape(d + 1) * input.stride_elems(d + 1)) {
+            return Status::unsupported;
+        }
     }
 
     switch (input.data_type()) {
     case DataType::f32:
-        reduce_cuda_impl<float>(attrs, output, input, axis, stream);
+        reduce_cuda_impl<float>(attrs, output, input, first, last, stream);
         return Status::ok;
     case DataType::f16:
-        reduce_cuda_impl<__half>(attrs, output, input, axis, stream);
+        reduce_cuda_impl<__half>(attrs, output, input, first, last, stream);
         return Status::ok;
     case DataType::bf16:
-        reduce_cuda_impl<__nv_bfloat16>(attrs, output, input, axis, stream);
+        reduce_cuda_impl<__nv_bfloat16>(attrs, output, input, first, last, stream);
         return Status::ok;
     default:
         return Status::unsupported;
