@@ -310,12 +310,13 @@ if(NNOPS_BUILD_CUDA)
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda>)
     # A fat translation unit -- matmul_i8_ptx.cu carries three tiles x four poses
     # x two element types x two destination families -- spends nearly all of its
-    # wall clock in cicc's optimizer, on one core. This lets those phases spread
-    # over the machine; nvcc documents it as having no effect on the emitted code
-    # (`--threads` does nothing here: it is ignored for a single architecture,
-    # which is all we generate).
+    # wall clock in cicc's optimizer, which split compilation spreads over the
+    # machine. Four threads, not 0 (all CPUs): the build runs several TUs at once
+    # (MSBuild --parallel) on a 20-thread, 32 GB host, and 0 both oversubscribes
+    # eight nvcc's at once and is what makes the memory peak dangerous.
+    # nvcc documents the knob as having no effect on the emitted code.
     target_compile_options(nnops_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--split-compile=0>)
+        $<$<COMPILE_LANGUAGE:CUDA>:--split-compile=4>)
     # The sources are UTF-8 (the comments use ×, −, ² …); without this the host
     # pass reads them as the ANSI code page and prints a C4819 per file per
     # translation unit — thousands of warnings, and a real hazard for a byte
