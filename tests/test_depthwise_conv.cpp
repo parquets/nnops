@@ -260,6 +260,18 @@ NNOPS_TEST(dwconv_vs_ref_partial_block) {
         false, 1e-4f);
 }
 
+NNOPS_TEST(dwconv_vs_ref_short_tail_block) {
+    // C=12: one channel block whose second vector has four live lanes. The tail
+    // vector has to store four lanes, not eight — a full store at a row's end
+    // lands on the next row's first pixel, which the sweep already wrote.
+    test_vs_ref<float>({1, 12, 7, 7}, {12, 1, 3, 3},
+        DepthwiseConvAttributes{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}},
+        false, 1e-4f);
+    test_vs_ref<float>({1, 12, 5, 6}, {12, 1, 1, 1},
+        DepthwiseConvAttributes{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}},
+        true, 1e-4f);
+}
+
 NNOPS_TEST(dwconv_2d_rejects_a_depth_axis) {
     // A rank-4 activation has one depth plane: a KD or D pad makes the kernel's
     // tap lookup miss it, so the call is refused rather than returning the bias.
@@ -614,6 +626,29 @@ NNOPS_TEST(dwconv_q_u8_pre_act_clamp) {
     dwconv_q_test<uint8_t, uint8_t>({1, 5, 6, 6}, {5, 1, 2, 2}, attrs,
         make_per_tensor(1.0f, 128), make_per_channel(wscales, wzps),
         make_per_tensor(1.0f, 128), true);
+}
+
+NNOPS_TEST(dwconv_q_short_tail_block) {
+    // C=12: a single channel block with four live tail lanes. The quantized
+    // staged route runs the same row kernel, so the tail store has to stop
+    // after those four — a full-vector store would zero the next pixel's head
+    // (the output zero point is what the earlier bug produced there).
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales12(12, 1.0f);
+    std::vector<int32_t> wzps12(12, 0);
+    dwconv_q_test<uint8_t, uint8_t>({1, 12, 7, 7}, {12, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales12, wzps12),
+        make_per_tensor(1.0f, 110), true);
+    dwconv_q_test<int8_t, int8_t>({1, 12, 7, 7}, {12, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales12, wzps12),
+        make_per_tensor(1.0f, 0), false);
+    // The 1x1 shape takes the generic two-vector path with no padding at all,
+    // so only the store's width can move a value.
+    DepthwiseConvAttributes point{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}};
+    dwconv_q_test<uint8_t, uint8_t>({1, 12, 6, 6}, {12, 1, 1, 1}, point,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales12, wzps12),
+        make_per_tensor(1.0f, 110), false);
 }
 
 NNOPS_TEST(dwconv_q_multi_block_s8) {

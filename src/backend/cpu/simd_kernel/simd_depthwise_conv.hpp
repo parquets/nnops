@@ -130,13 +130,15 @@ inline void dwconv_rows(const DwConvParams& p, const W* w, const Tag* tag, const
 
     // A short channel block's filter is short too: the last tap of the raw HWCM
     // weight ends at C, so a whole-vector read there would run past the filter.
-    // The activation's live lanes are zero past `lanes`, so the lanes the weight
-    // read must not touch contribute nothing.
-    const auto load_w = [&](const W* wp) -> V {
+    // Each vector reads exactly its own live lanes — a tail vector's share is
+    // shorter than the head's, and reading the head's count there would walk
+    // into the next tap.
+    const auto load_w = [&](const W* wp, int64_t live) -> V {
         if constexpr (Src::full) {
+            (void)live;
             return v_load(wp);
         } else {
-            return load_lanes(wp, srcs[0].lanes);
+            return load_lanes(wp, live);
         }
     };
 
@@ -192,7 +194,7 @@ inline void dwconv_rows(const DwConvParams& p, const W* w, const Tag* tag, const
                     for (int64_t kw = 0; kw < p.KW; ++kw) {
                         const int64_t at = (ow_off + kw * p.DW) * pix;
                         for (int k = 0; k < NV; ++k) {
-                            const V vk = load_w(w_row + kw * wtap + k * kVec);
+                            const V vk = load_w(w_row + kw * wtap + k * kVec, srcs[k].lanes);
                             for (int r = 0; r < R; ++r) {
                                 acc[r][k] = v_fmadd(srcs[k].load_ptr(row[r] + at + k * kVec), vk,
                                                     acc[r][k]);
@@ -209,7 +211,7 @@ inline void dwconv_rows(const DwConvParams& p, const W* w, const Tag* tag, const
                     }
                     const int64_t at = off * pix;
                     for (int k = 0; k < NV; ++k) {
-                        const V vk = load_w(w_row + kw * wtap + k * kVec);
+                        const V vk = load_w(w_row + kw * wtap + k * kVec, srcs[k].lanes);
                         for (int r = 0; r < R; ++r) {
                             if (row[r] == nullptr) {
                                 continue;
@@ -927,12 +929,28 @@ inline void dwconv_block(T* out_rows, const T* in_img, const T* w_tap0, const T*
         const auto vb0 = bias_vec ? v_load(bias_vec) : v_zero(out_rows);
         const auto vb1 = bias_vec ? v_load(bias_vec + kChannelLanes) : v_zero(out_rows);
         const decltype(vb0) vbias[2] = {vb0, vb1};
-        const FpSrc<T, true> src[2] = {FpSrc<T, true>{in_img, kChannelLanes},
-                                       FpSrc<T, true>{in_img + kChannelLanes, kChannelLanes}};
-        const FpDst<T, true> dst[2] = {
-            FpDst<T, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kChannelLanes},
-            FpDst<T, true>{out_rows + kChannelLanes, p.out_row_stride, add_to, p.pix_stride,
-                           kChannelLanes}};
+        if (lanes == 2 * kChannelLanes) {
+            const FpSrc<T, true> src[2] = {FpSrc<T, true>{in_img, kChannelLanes},
+                                           FpSrc<T, true>{in_img + kChannelLanes, kChannelLanes}};
+            const FpDst<T, true> dst[2] = {
+                FpDst<T, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kChannelLanes},
+                FpDst<T, true>{out_rows + kChannelLanes, p.out_row_stride, add_to,
+                               p.pix_stride, kChannelLanes}};
+            dwconv_rows<R, 2>(p, w_tap0, out_rows, epilogue, src, dst, vbias, pre_act);
+            return;
+        }
+        // A block of 9..15 channels has a short second vector, and a full-vector
+        // store there would write past the block's last channel: at the end of a
+        // row those lanes land on the next row's first pixel, which the sweep has
+        // already written.
+        const int64_t tail = lanes - kChannelLanes;
+        const FpSrc<T, false> src[2] = {
+            FpSrc<T, false>{in_img, kChannelLanes},
+            FpSrc<T, false>{in_img + kChannelLanes, tail}};
+        const FpDst<T, false> dst[2] = {
+            FpDst<T, false>{out_rows, p.out_row_stride, add_to, p.pix_stride, kChannelLanes},
+            FpDst<T, false>{out_rows + kChannelLanes, p.out_row_stride, add_to, p.pix_stride,
+                            tail}};
         dwconv_rows<R, 2>(p, w_tap0, out_rows, epilogue, src, dst, vbias, pre_act);
         return;
     }
@@ -1086,21 +1104,44 @@ inline void dwconv_block_staged(OutT* out_rows, const float* in_img, const float
     const v_f32x8 vbias1[1] = {vb_lo};
 
     if (lanes > kVec) {
-        const FpSrc<float, true> src[2] = {FpSrc<float, true>{in_img, kVec},
-                                           FpSrc<float, true>{in_img + kVec, kVec}};
-        if constexpr (kFpOut) {
-            const DeqDst<OutT, true> dst[2] = {
-                DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
-                DeqDst<OutT, true>{out_rows + kVec, p.out_row_stride, add_to, p.pix_stride,
-                                   kVec}};
-            dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+        // A short tail vector is masked: a full-vector store at the block's end
+        // would spill into the next pixel (see dwconv_block).
+        const bool full = lanes == 2 * kVec;
+        const int64_t tail = lanes - kVec;
+        if (full) {
+            const FpSrc<float, true> src[2] = {FpSrc<float, true>{in_img, kVec},
+                                               FpSrc<float, true>{in_img + kVec, kVec}};
+            if constexpr (kFpOut) {
+                const DeqDst<OutT, true> dst[2] = {
+                    DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
+                    DeqDst<OutT, true>{out_rows + kVec, p.out_row_stride, add_to, p.pix_stride,
+                                       kVec}};
+                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+            } else {
+                const QuantDst<OutT, true> dst[2] = {
+                    QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
+                                         p.pix_stride, kVec},
+                    QuantDst<OutT, true>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
+                                         add_to, p.pix_stride, kVec}};
+                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+            }
         } else {
-            const QuantDst<OutT, true> dst[2] = {
-                QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
-                                     p.pix_stride, kVec},
-                QuantDst<OutT, true>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
-                                     add_to, p.pix_stride, kVec}};
-            dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+            const FpSrc<float, false> src[2] = {FpSrc<float, false>{in_img, kVec},
+                                                FpSrc<float, false>{in_img + kVec, tail}};
+            if constexpr (kFpOut) {
+                const DeqDst<OutT, false> dst[2] = {
+                    DeqDst<OutT, false>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
+                    DeqDst<OutT, false>{out_rows + kVec, p.out_row_stride, add_to,
+                                        p.pix_stride, tail}};
+                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+            } else {
+                const QuantDst<OutT, false> dst[2] = {
+                    QuantDst<OutT, false>{out_rows, p.out_row_stride, out_scale, out_zero,
+                                          add_to, p.pix_stride, kVec},
+                    QuantDst<OutT, false>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
+                                          add_to, p.pix_stride, tail}};
+                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
+            }
         }
     } else if (lanes == kVec) {
         const FpSrc<float, true> src[1] = {FpSrc<float, true>{in_img, kVec}};
