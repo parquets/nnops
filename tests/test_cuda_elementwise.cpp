@@ -162,12 +162,13 @@ NNOPS_TEST(cuda_eltwise_broadcast) {
     // so); the CUDA kernels used to assume both operands had the output's
     // shape, so a bias add read past the short operand.
     const auto run = [](EltwiseType type, std::vector<int64_t> as, std::vector<int64_t> bs,
-                        bool add_to, const char* what, bool padded_out = false) {
+                        bool add_to, const char* what, bool padded_out = false,
+                        TensorLayout layout = TensorLayout::Dense) {
         EltwiseAttributes attrs;
         attrs.type = type;
         attrs.add_to = add_to;
-        HostTensor a = make_host_random(as, DataType::f32, false, 31, -1.0f, 1.0f);
-        HostTensor b = make_host_random(bs, DataType::f32, false, 32, -1.0f, 1.0f);
+        HostTensor a = make_host_random(as, DataType::f32, false, 31, -1.0f, 1.0f, layout);
+        HostTensor b = make_host_random(bs, DataType::f32, false, 32, -1.0f, 1.0f, layout);
         const HostTensor ins[] = {a, b};
         run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
                     [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }), ins, 1e-5f, 1e-5f,
@@ -186,6 +187,13 @@ NNOPS_TEST(cuda_eltwise_broadcast) {
     run(EltwiseType::Add, {2, 3, 5, 13}, {13}, false, "eltwise broadcast short row", true);
     run(EltwiseType::Mul, {2, 3, 5, 13}, {2, 1, 5, 13}, true, "eltwise broadcast short row add_to",
         true);
+    // The SE scale: a [1, 1, 1, C] gate against an NHWC plane. The output's
+    // row is the channel axis, not the pitch's W*C line, so the row step is
+    // the stride above the last axis.
+    run(EltwiseType::Mul, {1, 7, 7, 16}, {1, 1, 1, 16}, false, "eltwise broadcast nhwc gate",
+        false, TensorLayout::NHWC);
+    run(EltwiseType::Mul, {1, 7, 7, 16}, {1, 1, 1, 16}, true, "eltwise broadcast nhwc gate add_to",
+        false, TensorLayout::NHWC);
     // f16 takes the same walk.
     EltwiseAttributes attrs;
     attrs.type = EltwiseType::Add;

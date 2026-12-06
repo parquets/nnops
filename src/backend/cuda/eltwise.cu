@@ -842,9 +842,16 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
         const int64_t rows = cols > 0 ? output.numel() / cols : 0;
         if (rows <= 0 || cols <= 0)
             return;
+        // The rows here are the output's last axis repeated, so the step between
+        // them is the stride of the axis above it -- which is the pitch for a
+        // Dense view and the channel count for a channel-last one. The pitch
+        // row itself is a W*C line there, four times the row this kernel walks,
+        // and using it wrote past the tensor on the SE scale multiply.
+        const int64_t o_row_stride =
+            orank >= 2 ? output.stride_elems(orank - 2) : int64_t{1};
         const dim3 grid = bcast_grid(cols, rows, 1);
         eltwise_bcast_kernel<T><<<grid, kBcastThreads, 0, stream>>>(
-            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, output.row_stride_elems(), pa,
+            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, o_row_stride, pa,
             pb, attrs.type, attrs.add_to);
         return;
     }
