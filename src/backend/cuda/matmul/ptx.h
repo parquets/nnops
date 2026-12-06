@@ -366,6 +366,27 @@ __device__ __forceinline__ void cp_async_ca_16B(void* smem, const void* gmem)
 #endif
 }
 
+/// The 8 B and 4 B granules, for a row whose pitch meets the 8 B or 4 B bound
+/// but not the 16 B one -- a 1370-wide token axis, say. Still async, and a warp
+/// of consecutive addresses still fills whole cache lines.
+__device__ __forceinline__ void cp_async_ca_8B(void* smem, const void* gmem)
+{
+#if PTX_SM80_ENABLED
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 8;\n" ::"r"(smem_addr),
+                 "l"(gmem));
+#endif
+}
+
+__device__ __forceinline__ void cp_async_ca_4B(void* smem, const void* gmem)
+{
+#if PTX_SM80_ENABLED
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 4;\n" ::"r"(smem_addr),
+                 "l"(gmem));
+#endif
+}
+
 // ============================================================================
 // 4. cp.async 流水线同步
 // ============================================================================

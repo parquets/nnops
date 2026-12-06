@@ -603,6 +603,71 @@ NNOPS_BENCH(cuda_conv2d_f16) {
     run_table(DataType::f16, "f16");
 }
 
+/// The 1x1 layers the ONNX zoo poses, one row per (IC, OC, plane) triple that
+/// appears in the models: the pixel axis is M, the input channels K, the output
+/// channels N. The GEMM these prices is the same one `cuda_matmul_onnx` reports,
+/// so the two sections answer the conv route's own overhead.
+NNOPS_BENCH(cuda_conv2d_onnx_pw) {
+    print_cuda_header("CUDA Conv2D 1x1: the shapes the ONNX models pose");
+    struct Pw { int64_t ic, oc, ih, iw; const char* name; };
+    const Pw cases[] = {
+        // deeplabv3_resnet50 at 520x520 (the atrous head's 75x100 planes)
+        {256, 1024, 75, 100, "deeplab k256 n1024"},
+        {1024, 256, 75, 100, "deeplab k1024 n256"},
+        {64, 256, 150, 200, "deeplab k64 n256"},
+        {128, 512, 75, 100, "deeplab k128 n512"},
+        {512, 128, 75, 100, "deeplab k512 n128"},
+        {512, 2048, 75, 100, "deeplab k512 n2048"},
+        // densenet121, one row per input depth its concats produce
+        {64, 128, 56, 56, "densenet k64"},   {96, 128, 56, 56, "densenet k96"},
+        {128, 128, 56, 56, "densenet k128"}, {160, 128, 56, 56, "densenet k160"},
+        {192, 128, 56, 56, "densenet k192"}, {224, 128, 56, 56, "densenet k224"},
+        {256, 128, 56, 56, "densenet k256"}, {320, 128, 56, 56, "densenet k320"},
+        {384, 128, 56, 56, "densenet k384"}, {448, 128, 56, 56, "densenet k448"},
+        {512, 128, 56, 56, "densenet k512"}, {576, 128, 56, 56, "densenet k576"},
+        {640, 128, 56, 56, "densenet k640"}, {768, 128, 56, 56, "densenet k768"},
+        {896, 128, 56, 56, "densenet k896"}, {1024, 128, 56, 56, "densenet k1024"},
+        // mobilenet v2/v3
+        {64, 384, 14, 14, "mbv2 k64 n384"},  {32, 192, 28, 28, "mbv2 k32 n192"},
+        {384, 64, 14, 14, "mbv2 k384 n64"},  {96, 576, 14, 14, "mbv2 k96 n576"},
+        {160, 960, 7, 7, "mbv2 k160 n960"},  {24, 144, 56, 56, "mbv2 k24 n144"},
+        {96, 576, 7, 7, "mbv3 k96 n576"},    {40, 240, 14, 14, "mbv3 k40 n240"},
+        {240, 64, 1, 1, "mbv3 k240 n64"},    {576, 144, 1, 1, "mbv3 k576 n144"},
+        // regnet_y_400mf
+        {208, 208, 14, 14, "regnet k208"},   {440, 440, 7, 7, "regnet k440"},
+        {104, 104, 28, 28, "regnet k104"},   {208, 52, 1, 1, "regnet k208 n52"},
+        {52, 208, 1, 1, "regnet k52 n208"},  {440, 110, 1, 1, "regnet k440 n110"},
+        // efficientnet_b0
+        {192, 1152, 7, 7, "effb0 k192 n1152"},
+        {1152, 48, 1, 1, "effb0 k1152 n48"},
+        {80, 480, 14, 14, "effb0 k80 n480"},
+        {480, 20, 1, 1, "effb0 k480 n20"},
+        // shufflenet_v2 and resnet18
+        {116, 116, 14, 14, "shuffle k116"},  {58, 58, 28, 28, "shuffle k58"},
+        {24, 58, 28, 28, "shuffle k24 n58"}, {24, 58, 56, 56, "shuffle k24 n58 s56"},
+        {64, 128, 28, 28, "resnet k64 n128"},
+        {128, 256, 14, 14, "resnet k128 n256"},
+        {256, 512, 7, 7, "resnet k256 n512"},
+    };
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        const double peak = dt == DataType::f32 ? 16.2 : 32.6;
+        std::printf("\n  --- %s, peak %.1f TFLOPS ---\n",
+                    dt == DataType::f32 ? "f32" : "f16", peak);
+        for (const Pw& w : cases) {
+            ConvBenchCase c;
+            c.ic = w.ic; c.oc = w.oc; c.ih = w.ih; c.iw = w.iw;
+            c.kh = c.kw = 1; c.ph = c.pw = 0;
+            c.dtype = dt;
+            const double ms = measure(c, 5);
+            const double gf = cuda_gflops(ms, c.flops());
+            std::printf("  %-5s %-24s M=%-6lld K=%-5lld N=%-5lld %8.4f ms %8.0f GFLOPS %5.1f%%\n",
+                        dt == DataType::f32 ? "f32" : "f16", w.name,
+                        (long long)(w.ih * w.iw), (long long)w.ic, (long long)w.oc,
+                        ms, gf, gf / (peak * 1000.0) * 100.0);
+        }
+    }
+}
+
 NNOPS_BENCH(cuda_conv2d_wide) {
     print_cuda_header("CUDA Conv2D wide planes (all dtypes)");
     run_table_wide();

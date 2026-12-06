@@ -119,10 +119,15 @@ struct F32Params {
     GemmEpilogue epi;
     /// Split-K scratch: [splits][m][n] f32 planes, or null for the single pass.
     float* partial = nullptr;
-    /// 1 when both operands' bases and row pitches allow a 16 B cp.async. A
-    /// call whose views start or step off the 16 B bound takes the fill's
-    /// scalar path instead, which is the same code the tile's edges run.
+    /// 1 when both operands take the 16 B fill. The q4 twin still reads it;
+    /// the dense fill switches on `avec`/`bvec` below.
     int vec = 1;
+    /// Bytes per cp.async panel copy, resolved per operand: 16, 8 or 4. A pitch
+    /// that is a 16 B multiple gets the four-float body; a 1370-element row
+    /// (5480 B, an 8 B multiple) gets the two-float body, and an odd pitch keeps
+    /// the scalar path.
+    int avec = 16;
+    int bvec = 16;
 };
 
 /// One staged pair of panels through the register-blocked FFMA nest. The panels

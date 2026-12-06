@@ -155,7 +155,31 @@ __device__ __forceinline__ void f16_gemm_writeback(const F16Params& p, Elem* con
     // 16 B per thread per pass: eight consecutive columns of one row. The chunk
     // the swizzle moved them to is the chunk this thread reads, so the store
     // stays inside one 256 B span of the row and the banks stay clean.
-    const bool vec = (p.ldc % 8) == 0;
+    // The destination's row pitch picks the store width: 16 B for a whole
+    // eight halves, 8 B and 4 B for a pitch that only meets those bounds. An
+    // unpadded token count -- 1370 on the attention products -- is 4 B aligned,
+    // and eight 2 B stores per thread there cost the 16440x1370x64 product
+    // roughly a third of its time.
+    const int cw = (p.ldc % 8) == 0 ? 16 : (p.ldc % 4) == 0 ? 8
+                   : (p.ldc % 2) == 0 ? 4
+                                      : 0;
+    if (cw == 0) {
+        // An odd pitch: one half at a time, with consecutive threads taking
+        // consecutive halves of a row, so a warp's 2 B stores still fill one
+        // line. Eight stores at a 16 B stride -- the chunk-per-thread shape --
+        // do not.
+        const int n = S::BM * S::BN;
+        for (int i = int(threadIdx.x); i < n; i += S::threads) {
+            const int row = i / S::BN;
+            const int c = i - row * S::BN;
+            const int gm = m_tile + row;
+            const int gn = n_tile + c;
+            if (gm < M && gn < N) {
+                C[int64_t(gm) * p.ldc + gn] = stage[f16_epi_offset<S>(row, c)];
+            }
+        }
+        return;
+    }
     const int total = S::BM * S::kNChunks;
     for (int idx = int(threadIdx.x); idx < total; idx += S::threads) {
         const int row = idx / S::kNChunks;
@@ -167,8 +191,22 @@ __device__ __forceinline__ void f16_gemm_writeback(const F16Params& p, Elem* con
         const int gn = n_tile + c * 8;
         const Elem* src = &stage[f16_epi_offset<S>(row, c * 8)];
         Elem* dst = C + int64_t(gm) * p.ldc + gn;
-        if (vec && gn + 8 <= N) {
-            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        if (gn + 8 <= N) {
+            if (cw == 16) {
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+            } else if (cw == 8) {
+#pragma unroll
+                for (int t = 0; t < 8; t += 4) {
+                    *reinterpret_cast<uint2*>(dst + t) =
+                        *reinterpret_cast<const uint2*>(src + t);
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < 8; t += 2) {
+                    *reinterpret_cast<uint32_t*>(dst + t) =
+                        *reinterpret_cast<const uint32_t*>(src + t);
+                }
+            }
         } else {
             for (int t = 0; t < 8 && gn + t < N; ++t) {
                 dst[t] = src[t];
@@ -280,13 +318,32 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
         const bool aFull = kFull && m_tile + BM <= M;
         const bool bFull = kFull && n_tile + BN <= N;
         if constexpr (!TransB) {
-            // B arrives `[k][n]`: a vector is eight consecutive n of one k row.
-            if (bFull && p.vec) {
+            // B arrives `[k][n]`: a vector is eight consecutive n of one k row
+            // -- or four, or two, when the row pitch only meets the 8 B or 4 B
+            // bound. The copy is still async and the warp's addresses are still
+            // consecutive, which is what the scalar path below loses.
+            if (bFull && p.bvec == 16) {
                 for (int i = tid; i < BK * kNVec; i += S::threads) {
                     const int kr = i / kNVec;
                     const int nv = i - kr * kNVec;
                     cp_async_ca_16B(&sB[f16_swz_n<S>(kr, nv * 8)],
                                     B + int64_t(k0 + kr) * p.ldb + n_tile + nv * 8);
+                }
+            } else if (bFull && p.bvec == 8) {
+                constexpr int kNB = BN / 4;
+                for (int i = tid; i < BK * kNB; i += S::threads) {
+                    const int kr = i / kNB;
+                    const int nv = (i - kr * kNB) * 4;
+                    cp_async_ca_8B(&sB[f16_swz_n<S>(kr, nv)],
+                                   B + int64_t(k0 + kr) * p.ldb + n_tile + nv);
+                }
+            } else if (bFull && p.bvec == 4) {
+                constexpr int kNB = BN / 2;
+                for (int i = tid; i < BK * kNB; i += S::threads) {
+                    const int kr = i / kNB;
+                    const int nv = (i - kr * kNB) * 2;
+                    cp_async_ca_4B(&sB[f16_swz_n<S>(kr, nv)],
+                                   B + int64_t(k0 + kr) * p.ldb + n_tile + nv);
                 }
             } else
                 for (int i = tid; i < BK * kNVec; i += S::threads) {
@@ -294,7 +351,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
                     const int nv = i - kr * kNVec;
                     const int kk = k0 + kr;
                     const int nn = n_tile + nv * 8;
-                    if (p.vec && kk < K && nn + 8 <= N) {
+                    if (p.bvec == 16 && kk < K && nn + 8 <= N) {
                         cp_async_ca_16B(&sB[f16_swz_n<S>(kr, nv * 8)],
                                         B + int64_t(kk) * p.ldb + nn);
                     } else {
@@ -307,19 +364,35 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
                 }
         }
         if constexpr (!TransA) {
-            if (aFull && p.vec) {
+            if (aFull && p.avec == 16) {
 #pragma unroll
                 for (int r = 0; r < BM / kRowsPerPass; ++r) {
                     const int row = vrow + r * kRowsPerPass;
                     cp_async_ca_16B(&sA[f16_swz<S>(row, vcol)],
                                     A + int64_t(m_tile + row) * p.lda + k0 + vcol);
                 }
+            } else if (aFull && p.avec == 8) {
+                constexpr int kNA = BK / 4;
+                for (int i = tid; i < BM * kNA; i += S::threads) {
+                    const int row = i / kNA;
+                    const int kk = (i - row * kNA) * 4;
+                    cp_async_ca_8B(&sA[f16_swz<S>(row, kk)],
+                                   A + int64_t(m_tile + row) * p.lda + k0 + kk);
+                }
+            } else if (aFull && p.avec == 4) {
+                constexpr int kNA = BK / 2;
+                for (int i = tid; i < BM * kNA; i += S::threads) {
+                    const int row = i / kNA;
+                    const int kk = (i - row * kNA) * 2;
+                    cp_async_ca_4B(&sA[f16_swz<S>(row, kk)],
+                                   A + int64_t(m_tile + row) * p.lda + k0 + kk);
+                }
             } else {
 #pragma unroll
                 for (int r = 0; r < BM / kRowsPerPass; ++r) {
                     const int row = vrow + r * kRowsPerPass;
                     const int am = m_tile + row;
-                    if (p.vec && am < M && k0 + vcol + 8 <= K) {
+                    if (p.avec == 16 && am < M && k0 + vcol + 8 <= K) {
                         cp_async_ca_16B(&sA[f16_swz<S>(row, vcol)],
                                         A + int64_t(am) * p.lda + k0 + vcol);
                     } else {
@@ -338,7 +411,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
             for (int kr = mRow0; kr < BK; kr += mRowStep) {
                 const int kk = k0 + kr;
                 const int gm = m_tile + mCol;
-                if (p.vec && (aFull || (kk < K && gm + 8 <= M))) {
+                if (p.avec == 16 && (aFull || (kk < K && gm + 8 <= M))) {
                     cp_async_ca_16B(&sA[f16_swz_t<S>(kr, mCol)], A + int64_t(kk) * p.lda + gm);
                 } else {
                     for (int t = 0; t < 8; ++t) {
@@ -352,7 +425,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
         // The two panels are not the same height: a CTA wider than it is tall
         // (128x256) has twice the B rows of A, so each panel walks its own.
         if constexpr (TransB) {
-            if (bFull && p.vec) {
+            if (bFull && p.bvec == 16) {
 #pragma unroll
                 for (int r = 0; r < BN / kRowsPerPass; ++r) {
                     const int row = vrow + r * kRowsPerPass;
@@ -364,7 +437,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f16_gemm_kernel(F16P
                 for (int r = 0; r < BN / kRowsPerPass; ++r) {
                     const int row = vrow + r * kRowsPerPass;
                     const int an = n_tile + row;
-                    if (p.vec && an < N && k0 + vcol + 8 <= K) {
+                    if (p.bvec == 16 && an < N && k0 + vcol + 8 <= K) {
                         cp_async_ca_16B(&sB[f16_swz<S>(row, vcol)],
                                         B + int64_t(an) * p.ldb + k0 + vcol);
                     } else {
@@ -429,15 +502,19 @@ template <class Elem> __global__ void f16_gemm_reduce_kernel(F16Params p)
             sum += p.partial[(b * splits + s) * plane + idx];
         }
         Elem* const dst =
-            static_cast<Elem*>(p.c) + f16_batch_offset(p.bsize, p.c_bstr, p.batch_rank, b);
-        dst[int64_t(m) * p.ldc + n] = gemm_from_float<Elem>(p.alpha * sum);
+            static_cast<Elem*>(p.c) + f16_batch_offset(p.bsize, p.c_bstr, p.batch_rank, b) +
+            int64_t(m) * p.ldc;
+        const GemmEpilogue epi =
+            gemm_epilogue_for_batch<Elem>(p.epi, p.bsize, p.r_bstr, p.batch_rank, b);
+        dst[n] = gemm_from_float<Elem>(gemm_epilogue_element<Elem>(epi, sum, m, n, dst));
     }
 }
 
 
 /// The candidate tiles, in the order a sweep reports them. The list is the
-/// search's menu, not a ranking: the automatic pick is Tile7 below, and the
-/// rows here are the arms that were measured against it. Tile0 is the 64x64
+/// search's menu, not a ranking: the automatic pick is Tile5 or Tile7 below,
+/// chosen by how deep the grid is, and the rows here are the arms that were
+/// measured against it. Tile0 is the 64x64
 /// warp tile on a 2x2 grid -- doubling the warp's n span halves the ldmatrix
 /// traffic per MAC, and on two CTAs of 128 threads that trade is a clear win at
 /// every size past a few hundred square (4096^3: 4.39 ms against 5.38 for the
@@ -486,6 +563,15 @@ constexpr TileDesc kTileTable[kTileCount] = {
 /// at 4096^3 and costs nothing at 1024^3, so it ships on the production row;
 /// Tile5 stays in the menu as its no-raster twin for the sweep.
 constexpr int kF16TileAuto = 7;
+/// The same tile with the plain (m, n) walk, and the grid size past which the
+/// strip order pays. A CTA re-reads its A panel at every n tile, so the walk
+/// only matters when the grid is deep enough that those re-reads fall out of
+/// L2: on the ONNX shapes every product under six resident waves runs 3-9%
+/// faster without the raster (a 396-block 1370x1152x384 by 7%), while the
+/// 5654-block attention QK -- 16440x1370 at K = 64, where A is 45 MB of
+/// re-reads -- runs 78% faster with it.
+constexpr int kF16TilePlain = 5;
+constexpr int kF16RasterWaves = 6;
 
 /// Queried once per process; 0 when unavailable.
 inline int f16_sm_count()
@@ -581,26 +667,24 @@ inline void f16_free(void* ptr, cudaStream_t stream)
 /// is measured against the tile's *resident slots* (`SMs x blocks per SM`), not
 /// against the SM count: a 64x64 CTA that lives four to an SM makes 152 slots
 /// on this card, and a 64-block decode grid is 42% of one wave, not "full".
-/// The planes are still the price -- every split writes an f32 plane and the
-/// reduce reads it back -- so the cut is taken only when the grid is starved
-/// (under an eighth of a wave) or the planes are cheap against the operands
-/// (under a quarter of them). Both conditions are the f32 engine's.
+/// The planes are the price -- every split writes an f32 plane and the reduce
+/// reads it back -- so the cut is taken only when the grid is under half a wave
+/// and the product is deep enough that each split still has a steady state: at
+/// least 24 k tiles to cut at all, and at least twelve per split. That is what
+/// the ONNX shapes measure -- 197x768x3072 (48 blocks, K=3072) gains 33% cut
+/// four ways, while 196x1152x384 (72 blocks, K=384) loses 26% cut two, and a
+/// shallow product like the attention QK (K=64) loses outright.
 inline int f16_splits(const F16Call& call, const TileDesc& tile)
 {
     const int forced = detail::splitk_env();
     if (forced == 0) {
         return 1;
     }
-    // The reduce pass sums the planes and applies alpha; the rest of the
-    // epilogue (bias, beta·C, the residual, the activation, the Q→DQ round trip)
-    // only runs on the single-pass write-back, so a call that asks for any of it
-    // stays whole.
-    const bool plain_epi = call.bias == nullptr && call.beta == 0.0f &&
-                           call.residual == nullptr && call.epilogue == 0 &&
-                           !(call.qdq.scale > 0.0f);
-    if (!plain_epi) {
-        return 1;
-    }
+    // The reduce pass now applies the whole operator epilogue per element --
+    // bias, beta·C, clamp, activation, the residual, the Q→DQ round trip --
+    // exactly as the single-pass write-back does. That is what lets a product
+    // with a fused residual split: the ViT mlp.3 (197x768x3072, its Add folded
+    // in as the residual) runs 0.124 ms whole and 0.090 cut four ways.
     constexpr int64_t kMaxPlaneBytes = int64_t{64} << 20;
     const int64_t m_tiles = (call.m + tile.bm - 1) / tile.bm;
     const int64_t n_tiles = (call.n + tile.bn - 1) / tile.bn;
@@ -623,12 +707,13 @@ inline int f16_splits(const F16Call& call, const TileDesc& tile)
         return 1;
     }
     const int64_t slots = int64_t(sm) * std::max(tile.min_blocks, 1);
-    if (blocks >= slots) {
+    if (blocks * 2 > slots || k_tiles < 24) {
         return 1;
     }
 
     int64_t splits = std::min<int64_t>((slots + blocks - 1) / blocks, 16);
-    splits = std::min<int64_t>(splits, k_tiles / 2);
+    splits = std::min<int64_t>(splits, 4);
+    splits = std::min<int64_t>(splits, k_tiles / 12);
     const int64_t plane = int64_t(call.m) * call.n * int64_t(sizeof(float));
     const int64_t l2 = f16_l2_bytes();
     if (l2 > 0) {
@@ -640,18 +725,13 @@ inline int f16_splits(const F16Call& call, const TileDesc& tile)
     if (splits < 2) {
         return 1;
     }
-    // Half precision: two bytes an element. The split is worth its planes only
-    // when the grid is starved or the planes are a small part of the stream.
+    // A square product's planes are f32 against f16 operands, so the starved
+    // branch still needs its bound: 128^3 and 256^3 (planes 16-32x the
+    // operands) measured 1.97x and 1.63x slower cut than uncut. The k-tile
+    // floor above already excludes both (4 and 8 tiles).
     const int64_t partial_bytes = int64_t{8} * splits * plane; // f32 write + read
     const int64_t operand_bytes = int64_t{2} * call.k * (int64_t(call.m) + call.n);
-    const bool starved = blocks * 8 <= slots;
-    const bool cheap = partial_bytes * 4 <= operand_bytes;
-    // A square product's planes are f32 against f16 operands, so the starved
-    // branch needs its own bound: 128^3 and 256^3 (planes 16-32x the operands)
-    // measured 1.97x and 1.63x slower cut than uncut. Decode shapes stay well
-    // inside eight operands (1x1024 and 16x1024 Linear, 16x4096x4096 tb).
-    const bool small_planes = partial_bytes <= operand_bytes * 8;
-    return (cheap || (starved && small_planes)) ? int(splits) : 1;
+    return partial_bytes <= operand_bytes * 8 ? int(splits) : 1;
 }
 
 /// The grid gate. Below a full wave this kernel's per-block cost -- the panel
@@ -724,6 +804,8 @@ template <class S, class Elem> bool f16_run(const F16Call& call, cudaStream_t st
     q.batch_rank = call.batch_rank;
     q.batch = call.batch > 0 ? call.batch : 1;
     q.vec = call.vec;
+    q.avec = call.avec;
+    q.bvec = call.bvec;
     for (int d = 0; d < 4; ++d) {
         q.bsize[d] = call.bsize[d];
         q.a_bstr[d] = call.a_bstr[d];

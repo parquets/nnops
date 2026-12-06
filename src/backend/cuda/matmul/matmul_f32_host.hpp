@@ -51,9 +51,12 @@ struct F32Call {
     QdqStage qdq;
     /// Tile index into the compiled candidate list (-1 = the automatic pick).
     int tile = -1;
-    /// 1 when a 16 B cp.async can address both operands; 0 takes the fill's
-    /// scalar path. Resolved by the entry point from the alignment it checks.
+    /// 1 when both operands take the 16 B fill. Kept for the q4 twin; the
+    /// dense fill uses the per-operand widths below.
     int vec = 1;
+    /// Bytes per panel copy, resolved per operand (16/8/4).
+    int avec = 16;
+    int bvec = 16;
 };
 
 /// Launch the hand-written f32 kernel; false when the call is outside its pose.

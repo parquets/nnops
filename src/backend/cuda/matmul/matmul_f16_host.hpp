@@ -55,9 +55,12 @@ struct F16Call {
     /// Tile index into the compiled candidate list (-1 = the automatic pick).
     /// A bench sweeps it; every production caller leaves it alone.
     int tile = -1;
-    /// 1 when a 16 B cp.async can address both operands; 0 takes the fill's
-    /// scalar path. Resolved by the entry point from the alignment it checks.
+    /// 1 when both operands take the 16 B fill. Kept for the q4 twin; the
+    /// dense fill uses the per-operand widths below.
     int vec = 1;
+    /// Bytes per panel copy, resolved per operand by the entry point (16/8/4).
+    int avec = 16;
+    int bvec = 16;
 };
 
 /// Launch one element type's tile menu: the f16 and bf16 kernels are compiled in

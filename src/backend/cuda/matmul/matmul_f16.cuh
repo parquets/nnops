@@ -145,10 +145,17 @@ struct F16Params {
     int64_t r_bstr[4] = {0, 0, 0, 0};
     /// Split-K scratch: [splits][batch][m][n] f32 planes, or null for one pass.
     float* partial = nullptr;
-    /// 1 when both operands' bases and row pitches allow a 16 B cp.async. A
-    /// call whose views start or step off the 16 B bound takes the fill's
-    /// scalar path instead, which is the same code the tile's edges run.
+    /// 1 when both operands take the 16 B fill. The q4 twin still reads it;
+    /// the dense fill switches on `avec`/`bvec` below.
     int vec = 1;
+    /// Bytes per cp.async panel copy, resolved per operand: 16, 8 or 4. A pitch
+    /// that is a 16 B multiple gets the 16 B body; a token count such as 1370
+    /// (2740 B rows) is 4 B aligned, and copying those rows two halves at a
+    /// time instead of one is what a depth model's gather-shaped GEMMs need:
+    /// scalar 2 B copies ran 16440x64x1370 at 30% of the tensor peak, the 4 B
+    /// body at 64%. 2 B rows (an odd N) keep the scalar path.
+    int avec = 16;
+    int bvec = 16;
 };
 
 /// The k-major panel swizzle (LeetCUDA's scheme): a row is BK/8 16 B chunks, and
