@@ -12,6 +12,8 @@
 #include "detail/bench_knobs.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace nnops::backend::cuda {
 
@@ -557,8 +559,13 @@ template <class S> bool f32_prepare()
     static const bool ok = [] {
         // Each pose asks for what its own panels need; the four differ.
         const auto set = [](const void* fn, int bytes) {
-            return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-                   cudaSuccess;
+            const cudaError_t e =
+                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+            if (e != cudaSuccess && std::getenv("NNOPS_GEMM_LOG") != nullptr) {
+                std::fprintf(stderr, "f32 prepare failed: %s (bytes=%d)\n", cudaGetErrorString(e),
+                             bytes);
+            }
+            return e == cudaSuccess;
         };
         if (!set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, false, true>),
                  S::panel_bytes(false, true)) ||
@@ -654,11 +661,30 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
         const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), unsigned(splits), 1);
         f32_gemm_reduce_kernel<<<rgrid, kThreads, 0, stream>>>(q);
         f32_free(partial, stream);
-        return cudaGetLastError() == cudaSuccess;
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess && std::getenv("NNOPS_GEMM_LOG") != nullptr) {
+            std::fprintf(stderr,
+                         "f32 gemm (split) launch failed: %s m=%lld n=%lld k=%lld lda=%lld "
+                         "ldb=%lld tile=%dx%dx%d smem=%d\n",
+                         cudaGetErrorString(err), (long long)call.m, (long long)call.n,
+                         (long long)call.k, (long long)call.lda, (long long)call.ldb, S::BM,
+                         S::BN, S::BK, S::panel_bytes(call.trans_a, call.trans_b));
+        }
+        return err == cudaSuccess;
     }
 
     launch(dim3(grid.x, grid.y, unsigned(q.batch)));
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess && std::getenv("NNOPS_GEMM_LOG") != nullptr) {
+        std::fprintf(stderr,
+                     "f32 gemm launch failed: %s m=%lld n=%lld k=%lld lda=%lld ldb=%lld "
+                     "tile=%dx%dx%d smem=%d trans_a=%d trans_b=%d\n",
+                     cudaGetErrorString(err), (long long)call.m, (long long)call.n,
+                     (long long)call.k, (long long)call.lda, (long long)call.ldb, S::BM, S::BN,
+                     S::BK, S::panel_bytes(call.trans_a, call.trans_b), int(call.trans_a),
+                     int(call.trans_b));
+    }
+    return err == cudaSuccess;
 }
 
 /// The grid gate: below a full wave the per-block fill and the epilogue
@@ -697,6 +723,10 @@ bool f32_dense_call(const F32Call& call_in, cudaStream_t stream, bool force)
     const bool forced = named || force;
     const int tile = named ? call.tile : kDefaultTile;
     if (!forced && !f32_grid_fills(call, kTileTable[tile])) {
+        if (std::getenv("NNOPS_GEMM_LOG") != nullptr) {
+            std::fprintf(stderr, "f32 gemm declined by the grid gate: m=%lld n=%lld k=%lld\n",
+                         (long long)call.m, (long long)call.n, (long long)call.k);
+        }
         return false;
     }
 
