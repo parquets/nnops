@@ -76,6 +76,14 @@ WinoOrder wino_pick_order(DataType dt, int64_t ic_per_group, int64_t oc_per_grou
     // and one whole-plane block: 1.23x F(2,3) at 1 thread (0.655 vs 0.804 ms on
     // 256->256). Past four workers that block no longer fills the pool and the
     // per-task transform shows, so the floor climbs with the team.
+    //
+    // An unknown extent is -1 (the shape-inference convention): the order needs
+    // both halves of the plane, so either one being unknown picks the safe
+    // F(2,3), whose blob every later plane can still use. A weight alone — no
+    // activation at prepack — arrives as -1/-1 and takes the same answer.
+    if (out_h < 0 || out_w < 0) {
+        return WinoOrder::F23;
+    }
     const int64_t floor = num_threads <= 4 ? 14 : 28;
     return (out_h >= floor && out_w >= floor) ? WinoOrder::F43 : WinoOrder::F23;
 }

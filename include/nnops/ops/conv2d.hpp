@@ -269,6 +269,9 @@ bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weigh
 /// The order a prepack would build for this output plane and team size. Pure:
 /// it depends on nothing else, and the chosen order is observable in the U
 /// descriptor's leading dimension (16 for F23, 36 for F43).
+///
+/// An unknown extent is -1 (the shape-inference convention). The order needs
+/// both halves of the plane, so either one being unknown picks F(2,3).
 WinogradOrder wino_pick_order(int64_t out_h, int64_t out_w, int num_workers) noexcept;
 
 /// The route the library would recommend: depthwise geometry first, then the
@@ -308,7 +311,9 @@ Status conv2d(const Conv2DAttributes& attrs, TensorView& out, TensorView input,
 /// Prepack query: the blob to allocate for this route, or unsupported when the
 /// route has no packed form (Depthwise). `activation` is optional and is read
 /// only to pick the Winograd order under WinogradOrder::Recommend; the query
-/// reads metadata only.
+/// reads metadata only. An extent unknown at prepack time is -1 in its
+/// dimension (an absent activation is both unknown), and either unknown half
+/// resolves the order to F(2,3) — a blob every plane can still use.
 Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorView& weight,
                                   std::optional<TensorDesc> activation,
                                   const ComputeContext& ctx, TensorDesc& out);

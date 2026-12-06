@@ -392,8 +392,15 @@ NNOPS_TEST(wino_pick_order_fences) {
                       WinoOrder::F23);
     NNOPS_EXPECT_TRUE(wino_pick_order(DataType::f32, 64, 64, 7, 7) ==
                       WinoOrder::F23);
-    // An unknown plane takes the safe order.
+    // An unknown plane takes the safe order — as 0 or as the -1 sentinel, and
+    // one unknown half is enough: the order is priced on both.
     NNOPS_EXPECT_TRUE(wino_pick_order(DataType::f32, 64, 64, 0, 0) ==
+                      WinoOrder::F23);
+    NNOPS_EXPECT_TRUE(wino_pick_order(DataType::f32, 64, 64, -1, 56) ==
+                      WinoOrder::F23);
+    NNOPS_EXPECT_TRUE(wino_pick_order(DataType::f32, 64, 64, 56, -1) ==
+                      WinoOrder::F23);
+    NNOPS_EXPECT_TRUE(wino_pick_order(DataType::f32, 64, 64, -1, -1) ==
                       WinoOrder::F23);
     // There is no U-size fence: 36 positions x IC x OC x 4 B is 37.7 MB at
     // 512x512 (2.4x the L3) and F(4,3) still beats F(2,3)'s 16.8 MB blob from a
@@ -1053,6 +1060,43 @@ NNOPS_TEST(wino_dq_rejects_f43) {
     a.winograd_order = WinogradOrder::Recommend;
     NNOPS_EXPECT_TRUE(is_ok(conv2d_prepack_weight_desc(a, w_v, std::nullopt, ComputeContext{}, qd)));
     NNOPS_EXPECT_EQ(qd.dims[0], int64_t{16});
+}
+
+NNOPS_TEST(wino_prepack_unknown_extent_uses_f23) {
+    // An extent unknown at prepack time is -1 (shape inference's convention).
+    // The order needs both halves of the plane, so either one being unknown
+    // resolves Recommend to the safe F(2,3) blob; a known 28x28 plane still
+    // clears the floor and builds F(4,3).
+    const int64_t wsh[] = {3, 3, 32, 32};
+    std::vector<float> w(static_cast<size_t>(9 * 32 * 32), 0.5f);
+    TensorView w_v(std::span<const int64_t>(wsh, 4), DataType::f32, w.data(), TensorLayout::HWIO);
+    Conv2DAttributes a;
+    a.kernel_size = {3, 3};
+    a.padding = {1, 1};
+    a.algorithm = ConvAlgorithm::Winograd;
+    a.winograd_order = WinogradOrder::Recommend;
+
+    const auto plane = [](int64_t h, int64_t ww) {
+        TensorDesc d;
+        d.rank = 4;
+        d.dims.push_back(1);
+        d.dims.push_back(h);
+        d.dims.push_back(ww);
+        d.dims.push_back(32);
+        d.layout = TensorLayout::NHWC;
+        return d;
+    };
+    const auto pos = [&](std::optional<TensorDesc> act) {
+        TensorDesc qd;
+        NNOPS_EXPECT_EQ(conv2d_prepack_weight_desc(a, w_v, act, ComputeContext{}, qd),
+                        Status::ok);
+        return qd.dims[0];
+    };
+    NNOPS_EXPECT_EQ(pos(plane(-1, -1)), int64_t{16});
+    NNOPS_EXPECT_EQ(pos(plane(-1, 28)), int64_t{16});
+    NNOPS_EXPECT_EQ(pos(plane(28, -1)), int64_t{16});
+    NNOPS_EXPECT_EQ(pos(plane(28, 28)), int64_t{36});
+    NNOPS_EXPECT_EQ(pos(std::nullopt), int64_t{16});
 }
 
 NNOPS_TEST(wino_dynamic_quant_matches_reference) {

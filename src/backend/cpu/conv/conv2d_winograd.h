@@ -194,8 +194,9 @@ Status wino_pack_weight_i8(const TensorView& weight, TensorView& u_out, const Wi
 /// item grid) — the grid an over-subscribed pool hands out says nothing about
 /// how many cores the transforms run on.
 ///
-/// Pass the output extent when the caller knows it — a weight alone picks the
-/// safe order. The policy is what `ConvAlgorithm::Winograd` means for a weight:
+/// Pass the output extent when the caller knows it — an unknown extent is -1
+/// (the shape-inference convention) and picks the safe order, as a weight alone
+/// does. The policy is what `ConvAlgorithm::Winograd` means for a weight:
 /// compute never re-decides it, it reads the order back off the U.
 WinoOrder wino_pick_order(DataType dt, int64_t ic_per_group, int64_t oc_per_group,
                           int64_t out_h = 0, int64_t out_w = 0,

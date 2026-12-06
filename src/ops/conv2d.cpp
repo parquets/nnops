@@ -573,12 +573,18 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
             // dimension; compute() reads it back, so the two cannot disagree.
             // The plane that matters is a phase's decimated subgrid (see
             // winograd_applicable), so a dilated conv is priced on IH/d.
+            //
+            // An extent that is not known at prepack time is -1 (the shape
+            // inference convention), and so is an absent activation. The order
+            // needs both halves of the plane, so either one being unknown picks
+            // the safe F(2,3), whose blob a later compute can still use.
             const int64_t dil_h = std::max<int64_t>(attrs.dilation[0], 1);
             const int64_t dil_w = std::max<int64_t>(attrs.dilation[1], 1);
+            const bool has_plane = activation && activation->rank == 4;
             const int64_t oh =
-                activation && activation->rank == 4 ? activation->dims[1] / dil_h : 0;
+                (has_plane && activation->dims[1] >= 0) ? activation->dims[1] / dil_h : -1;
             const int64_t ow =
-                activation && activation->rank == 4 ? activation->dims[2] / dil_w : 0;
+                (has_plane && activation->dims[2] >= 0) ? activation->dims[2] / dil_w : -1;
             const int team = std::max(ctx.cpu.thread_slot_count(), 1);
             order = backend::cpu::wino_pick_order(wdt, ICG, OCG, oh, ow, team);
         }

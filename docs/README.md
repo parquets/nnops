@@ -278,7 +278,7 @@ channel. The library exposes its recommendation as a pure decision, not a gate:
 |---|---|
 | `winograd_applicable(attrs, ic_per_group, ih, iw)` | k3s1, `ic_per_group >= 32`, plane `>= 7×7`. |
 | `winograd_dynamic_quant_applicable(attrs, ic_per_group, oc_per_group, ih, iw, num_workers)` | The dynamic-quant route's fence, priced against the int8 implicit GEMM. |
-| `wino_pick_order(out_h, out_w, num_workers)` | Which order `Recommend` resolves to (`F43` from 28×28 up, or 14×14 on ≤ 4 workers). |
+| `wino_pick_order(out_h, out_w, num_workers)` | Which order `Recommend` resolves to (`F43` from 28×28 up, or 14×14 on ≤ 4 workers; an unknown extent is `-1` and resolves to `F23`). |
 | `depthwise_applicable(attrs, weight)` | Whether the weight has the depthwise geometry. |
 | `conv2d_recommend(attrs, input, weight, ctx)` | The recommended `ConvAlgorithm`, without mutating `attrs`. |
 | `conv2d_recommend_attrs(attrs, input, weight, ctx)` | The same recommendation applied in place; also owns the `winograd_dynamic_quant` pair so the attributes stay valid. |
@@ -314,7 +314,9 @@ activation route:
   into `PackedHWIOCuda`.
 - `Winograd` prepack: the transform-domain U. `activation` in the query is
   optional and read only to pick the order under `WinogradOrder::Recommend`; the
-  query reads metadata only.
+  query reads metadata only. An extent unknown at prepack time is `-1` in its
+  dimension (an absent activation is both unknown), and either unknown half
+  resolves to the safe F(2,3).
 - `Depthwise`: `unsupported` — the channel-lane kernel reads the raw weight.
 
 Quantized route (`is_quantized_conv2d(weight.dtype)`):
