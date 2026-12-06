@@ -17,6 +17,73 @@
 
 namespace nnops::backend::cuda {
 
+/// The epilogue and the store, one instantiation per activation: the generic
+/// path pays a per-element switch, and the f16 twin measured that switch at
+/// ~30% of every product whose result plane is large against its FLOPs.
+/// `acc_row` mirrors the kernel's accumulator map for this pose.
+template <class S, bool TransA, EpilogueTag Tag = EpilogueTag::Generic>
+__device__ __forceinline__ void f32_gemm_writeback(const F32Params& p,
+                                                   const float (&acc)[S::LaneRow][S::LaneCol],
+                                                   int m_tile, int n_tile, int row0, int col0,
+                                                   float* const C, const GemmEpilogue& epi)
+{
+    constexpr int LR = S::LaneRow, LC = S::LaneCol;
+    const int M = int(p.m), N = int(p.n);
+    const auto acc_row = [&](int r) {
+        return TransA ? row0 + (r / 4) * 32 + (r % 4) : row0 + r * 8;
+    };
+
+    // Straight out, one 16 B store per four adjacent columns; a lane's columns
+    // are contiguous, so the warp's stores cover whole rows. A pitch that only
+    // meets the 8 B bound takes two-float stores.
+    const bool vec4 = (p.ldc % 4) == 0;
+    const bool vec2 = !vec4 && (p.ldc % 2) == 0;
+#pragma unroll
+    for (int r = 0; r < LR; ++r) {
+        const int gm = m_tile + acc_row(r);
+        if (gm >= M) {
+            continue;
+        }
+        float* const crow = C + int64_t(gm) * p.ldc;
+#pragma unroll
+        for (int g = 0; g < LC / 4; ++g) {
+            const int c = 4 * g;
+            const int gn = n_tile + col0 + c;
+            // The whole operator epilogue, per element; the vector store only
+            // changes how the four results leave. A group that runs past N is
+            // done a column at a time: the epilogue's own loads (bias, the beta
+            // term, the residual) must not run past the tensors, and for an N
+            // that is not a multiple of four they did.
+            if (gn + 4 <= N) {
+                float v[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    v[q] = gemm_epilogue_element<float, Tag>(epi, acc[r][c + q], gm, gn + q, crow);
+                }
+                if (vec4) {
+                    *reinterpret_cast<float4*>(crow + gn) = make_float4(v[0], v[1], v[2], v[3]);
+                } else if (vec2) {
+                    *reinterpret_cast<float2*>(crow + gn) = make_float2(v[0], v[1]);
+                    *reinterpret_cast<float2*>(crow + gn + 2) = make_float2(v[2], v[3]);
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        crow[gn + q] = v[q];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (gn + q < N) {
+                        crow[gn + q] =
+                            gemm_epilogue_element<float, Tag>(epi, acc[r][c + q], gm, gn + q, crow);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The f32 tile: 8x8 per thread, cp.async ring, padded panels.
 template <class S, bool TransA, bool TransB>
 __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32Params p)
@@ -82,8 +149,12 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
         static_cast<float*>(p.c) + f16_batch_offset(p.bsize, p.c_bstr, p.batch_rank, batch);
 
     /// The residual is this slice's, so it rides the same batch offset C does.
-    const GemmEpilogue epi =
+    // The tables are translation-unit symbols, so their addresses can only be
+    // taken here (a host-side reference is the host address, which faults).
+    GemmEpilogue epi =
         gemm_epilogue_for_batch<float>(p.epi, p.bsize, p.r_bstr, p.batch_rank, batch);
+    epi.act_lut = kGeluPhiLut;
+    epi.sig_lut = kSigmoidLut;
 
     const int vrow = tid / S::kVecPerRow;
     const int vcol = (tid % S::kVecPerRow) * KU;
@@ -315,60 +386,62 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
         return;
     }
 
-    // Straight out, one 16 B store per four adjacent columns; a lane's columns
-    // are contiguous, so the warp's stores cover whole rows. A pitch that only
-    // meets the 8 B bound takes two-float stores.
-    const bool vec4 = (p.ldc % 4) == 0;
-    const bool vec2 = !vec4 && (p.ldc % 2) == 0;
-#pragma unroll
-    for (int r = 0; r < LR; ++r) {
-        const int gm = m_tile + acc_row(r);
-        if (gm >= M) {
-            continue;
-        }
-        float* const crow = C + int64_t(gm) * p.ldc;
-#pragma unroll
-        for (int g = 0; g < LC / 4; ++g) {
-            const int c = 4 * g;
-            const int gn = n_tile + col0 + c;
-            // The whole operator epilogue, per element; the vector store only
-            // changes how the four results leave. A group that runs past N is
-            // done a column at a time: the epilogue's own loads (bias, the beta
-            // term, the residual) must not run past the tensors, and for an N
-            // that is not a multiple of four they did.
-            if (gn + 4 <= N) {
-                float v[4];
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    v[q] = gemm_epilogue_element<float>(epi, acc[r][c + q], gm, gn + q, crow);
-                }
-                if (vec4) {
-                    *reinterpret_cast<float4*>(crow + gn) = make_float4(v[0], v[1], v[2], v[3]);
-                } else if (vec2) {
-                    *reinterpret_cast<float2*>(crow + gn) = make_float2(v[0], v[1]);
-                    *reinterpret_cast<float2*>(crow + gn + 2) = make_float2(v[2], v[3]);
-                } else {
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        crow[gn + q] = v[q];
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    if (gn + q < N) {
-                        crow[gn + q] =
-                            gemm_epilogue_element<float>(epi, acc[r][c + q], gm, gn + q, crow);
-                    }
-                }
-            }
-        }
+    switch (epi.type) {
+    case EpilogueActivateType::None:
+        f32_gemm_writeback<S, TransA, EpilogueTag::None>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                         epi);
+        break;
+    case EpilogueActivateType::Relu:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Relu>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                         epi);
+        break;
+    case EpilogueActivateType::Gelu:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Gelu>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                         epi);
+        break;
+    case EpilogueActivateType::GeluExact:
+        f32_gemm_writeback<S, TransA, EpilogueTag::GeluExact>(p, acc, m_tile, n_tile, row0, col0,
+                                                              C, epi);
+        break;
+    case EpilogueActivateType::HardSwish:
+        f32_gemm_writeback<S, TransA, EpilogueTag::HardSwish>(p, acc, m_tile, n_tile, row0, col0,
+                                                              C, epi);
+        break;
+    case EpilogueActivateType::Silu:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Silu>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                         epi);
+        break;
+    case EpilogueActivateType::Sigmoid:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Sigmoid>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                            epi);
+        break;
+    case EpilogueActivateType::Relu6:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Relu6>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                          epi);
+        break;
+    case EpilogueActivateType::Tanh:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Tanh>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                         epi);
+        break;
+    case EpilogueActivateType::LeakyRelu:
+        f32_gemm_writeback<S, TransA, EpilogueTag::LeakyRelu>(p, acc, m_tile, n_tile, row0, col0,
+                                                              C, epi);
+        break;
+    case EpilogueActivateType::Elu:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Elu>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                        epi);
+        break;
+    default:
+        f32_gemm_writeback<S, TransA, EpilogueTag::Generic>(p, acc, m_tile, n_tile, row0, col0, C,
+                                                            epi);
+        break;
     }
 }
 
 /// Sum the split-K planes and write the destination, one thread per element.
 /// Internal linkage: this header is included by more than one translation unit,
 /// and a kernel has no `inline`.
+template <EpilogueTag Tag>
 static __global__ void f32_gemm_reduce_kernel(F32Params p)
 {
     const int64_t plane = int64_t(p.m) * p.n;
@@ -388,9 +461,11 @@ static __global__ void f32_gemm_reduce_kernel(F32Params p)
         float* const dst =
             static_cast<float*>(p.c) +
             f16_batch_offset(p.bsize, p.c_bstr, p.batch_rank, b) + int64_t(m) * p.ldc;
-        const GemmEpilogue epi =
+        GemmEpilogue epi =
             gemm_epilogue_for_batch<float>(p.epi, p.bsize, p.r_bstr, p.batch_rank, b);
-        dst[n] = gemm_epilogue_element<float>(epi, sum, m, n, dst);
+        epi.act_lut = kGeluPhiLut;
+        epi.sig_lut = kSigmoidLut;
+        dst[n] = gemm_epilogue_element<float, Tag>(epi, sum, m, n, dst);
     }
 }
 
@@ -703,7 +778,44 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
         constexpr int kThreads = 256;
         const int64_t plane = int64_t(call.m) * call.n;
         const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), unsigned(splits), 1);
-        f32_gemm_reduce_kernel<<<rgrid, kThreads, 0, stream>>>(q);
+        switch (q.epi.type) {
+        case EpilogueActivateType::None:
+            f32_gemm_reduce_kernel<EpilogueTag::None><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Relu:
+            f32_gemm_reduce_kernel<EpilogueTag::Relu><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Gelu:
+            f32_gemm_reduce_kernel<EpilogueTag::Gelu><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::GeluExact:
+            f32_gemm_reduce_kernel<EpilogueTag::GeluExact><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::HardSwish:
+            f32_gemm_reduce_kernel<EpilogueTag::HardSwish><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Silu:
+            f32_gemm_reduce_kernel<EpilogueTag::Silu><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Sigmoid:
+            f32_gemm_reduce_kernel<EpilogueTag::Sigmoid><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Relu6:
+            f32_gemm_reduce_kernel<EpilogueTag::Relu6><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Tanh:
+            f32_gemm_reduce_kernel<EpilogueTag::Tanh><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::LeakyRelu:
+            f32_gemm_reduce_kernel<EpilogueTag::LeakyRelu><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        case EpilogueActivateType::Elu:
+            f32_gemm_reduce_kernel<EpilogueTag::Elu><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        default:
+            f32_gemm_reduce_kernel<EpilogueTag::Generic><<<rgrid, kThreads, 0, stream>>>(q);
+            break;
+        }
         f32_free(partial, stream);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess && std::getenv("NNOPS_GEMM_LOG") != nullptr) {

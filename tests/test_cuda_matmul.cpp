@@ -394,6 +394,38 @@ NNOPS_TEST(cuda_matmul_epilogue_forced) {
     }
 }
 
+NNOPS_TEST(cuda_matmul_epilogue_tags) {
+    // Every activation, through the engines' compile-time tags. The shapes must
+    // pass the f32 grid gate (128x128 default tile, so 7*6 = 42 blocks against
+    // 38 SMs): the older forced shapes above are 512x640 = 20 blocks and are
+    // declined into the fallback engine, which is why this sweep exists. The
+    // tag path is also where the exact-GELU and sigmoid tables are read, so the
+    // oracle check covers their interpolation error too.
+    const EpilogueActivateType acts[] = {
+        EpilogueActivateType::None,      EpilogueActivateType::Relu,
+        EpilogueActivateType::Relu6,     EpilogueActivateType::Gelu,
+        EpilogueActivateType::GeluExact, EpilogueActivateType::HardSwish,
+        EpilogueActivateType::Silu,      EpilogueActivateType::Sigmoid,
+        EpilogueActivateType::Tanh,      EpilogueActivateType::LeakyRelu,
+        EpilogueActivateType::Elu,
+    };
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        for (const EpilogueActivateType a : acts) {
+            MatmulCase c;
+            c.dtype = dt;
+            c.a_shape = {896, 96};
+            c.b_shape = {96, 768};
+            c.alpha = 0.5f;
+            c.beta = 0.25f;
+            c.use_bias = true;
+            c.epilogue.type = a;
+            c.epilogue.alpha = 0.1f;
+            c.epilogue.beta = 1.0f;
+            run_case(c, "cuda_matmul_epilogue_tags");
+        }
+    }
+}
+
 NNOPS_TEST(cuda_matmul_f16_poses_forced) {
     // All four transpose poses through the f16 PTX kernel. The A-transposed pair
     // keeps A in its `[k][m]` arrival order and reads it with ldmatrix.trans, so

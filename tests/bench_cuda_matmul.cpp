@@ -873,6 +873,64 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
         run(0, 0.0f, "plain");
         run(int(EpilogueActivateType::Relu), 0.0f, "relu");
         run(int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid");
+        run(int(EpilogueActivateType::Silu), 0.0f, "silu");
+        run(int(EpilogueActivateType::Tanh), 0.0f, "tanh");
+        run(int(EpilogueActivateType::Relu6), 0.0f, "relu6");
+        run(int(EpilogueActivateType::HardSwish), 0.0f, "hardswish");
+        run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
+        run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
+        run(0, 1.0f, "residual");
+    }
+}
+
+NNOPS_BENCH(cuda_matmul_onnx_epilogue_f32) {
+    print_cuda_header("CUDA MatMul f32: the ONNX MLP epilogues (compile-time tags + tables)");
+    struct Sh { int64_t m, n, k; const char* name; };
+    const Sh shapes[] = {
+        {1370, 3072, 768, "vitb fc1"}, {1370, 768, 3072, "vitb fc2"},
+        {197, 3072, 768, "vit fc1"},   {197, 768, 3072, "vit fc2"},
+    };
+    for (const Sh& s : shapes) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f32,
+                                         false, 17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{s.k, s.n}, DataType::f32,
+                                         false, 29, -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f32,
+                                         false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+
+        const auto run = [&](int act, float beta, const char* tag) {
+            nnops::backend::cuda::F32Call call;
+            call.a = da.view.ptr<void>();
+            call.b = db.view.ptr<void>();
+            call.c = dc.view.ptr<void>();
+            call.m = int(s.m);
+            call.n = int(s.n);
+            call.k = int(s.k);
+            call.lda = s.k;
+            call.ldb = s.n;
+            call.ldc = s.n;
+            call.trans_b = false;
+            call.epilogue = act;
+            call.beta = beta;
+            // Forced: the auto ladder hands a sub-wave grid (197x768x3072 is 12
+            // blocks) to the narrow-m engine, and this section prices the
+            // epilogue on this engine, not the gate.
+            const double ms = cuda_median_ms(
+                [&] { nnops::backend::cuda::f32_dense_call(call, nullptr, true); }, 3, 11);
+            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS\n", s.name, tag, ms,
+                        cuda_gflops(ms, flops));
+        };
+        run(0, 0.0f, "plain");
+        run(int(EpilogueActivateType::Relu), 0.0f, "relu");
+        run(int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid");
+        run(int(EpilogueActivateType::Silu), 0.0f, "silu");
+        run(int(EpilogueActivateType::Tanh), 0.0f, "tanh");
+        run(int(EpilogueActivateType::Relu6), 0.0f, "relu6");
+        run(int(EpilogueActivateType::HardSwish), 0.0f, "hardswish");
         run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
         run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
         run(0, 1.0f, "residual");
