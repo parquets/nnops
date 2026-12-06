@@ -73,6 +73,46 @@ inline bool gemm_batch_layout(const TensorView& a, const TensorView& b, const Te
     return true;
 }
 
+/// Fold a unit M axis into the batch when the batch slices are consecutive
+/// rows of one matrix.
+///
+/// A transformer's sequence-major projection arrives as `[S, 1, K] x [K, N]`:
+/// the ONNX graph transposes `[1, S, K]` to `[S, 1, K]`, and the batch axis
+/// then carries the sequence while the matrix has one row. Left alone, the
+/// engine runs S separate M = 1 products and streams the weight S times. When
+/// the tensor is dense over that axis -- `a_batch[d]` is the row pitch times
+/// the slice count after it, `c_batch[d]` the same against `ldc`, and B is
+/// broadcast -- the same memory is one `[S, K] x [K, N]` product, and the
+/// weight is read once. The ViT's QKV projection has exactly this pose.
+inline void gemm_coalesce_unit_m(GemmParams& p, bool transpose_a)
+{
+    if (transpose_a || p.m != 1 || p.batch_rank <= 0) {
+        return;
+    }
+    int64_t rows = 1;
+    for (int d = p.batch_rank - 1; d >= 0; --d) {
+        if (p.batch_size[d] > 1) {
+            if (p.a_batch[d] != rows * p.lda || p.c_batch[d] != rows * p.ldc ||
+                p.b_batch[d] != 0) {
+                return;
+            }
+        }
+        rows *= p.batch_size[d];
+    }
+    if (rows <= 1 || rows > (int64_t{1} << 31) - 1) {
+        return;
+    }
+    p.m = static_cast<int>(rows);
+    p.batch_rank = 0;
+    for (int d = 0; d < 4; ++d) {
+        p.batch_size[d] = 1;
+        p.a_batch[d] = 0;
+        p.b_batch[d] = 0;
+        p.c_batch[d] = 0;
+        p.r_batch[d] = 0;
+    }
+}
+
 /// A 16 B cp.async needs every vector address aligned: the two base pointers
 /// and each row stride (the k and batch offsets are multiples of the row
 /// stride). Anything else takes the scalar-fill kernel.

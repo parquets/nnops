@@ -255,6 +255,7 @@ Status matmul_cuda(const MatMulAttributes& attrs, TensorView& output,
     if (!gemm_batch_layout(a, b, output, nullptr, p)) {
         return Status::unsupported;
     }
+    gemm_coalesce_unit_m(p, attrs.transpose_a);
 
     // One ladder for every float product: the tiled hand-written kernel, the
     // narrow-m pair, then the tile again with its fill gate bypassed.

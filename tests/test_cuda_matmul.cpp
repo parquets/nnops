@@ -161,6 +161,44 @@ NNOPS_TEST(cuda_matmul_f32_shapes) {
     }
 }
 
+NNOPS_TEST(cuda_matmul_unit_m_batch) {
+    // A sequence-major projection -- [S, 1, K] against a [K, N] weight -- is one
+    // [S, K] product in memory: the batch slices are consecutive rows. The
+    // engine folds the unit M into the batch so the weight streams once. The
+    // ViT's QKV line is the first pose; the rank-4 row pins the stride chain,
+    // and the transposed-B row the Linear shape.
+    {
+        MatmulCase c;
+        c.a_shape = {197, 1, 768};
+        c.b_shape = {768, 2304};
+        c.use_bias = true;
+        run_case(c, "cuda_matmul_unit_m_qkv");
+    }
+    {
+        MatmulCase c;
+        c.a_shape = {33, 1, 128};
+        c.b_shape = {128, 256};
+        c.dtype = DataType::f16;
+        c.use_bias = true;
+        run_case(c, "cuda_matmul_unit_m_f16");
+    }
+    {
+        MatmulCase c;
+        c.a_shape = {2, 3, 1, 64};
+        c.b_shape = {64, 32};
+        c.use_bias = true;
+        run_case(c, "cuda_matmul_unit_m_rank4");
+    }
+    {
+        MatmulCase c;
+        c.a_shape = {48, 1, 96};
+        c.b_shape = {64, 96};
+        c.transpose_b = true;
+        c.use_bias = true;
+        run_case(c, "cuda_matmul_unit_m_transpose_b");
+    }
+}
+
 NNOPS_TEST(cuda_matmul_f32_wide_tile) {
     // Enough CTAs for the launcher to pick the 64x128 f32 tile; one geometry
     // that divides both tile axes, one where both overhang. Each transpose flag

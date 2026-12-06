@@ -265,6 +265,7 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
     if (!gemm_batch_layout(x, w, output, attrs.add_to ? &output : nullptr, p)) {
         return Status::unsupported;
     }
+    gemm_coalesce_unit_m(p, /*transpose_a=*/false);
 
     // Same ladder as MatMul: Linear's weight is already [N, K], so the pose is
     // the n-major one throughout.
