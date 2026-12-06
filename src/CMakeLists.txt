@@ -236,6 +236,10 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/conv/depthwise_transpose_conv3d.cu
         backend/cuda/conv/depthwise_transpose_conv.cu
         backend/cuda/conv/depthwise_conv.cu
+        # The quantized twin: the grouped int8 GEMM prices a depthwise window as
+        # one live column per group, so the codes are accumulated per channel
+        # vector here instead.
+        backend/cuda/conv/depthwise_conv_i8.cu
         backend/cuda/conv/pooling.cu
         # The recurrent family: one timeline driver shared by RNN, GRU and
         # LSTM — the chunked input projection and the per-step product both run

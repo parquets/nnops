@@ -292,6 +292,9 @@ NNOPS_TEST(cuda_conv2d_wide_planes) {
         // The 1x1 route on its dense-GEMM pose: past the gate (m = 16384) and in
         // the short-K window, so the filter takes the transposed copy.
         {1, 256, 256, 128, 1, 1, 1, DataType::f16},
+        // A narrow-N f32 pointwise: the f32 engine's short-K row, where N is
+        // smaller than its 64-wide tile (EfficientNet's first project conv).
+        {1, 32, 16, 112, 1, 1, 1, DataType::f32},
     };
     for (const Wide& w : cases) {
         ConvCase c;
@@ -615,6 +618,9 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
         int64_t ic, ih, iw, oc, kh, kw, groups;
     };
     const PackedCase cases[] = {
+        // ResNet's stem: three input channels, a 7x7 window, and a K that is
+        // not a whole tile -- the blob's padded tail.
+        {3, 224, 224, 64, 7, 7, 1},
         {64, 32, 32, 64, 3, 3, 1},
         {16, 8, 8, 40, 3, 3, 1},
         {8, 8, 8, 16, 3, 3, 8},
@@ -716,6 +722,261 @@ NNOPS_TEST(cuda_conv2d_i8_packed_filter) {
                           (long long)c.kh, (long long)c.kw, bad, raw.size(), int(raw[bad]),
                           int(packed[bad]));
             throw std::runtime_error(msg);
+        }
+    }
+}
+
+/// The quantized depthwise route against the quantized GEMM it replaced. Both
+/// accumulate the same int32 — the GEMM through its zero-point compensation,
+/// this kernel per channel vector — and share the epilogue arithmetic, so the
+/// two CUDA arms must agree byte for byte. The CPU twin dequantizes the filter
+/// and accumulates in f32, so its codes are allowed one step of difference.
+NNOPS_TEST(cuda_conv2d_i8_depthwise) {
+    // The quantized depthwise route against the quantized GEMM it replaced, and
+    // both against a naive reference. The two CUDA routes accumulate the same
+    // int32 — the GEMM through its zero-point compensation, this kernel per
+    // channel vector — and share the epilogue arithmetic, so they must agree
+    // byte for byte. The reference pins the padding rule: a tap outside the
+    // window contributes nothing, which is what a padded activation equal to
+    // the zero point means.
+    struct DwCase {
+        int64_t n, c, ih, iw, k, sh, sw, dh, dw, ph, pw;
+        DataType adt, odt;
+        bool bias, relu;
+        uint64_t seed;
+        int32_t zp_x;
+        Epilogue epi{};
+    };
+    Epilogue qdq_epi;
+    qdq_epi.qdq_scale = 0.011f;
+    qdq_epi.qdq_zero_point = 5;
+    qdq_epi.qdq_min = 0;
+    qdq_epi.qdq_max = 255;
+    qdq_epi.min_clip = -2.0f;
+    qdq_epi.max_clip = 3.0f;
+    qdq_epi.type = EpilogueActivateType::Relu;
+
+    const DwCase cases[] = {
+        // Channel widths that pick each vector: 16 (16 B), 24 and 8 (8 B), 12
+        // and 20 (4 B), 7 (the scalar script). Both storage signs.
+        {1, 16, 8, 8, 3, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::u8, true, true, 11, 128},
+        {1, 16, 8, 8, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::s8, false, false, 12, 0},
+        {1, 24, 9, 9, 3, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::s8, true, false, 13, 128},
+        {1, 12, 7, 7, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::u8, true, true, 14, -3},
+        {1, 20, 7, 7, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::u8, true, true, 14, -3},
+        {1, 8, 7, 7, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::u8, true, true, 14, -3},
+        {1, 7, 7, 7, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::s8, true, false, 20, 0},
+        // Stride 2, then dilation 2.
+        {1, 32, 11, 11, 3, 2, 2, 1, 1, 1, 1, DataType::u8, DataType::u8, true, false, 15, 120},
+        {1, 32, 10, 10, 3, 1, 1, 2, 2, 2, 2, DataType::s8, DataType::s8, true, true, 16, 0},
+        // 1x1 and 5x5 taps.
+        {1, 16, 6, 6, 1, 1, 1, 1, 1, 0, 0, DataType::u8, DataType::u8, true, true, 17, 128},
+        {1, 16, 9, 9, 5, 1, 1, 1, 1, 2, 2, DataType::u8, DataType::s8, false, false, 18, 110},
+        // The dequantizing stores.
+        {1, 16, 8, 8, 3, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::f32, true, true, 21, 128},
+        {1, 16, 8, 8, 3, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::f16, false, false, 22, 0},
+        // The folded QDQ boundary on an integer destination, whose bias the
+        // Depthwise contract makes f32.
+        {1, 16, 8, 8, 3, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::u8, true, false, 23, 128,
+         qdq_epi},
+        // A real layer's geometry: 64 channels on a 56x56 plane.
+        {1, 64, 56, 56, 3, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::u8, true, true, 24, 124},
+    };
+
+    const auto view = [](const std::vector<int64_t>& sh, DataType dt, void* d, TensorLayout lay,
+                         const QuantParams& qp) {
+        return TensorView(std::span<const int64_t>(sh.data(), sh.size()), dt, d, lay, qp);
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const DwCase& c = cases[ci];
+        test::XorShift128 rng(c.seed);
+        const int64_t an = c.n * c.ih * c.iw * c.c;
+        std::vector<uint8_t> a(static_cast<size_t>(an));
+        for (auto& e : a) {
+            e = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+        const int64_t wn = c.c * c.k * c.k;
+        std::vector<int8_t> w(static_cast<size_t>(wn));
+        for (auto& e : w) {
+            e = static_cast<int8_t>(int32_t(rng.next_u64() % 255) - 127);
+        }
+        std::vector<float> w_s(static_cast<size_t>(c.c));
+        std::vector<int32_t> w_zp(static_cast<size_t>(c.c));
+        for (int64_t i = 0; i < c.c; ++i) {
+            w_s[static_cast<size_t>(i)] = 0.008f + 0.001f * float(i % 5);
+            w_zp[static_cast<size_t>(i)] = int32_t(i % 5) - 2;
+        }
+
+        QuantParams qa;
+        qa.scale = 0.0078125f;
+        qa.zero_point = c.zp_x;
+        QuantParams qw;
+        qw.granularity = QuantGranularity::PerChannel;
+        qw.scale_data = w_s.data();
+        qw.zero_point_data = w_zp.data();
+        qw.num_scales = c.c;
+        qw.scale = 0.008f;
+        qw.zero_point = 0;
+        QuantParams qc;
+        qc.scale = 0.03f;
+        qc.zero_point = c.odt == DataType::u8 ? 110 : 0;
+
+        const bool int_out = c.odt == DataType::s8 || c.odt == DataType::u8;
+        const DataType bdt = int_out ? DataType::f32 : c.odt;
+        std::vector<uint8_t> bias_bytes;
+        if (c.bias) {
+            bias_bytes.resize(static_cast<size_t>(c.c) * size_t(data_type_size(bdt)));
+            for (int64_t i = 0; i < c.c; ++i) {
+                if (bdt == DataType::f16) {
+                    reinterpret_cast<nnops::backend::cpu::half*>(bias_bytes.data())[i] =
+                        nnops::backend::cpu::float_to_half(rng.next_float(-0.5f, 0.5f));
+                } else {
+                    reinterpret_cast<float*>(bias_bytes.data())[i] =
+                        rng.next_float(-0.5f, 0.5f);
+                }
+            }
+        }
+
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {c.k, c.k};
+        attrs.stride = {c.sh, c.sw};
+        attrs.dilation = {c.dh, c.dw};
+        attrs.padding = {c.ph, c.pw};
+        attrs.groups = c.c;
+        attrs.output_dtype = c.odt;
+        attrs.epilogue = c.epi;
+        if (c.relu) {
+            attrs.epilogue.type = EpilogueActivateType::Relu;
+        }
+
+        const std::vector<int64_t> ashape = {c.n, c.ih, c.iw, c.c};
+        const std::vector<int64_t> wshape = {c.k, c.k, 1, c.c};
+        std::vector<TensorView> ins = {
+            view(ashape, c.adt, a.data(), TensorLayout::NHWC, qa),
+            view(wshape, DataType::s8, w.data(), TensorLayout::HWIO, qw)};
+        std::vector<TensorDesc> descs = {ins[0].desc(), ins[1].desc()};
+        if (c.bias) {
+            ins.push_back(
+                view({c.c}, bdt, bias_bytes.data(), TensorLayout::Dense, QuantParams{}));
+            descs.push_back(ins.back().desc());
+        }
+        const TensorDesc od =
+            desc_one(attrs,
+                     [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) {
+                         return conv2d_output_desc(at, d, o);
+                     },
+                     descs)
+                .front();
+        const std::vector<int64_t> odims(od.dims.begin(), od.dims.begin() + od.rank);
+        int64_t on = 1;
+        for (auto d : odims) {
+            on *= d;
+        }
+        const size_t obytes = static_cast<size_t>(on) * size_t(data_type_size(od.dtype));
+
+        const auto run = [&](void* out, ConvAlgorithm algorithm, const ComputeContext& cctx) {
+            Conv2DAttributes at = attrs;
+            at.algorithm = algorithm;
+            TensorView o = view(odims, od.dtype, out, od.layout, qc);
+            const TensorView b = ins.size() > 2 ? ins[2] : TensorView{};
+            return conv2d(at, o, ins[0], ins[1], b, cctx);
+        };
+
+        CudaBuffer da(static_cast<size_t>(an)), dw(static_cast<size_t>(wn));
+        da.upload(a.data(), a.size());
+        dw.upload(w.data(), w.size());
+        ins[0] = view(ashape, c.adt, da.data(), TensorLayout::NHWC, qa);
+        ins[1] = view(wshape, DataType::s8, dw.data(), TensorLayout::HWIO, qw);
+        CudaBuffer dbias;
+        if (c.bias) {
+            dbias = CudaBuffer(bias_bytes.size());
+            dbias.upload(bias_bytes.data(), bias_bytes.size());
+            ins[2] = view({c.c}, bdt, dbias.data(), TensorLayout::Dense, QuantParams{});
+        }
+        std::vector<uint8_t> out_gemm(obytes, 0);
+        std::vector<uint8_t> out_dw(obytes, 0);
+        CudaBuffer dgemm(obytes), ddw(obytes);
+        NNOPS_EXPECT_EQ(run(dgemm.data(), ConvAlgorithm::ImplicitGemm, cuda_context()),
+                        Status::ok);
+        NNOPS_EXPECT_EQ(run(ddw.data(), ConvAlgorithm::Depthwise, cuda_context()), Status::ok);
+        NNOPS_CUDA_CHECK(cudaDeviceSynchronize());
+        dgemm.download(out_gemm.data(), obytes);
+        ddw.download(out_dw.data(), obytes);
+
+        if (out_gemm != out_dw) {
+            size_t bad = 0;
+            while (bad < obytes && out_gemm[bad] == out_dw[bad]) {
+                ++bad;
+            }
+            char msg[512];
+            std::snprintf(msg, sizeof(msg),
+                          "conv2d_i8 depthwise case %zu (c=%lld k%lld stride %lld): byte %zu; "
+                          "gemm %d depthwise %d",
+                          ci, (long long)c.c, (long long)c.k, (long long)c.sh, bad,
+                          int(out_gemm[bad]), int(out_dw[bad]));
+            throw std::runtime_error(msg);
+        }
+
+        // The naive reference: the accumulate over the taps inside the window,
+        // the dequantizing store's f32 epilogue, then the requant.
+        const int64_t OH = od.dims[od.rank - 3];
+        const int64_t OW = od.dims[od.rank - 2];
+        const size_t n = obytes / size_t(data_type_size(od.dtype));
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t ch = int64_t(i) % c.c;
+            const int64_t rest = int64_t(i) / c.c;
+            const int64_t ow = rest % OW;
+            const int64_t oh = (rest / OW) % OH;
+            int64_t acc = 0;
+            for (int64_t kh = 0; kh < c.k; ++kh) {
+                const int64_t ih = oh * c.sh + kh * c.dh - c.ph;
+                if (ih < 0 || ih >= c.ih) {
+                    continue;
+                }
+                for (int64_t kw = 0; kw < c.k; ++kw) {
+                    const int64_t iw = ow * c.sw + kw * c.dw - c.pw;
+                    if (iw < 0 || iw >= c.iw) {
+                        continue;
+                    }
+                    const size_t xi = size_t((ih * c.iw + iw) * c.c + ch);
+                    const size_t wi = size_t((kh * c.k + kw) * c.c + ch);
+                    const int32_t xa =
+                        c.adt == DataType::s8
+                            ? int32_t(reinterpret_cast<const int8_t*>(a.data())[xi])
+                            : int32_t(a[xi]);
+                    acc += (xa - c.zp_x) * (int32_t(w[wi]) - w_zp[size_t(ch)]);
+                }
+            }
+            float f = float(acc) * (qa.scale * w_s[size_t(ch)]);
+            if (c.bias) {
+                f += bdt == DataType::f16
+                         ? nnops::backend::cpu::half_to_float(
+                               reinterpret_cast<const nnops::backend::cpu::half*>(
+                                   bias_bytes.data())[ch])
+                         : reinterpret_cast<const float*>(bias_bytes.data())[ch];
+            }
+            f = nnops::apply_epilogue(attrs.epilogue, f);
+            if (int_out) {
+                const bool u8_dst = od.dtype == DataType::u8;
+                float q = std::nearbyintf(std::fma(f, 1.0f / qc.scale, float(qc.zero_point)));
+                q = std::min(std::max(q, u8_dst ? 0.0f : -128.0f), u8_dst ? 255.0f : 127.0f);
+                const int x = od.dtype == DataType::s8
+                                  ? int(reinterpret_cast<const int8_t*>(out_dw.data())[i])
+                                  : int(out_dw[i]);
+                NNOPS_EXPECT_TRUE(std::abs(x - int(q)) <= 1);
+                continue;
+            }
+            float y = 0.0f;
+            if (od.dtype == DataType::f16) {
+                y = nnops::backend::cpu::half_to_float(
+                    reinterpret_cast<const nnops::backend::cpu::half*>(out_dw.data())[i]);
+                f = nnops::backend::cpu::half_to_float(
+                    nnops::backend::cpu::float_to_half(f));
+            } else {
+                y = reinterpret_cast<const float*>(out_dw.data())[i];
+            }
+            NNOPS_EXPECT_TRUE(std::fabs(f - y) <= 1e-4f * std::max(1.0f, std::fabs(f)));
         }
     }
 }

@@ -42,6 +42,7 @@ struct ConvBenchCase {
     int64_t ph = 1, pw = 1;
     int64_t groups = 1;
     DataType dtype = DataType::f32;
+    ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
 
     int64_t oh() const { return (ih + 2 * ph - dh * (kh - 1) - 1) / sh + 1; }
     int64_t ow() const { return (iw + 2 * pw - dw * (kw - 1) - 1) / sw + 1; }
@@ -86,6 +87,7 @@ double measure(const ConvBenchCase& c, int inner = 1)
     attrs.dilation = {c.dh, c.dw};
     attrs.padding = {c.ph, c.pw};
     attrs.groups = c.groups;
+    attrs.algorithm = c.algorithm;
 
     const TensorLayout act_layout = TensorLayout::NHWC;
     const TensorLayout wgt_layout = TensorLayout::HWIO;
@@ -638,18 +640,26 @@ NNOPS_BENCH(cuda_depthwise_layers) {
         {28, 128, 3, 1}, {28, 256, 3, 2}, {14, 256, 3, 1}, {14, 512, 3, 2},
         {7, 512, 3, 1}, {56, 64, 5, 1},
     };
-    for (DataType dt : {DataType::f32, DataType::f16}) {
-        for (const Dw& l : layers) {
-            ConvBenchCase c;
-            c.ic = c.oc = l.c;
-            c.ih = c.iw = l.side;
-            c.kh = c.kw = l.k;
-            c.sh = c.sw = l.s;
-            c.ph = c.pw = l.k / 2;
-            c.groups = l.c;
-            c.dtype = dt;
-                run_conv(c, dt == DataType::f32 ? "f32" : "f16");
-        }
+    // The route the operator recommends for this geometry is the depthwise
+    // kernel; the grouped GEMM is kept alongside as the contrast (it prices the
+    // window as `groups` one-column matmuls).
+    for (const Dw& l : layers) {
+        ConvBenchCase base;
+        base.ic = base.oc = l.c;
+        base.ih = base.iw = l.side;
+        base.kh = base.kw = l.k;
+        base.sh = base.sw = l.s;
+        base.ph = base.pw = l.k / 2;
+        base.groups = l.c;
+        ConvBenchCase c = base;
+        c.dtype = DataType::f32;
+        c.algorithm = ConvAlgorithm::Depthwise;
+        run_conv(c, "dw f32", true, 20);
+        c.dtype = DataType::f16;
+        run_conv(c, "dw f16", true, 20);
+        ConvBenchCase g = base;
+        g.algorithm = ConvAlgorithm::ImplicitGemm;
+        run_conv(g, "gemm f32", true, 20);
     }
 }
 

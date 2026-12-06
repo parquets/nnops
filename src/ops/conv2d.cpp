@@ -43,6 +43,7 @@ namespace nnops {
 NNOPS_DECLARE_CUDA(Conv2DAttributes, conv2d_cuda)
 NNOPS_DECLARE_CPU(DepthwiseConvAttributes, depthwise_conv_cpu)
 NNOPS_DECLARE_CUDA(DepthwiseConvAttributes, depthwise_conv_cuda)
+NNOPS_DECLARE_CUDA(DepthwiseConvAttributes, depthwise_conv_i8_cuda)
 
 namespace {
 
@@ -220,11 +221,24 @@ void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
     const bool cpu = ctx.backend == Backend::CPU;
     const bool quant_w = is_quantized_conv2d(weight.dtype);
     // The route the descriptors name, so the recommendation is always one the
-    // call accepts: depthwise geometry only when its dtype triple runs there
-    // (the quantized depthwise is a CPU route), and Winograd only on the CPU.
+    // call accepts: depthwise geometry only when its dtype triple runs there,
+    // and Winograd only on the CPU.
     const DataType out_dt = quant_w ? quant_conv_out_dtype(attrs, input.dtype) : input.dtype;
+    // Both backends run a quantized depthwise now, with different operands:
+    // the CPU takes any 8-bit pair and either destination, the CUDA int8 twin
+    // reads an s8 filter, has no residual stage, and writes an 8-bit or
+    // f32/f16 value. A triple the backend cannot run stays on the implicit
+    // GEMM, which is the route that accepts everything else.
+    const bool quant_dw_ok =
+        cpu ? depthwise_dtypes_ok(input.dtype, weight.dtype, out_dt)
+            : (weight.dtype == DataType::s8 &&
+               (input.dtype == DataType::s8 || input.dtype == DataType::u8) &&
+               (out_dt == DataType::s8 || out_dt == DataType::u8 ||
+                out_dt == DataType::f32 || out_dt == DataType::f16) &&
+               !attrs.add_to);
     if (depthwise_applicable(attrs, weight) && dense_weight_run(weight) &&
-        depthwise_dtypes_ok(input.dtype, weight.dtype, out_dt) && (!quant_w || cpu)) {
+        (quant_w ? quant_dw_ok
+                 : depthwise_dtypes_ok(input.dtype, weight.dtype, out_dt))) {
         attrs.algorithm = ConvAlgorithm::Depthwise;
         attrs.winograd_dynamic_quant = false;
         return;
@@ -472,6 +486,11 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
         }
 #if defined(NNOPS_HAS_CUDA)
         if (ctx.backend == Backend::CUDA) {
+            // The quantized twin reads the same raw HWCM weight; the fp kernel
+            // owns a floating-point triple, which a quantized one never is.
+            if (is_quantized_conv2d(view_in[1].data_type())) {
+                return backend::cuda::depthwise_conv_i8_cuda(dw, out, view_in, ctx);
+            }
             return backend::cuda::depthwise_conv_cuda(dw, out, view_in, ctx);
         }
 #endif
@@ -512,12 +531,15 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
     }
 
     // The fp CUDA kernels read the raw weight in place (implicit GEMM only), so
-    // the query stays empty for them. The quantized CUDA route does have one:
-    // its fill would otherwise gather the HWIO weight per block per k tile.
+    // the query stays empty for them. The quantized CUDA GEMM does have one:
+    // its fill would otherwise gather the HWIO weight per block per k tile. The
+    // quantized depthwise kernel reads the raw HWCM form, so a blob would only
+    // steer compute() back to the grouped GEMM it was added to avoid.
     if (ctx.backend != Backend::CPU) {
 #if defined(NNOPS_HAS_CUDA)
         if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8 &&
-            attrs.algorithm != ConvAlgorithm::Winograd) {
+            attrs.algorithm != ConvAlgorithm::Winograd &&
+            attrs.algorithm != ConvAlgorithm::Depthwise) {
             const TensorDesc d = backend::cuda::conv_i8_packed_weight_desc(attrs, weight.desc());
             if (d.rank == 0) {
                 return Status::unsupported;
@@ -671,7 +693,8 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
     if (ctx.backend != Backend::CPU) {
 #if defined(NNOPS_HAS_CUDA)
         if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8 &&
-            attrs.algorithm != ConvAlgorithm::Winograd) {
+            attrs.algorithm != ConvAlgorithm::Winograd &&
+            attrs.algorithm != ConvAlgorithm::Depthwise) {
             const TensorDesc d = backend::cuda::conv_i8_packed_weight_desc(attrs, weight.desc());
             if (d.rank == 0) {
                 return Status::unsupported;

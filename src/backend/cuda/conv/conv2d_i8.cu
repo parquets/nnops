@@ -230,7 +230,11 @@ __global__ void conv_i8_col_sums_kernel(ConvParams p)
 /// The blob's geometry, derived from the weight's shape and the attributes so
 /// the descriptor query, the pack pass and the kernel cannot disagree. Bytes:
 /// `[group][k tile][oc block]` panels of BN rows at LD bytes, then the
-/// per-channel sums as `[group][OC/G]` int32.
+/// per-channel sums as `[group][OC/G]` int32, then the per-channel zero points
+/// and scales. The last two room only for a per-channel weight, but the offsets
+/// are unconditional so a blob's size never depends on the quantization
+/// granularity; a per-tensor weight leaves them unwritten and the kernel reads
+/// its scalars.
 struct ConvI8PackGeom {
     bool ok = false;
     int groups = 0, icg = 0, ocg = 0, oc = 0;
@@ -239,6 +243,8 @@ struct ConvI8PackGeom {
     int64_t panel = 0;    ///< bytes of one panel
     int64_t data = 0;     ///< bytes of every panel
     int64_t sums_off = 0; ///< where the int32 sums start
+    int64_t zp_off = 0;   ///< the per-channel int32 zero points
+    int64_t sc_off = 0;   ///< the per-channel f32 scales
     int64_t total = 0;
 };
 
@@ -265,7 +271,9 @@ inline ConvI8PackGeom conv_i8_pack_geom(int64_t groups, int64_t icg, int64_t ocg
     g.panel = int64_t(kConvI8PackBN) * kConvI8PackLD;
     g.data = groups * ktiles * nblk * g.panel;
     g.sums_off = (g.data + 15) & ~int64_t(15);
-    g.total = g.sums_off + oc * 4;
+    g.zp_off = (g.sums_off + oc * 4 + 15) & ~int64_t(15);
+    g.sc_off = (g.zp_off + oc * 4 + 15) & ~int64_t(15);
+    g.total = (g.sc_off + oc * 4 + 15) & ~int64_t(15);
     g.ok = groups * ocg <= 65535 && K <= (int64_t(1) << 24) &&
            g.total <= (int64_t(1) << 40);
     return g;
@@ -964,31 +972,42 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
+    const auto unsupported = [&](const char* why) {
+        if (std::getenv("NNOPS_CONV_LOG") != nullptr) {
+            std::fprintf(stderr,
+                         "conv2d_i8: %s (ic=%lld oc=%lld k=%dx%d g=%lld adt=%d wl=%d)\n",
+                         why, (long long)act.shape(3), (long long)output.shape(3),
+                         (long long)attrs.kernel_size[0], (long long)attrs.kernel_size[1],
+                         (long long)attrs.groups, int(act.data_type()),
+                         int(wgt.layout()));
+        }
+        return Status::unsupported;
+    };
     const DataType adt = act.data_type();
     if (adt != DataType::u8 && adt != DataType::s8) {
-        return Status::unsupported;
+        return unsupported("activation dtype");
     }
     if (wgt.data_type() != DataType::s8) {
-        return Status::unsupported;
+        return unsupported("weight dtype");
     }
     if (attrs.algorithm == ConvAlgorithm::Winograd) {
-        return Status::unsupported;
+        return unsupported("winograd route");
     }
     // PackedHWIO and the SME blob are the CPU routes' products and the Winograd
     // U has no CUDA consumer, so only this route's own blob is admitted here.
     const bool w_packed = is_cuda_conv_weight(wgt.layout());
     if (is_packed_conv_weight(wgt.layout()) || is_wino_weight(wgt.layout()) ||
         (w_packed && wgt.rank() != 2)) {
-        return Status::unsupported;
+        return unsupported("packed layout");
     }
     // The int8 store has no residual stage, so an add_to conv is refused.
     if (attrs.add_to) {
-        return Status::unsupported;
+        return unsupported("add_to");
     }
 
     I8OutKind kind;
     if (!i8_out_kind(output.data_type(), kind) || kind == I8OutKind::S32) {
-        return Status::unsupported;
+        return unsupported("output kind");
     }
 
     ConvParams p;
@@ -1050,18 +1069,21 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
     p.weight_vec = false;
 
+    ConvI8PackGeom pack_geom;
+    const char* pack_blob = nullptr;
     if (w_packed) {
         // The blob is what the panel would have gathered, so the geometry has to
         // agree to the byte: same groups, same channel count, same tiles.
-        const ConvI8PackGeom pg = conv_i8_pack_geom(p.groups, p.icg, p.ocg, p.kh, p.kw);
+        pack_geom = conv_i8_pack_geom(p.groups, p.icg, p.ocg, p.kh, p.kw);
         const char* const blob = wgt.ptr<const char>();
-        if (!pg.ok || wgt.shape(0) != p.oc || wgt.numel() < pg.total ||
+        if (!pack_geom.ok || wgt.shape(0) != p.oc || wgt.numel() < pack_geom.total ||
             (reinterpret_cast<uintptr_t>(blob) % 16 != 0)) {
-            return Status::unsupported;
+            return unsupported("packed geometry");
         }
+        pack_blob = blob;
         p.w_panel = blob;
-        p.w_nblk = pg.nblk;
-        p.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(blob + pg.sums_off));
+        p.w_nblk = pack_geom.nblk;
+        p.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(blob + pack_geom.sums_off));
     }
 
     // The 16 B A-fill needs a dense channel axis and 16 channels of one tap per
@@ -1072,7 +1094,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
 
     if (conv_offset_span(p) >= (int64_t(1) << 30) || p.batch * p.groups > 65535 ||
         (p.ocg + 63) / 64 > 65535 || p.ocg <= 0) {
-        return Status::unsupported;
+        return unsupported("offset span");
     }
 
     const QuantParams& qa = act.quant_params();
@@ -1098,15 +1120,24 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.out_kind = static_cast<int>(kind);
 
     // ---- workspace: R_b and the staged per-channel arrays -----------------
-    // A packed weight brings its own sums, so it needs no R_b plane.
+    // A packed weight brings its own sums and per-channel arrays, so it needs
+    // neither a plane nor a host copy: the two pointers land in the blob.
+    if (w_packed) {
+        p.zp_w = qw.zero_point_data != nullptr
+                     ? reinterpret_cast<const int32_t*>(pack_blob + pack_geom.zp_off)
+                     : nullptr;
+        p.sc_w = qw.scale_data != nullptr
+                     ? reinterpret_cast<const float*>(pack_blob + pack_geom.sc_off)
+                     : nullptr;
+    }
     const int64_t rb_off = 0;
     int64_t cursor = w_packed ? 0 : int64_t(p.oc) * 4;
     int64_t off_zpw = -1, off_scw = -1;
-    if (qw.zero_point_data != nullptr) {
+    if (!w_packed && qw.zero_point_data != nullptr) {
         off_zpw = cursor;
         cursor += (int64_t(p.oc) * 4 + 15) & ~int64_t(15);
     }
-    if (qw.scale_data != nullptr) {
+    if (!w_packed && qw.scale_data != nullptr) {
         off_scw = cursor;
         cursor += (int64_t(p.oc) * 4 + 15) & ~int64_t(15);
     }
@@ -1133,8 +1164,10 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
         cudaGetLastError();
         return Status::internal;
     }
-    p.zp_w = off_zpw >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpw) : nullptr;
-    p.sc_w = off_scw >= 0 ? reinterpret_cast<const float*>(base + off_scw) : nullptr;
+    if (!w_packed) {
+        p.zp_w = off_zpw >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpw) : nullptr;
+        p.sc_w = off_scw >= 0 ? reinterpret_cast<const float*>(base + off_scw) : nullptr;
+    }
 
     // A blob carries the sums its pack pass wrote, so the reduction — and its
     // grid — is skipped rather than run and overwritten.
@@ -1221,7 +1254,25 @@ Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorVie
     const int blocks = int((work + threads - 1) / threads);
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     conv_i8_pack_kernel<<<blocks, threads, 0, stream>>>(q);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    if (cudaGetLastError() != cudaSuccess) {
+        return Status::internal;
+    }
+
+    // The per-channel arrays ride the blob too: compute() then reads them on
+    // the device instead of staging two host copies (and a workspace) on every
+    // call. The source arrays are the host QuantParams the caller handed over.
+    const QuantParams& qp = weight.quant_params();
+    const auto copy_array = [&](const void* src, int64_t off) {
+        return src == nullptr ||
+               cudaMemcpyAsync(static_cast<char*>(out.ptr<void>()) + off, src,
+                               size_t(int64_t(oc) * 4), cudaMemcpyHostToDevice,
+                               stream) == cudaSuccess;
+    };
+    if (!copy_array(qp.zero_point_data, g.zp_off) || !copy_array(qp.scale_data, g.sc_off)) {
+        cudaGetLastError();
+        return Status::internal;
+    }
+    return Status::ok;
 }
 
 } // namespace nnops::backend::cuda
