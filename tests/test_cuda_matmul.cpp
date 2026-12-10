@@ -551,6 +551,23 @@ NNOPS_TEST(cuda_matmul_epilogue) {
     MatmulCase c = make(1.0f, 0.0f, true, act16);
     c.dtype = DataType::f16;
     run_case(c, "cuda_matmul_epilogue");
+
+    // beta with the tile-origin move: an edge tile is moved back to end on the
+    // operand, recomputes its neighbour's cells, and must neither read nor
+    // write them. Each shape below puts a moved tile on a pipelined row --
+    // 197 rows is two tiles, the second one shifted, and the last is 12 blocks,
+    // so its edge tile also writes a split's plane.
+    MatmulCase rag = make(1.0f, 1.0f, true, Epilogue{});
+    rag.dtype = DataType::f16;
+    rag.a_shape = {197, 768};
+    rag.b_shape = {768, 2304};
+    run_case(rag, "cuda_matmul_epilogue");
+    rag.a_shape = {1370, 768};
+    rag.b_shape = {768, 3072};
+    run_case(rag, "cuda_matmul_epilogue");
+    rag.a_shape = {197, 3072};
+    rag.b_shape = {3072, 768};
+    run_case(rag, "cuda_matmul_epilogue");
 }
 
 NNOPS_TEST(cuda_matmul_wide_n) {

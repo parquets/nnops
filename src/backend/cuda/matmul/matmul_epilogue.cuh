@@ -68,12 +68,19 @@ struct GemmEpilogue {
 /// 4e-6 for Phi and under 2.5e-5 for x·Phi at the ends -- two orders below the
 /// f16 these kernels write (one ulp at 6 is 3.9e-3). Past the ends Phi is 0 or
 /// 1 to within 1e-9, which the clamp delivers exactly.
+///
+/// A plain load rather than `__ldg`: the f16 drain copies the table into the
+/// panel buffer and gathers it from shared memory, where the read-only path
+/// does not reach. Measured, a divergent index costs half of what the exact
+/// GELU costs on the f16 writeback (+12.9% down to +7.7% on 1370x3072x768 with
+/// the gather replaced by a constant node), and the address space of a generic
+/// load is resolved by the hardware at full speed either way.
 __device__ inline float gelu_phi_at(const float2* lut, float x)
 {
     constexpr float kScale = 1023.0f / 12.0f;
     const float u = fminf(fmaxf(x * kScale + 6.0f * kScale, 0.0f), 1023.0f);
     const int i = int(u);
-    const float2 p = __ldg(lut + i);
+    const float2 p = lut[i];
     return p.x + (u - float(i)) * (p.y - p.x);
 }
 
@@ -494,12 +501,14 @@ __device__ __forceinline__ float gemm_activate(const GemmEpilogue& e, float x)
     }
 }
 
-/// One destination element: `dst` points at C[m][n] and `dst[n]` is its old
-/// value for the beta term. `Tag` names the activation when the caller knows
-/// it; `Generic` reads it from the epilogue.
+/// One destination element with its two optional addends handed in. A drain
+/// that owns eight adjacent elements wants to read them as one 16 B vector
+/// each; the per-element form below issues sixteen 2-byte loads for the same
+/// bytes, four sectors a load, and the f16 epilogue's beta arm measured +56%
+/// on 197x768x3072 and +26% on 1370x768x3072 because of it.
 template <class Elem, EpilogueTag Tag = EpilogueTag::Generic>
-__device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, float acc, int64_t m,
-                                                 int64_t n, const Elem* dst)
+__device__ __forceinline__ float gemm_epilogue_value(const GemmEpilogue& e, float acc, int64_t m,
+                                                     int64_t n, float old_c, float resid)
 {
     float x = e.alpha * acc;
     if (e.bias != nullptr) {
@@ -507,16 +516,30 @@ __device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, fl
         x += gemm_epilogue_load<Elem>(b, e.bias_row ? m : n);
     }
     if (e.beta != 0.0f) {
-        x += e.beta * gemm_epilogue_load<Elem>(dst, n);
+        x += e.beta * old_c;
     }
     x = gemm_apply_qdq(e.qdq, x);
     x = fminf(fmaxf(x, e.min_clip), e.max_clip);
     x = gemm_activate<Tag>(e, x);
     if (e.residual != nullptr) {
-        const auto* r = static_cast<const Elem*>(e.residual);
-        x += gemm_epilogue_load<Elem>(r, m * e.ldr + n);
+        x += resid;
     }
     return x;
+}
+
+/// One destination element: `dst` points at C[m][n] and `dst[n]` is its old
+/// value for the beta term. `Tag` names the activation when the caller knows
+/// it; `Generic` reads it from the epilogue.
+template <class Elem, EpilogueTag Tag = EpilogueTag::Generic>
+__device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, float acc, int64_t m,
+                                                 int64_t n, const Elem* dst)
+{
+    const float old_c = e.beta != 0.0f ? gemm_epilogue_load<Elem>(dst, n) : 0.0f;
+    const float resid =
+        e.residual != nullptr
+            ? gemm_epilogue_load<Elem>(static_cast<const Elem*>(e.residual), m * e.ldr + n)
+            : 0.0f;
+    return gemm_epilogue_value<Elem, Tag>(e, acc, m, n, old_c, resid);
 }
 
 } // namespace nnops::backend::cuda

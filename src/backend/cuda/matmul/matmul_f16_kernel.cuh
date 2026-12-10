@@ -401,10 +401,15 @@ __device__ __forceinline__ void f16_gemm_finish(const F16Params& p, Elem* const 
 /// first chunk of a tile stores; later ones read-add-write, so the plane needs
 /// no zeroing pass. This is the CPU backend's k-block accumulation on the
 /// tensor core: each chunk starts at zero, the destination holds the total.
+///
+/// The writes stop at this block's own origin: a tile moved back to end on the
+/// operand recomputes its neighbour's cells, and the plane, like C, gets one
+/// writer a cell. That is what lets the move run under a split.
 template <class S>
 __device__ __forceinline__ void f16_acc16_flush16(const uint32_t (&acc)[S::MA][S::NA][2],
                                                   __half* plane, int64_t ld, int m0, int n0,
-                                                  int M, int N, int lane, bool first)
+                                                  int M, int N, int m_own0, int n_own0, int lane,
+                                                  bool first)
 {
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
@@ -418,10 +423,13 @@ __device__ __forceinline__ void f16_acc16_flush16(const uint32_t (&acc)[S::MA][S
 #pragma unroll
         for (int j = 0; j < S::NA; ++j) {
             const int gn = n0 + j * 8 + cn;
+            if (gn < n_own0) {
+                continue;
+            }
 #pragma unroll
             for (int rr = 0; rr < 2; ++rr) {
                 const int row = gm + rr * 8;
-                if (row >= M) {
+                if (row >= M || row < m_own0) {
                     continue;
                 }
                 const uint32_t bits = acc[i][j][rr];
@@ -447,7 +455,7 @@ __device__ __forceinline__ void f16_acc16_flush16(const uint32_t (&acc)[S::MA][S
 template <class S>
 __device__ __forceinline__ void f16_acc16_flush32(const uint32_t (&acc)[S::MA][S::NA][2],
                                                   float* plane, int m0, int n0, int M, int N,
-                                                  int lane, bool first)
+                                                  int m_own0, int n_own0, int lane, bool first)
 {
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
@@ -457,12 +465,15 @@ __device__ __forceinline__ void f16_acc16_flush32(const uint32_t (&acc)[S::MA][S
 #pragma unroll
         for (int j = 0; j < S::NA; ++j) {
             const int gn = n0 + j * 8 + cn;
+            if (gn < n_own0) {
+                continue;
+            }
 #pragma unroll
             for (int rr = 0; rr < 2; ++rr) {
                 const int row = gm + rr * 8;
                 // The column test is not optional: a tile wider than N would
                 // otherwise land its out-of-range columns on the next row.
-                if (row >= M || gn >= N) {
+                if (row >= M || row < m_own0 || gn >= N) {
                     continue;
                 }
                 const uint32_t bits = acc[i][j][rr];
@@ -485,12 +496,14 @@ __device__ __forceinline__ void f16_acc16_flush32(const uint32_t (&acc)[S::MA][S
 template <class S>
 __device__ __forceinline__ void f16_flush_plane(const uint32_t (&acc)[S::MA][S::NA][2],
                                                 float* plane, bool p16, int m0, int n0, int M,
-                                                int N, int lane, bool first)
+                                                int N, int m_own0, int n_own0, int lane,
+                                                bool first)
 {
     if (p16) {
-        f16_acc16_flush16<S>(acc, reinterpret_cast<__half*>(plane), N, m0, n0, M, N, lane, first);
+        f16_acc16_flush16<S>(acc, reinterpret_cast<__half*>(plane), N, m0, n0, M, N, m_own0,
+                             n_own0, lane, first);
     } else {
-        f16_acc16_flush32<S>(acc, plane, m0, n0, M, N, lane, first);
+        f16_acc16_flush32<S>(acc, plane, m0, n0, M, N, m_own0, n_own0, lane, first);
     }
 }
 
@@ -649,6 +662,11 @@ __device__ __forceinline__ void f16_drain_stage(const F16Params& p, const Elem* 
     // it: eight scalar halves per element chunk kept a store-then-load chain in
     // the drain that the wide load does not.
     const bool plane16 = plane != nullptr && (N % 8) == 0;
+    // The beta and residual addends take the same width as the store: eight
+    // halves an element chunk, read as one 16 B vector when the pitch allows
+    // it. A `residual` row is `m * e.ldr`, the beta term is C itself.
+    const bool old16 = (p.ldc % 8) == 0;
+    const bool res16 = epi.residual != nullptr && (epi.ldr % 8) == 0;
     const int own_m = f16_own_origin(m_tile, S::BM);
     const int own_n = f16_own_origin(n_tile, S::BN);
     for (int idx = tid; idx < vecs; idx += S::threads) {
@@ -666,10 +684,11 @@ __device__ __forceinline__ void f16_drain_stage(const F16Params& p, const Elem* 
         const uint4 raw = *reinterpret_cast<const uint4*>(&stage[f16_stage_offset<S>(rl, c * 8)]);
         const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
         Elem* const dst = C + int64_t(gr) * p.ldc;
+        const bool wide = gc0 + 8 <= N;
         float v[8];
         if (plane != nullptr) {
             const __half* const src = plane + int64_t(gr) * N + gc0;
-            if (plane16 && gc0 + 8 <= N) {
+            if (plane16 && wide) {
                 const uint4 q = *reinterpret_cast<const uint4*>(src);
                 const uint32_t pw[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
@@ -684,6 +703,14 @@ __device__ __forceinline__ void f16_drain_stage(const F16Params& p, const Elem* 
                 }
             }
         }
+        uint4 oldv{}, resv{};
+        if (epi.beta != 0.0f && old16 && wide) {
+            oldv = *reinterpret_cast<const uint4*>(dst + gc0);
+        }
+        if (epi.residual != nullptr && res16 && wide) {
+            resv = *reinterpret_cast<const uint4*>(
+                static_cast<const Elem*>(epi.residual) + int64_t(gr) * epi.ldr + gc0);
+        }
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             const int gc = gc0 + t;
@@ -692,7 +719,24 @@ __device__ __forceinline__ void f16_drain_stage(const F16Params& p, const Elem* 
             if (plane != nullptr) {
                 f += v[t];
             }
-            v[t] = (gc < N) ? gemm_epilogue_element<Elem, Tag>(epi, f, gr, gc, dst) : 0.0f;
+            float old_c = 0.0f;
+            if (epi.beta != 0.0f) {
+                old_c = (old16 && wide)
+                            ? __half2float(__ushort_as_half(uint16_t(
+                                  (((&oldv.x)[t >> 1]) >> (16 * (t & 1))) & 0xffffu)))
+                            : ((gc < N) ? gemm_epilogue_load<Elem>(dst, gc) : 0.0f);
+            }
+            float resid = 0.0f;
+            if (epi.residual != nullptr) {
+                resid = (res16 && wide)
+                            ? __half2float(__ushort_as_half(uint16_t(
+                                  (((&resv.x)[t >> 1]) >> (16 * (t & 1))) & 0xffffu)))
+                            : ((gc < N) ? gemm_epilogue_load<Elem>(
+                                              static_cast<const Elem*>(epi.residual),
+                                              int64_t(gr) * epi.ldr + gc)
+                                        : 0.0f);
+            }
+            v[t] = (gc < N) ? gemm_epilogue_value<Elem, Tag>(epi, f, gr, gc, old_c, resid) : 0.0f;
         }
         if (gc0 + 8 <= N && cw != 0) {
             if (cw == 16) {
@@ -740,6 +784,22 @@ __device__ __forceinline__ void f16_gemm_finish_pipe(const F16Params& p, Elem* c
     const int tid = int(threadIdx.x);
     constexpr int kStageRows = f16_stage_rows<S>();
     Elem* const stage = smem;
+    // The exact-GELU table, staged beside the accumulator: 8 KB in the panel
+    // buffer's tail, which the drain phases never reach. A warp's scattered
+    // indices gather through shared memory instead of waiting on a line, and
+    // the first phase's barrier publishes it. A tile whose staging fills the
+    // buffer (only the 256x256 megatile does) keeps the global table.
+    constexpr int kLutHalves = 1024 * 4;
+    constexpr bool kLutFits = S::kPanelHalves - kStageRows * S::BN >= kLutHalves;
+    if constexpr (kLutFits) {
+        if (epi.type == EpilogueActivateType::GeluExact && epi.act_lut != nullptr) {
+            float2* const lut = reinterpret_cast<float2*>(smem + (S::kPanelHalves - kLutHalves));
+            for (int i = tid; i < 1024; i += S::threads) {
+                lut[i] = __ldg(epi.act_lut + i);
+            }
+            epi.act_lut = lut;
+        }
+    }
     for (int r0 = 0; r0 < S::BM; r0 += kStageRows) {
         const int r1 = (r0 + kStageRows < S::BM) ? r0 + kStageRows : S::BM;
         f16_stage_acc<S, Elem>(stage, warp_m, warp_n, lane, acc, r0, r1);
@@ -878,7 +938,15 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
     // only inside this block's own range. Without that, an edge CTA falls back
     // to the predicated fill and, in a one-wave grid, sets the kernel's time
     // (1370x768x3072 +20%).
-    const bool can_shift = p.epi.beta == 0.0f;
+    //
+    // beta no longer blocks it either, and the same mask frees it: the epilogue
+    // reads C and writes it only for the cells this block owns, so the previous
+    // tile's half of the move is neither read nor written here. A split's plane
+    // flush carries the mask too (`f16_own_origin` again), which is what the
+    // move needs from a second writer. Worth 20% on a ragged 1370-row product's
+    // beta arm, and 44% on 197x768x3072's. The alignment tests below are the
+    // move's only remaining condition.
+    constexpr bool can_shift = true;
     // A transposed A carries its 16 B copies along m, so its start is bound to
     // eight halves too; the row-major A copies along k and takes any row.
     const bool m_align = !TransA || ((M - BM) % 8) == 0;
@@ -1194,10 +1262,11 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
             // k block.
             if (chunk_tiles > 0 && ++since_flush == chunk_tiles) {
                 if (part != nullptr) {
-                    f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, lane,
-                                       !flushed);
+                    f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, m_own0,
+                                       n_own0, lane, !flushed);
                 } else if (gacc != nullptr) {
-                    f16_acc16_flush16<S>(acc16, gacc, N, m0, n0, M, N, lane, !flushed);
+                    f16_acc16_flush16<S>(acc16, gacc, N, m0, n0, M, N, m_own0, n_own0, lane,
+                                         !flushed);
                 }
                 f16_acc16_zero<S>(acc16);
                 since_flush = 0;
@@ -1347,7 +1416,8 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
             // A split writes its one running sum to its f32 plane; the reduce
             // pass owns the epilogue. Splits touch the pipeline only here, so
             // the hot loop pays nothing for them.
-            f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, lane, true);
+            f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, m_own0, n_own0,
+                               lane, true);
             return;
         }
         // `plane` is a literal nullptr unless the fold is compiled in: handing
@@ -1396,8 +1466,8 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
                 // A split's plane is the accumulator: the last chunk lands
                 // there and the reduce pass owns the epilogue.
                 if (since_flush > 0 || !flushed) {
-                    f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, lane,
-                                       !flushed);
+                    f16_flush_plane<S>(acc16, part, p.partial16 != 0, m0, n0, M, N, m_own0,
+                                       n_own0, lane, !flushed);
                 }
                 return;
             }
