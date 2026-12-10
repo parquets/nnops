@@ -44,11 +44,11 @@
 /// the moment the chunk starts and is refilled after the Q.K nest's barrier.
 /// Two `cp.async` groups and two barriers a chunk.
 ///
-/// Scope. The 16-bit fast path: no additive bias, no keep mask, no softcap (all
-/// per-score gathers), and a head width and value width that are multiples of
-/// 64 with the value width at most 128 — the widest the accumulator bank holds
-/// at 64 registers a lane. Everything else stays on the FFMA tile or the tiled
-/// kernel.
+/// Scope. The 16-bit fast path: no keep mask and no softcap (both per-score
+/// gathers), an additive bias that is read per score, and a head width and
+/// value width that are multiples of 32 with the value width at most 128 — the
+/// widest the accumulator bank holds at 64 registers a lane. Everything else
+/// stays on the FFMA tile or the tiled kernel.
 
 #include "attention_common.cuh"
 #include "backend/cuda/matmul/ptx.h"
@@ -296,12 +296,26 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
                             static_cast<uint32_t>(stage) * static_cast<uint32_t>(kBlockN * kvs) * 2u;
 
         // ---- Q.K: 8x8 score groups, Dqk/16 mma steps over the head width ----
+        // A 16-bit cache accumulates the score in the tensor core's f16 form:
+        // twice the f32-accumulate opcode rate on GA10x and half the accumulator
+        // registers. The softmax widens each score before the scale and the max,
+        // and bf16 has only the f32 form, so it keeps the old path.
+        constexpr bool kAcc16 = std::is_same_v<T, __half>;
         float s[kScoreNt][4];
+        uint32_t s16[kScoreNt][2];
+        if constexpr (kAcc16) {
 #pragma unroll
-        for (int t = 0; t < kScoreNt; ++t) {
+            for (int t = 0; t < kScoreNt; ++t) {
+                s16[t][0] = 0u;
+                s16[t][1] = 0u;
+            }
+        } else {
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                s[t][c] = 0.0f;
+            for (int t = 0; t < kScoreNt; ++t) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[t][c] = 0.0f;
+                }
             }
         }
 #pragma unroll
@@ -318,11 +332,32 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
                 // everywhere: skip its mma (half of a 32-key chunk, a quarter of
                 // the 64-key one this tiling started as).
                 if (j0 + 16 * g < jhi_w) {
-                    hmma<T>(s[2 * g], qf[ks], kf[g][0], kf[g][2]);
+                    if constexpr (kAcc16) {
+                        hmma_acc16<T>(s16[2 * g], qf[ks], kf[g][0], kf[g][2]);
+                    } else {
+                        hmma<T>(s[2 * g], qf[ks], kf[g][0], kf[g][2]);
+                    }
                 }
                 if (j0 + 16 * g + 8 < jhi_w) {
-                    hmma<T>(s[2 * g + 1], qf[ks], kf[g][1], kf[g][3]);
+                    if constexpr (kAcc16) {
+                        hmma_acc16<T>(s16[2 * g + 1], qf[ks], kf[g][1], kf[g][3]);
+                    } else {
+                        hmma<T>(s[2 * g + 1], qf[ks], kf[g][1], kf[g][3]);
+                    }
                 }
+            }
+        }
+        if constexpr (kAcc16) {
+            // The packed half pair maps to the two floats the f32 fragment
+            // carries: low/high for the first row, then the second.
+#pragma unroll
+            for (int t = 0; t < kScoreNt; ++t) {
+                const __half2 h0 = *reinterpret_cast<const __half2*>(&s16[t][0]);
+                const __half2 h1 = *reinterpret_cast<const __half2*>(&s16[t][1]);
+                s[t][0] = __low2float(h0);
+                s[t][1] = __high2float(h0);
+                s[t][2] = __low2float(h1);
+                s[t][3] = __high2float(h1);
             }
         }
 
@@ -333,20 +368,46 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
         cp_async_commit_group();
 
         // ---- scale, visibility, online softmax ----
-        const float sc = p.scale * 1.4426950408889634f;  // log2(e): the exp is an ex2
+        constexpr float kLog2e = 1.4426950408889634f;
+        const float sc = p.scale * kLog2e;  // log2(e): the exp is an ex2
         // A fully visible chunk masks nothing: its max is over the raw scores, and
         // since `sc > 0` the scaled max is the max scaled, one multiply a row
         // rather than one a score. The mask's compares and selects were the bulk
         // of this kernel's integer instructions (the ALU pipe is half rate here).
+        // An additive bias breaks that shortcut: the bias is added to the scaled
+        // score (the FFMA tile's softmax sees `acc*scale + bias`), so the scale
+        // cannot be factored out of the max and every score takes the fma.
         const bool full = j0 + kBlockN <= jfull_w && j0 >= lofull_w;
         float mx0 = kNegInf, mx1 = kNegInf;
         const int jc0 = static_cast<int>(j0) + 2 * (lane & 3);
-        if (full) {
+        if (p.has_bias) {
+            const T* const bb = p.bias + b * p.bias_b + h * p.bias_h;
+            const int64_t br0 = (i0 + row0) * p.bias_row;
+            const int64_t br1 = (i0 + row1) * p.bias_row;
+#pragma unroll
+            for (int t = 0; t < kScoreNt; ++t) {
+                const int jc = jc0 + 8 * t;
+                s[t][0] = fmaf(s[t][0], sc, s_load(bb + br0 + jc) * kLog2e);
+                s[t][1] = fmaf(s[t][1], sc, s_load(bb + br0 + jc + 1) * kLog2e);
+                s[t][2] = fmaf(s[t][2], sc, s_load(bb + br1 + jc) * kLog2e);
+                s[t][3] = fmaf(s[t][3], sc, s_load(bb + br1 + jc + 1) * kLog2e);
+                s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
+                s[t][1] =
+                    (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1] : kNegInf;
+                s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
+                s[t][3] = (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n)) ? s[t][3]
+                                                                                       : kNegInf;
+                mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
+                mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+            }
+        } else if (full) {
 #pragma unroll
             for (int t = 0; t < kScoreNt; ++t) {
                 mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
                 mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
             }
+            mx0 *= sc;
+            mx1 *= sc;
         } else {
 #pragma unroll
             for (int t = 0; t < kScoreNt; ++t) {
@@ -360,9 +421,9 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
                 mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
                 mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
             }
+            mx0 *= sc;
+            mx1 *= sc;
         }
-        mx0 *= sc;
-        mx1 *= sc;
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
@@ -378,7 +439,18 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
         const bool ok1 = mn1 != kNegInf;
 
         float sum0 = 0.0f, sum1 = 0.0f;
-        if (full) {
+        if (p.has_bias) {
+            // The bias path already holds the score in log2 units (fma above).
+#pragma unroll
+            for (int t = 0; t < kScoreNt; ++t) {
+                s[t][0] = ok0 ? ex2(s[t][0] - mn0) : 0.0f;
+                s[t][1] = ok0 ? ex2(s[t][1] - mn0) : 0.0f;
+                s[t][2] = ok1 ? ex2(s[t][2] - mn1) : 0.0f;
+                s[t][3] = ok1 ? ex2(s[t][3] - mn1) : 0.0f;
+                sum0 += s[t][0] + s[t][1];
+                sum1 += s[t][2] + s[t][3];
+            }
+        } else if (full) {
             // Every row of this warp has a finite max here, so the empty-row
             // guard has nothing to do.
 #pragma unroll

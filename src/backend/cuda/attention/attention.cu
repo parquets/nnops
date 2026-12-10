@@ -207,8 +207,8 @@ inline bool tc_eligible(const AttnParams<T, KV8>& p)
     } else {
         const int mode = ::nnops::detail::cuda_attn_tc.load(std::memory_order_relaxed);
         const int fast = ::nnops::detail::cuda_attn_blocked.load(std::memory_order_relaxed);
-        return mode != 0 && fast != 0 && !p.has_bias && !p.has_keep && !p.softcap_on &&
-               p.Dqk <= 192 && (p.Dqk % 64) == 0 && (p.Dv % 64) == 0 && p.Dv <= 128;
+        return mode != 0 && fast != 0 && !p.has_keep && !p.softcap_on &&
+               p.Dqk <= 192 && (p.Dqk % 32) == 0 && (p.Dv % 32) == 0 && p.Dv <= 128;
     }
 }
 
@@ -249,6 +249,10 @@ inline bool launch_tc(const AttnParams<T, false>& p, cudaStream_t stream)
         return launch_tc_shape<T, 64, 64>(p, grid, stream);
     } else if (p.Dqk == 192 && p.Dv == 128 && fits(192, 128)) {
         return launch_tc_shape<T, 192, 128>(p, grid, stream);
+    } else if (p.Dqk == 32 && p.Dv == 32 && fits(32, 32)) {
+        // Swin's shifted-window attention: 32-wide heads, which only reached the
+        // FFMA tile before the bias path and this shape existed.
+        return launch_tc_shape<T, 32, 32>(p, grid, stream);
     }
     return false;
 }

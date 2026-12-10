@@ -535,9 +535,9 @@ NNOPS_TEST(cuda_gqa_long_shapes_matches_cpu) {
 }
 
 // The 16-bit tensor-core tile (attention_f16.cuh): 64 query rows x 32 keys a
-// block, 16 rows a warp, m16n8k16 with fp32 accumulators. It carries the shapes
-// with a head and value width of 64, 128 or 192/128 and no score-side gather
-// (bias, keep mask, softcap), so these cases are the ones that reach it.
+// block, 16 rows a warp, an f16-accumulate score and an f32-accumulate output.
+// It carries the shapes with a head and value width of 32, 64, 128 or 192/128,
+// an additive bias (read per score) and no keep mask or softcap.
 NNOPS_TEST(cuda_gqa_tensor_core_matches_cpu) {
     // `causal` is the cache form here (validate() reads it as the route), so
     // the causal cases are cache calls over a written run.
@@ -560,6 +560,20 @@ NNOPS_TEST(cuda_gqa_tensor_core_matches_cpu) {
     // The explicit form is the non-causal one: every key visible.
     expect_explicit({1, 128, 4 * 64}, 96, 4, 2, {}, DataType::f16, kF16AccumTol, 5e-2f,
                     "tc f16 full");
+    // Swin's window attention: 32-wide heads, which the gate used to route to
+    // the FFMA tile.
+    expect_explicit({1, 64, 4 * 32}, 96, 4, 2, {}, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d32 full");
+    // The additive score bias, the path the shifted-window mask rides.
+    ExplicitOpt b;
+    b.bias = true;
+    expect_explicit({1, 64, 4 * 32}, 96, 4, 2, b, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d32 bias");
+    expect_explicit({1, 128, 4 * 64}, 96, 4, 2, b, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d64 bias");
+    b.head_bias = true;
+    expect_explicit({1, 64, 4 * 32}, 96, 4, 2, b, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d32 head bias");
 }
 
 NNOPS_TEST(cuda_gqa_tensor_core_cache_matches_cpu) {

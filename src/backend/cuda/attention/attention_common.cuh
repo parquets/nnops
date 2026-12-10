@@ -256,6 +256,30 @@ __device__ __forceinline__ void hmma(float (&d)[4], const uint32_t (&a)[4], uint
 #endif
 }
 
+/// One mma into two packed-half accumulators: the f16-accumulate opcode, which
+/// runs at twice the f32-accumulate rate on GA10x and halves the accumulator
+/// registers. The Q.K scores take it (the softmax widens them immediately);
+/// the P.V output keeps f32 accumulation, whose running sum is rescaled every
+/// chunk and spans the whole key run.
+template <class T>
+__device__ __forceinline__ void hmma_acc16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0,
+                                           uint32_t b1)
+{
+#if PTX_SM80_ENABLED
+    if constexpr (std::is_same_v<T, __half>) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                     "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+                     : "+r"(d[0]), "+r"(d[1])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+#else
+    (void)d;
+    (void)a;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
 /// exp2, one MUFU. The softmax runs in log2 units — the scores are scaled by
 /// `log2(e)` on the way in and the head sink converted on the way out — so the
 /// exponential is this without the multiply `__expf` hides inside it.
