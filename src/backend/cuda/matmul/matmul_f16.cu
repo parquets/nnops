@@ -99,8 +99,11 @@ bool f16_dense_call(const F16Call& call_in, cudaStream_t stream, bool force)
         // deep row: vits qkv K=384 +19%, vitb fc1 K=768 +13%, vits fc1 +8%,
         // vitb qk K=64 +39%, and vitb fc2's tn pose +5%). It spills at its
         // two-CTA register cap, so it loses the k-major B pose on the big
-        // reductions (2048^3 TN -8%, 4096^3 TN -9%) and the 12-48-block m=197
-        // grids (-20%); those keep deep or narrow.
+        // reductions (2048^3 TN -8%, 4096^3 TN -9%). On the 12-48-block m=197
+        // grids the earlier sweep read it 20% behind -- in the k-major pose
+        // and on the 36-block 197x2304, which still keep deep or narrow -- but
+        // the n-major 48-block 197x3072x768 reads 17.6k wide against 16.0k
+        // deep, which is what puts the floor at 48 rather than 64.
         //
         // The n-major pose is the twin's own: the same tile sweep reads
         // 1024^3 32.3k against deep's 30.9k, 2048^3 50.3k against 47.9k and
@@ -114,8 +117,11 @@ bool f16_dense_call(const F16Call& call_in, cudaStream_t stream, bool force)
         // it never names this row.
         const bool wide_fit = !call.bf16 && call.n >= deep.bn &&
                               int64_t(call.m) * 4 >= int64_t(deep.bm) * 3;
+        // The n-major floor is therefore 48 blocks: a 197-token plane over a
+        // 3072-wide mlp is 2 x 24 = 48. Below it the narrow rows stay cheaper
+        // (197x2304, 36 blocks: plain 21.8k against wide 18.4k).
         if (sm > 0 && wide_fit &&
-            ((deep_k_tiles <= 24 && wide_blocks >= (call.trans_b ? 90 : 64)) ||
+            ((deep_k_tiles <= 24 && wide_blocks >= (call.trans_b ? 90 : 48)) ||
              (!call.trans_b && deep_k_tiles > 24 && wide_blocks >= wide_slots * 3))) {
             tile = kF16TileWide;
         } else if (sm > 0 && call.n >= deep.bn &&

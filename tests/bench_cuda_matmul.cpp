@@ -3424,4 +3424,201 @@ NNOPS_BENCH(cuda_matmul_dbg_split) {
     nnops::detail::cuda_f16_chunk.store(-1);
 }
 
+/// The vision backbones' own products: DepthAnything-v2's ViT-S/14 at 518 px
+/// (1369 tokens, hidden 384) and torchvision's ViT-B/16 at 224 px (197 tokens,
+/// hidden 768, mlp 3072). These are the shapes a graph really poses, and they
+/// are the ones whose rate sits under TensorRT's.
+///
+/// Each shape goes through every tile row, with the chunk fold disabled, and
+/// with the reduction cut two and four ways: the fold is an accuracy knob whose
+/// plane is a write plus a read of the whole output, and the split is the
+/// 197-row grid's own question -- 48 blocks fill 38 SMs but leave them a third
+/// of a tile short.
+///
+/// Measured on a warm card (P0, the kernel queue kept full): the four vits
+/// products run 19-33 TFLOPS and the four vitb ones 12-27, against a nominal
+/// 65.2. A single launch measured on an idle card reads a third of that or
+/// less, because this part drops to 210 MHz between kernels -- interleave the
+/// arms in one process and keep the queue full, or the number is the clock's,
+/// not the kernel's.
+NNOPS_BENCH(cuda_matmul_backbone) {
+    print_cuda_header("CUDA MatMul f16: the ViT / DepthAnything backbone shapes");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {1370, 1152, 384, false, "vits qkv"},  {1370, 384, 384, true, "vits proj"},
+        {1370, 1536, 384, false, "vits fc1"},  {1370, 384, 1536, false, "vits fc2"},
+        {197, 2304, 768, false, "vitb qkv"},   {197, 768, 768, true, "vitb proj"},
+        {197, 3072, 768, false, "vitb fc1"},   {197, 768, 3072, false, "vitb fc2"},
+    };
+    for (const Sh& s : shapes) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
+                                         false, 17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(s.tb ? std::vector<int64_t>{s.n, s.k}
+                                              : std::vector<int64_t>{s.k, s.n},
+                                         DataType::f16, false, 29, -0.25f, 0.25f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16,
+                                         false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        nnops::backend::cuda::F16Call call;
+        call.a = da.view.ptr<void>();
+        call.b = db.view.ptr<void>();
+        call.c = dc.view.ptr<void>();
+        call.m = int(s.m);
+        call.n = int(s.n);
+        call.k = int(s.k);
+        call.lda = s.k;
+        call.ldb = s.tb ? s.k : s.n;
+        call.ldc = s.n;
+        call.trans_b = s.tb;
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        // {auto, plain, raster, deep, wide, auto-nofold, auto-s2, auto-s4},
+        // each timed in its own window so the host clock drifts under every arm
+        // alike. The split arms are the starved 197-row grids' question: the
+        // automatic cut declines a grid that already fills half the machine,
+        // but "fills the machine" is not "feeds every SM a whole tile's worth".
+        const int tiles_of[8] = {-1, 0, 1, 2, 3, -1, -1, -1};
+        const int splits_of[8] = {-1, -1, -1, -1, -1, -1, 2, 4};
+        double best[8] = {};
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int a = 0; a < 8; ++a) {
+                const int arm = (rep & 1) ? 7 - a : a;
+                call.tile = tiles_of[arm];
+                nnops::detail::cuda_f16_chunk.store(arm == 5 ? 0 : -1);
+                nnops::detail::cuda_splitk.store(splits_of[arm]);
+                const double ms = cuda_median_ms(
+                    [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); },
+                    2, 7, 8);
+                best[arm] = std::max(best[arm], cuda_gflops(ms, flops));
+            }
+        }
+        nnops::detail::cuda_f16_chunk.store(-1);
+        nnops::detail::cuda_splitk.store(-1);
+        std::printf("  %-10s %5lldx%5lldx%5lld%s auto %6.0f plain %6.0f ras %6.0f"
+                    " deep %6.0f wide %6.0f | nofold %6.0f s2 %6.0f s4 %6.0f GFLOPS\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k,
+                    s.tb ? " tb" : "  ", best[0], best[1], best[2], best[3], best[4],
+                    best[5], best[6], best[7]);
+    }
+}
+
+/// A fixed 1370x1536 output over a K ramp, on the plain and wide rows: the
+/// slope is the mainloop's rate and the intercept is everything a CTA pays
+/// once -- the panel prime, the epilogue's stage and the output write. The
+/// K=32 row is the intercept's own (four k tiles, so almost nothing else), and
+/// the K=384 row is the shape the ViT-S mlp poses.
+NNOPS_BENCH(cuda_matmul_backbone_ramp) {
+    print_cuda_header("CUDA MatMul f16: 1370x1536 over K, plain and wide");
+    for (int64_t k : {32, 64, 128, 256, 384, 768, 1536, 3072}) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{1370, k}, DataType::f16,
+                                         false, 17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{k, 1536}, DataType::f16,
+                                         false, 29, -0.25f, 0.25f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{1370, 1536}, DataType::f16,
+                                         false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        nnops::backend::cuda::F16Call call;
+        call.a = da.view.ptr<void>();
+        call.b = db.view.ptr<void>();
+        call.c = dc.view.ptr<void>();
+        call.m = 1370;
+        call.n = 1536;
+        call.k = int(k);
+        call.lda = k;
+        call.ldb = 1536;
+        call.ldc = 1536;
+        call.trans_b = false;
+        const double flops = 2.0 * double(1370) * 1536.0 * double(k);
+        // plain and wide, each with the automatic fold and with one running sum
+        // over the whole reduction: the fold's plane is two output traversals,
+        // so its price is flat in K -- the pair separates it from the
+        // mainloop's slope.
+        const int tiles_of[4] = {0, 0, 3, 3};
+        const int fold_of[4] = {-1, 0, -1, 0};
+        double b[4] = {};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int a = 0; a < 4; ++a) {
+                const int arm = (rep & 1) ? 3 - a : a;
+                call.tile = tiles_of[arm];
+                nnops::detail::cuda_f16_chunk.store(fold_of[arm]);
+                const double ms = cuda_median_ms(
+                    [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); },
+                    2, 7, 8);
+                b[arm] = std::max(b[arm], cuda_gflops(ms, flops));
+            }
+        }
+        nnops::detail::cuda_f16_chunk.store(-1);
+        std::printf("  K=%5lld  plain fold %7.0f whole %7.0f  wide fold %7.0f whole %7.0f"
+                    " GFLOPS\n",
+                    (long long)k, b[0], b[1], b[2], b[3]);
+    }
+}
+
+/// What a block pays once: a K=32 product is one k tile, so the time is the
+/// panel prime, the epilogue and the output write, with almost no products in
+/// it. Times are printed per output byte, which is the only thing these rows
+/// have in common.
+NNOPS_BENCH(cuda_matmul_backbone_epi) {
+    print_cuda_header("CUDA MatMul f16 K=32: the per-block epilogue cost");
+    // The card's own copy and fill rates on the same buffer, as the floor a
+    // write of this size can reach.
+    for (const int64_t bytes : {int64_t{1050152}, int64_t{4208640}, int64_t{33554432}}) {
+        CudaBuffer src(bytes), dst(bytes);
+        NNOPS_CUDA_CHECK(cudaMemset(src.data(), 0, size_t(bytes)));
+        const double cp = cuda_median_ms(
+            [&] { cudaMemcpyAsync(dst.data(), src.data(), size_t(bytes), cudaMemcpyDeviceToDevice); },
+            2, 11);
+        const double st = cuda_median_ms([&] { cudaMemsetAsync(dst.data(), 0, size_t(bytes)); }, 2,
+                                         11);
+        const double mb = double(bytes) / 1e6;
+        std::printf("  %6.2f MB  memcpy %8.4f ms (%6.1f GB/s)  memset %8.4f ms (%6.1f GB/s)\n",
+                    mb, cp, mb / cp, st, mb / st);
+    }
+    struct Sh { int64_t m, n; const char* name; };
+    const Sh shapes[] = {
+        {512, 512, "sq 512"},     {1370, 384, "vits fc2"},   {1370, 1152, "vits qkv"},
+        {1370, 1536, "vits fc1"}, {197, 3072, "vitb fc1"},   {197, 768, "vitb proj"},
+        {4096, 4096, "sq 4096 out"},
+    };
+    for (const Sh& s : shapes) {
+        const int64_t k = 32;
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, k}, DataType::f16,
+                                         false, 17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{k, s.n}, DataType::f16,
+                                         false, 29, -0.25f, 0.25f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16,
+                                         false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        nnops::backend::cuda::F16Call call;
+        call.a = da.view.ptr<void>();
+        call.b = db.view.ptr<void>();
+        call.c = dc.view.ptr<void>();
+        call.m = int(s.m);
+        call.n = int(s.n);
+        call.k = int(k);
+        call.lda = k;
+        call.ldb = s.n;
+        call.ldc = s.n;
+        call.trans_b = false;
+        const double ms = cuda_median_ms(
+            [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); }, 2, 11, 8);
+        call.tile = 0;
+        const double ms_plain = cuda_median_ms(
+            [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); }, 2, 11, 8);
+        call.tile = 3;
+        const double ms_wide = cuda_median_ms(
+            [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); }, 2, 11, 8);
+        const double out_mb = double(s.m) * double(s.n) * 2.0 / 1e6;
+        std::printf("  %-14s %5lldx%5lld  out %6.2f MB  auto %8.4f ms (%6.1f GB/s)"
+                    "  plain %8.4f (%6.1f)  wide %8.4f (%6.1f)\n",
+                    s.name, (long long)s.m, (long long)s.n, out_mb, ms, out_mb / ms,
+                    ms_plain, out_mb / ms_plain, ms_wide, out_mb / ms_wide);
+    }
+}
+
 #endif  // NNOPS_HAS_CUDA
