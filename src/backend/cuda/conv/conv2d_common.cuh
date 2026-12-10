@@ -145,6 +145,15 @@ __device__ inline int conv_fill_row(int p)
     return p;
 }
 
+/// How many rows of the A tile one thread feeds: a compile-time count, so the
+/// fill's row loop unrolls with constant indices.
+template <class Elem, int Threads, int bM, int bK>
+constexpr int conv_rows_per_thread()
+{
+    constexpr int kGroup = 16 / int(sizeof(Elem)); // one 16 B vector of k
+    return bM / (Threads / (bK / kGroup));
+}
+
 template <class Elem, int Threads, int bM, int bK>
 __device__ inline ConvRows conv_rows(const ConvParams& p, int pixel0)
 {
@@ -157,7 +166,7 @@ __device__ inline ConvRows conv_rows(const ConvParams& p, int pixel0)
     const int base = int(threadIdx.x) / groups;
 
     ConvRows r;
-    r.count = bM / step;
+    r.count = conv_rows_per_thread<Elem, Threads, bM, bK>();
 #pragma unroll
     for (int i = 0; i < ConvRows::kMax; ++i) {
         if (i >= r.count) {
@@ -257,6 +266,27 @@ __device__ inline void conv_tap_seek(const ConvParams& p, ConvTapWalk& w, int k)
     }
 }
 
+/// The activation slot one thread's k-vector of a tile reads, in the form the
+/// fill adds to a row's own offset: `koff` is the element offset of the vector's
+/// first channel, and `dh`/`dw` are the tap's input displacement, which the
+/// padding test needs on its own. `ok` is false when the k index runs past the
+/// reduction (a padded weight's last tile).
+struct ConvKDec {
+    int koff = 0;
+    int dh = 0, dw = 0;
+    bool ok = true;
+};
+
+__device__ inline ConvKDec conv_k_dec_at(const ConvParams& p, int k, const ConvTapWalk& w)
+{
+    ConvKDec d;
+    d.dh = w.kh * p.dh;
+    d.dw = w.kw * p.dw;
+    d.koff = w.ic * int(p.in_c) + d.dh * int(p.in_h) + d.dw * int(p.in_w);
+    d.ok = k < p.icg * p.kh * p.kw;
+    return d;
+}
+
 /// Output element (pixel, channel): the channel is the innermost slot.
 template <class Elem>
 __device__ inline Elem* conv_out_addr(const ConvParams& p, int64_t base, int pixel, int n)
@@ -345,7 +375,7 @@ __device__ inline int64_t conv_pixel_base(const ConvParams& p, int64_t base, int
 /// and a MAC floor high enough to decline them both (which is what a first
 /// attempt did) costs that 1.6x to buy back nothing but the sixth run.
 inline int conv_pick_splits(int m, int n, int K, int64_t zg, int bM, int bN, int bK, int capacity,
-                            int wave_div, int min_tiles_per_split = 4)
+                            int wave_div, int min_tiles_per_split = 4, int min_k_tiles = 0)
 {
     const int forced = detail::splitk_env();
     const int k_tiles = (K + bK - 1) / bK;
@@ -356,6 +386,12 @@ inline int conv_pick_splits(int m, int n, int K, int64_t zg, int bM, int bN, int
         return std::max(1, std::min({forced, k_tiles, detail::kSplitKMaxSplits}));
     }
     if (capacity <= 0) {
+        return 1;
+    }
+    // A split trades a prologue (two tiles) and a plane of f32 stores for
+    // parallelism, so the shallow reductions lose by construction: that is what
+    // the layer table measures below `min_k_tiles`.
+    if (k_tiles < min_k_tiles) {
         return 1;
     }
 
@@ -383,14 +419,15 @@ inline bool conv_splitk_log()
 /// (`k_splits` stays 1).
 inline detail::GemmWorkspace conv_split_workspace(ConvParams& p, int bM, int bN, int bK,
                                                   int smem_bytes, int wave_div, cudaStream_t stream,
-                                                  int min_tiles_per_split = 4)
+                                                  int min_tiles_per_split = 4,
+                                                  int min_k_tiles = 0)
 {
     const int64_t zg = int64_t(p.batch) * p.groups;
     const int blocks = std::max(1, int(detail::kSmemPerSm / smem_bytes));
     const int64_t plane = int64_t(p.oh) * p.ow * p.ocg;
     int splits = conv_pick_splits(p.oh * p.ow, p.ocg, p.icg * p.kh * p.kw, zg, bM, bN, bK,
                                   detail::device_sm_count() * blocks, wave_div,
-                                  min_tiles_per_split);
+                                  min_tiles_per_split, min_k_tiles);
     if (conv_splitk_log()) {
         std::fprintf(stderr,
                      "conv splitk: %dx%d k%lld m=%lld n=%d K=%d tile=%dx%dx%d blocks/SM=%d "

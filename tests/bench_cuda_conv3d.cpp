@@ -12,14 +12,13 @@
 /// k3s1p1 over a small channel count, where K is tiny and the tile cannot fill),
 /// a video-model 3-D convolution, and the matching upsampling transposes.
 ///
-/// Three sections beyond the layer tables, each an instrument rather than a
-/// score. `cuda_conv3d_dense` times a dense GEMM of the identical M, N, K — the
-/// shape's ceiling with no gather, through the dense engine's own tile.
-/// `cuda_conv3d_width` holds every 16-bit tile in one binary behind
-/// `detail::cuda_c3_wide` and alternates them per repetition, because this
-/// host's clock drifts 10% between processes and only the ratio survives that.
-/// Timed windows submit eight calls and divide (`cuda_median_ms`'s `inner`) so a
-/// sub-millisecond row is not mostly launch jitter.
+/// Two sections beyond the layer tables, each an instrument rather than a score.
+/// `cuda_conv3d_dense` times a dense GEMM of the identical M, N, K — the shape's
+/// ceiling with no gather, through the dense engine's own tile — and
+/// `cuda_conv3d_production` runs the tile the picker takes on the video shapes,
+/// with batch 8. Timed windows submit eight calls and divide
+/// (`cuda_median_ms`'s `inner`) so a sub-millisecond row is not mostly launch
+/// jitter.
 ///
 /// Only compiled under NNOPS_HAS_CUDA.
 
@@ -248,107 +247,40 @@ NNOPS_BENCH(cuda_conv3d_dense)
     run_dense_twin(video, DataType::f16);
 }
 
-namespace {
-
-/// One shape's 16-bit tile arms, alternated inside one process: the clock on
-/// this host drifts 10% between processes, so the ratio is the deliverable and
-/// `detail::cuda_c3_wide` is what holds every kernel in one binary.
-void run_width_ab(const C3Bench& c, int rounds, const char* tag)
+/// What the picker ships, on the classic video-model shapes and at batch 8: the
+/// both-axes 128x128 tile where the group is 128 channels and the grid is deep,
+/// the 64x128 or 64x64 tile otherwise. GFLOPS against the 3060 Ti's 64.3k f16
+/// accumulate peak.
+NNOPS_BENCH(cuda_conv3d_production)
 {
-    std::vector<double> narrow, wide, deep;
-    for (int r = 0; r < rounds; ++r) {
-        std::vector<double> n, w, s;
-        for (int rep = 0; rep < 2; ++rep) {
-            ::nnops::detail::cuda_c3_wide.store(0, std::memory_order_relaxed);
-            n.push_back(run_conv3d(c, false));
-            ::nnops::detail::cuda_c3_wide.store(1, std::memory_order_relaxed);
-            w.push_back(run_conv3d(c, false));
-            ::nnops::detail::cuda_c3_wide.store(2, std::memory_order_relaxed);
-            s.push_back(run_conv3d(c, false));
-        }
-        narrow.push_back(std::max(n[0], n[1]));
-        wide.push_back(std::max(w[0], w[1]));
-        deep.push_back(std::max(s[0], s[1]));
+    print_cuda_header("CUDA Conv3D f16, the tile the picker takes");
+    struct G { int64_t n, id, ih, iw, ic, oc; };
+    const G cases[] = {{1, 8, 32, 32, 128, 128},  {1, 16, 32, 32, 128, 128},
+                       {1, 12, 32, 32, 128, 128}, {1, 32, 32, 32, 128, 128},
+                       {1, 4, 32, 32, 128, 128},  {1, 8, 16, 16, 256, 256},
+                       {8, 8, 32, 32, 128, 128},  {8, 16, 16, 16, 128, 128}};
+    for (const G& g : cases) {
+        C3Bench c;
+        c.n = g.n;
+        c.id = g.id;
+        c.ih = g.ih;
+        c.iw = g.iw;
+        c.ic = g.ic;
+        c.oc = g.oc;
+        c.dtype = DataType::f16;
+        const double gf = run_conv3d(c, false);
+        std::printf("    %-30s %8.0f GFLOPS  %5.1f%% of 64.3k\n",
+                    c3_geometry(c, "ndhwc").c_str(), gf, gf / 64300.0 * 100.0);
     }
-    ::nnops::detail::cuda_c3_wide.store(-1, std::memory_order_relaxed);
-    auto med = [](std::vector<double>& v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    const double n = med(narrow), w = med(wide), s = med(deep);
-    std::printf("    %-34s | 64x64 %8.1f  64x128 %8.1f  64x128dk %8.1f | %5.2fx %5.2fx\n",
-                c3_geometry(c, tag).c_str(), n, w, s, w / n, s / n);
-}
-
-/// The transposed pose's twin: same arms, same process.
-void run_width_ab_t(const C3Bench& c, int rounds, const char* tag)
-{
-    std::vector<double> narrow, wide;
-    for (int r = 0; r < rounds; ++r) {
-        std::vector<double> n, w;
-        for (int rep = 0; rep < 2; ++rep) {
-            ::nnops::detail::cuda_c3_wide.store(0, std::memory_order_relaxed);
-            n.push_back(run_tconv3d(c, false));
-            ::nnops::detail::cuda_c3_wide.store(1, std::memory_order_relaxed);
-            w.push_back(run_tconv3d(c, false));
-        }
-        narrow.push_back(std::max(n[0], n[1]));
-        wide.push_back(std::max(w[0], w[1]));
-    }
-    ::nnops::detail::cuda_c3_wide.store(-1, std::memory_order_relaxed);
-    auto med = [](std::vector<double>& v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    const double n = med(narrow), w = med(wide);
-    std::printf("    %-34s | 64x64 %8.1f  64x128 %8.1f | %5.2fx\n",
-                c3_geometry(c, tag).c_str(), n, w, w / n);
-}
-
-} // anonymous namespace
-
-NNOPS_BENCH(cuda_conv3d_width)
-{
-    print_cuda_header("CUDA Conv3D f16 tiles: 64x64, 64x128 at k32 (three blocks) and k64 (two)");
-    C3Bench video;
-    video.ic = 128;
-    video.oc = 128;
-    video.id = 8;
-    video.ih = video.iw = 32;
-    video.dtype = DataType::f16;
-    run_width_ab(video, 3, "ndhwc");
-
-    C3Bench wide_m = video;
-    wide_m.id = 16;
-    run_width_ab(wide_m, 3, "ndhwc");
-
-    C3Bench embed;
-    embed.ic = 8;
-    embed.oc = 96;
-    embed.dtype = DataType::f16;
-    run_width_ab(embed, 3, "ndhwc");
-
-    // Where the wide tile runs out of channels to fill: 64 and 32 a group.
-    C3Bench g2 = video;
-    g2.groups = 2;
-    run_width_ab(g2, 3, "ndhwc");
-    C3Bench g4 = video;
-    g4.groups = 4;
-    run_width_ab(g4, 3, "ndhwc");
-
-    C3Bench up;
-    up.ic = 128;
-    up.oc = 128;
-    up.id = 4;
-    up.ih = up.iw = 16;
-    up.sd = up.sh = up.sw = 2;
-    up.dtype = DataType::f16;
-    run_width_ab_t(up, 3, "ndhwc");
-    C3Bench same = up;
-    same.sd = same.sh = same.sw = 1;
-    same.id = 8;
-    same.ih = same.iw = 32;
-    run_width_ab_t(same, 3, "ndhwc");
+    C3Bench t;
+    t.ic = 128;
+    t.oc = 128;
+    t.id = t.ih = t.iw = 16;
+    t.sd = t.sh = t.sw = 2;
+    t.dtype = DataType::f16;
+    const double tf = run_tconv3d(t, false);
+    std::printf("    %-30s %8.0f GFLOPS  %5.1f%% of 64.3k\n",
+                c3_geometry(t, "tconv3d").c_str(), tf, tf / 64300.0 * 100.0);
 }
 
 NNOPS_BENCH(cuda_transpose_conv3d)

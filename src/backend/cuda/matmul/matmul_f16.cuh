@@ -50,6 +50,7 @@
 
 #pragma once
 
+#include "matmul_dense.cuh"
 #include "matmul_epilogue.cuh"
 #include "ptx.h"
 
@@ -111,7 +112,10 @@ struct F16TileShape {
     static constexpr int kAMax = BM * LDA > BK* LDT ? BM* LDA : BK* LDT;
     static constexpr int kBMax = BN * LDA > BK* LDN ? BN* LDA : BK* LDN;
     static constexpr int kPanelHalves = stages * (kAMax + kBMax);
-    static constexpr int kEpiHalves = BM * LDN;
+    /// The staged epilogue's buffer. A direct-epilogue tile never touches it,
+    /// so it reserves none -- which is what lets a wide direct tile live two to
+    /// an SM.
+    static constexpr int kEpiHalves = StagedEpi_ ? BM * LDN : 0;
     static constexpr int kSmemHalves = kPanelHalves > kEpiHalves ? kPanelHalves : kEpiHalves;
     static constexpr int kSmemBytes = kSmemHalves * int(sizeof(__half));
 
@@ -124,38 +128,28 @@ struct F16TileShape {
     static_assert(kSmemBytes <= 227 * 1024, "the tile must fit one SM's memory");
 };
 
-struct F16Params {
-    const void* a = nullptr;
-    const void* b = nullptr;
-    void* c = nullptr;
-    int64_t m = 0, n = 0, k = 0;
-    int64_t lda = 0, ldb = 0, ldc = 0;
-    float alpha = 1.0f;
-    /// The operator epilogue: alpha, bias, beta, clamp, activation, residual.
-    GemmEpilogue epi;
-    /// Batch: up to four leading axes as (size, stride) pairs. gridDim.z carries
-    /// `batch * splits`, batch-major.
-    int batch_rank = 0;
-    int64_t batch = 1;
-    int64_t bsize[4] = {1, 1, 1, 1};
-    int64_t a_bstr[4] = {0, 0, 0, 0};
-    int64_t b_bstr[4] = {0, 0, 0, 0};
-    int64_t c_bstr[4] = {0, 0, 0, 0};
-    /// The residual's batch strides (`add_to`'s old value is this slice's).
-    int64_t r_bstr[4] = {0, 0, 0, 0};
-    /// Split-K scratch: [splits][batch][m][n] f32 planes, or null for one pass.
-    float* partial = nullptr;
-    /// 1 when both operands take the 16 B fill. The q4 twin still reads it;
-    /// the dense fill switches on `avec`/`bvec` below.
-    int vec = 1;
-    /// Bytes per cp.async panel copy, resolved per operand: 16, 8 or 4. A pitch
-    /// that is a 16 B multiple gets the 16 B body; a token count such as 1370
-    /// (2740 B rows) is 4 B aligned, and copying those rows two halves at a
-    /// time instead of one is what a depth model's gather-shaped GEMMs need:
-    /// scalar 2 B copies ran 16440x64x1370 at 30% of the tensor peak, the 4 B
-    /// body at 64%. 2 B rows (an odd N) keep the scalar path.
-    int avec = 16;
-    int bvec = 16;
+/// The dense block plus the 16-bit engine's two extras: the split-plane count
+/// and the chunked f16 accumulator.
+struct F16Params : DenseGemmParams {
+    /// How many planes `partial` holds. The reduce pass used to read it off
+    /// `gridDim.y`, which is why that launch duplicated the whole sum once per
+    /// split -- an 18.4 us pass on 197x768x3072 against a 6 us one.
+    int split_k = 1;
+    /// 1 when `partial` holds `Elem` planes instead of f32 ones. The
+    /// f16-accumulate engine's plane is the packed half sum it already has, so
+    /// the narrow plane loses nothing -- the reduce widens each half to f32 --
+    /// and it halves the split's write and read traffic. bf16 sums in f32 and
+    /// keeps the wide plane (0).
+    int partial16 = 0;
+    /// The chunked f16 accumulator: the local f16 sum is added into this f16
+    /// plane ([batch][m][n], dense) every `chunk_tiles` k tiles and zeroed.
+    /// That is the CPU backend's k-block accumulation -- an fp16 partial sum
+    /// per block, the destination holding the running total -- with the plane
+    /// in device memory, which is what keeps the registers free for a wider
+    /// tile. Null when one chunk covers the reduction; a split's f32 plane is
+    /// the accumulator instead.
+    void* gacc = nullptr;
+    int chunk_tiles = 0; ///< k tiles per f16 chunk; 0 leaves the sum whole
 };
 
 /// The k-major panel swizzle (LeetCUDA's scheme): a row is BK/8 16 B chunks, and
@@ -232,6 +226,67 @@ __device__ __forceinline__ void f16_mma(float* acc, const uint32_t* a, const uin
     }
 }
 
+/// The f16-accumulate opcode. On GA10x it runs at twice the rate of the
+/// f32-accumulate one, because the accumulator fragment is half the registers:
+/// each m16n8 atom's four products land in two .f16x2 registers, one per row
+/// half, each holding the atom's adjacent column pair. The price is a rounding
+/// of the running sum every k step -- bounded by the chunked fold below, which
+/// restarts the f16 sum from zero and widens the partials to f32. bf16 has no
+/// such opcode wired here.
+template <class Elem>
+__device__ __forceinline__ void f16_mma_acc16(uint32_t* acc, const uint32_t* a, const uint32_t* b)
+{
+    static_assert(std::is_same_v<Elem, __half>, "f16 accumulation is an f16-element path");
+    mma_m16n8k16_f16(&acc[0], &acc[1], a[0], a[1], a[2], a[3], b[0], b[1], acc[0], acc[1]);
+}
+
+template <class S>
+__device__ __forceinline__ void f16_acc16_zero(uint32_t (&acc)[S::MA][S::NA][2])
+{
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i)
+#pragma unroll
+        for (int j = 0; j < S::NA; ++j) {
+            acc[i][j][0] = 0u;
+            acc[i][j][1] = 0u;
+        }
+}
+
+/// The chunked-accumulation fold: add the running f16 sum into the f32 carry
+/// and zero it. A native f16 accumulator rounds the running sum every k step,
+/// and the rounding is relative to the sum's magnitude, so the error is a
+/// random walk against the whole reduction length. Restarting the f16 sum every
+/// `kAcc16FoldK` elements -- the way the CPU kernels start each k block at zero
+/// and widen the partials -- bounds the walk to that chunk, while the carry
+/// stays exact f32. This is what keeps a deep reduction's error proportional to
+/// the chunk instead of to K.
+template <class S>
+__device__ __forceinline__ void f16_acc16_fold(uint32_t (&acc)[S::MA][S::NA][2],
+                                               float (&carry)[S::MA][S::NA][4])
+{
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i)
+#pragma unroll
+        for (int j = 0; j < S::NA; ++j) {
+            // One packed convert per register: the register is already the
+            // atom's adjacent column pair.
+            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&acc[i][j][0]));
+            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&acc[i][j][1]));
+            carry[i][j][0] += lo.x;
+            carry[i][j][1] += lo.y;
+            carry[i][j][2] += hi.x;
+            carry[i][j][3] += hi.y;
+            acc[i][j][0] = 0u;
+            acc[i][j][1] = 0u;
+        }
+}
+
+/// How many k elements one f16 running sum covers. The CPU reference widens
+/// every add; the tensor core cannot, so this is the granularity the two
+/// implementations agree on: 512 keeps the rounding walk to 32 MMA steps, which
+/// measured within 2x of the f32-accumulate reference at every ONNX K.
+constexpr int kAcc16FoldK = 512;
+
 template <class Elem> __device__ __forceinline__ Elem gemm_from_float(float v)
 {
     if constexpr (std::is_same_v<Elem, __nv_bfloat16>) {
@@ -259,75 +314,308 @@ template <class Elem> __device__ __forceinline__ Elem gemm_zero()
     return gemm_from_float<Elem>(0.0f);
 }
 
+/// One k step's fragments: four ldmatrix reads per m atom and two per n atom.
+/// Shared by the two accumulation modes -- the fragments are the same bits
+/// whichever register the products land in.
+template <class S, class Elem, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_tile_fragments(const Elem* sA, const Elem* sB, int warp_m,
+                                                   int warp_n, int lane, int kcol,
+                                                   uint32_t (&frA)[S::MA][4],
+                                                   uint32_t (&frB)[S::NA][2], int a_row0 = 0)
+{
+    constexpr int MA = S::MA, NA = S::NA;
+    const int ld_row = lane % 16;
+    const int ld_col = (lane / 16) * 8;
+#pragma unroll
+    for (int i = 0; i < MA; ++i) {
+        if constexpr (!TransA) {
+            // `a_row0` shifts the A rows inside the panel: the conv band holds
+            // one input row and a tap windows into it.
+            const Elem* src =
+                &sA[f16_swz<S>(a_row0 + warp_m * S::WM + i * 16 + ld_row, kcol + ld_col)];
+            ldmatrix_x4(&frA[i][0], &frA[i][1], &frA[i][2], &frA[i][3], src);
+        } else {
+            // `[k][m]` transposed on load: (k0-7,m0-7) and (k8-15,m0-7) land
+            // as a0/a2, the m+8 pair as a1/a3.
+            const Elem* src =
+                &sA[f16_swz_t<S>(kcol + ld_row, warp_m * S::WM + i * 16 + ld_col)];
+            uint32_t r0, r1, r2, r3;
+            ldmatrix_x4_trans(&r0, &r1, &r2, &r3, src);
+            frA[i][0] = r0;
+            frA[i][1] = r2;
+            frA[i][2] = r1;
+            frA[i][3] = r3;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NA; j += 2) {
+        uint32_t r0, r1, r2, r3;
+        if constexpr (TransB) {
+            // `[n][k]`: the four 8x8 panels are (n0-7,k0-7), (n8-15,k0-7),
+            // (n0-7,k8-15), (n8-15,k8-15).
+            const Elem* src = &sB[f16_swz<S>(warp_n * S::WN + j * 8 + ld_row, kcol + ld_col)];
+            ldmatrix_x4(&r0, &r1, &r2, &r3, src);
+            frB[j][0] = r0;
+            frB[j][1] = r2;
+            frB[j + 1][0] = r1;
+            frB[j + 1][1] = r3;
+        } else {
+            // `[k][n]` transposed on load: (k0-7,n0-7), (k8-15,n0-7),
+            // (k0-7,n8-15), (k8-15,n8-15) are the two atoms' b0/b1.
+            const Elem* src =
+                &sB[f16_swz_n<S>(kcol + ld_row, warp_n * S::WN + j * 8 + ld_col)];
+            ldmatrix_x4_trans(&r0, &r1, &r2, &r3, src);
+            frB[j][0] = r0;
+            frB[j][1] = r1;
+            frB[j + 1][0] = r2;
+            frB[j + 1][1] = r3;
+        }
+    }
+}
+
 /// One staged pair of panels through the warp's MMA grid: four ldmatrix reads per
 /// m atom and two per n atom, then the m16n8k16 products. The panels are indexed
 /// in `S`'s own layouts, so a kernel that fills them by any means -- a dense copy
 /// or a convolution gather -- can call this for its mainloop.
 template <class S, class Elem, bool TransA, bool TransB>
 __device__ __forceinline__ void f16_gemm_tile(const Elem* sA, const Elem* sB, int warp_m,
-                                                   int warp_n, int lane,
-                                                   float (&acc)[S::MA][S::NA][4])
+                                              int warp_n, int lane, float (&acc)[S::MA][S::NA][4])
 {
-    constexpr int MA = S::MA, NA = S::NA;
-    uint32_t frA[MA][4];
-    uint32_t frB[NA][2];
-    const int ld_row = lane % 16;
-    const int ld_col = (lane / 16) * 8;
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
 #pragma unroll
     for (int ks = 0; ks < S::kKSteps; ++ks) {
-        const int kcol = ks * 16;
+        f16_tile_fragments<S, Elem, TransA, TransB>(sA, sB, warp_m, warp_n, lane, ks * 16, frA,
+                                                    frB);
 #pragma unroll
-        for (int i = 0; i < MA; ++i) {
-            if constexpr (!TransA) {
-                const Elem* src = &sA[f16_swz<S>(warp_m * S::WM + i * 16 + ld_row, kcol + ld_col)];
-                ldmatrix_x4(&frA[i][0], &frA[i][1], &frA[i][2], &frA[i][3], src);
-            } else {
-                // `[k][m]` transposed on load: (k0-7,m0-7) and (k8-15,m0-7) land
-                // as a0/a2, the m+8 pair as a1/a3.
-                const Elem* src =
-                    &sA[f16_swz_t<S>(kcol + ld_row, warp_m * S::WM + i * 16 + ld_col)];
-                uint32_t r0, r1, r2, r3;
-                ldmatrix_x4_trans(&r0, &r1, &r2, &r3, src);
-                frA[i][0] = r0;
-                frA[i][1] = r2;
-                frA[i][2] = r1;
-                frA[i][3] = r3;
-            }
-        }
+        for (int i = 0; i < S::MA; ++i) {
 #pragma unroll
-        for (int j = 0; j < NA; j += 2) {
-            uint32_t r0, r1, r2, r3;
-            if constexpr (TransB) {
-                // `[n][k]`: the four 8x8 panels are (n0-7,k0-7), (n8-15,k0-7),
-                // (n0-7,k8-15), (n8-15,k8-15).
-                const Elem* src = &sB[f16_swz<S>(warp_n * S::WN + j * 8 + ld_row, kcol + ld_col)];
-                ldmatrix_x4(&r0, &r1, &r2, &r3, src);
-                frB[j][0] = r0;
-                frB[j][1] = r2;
-                frB[j + 1][0] = r1;
-                frB[j + 1][1] = r3;
-            } else {
-                // `[k][n]` transposed on load: (k0-7,n0-7), (k8-15,n0-7),
-                // (k0-7,n8-15), (k8-15,n8-15) are the two atoms' b0/b1.
-                const Elem* src =
-                    &sB[f16_swz_n<S>(kcol + ld_row, warp_n * S::WN + j * 8 + ld_col)];
-                ldmatrix_x4_trans(&r0, &r1, &r2, &r3, src);
-                frB[j][0] = r0;
-                frB[j][1] = r1;
-                frB[j + 1][0] = r2;
-                frB[j + 1][1] = r3;
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < MA; ++i) {
-#pragma unroll
-            for (int j = 0; j < NA; ++j) {
+            for (int j = 0; j < S::NA; ++j) {
                 f16_mma<Elem>(acc[i][j], frA[i], frB[j]);
             }
         }
     }
 }
 
+/// The same tile through the f16-accumulate opcode. The accumulator is two
+/// .f16x2 registers an atom instead of four floats, which is both the double
+/// tensor-core rate and 16 registers back on a 32x32 warp tile -- the shallow
+/// tiles the ONNX shapes run on are register-capped, so the extra residency is
+/// the second half of the trade.
+template <class S, class Elem, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_gemm_tile_acc16(const Elem* sA, const Elem* sB, int warp_m,
+                                                    int warp_n, int lane,
+                                                    uint32_t (&acc)[S::MA][S::NA][2])
+{
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
+#pragma unroll
+    for (int ks = 0; ks < S::kKSteps; ++ks) {
+        f16_tile_fragments<S, Elem, TransA, TransB>(sA, sB, warp_m, warp_n, lane, ks * 16, frA,
+                                                    frB);
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                f16_mma_acc16<Elem>(acc[i][j], frA[i], frB[j]);
+            }
+        }
+    }
+}
+
+/// The lane-constant half of a pipelined warp's ldmatrix addresses: the
+/// swizzled byte offset of every m atom's and n-atom pair's first k step. The
+/// rest -- the k step and the stage ring -- is added at the call site, where
+/// both are compile-time or one add away. Computing the swizzle once instead of
+/// once per tile is worth ~40 of the ~220 integer instructions a k tile used to
+/// carry: the swizzled index is invariant across the whole mainloop, and ptxas
+/// stopped hoisting it as the register file filled up.
+template <class S, bool TransA, bool TransB>
+struct F16LaneOff {
+    uint32_t a[S::MA];          ///< A panel bytes, atom i, k step 0
+    uint32_t b[S::NA / 2];      ///< B panel bytes, n-atom pair j, k step 0
+};
+
+template <class S, bool TransA, bool TransB>
+__device__ __forceinline__ F16LaneOff<S, TransA, TransB>
+f16_lane_off(int warp_m, int warp_n, int lane, int a_row0 = 0)
+{
+    const int ld_row = lane % 16;
+    const int ld_col = (lane / 16) * 8;
+    F16LaneOff<S, TransA, TransB> o;
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+        if constexpr (!TransA) {
+            o.a[i] = uint32_t(f16_swz<S>(a_row0 + warp_m * S::WM + i * 16 + ld_row, ld_col)) * 2u;
+        } else {
+            o.a[i] = uint32_t(f16_swz_t<S>(ld_row, warp_m * S::WM + i * 16 + ld_col)) * 2u;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < S::NA; j += 2) {
+        if constexpr (TransB) {
+            o.b[j / 2] = uint32_t(f16_swz<S>(warp_n * S::WN + j * 8 + ld_row, ld_col)) * 2u;
+        } else {
+            o.b[j / 2] = uint32_t(f16_swz_n<S>(ld_row, warp_n * S::WN + j * 8 + ld_col)) * 2u;
+        }
+    }
+    return o;
+}
+
+/// One k step's fragments from a shared-window byte address plus the lane
+/// offsets above. The only per-step term is a single add or XOR: a row-major
+/// panel (k along the row) moves 16 halves into the next pair of swizzle chunks,
+/// which is bit 4 of the index -- an XOR of 32 bytes, safe because the row
+/// stride is 64 B or more -- while a column-major panel (k down the rows) moves
+/// sixteen rows, a compile-time stride.
+template <class S, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_fragments_u32(uint32_t sA, uint32_t sB,
+                                                  const uint32_t (&aoff)[S::MA],
+                                                  const uint32_t (&boff)[S::NA / 2], int kstep,
+                                                  uint32_t (&frA)[S::MA][4],
+                                                  uint32_t (&frB)[S::NA][2])
+{
+    // One k step is sixteen halves. A row-major panel moves two swizzle chunks
+    // per step, so bit 4 of the index flips once per step -- an XOR of 32 bytes
+    // per step, and the low lane bit keeps the sixteen k halves of a step in the
+    // same two chunks of their row. A column-major panel moves sixteen rows.
+    //
+    // The XOR lands on the panel-relative offset, never on the absolute address:
+    // an address-level XOR only stays inside the row when the panel base is
+    // 128 B aligned, and the conv kernels put the row and tap tables in shared
+    // memory ahead of the panels -- 1856 B at a 128-row tile, i.e. 64 B off a
+    // 128 B boundary, which carried the XOR into the neighbouring row and made
+    // the two 128-voxel tiles read a wrong A panel for the upper half of k.
+    const uint32_t ka = TransA ? uint32_t(kstep) * 2u * uint32_t(S::LDT)
+                               : uint32_t(kstep / 16) * 32u;
+    const uint32_t kb = TransB ? uint32_t(kstep / 16) * 32u
+                               : uint32_t(kstep) * 2u * uint32_t(S::BN);
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+        if constexpr (!TransA) {
+            ldmatrix_x4_at(&frA[i][0], &frA[i][1], &frA[i][2], &frA[i][3], sA + (aoff[i] ^ ka));
+        } else {
+            uint32_t r0, r1, r2, r3;
+            ldmatrix_x4_trans_at(&r0, &r1, &r2, &r3, sA + aoff[i] + ka);
+            frA[i][0] = r0;
+            frA[i][1] = r2;
+            frA[i][2] = r1;
+            frA[i][3] = r3;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < S::NA; j += 2) {
+        if constexpr (TransB) {
+            uint32_t r0, r1, r2, r3;
+            ldmatrix_x4_at(&r0, &r1, &r2, &r3, sB + (boff[j / 2] ^ kb));
+            frB[j][0] = r0;
+            frB[j][1] = r2;
+            frB[j + 1][0] = r1;
+            frB[j + 1][1] = r3;
+        } else {
+            uint32_t r0, r1, r2, r3;
+            ldmatrix_x4_trans_at(&r0, &r1, &r2, &r3, sB + boff[j / 2] + kb);
+            frB[j][0] = r0;
+            frB[j][1] = r1;
+            frB[j + 1][0] = r2;
+            frB[j + 1][1] = r3;
+        }
+    }
+}
+
+/// The f32-accumulate tile from the same precomputed forms, for the conv
+/// kernels: they pose `!TransA && !TransB` and their warp tile is the same
+/// shape family, so the lane offsets are the same object.
+template <class S, class Elem, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_gemm_tile_u32(uint32_t sA, uint32_t sB,
+                                                  const uint32_t (&aoff)[S::MA],
+                                                  const uint32_t (&boff)[S::NA / 2],
+                                                  float (&acc)[S::MA][S::NA][4])
+{
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
+#pragma unroll
+    for (int ks = 0; ks < S::kKSteps; ++ks) {
+        f16_fragments_u32<S, TransA, TransB>(sA, sB, aoff, boff, ks * 16, frA, frB);
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                f16_mma<Elem>(acc[i][j], frA[i], frB[j]);
+            }
+        }
+    }
+}
+
+template <class S, class Elem, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_gemm_tile_acc16_u32(uint32_t sA, uint32_t sB,
+                                                        const uint32_t (&aoff)[S::MA],
+                                                        const uint32_t (&boff)[S::NA / 2],
+                                                        uint32_t (&acc)[S::MA][S::NA][2])
+{
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
+#pragma unroll
+    for (int ks = 0; ks < S::kKSteps; ++ks) {
+        f16_fragments_u32<S, TransA, TransB>(sA, sB, aoff, boff, ks * 16, frA, frB);
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                f16_mma_acc16<Elem>(acc[i][j], frA[i], frB[j]);
+            }
+        }
+    }
+}
+
+
+/// The cross-tile pipeline's tile, for any k depth. Each k step's fragments are
+/// loaded one step ahead of the MMA that consumes them, and the previous tile's
+/// last k step -- already in registers -- is issued before this tile's first
+/// product, so the tensor pipe restarts the instant the barrier lifts and both
+/// ldmatrix groups land under products instead of stalling the warp.
+///
+/// Two fragment sets are live whatever `kKSteps` is, and the even count is what
+/// pins the last step in `p`: the next tile issues exactly that set first. The
+/// deep rows run it at BK=32 (two steps); the step offsets come from `ks` so the
+/// protocol also covers the four-step BK=64 tiles. The conv gathers tried that
+/// and lost (see `ConvShapeH16`'s note in conv2d.cu): their loop is short enough
+/// that the tile's occupancy, not the barrier, is the lever.
+template <class S, class Elem, bool TransA, bool TransB>
+__device__ __forceinline__ void f16_acc16_pipe_tile_u32(
+    uint32_t sA, uint32_t sB, const uint32_t (&aoff)[S::MA], const uint32_t (&boff)[S::NA / 2],
+    uint32_t (&qA)[S::MA][4], uint32_t (&qB)[S::NA][2], uint32_t (&pA)[S::MA][4],
+    uint32_t (&pB)[S::NA][2], uint32_t (&acc)[S::MA][S::NA][2], bool& have)
+{
+    static_assert(S::kKSteps % 2 == 0, "the pipeline carries an even number of k steps");
+    f16_fragments_u32<S, TransA, TransB>(sA, sB, aoff, boff, 0, qA, qB);
+    if (have) {
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) f16_mma_acc16<Elem>(acc[i][j], pA[i], pB[j]);
+        }
+    }
+#pragma unroll
+    for (int ks = 1; ks < S::kKSteps; ++ks) {
+        if (ks & 1) {
+            f16_fragments_u32<S, TransA, TransB>(sA, sB, aoff, boff, ks * 16, pA, pB);
+#pragma unroll
+            for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+                for (int j = 0; j < S::NA; ++j) f16_mma_acc16<Elem>(acc[i][j], qA[i], qB[j]);
+            }
+        } else {
+            f16_fragments_u32<S, TransA, TransB>(sA, sB, aoff, boff, ks * 16, qA, qB);
+#pragma unroll
+            for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+                for (int j = 0; j < S::NA; ++j) f16_mma_acc16<Elem>(acc[i][j], pA[i], pB[j]);
+            }
+        }
+    }
+    have = true;
+}
 
 /// The kernels themselves live in the translation unit that launches them
 /// (matmul_f16.cu), so a caller that only needs the tile

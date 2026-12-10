@@ -301,6 +301,12 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/scatter.cu
         PROPERTIES COMPILE_OPTIONS "--split-compile=1")
 
+    # The 256x256 megatile (menu row 3) never won a measured shape -- it is
+    # 51-57 TFLOPS against the deep row's 58-65 -- and it is the most expensive
+    # instantiation in the tree: its 64x128 warp tile expands twelve epilogue
+    # tags per pose, which took the tail TU from ~3 min to 18 and grew its
+    # object to 33 MB. Off by default; turn it on to re-run its sweep.
+    option(NNOPS_CUDA_F16_MEGA "Compile the 256x256 f16 megatile row" OFF)
     add_library(nnops_cuda STATIC ${NNOPS_CUDA_SOURCES})
     target_link_libraries(nnops_cuda PUBLIC nnops)
     target_include_directories(nnops_cuda PRIVATE
@@ -317,6 +323,10 @@ if(NNOPS_BUILD_CUDA)
     # nvcc documents the knob as having no effect on the emitted code.
     target_compile_options(nnops_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--split-compile=4>)
+    # The megatile's kernels are compiled only when the option asks; its menu
+    # row otherwise reports unsupported.
+    target_compile_definitions(nnops_cuda PRIVATE
+        $<$<BOOL:${NNOPS_CUDA_F16_MEGA}>:NNOPS_F16_MEGA=1>)
     # The sources are UTF-8 (the comments use ×, −, ² …); without this the host
     # pass reads them as the ANSI code page and prints a C4819 per file per
     # translation unit — thousands of warnings, and a real hazard for a byte

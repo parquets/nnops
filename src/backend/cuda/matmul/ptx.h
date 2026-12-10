@@ -366,6 +366,33 @@ __device__ __forceinline__ void cp_async_ca_16B(void* smem, const void* gmem)
 #endif
 }
 
+/// The same 16 B copy under a predicate, zero-filled when it is off: PTX's
+/// src-size operand takes a register, and a zero there writes sixteen zero bytes
+/// without reading. This is what makes a predicated gather -- a padding ring, a
+/// row past the tile -- as cheap as an unpredicated one, since the `else` store
+/// of zeros disappears from the instruction stream.
+__device__ __forceinline__ void cp_async_ca_16B_pred(void* smem, const void* gmem, bool pred)
+{
+#if PTX_SM80_ENABLED
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const int src_size = pred ? 16 : 0;
+    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(smem_addr),
+                 "l"(gmem), "r"(src_size));
+#endif
+}
+
+/// The same predicated form, bypassing L1: a gather whose window does not fit the
+/// cache anyway should not spend its tags.
+__device__ __forceinline__ void cp_async_cg_16B_pred(void* smem, const void* gmem, bool pred)
+{
+#if PTX_SM80_ENABLED
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const int src_size = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(smem_addr),
+                 "l"(gmem), "r"(src_size));
+#endif
+}
+
 /// The 8 B and 4 B granules, for a row whose pitch meets the 8 B or 4 B bound
 /// but not the 16 B one -- a 1370-wide token axis, say. Still async, and a warp
 /// of consecutive addresses still fills whole cache lines.

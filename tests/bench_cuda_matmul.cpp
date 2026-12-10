@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -53,6 +54,14 @@
 #ifdef NNOPS_HAS_CUDA
 
 #include <cublas_v2.h>
+
+#ifndef NNOPS_F16_MEGA
+#define NNOPS_F16_MEGA 0
+#endif
+/// Menu rows this build compiles: the 256x256 megatile is opt-in (it never won
+/// a measured shape and dominated the build). A sweep past the compiled rows
+/// would only print empty timings.
+constexpr int kTileMenuRows = NNOPS_F16_MEGA ? 5 : 4;
 
 #define NNOPS_CUBLAS_CHECK(call)                                              \
     do {                                                                      \
@@ -80,6 +89,15 @@ using namespace nnops::test;
 
 namespace {
 
+/// Tolerance for the f16 engine's native accumulator: the running sum is
+/// rounded every 16 k products, so the bound grows with K, while the CPU oracle
+/// widens every add. The slope is the aarch64 native-accumulator one, with the
+/// same extra margin the test suite keeps.
+float f16_acc_tol(int64_t k)
+{
+    return std::max(kF16AccumTol, static_cast<float>(k) * 3.0e-4f);
+}
+
 std::string matmul_geometry(int64_t m, int64_t n, int64_t k, bool ta, bool tb)
 {
     char buf[128];
@@ -90,7 +108,7 @@ std::string matmul_geometry(int64_t m, int64_t n, int64_t k, bool ta, bool tb)
 
 /// One dense product on the device, timed with events. Returns GFLOPS.
 double run_dense(int64_t m, int64_t n, int64_t k, DataType dt, bool ta, bool tb,
-                 Epilogue ep, bool bias, const char* tag)
+                 Epilogue ep, bool bias, const char* tag, int inner = 1)
 {
     MatMulAttributes attrs;
     attrs.transpose_a = ta;
@@ -120,7 +138,7 @@ double run_dense(int64_t m, int64_t n, int64_t k, DataType dt, bool ta, bool tb,
 
     TensorView out = dc.view;
     auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
-    const double ms = cuda_median_ms(launch);
+    const double ms = cuda_median_ms(launch, 3, 11, inner);
 
     const double flops = 2.0 * double(m) * double(n) * double(k);
     print_cuda_row(tag, matmul_geometry(m, n, k, ta, tb), ms, cuda_gflops(ms, flops));
@@ -625,14 +643,18 @@ NNOPS_BENCH(cuda_matmul_onnx) {
         {1, 512, 512, true, "resnet head"},        {8, 128, 128, false, "linear"},
     };
     for (DataType dt : {DataType::f32, DataType::f16}) {
-        const double peak = dt == DataType::f32 ? 16.2 : 32.6;
-        std::printf("\n  --- %s, peak %.1f TFLOPS ---\n",
-                    dt == DataType::f32 ? "f32" : "f16", peak);
+        // Two f16 peaks: the engine accumulates f16 (double rate on GA10x),
+        // cuBLAS's gemmEx here asks for f32 accumulation (CUBLAS_COMPUTE_32F).
+        const double peak = dt == DataType::f32 ? 16.2 : 65.2;
+        const double ref_peak = dt == DataType::f32 ? 16.2 : 32.6;
+        std::printf("\n  --- %s, peak %.1f TFLOPS%s ---\n",
+                    dt == DataType::f32 ? "f32" : "f16", peak,
+                    dt == DataType::f32 ? "" : " (ours, f16 accum; cuBLAS at 32.6)");
         for (const Sh& s : shapes) {
             const auto [ours, theirs] = bench_vs_cublas(s.m, s.n, s.k, dt, s.tb);
             const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
             const double o = cuda_gflops(ours, flops) / (peak * 1000.0) * 100.0;
-            const double t = cuda_gflops(theirs, flops) / (peak * 1000.0) * 100.0;
+            const double t = cuda_gflops(theirs, flops) / (ref_peak * 1000.0) * 100.0;
             std::printf("  ==> %-14s %23lldx%lldx%lld%s ours %5.1f%%  cublas %5.1f%%\n",
                         s.name, (long long)s.m, (long long)s.n, (long long)s.k,
                         s.tb ? " tb" : "  ", o, t);
@@ -645,33 +667,41 @@ NNOPS_BENCH(cuda_matmul_onnx) {
 /// suits a starved grid can be spotted without rebuilding.
 NNOPS_BENCH(cuda_matmul_onnx_tiles) {
     print_cuda_header("CUDA MatMul f16 NN: the tile menu on the ONNX shapes");
-    static const char* const kNames[] = {"t0 128x128/4w", "t1 128x128/8w",
-                                         "t2 64x128/4w",   "t3 128x128/skew",
-                                         "t4 128x128/noepi", "t5 64x64/4blk",
-                                         "t6 128x128/16w", "t7 64x64/raster"};
-    struct Sh { int64_t m, n, k; const char* name; };
+    static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
+                                         "128x128/w8",
+                                         "256x256/pipe"};
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
     const Sh shapes[] = {
-        {197, 3072, 768, "vit fc1"},     {197, 768, 3072, "vit fc2"},
-        {197, 2304, 768, "vit qkv"},     {1370, 1152, 384, "vits qkv"},
-        {1370, 1536, 384, "vits fc1"},   {3136, 384, 96, "swin s1"},
-        {784, 768, 192, "cnx fc1"},      {49, 768, 3072, "cnx cls fc2"},
-        {16440, 1370, 64, "vitb qk"},    {16440, 64, 1370, "vitb av"},
-        {2364, 197, 64, "vit qk"},       {2352, 49, 32, "swin attn"},
+        {197, 3072, 768, false, "vit fc1"},   {197, 768, 3072, false, "vit fc2"},
+        {197, 2304, 768, false, "vit qkv"},   {197, 768, 768, true, "vit proj"},
+        {1370, 3072, 768, false, "vitb fc1"}, {1370, 768, 3072, false, "vitb fc2"},
+        {1370, 2304, 768, false, "vitb qkv"}, {1370, 384, 384, true, "vits proj"},
+        {1370, 1152, 384, false, "vits qkv"}, {1370, 1536, 384, false, "vits fc1"},
+        {1370, 384, 1536, false, "vits fc2"}, {3136, 384, 96, false, "swin s1"},
+        {784, 768, 192, false, "cnx fc1"},    {784, 192, 768, false, "cnx fc2"},
+        {49, 768, 3072, false, "cnx cls fc2"},{16440, 1370, 64, false, "vitb qk"},
+        {16440, 64, 1370, false, "vitb av"},  {2364, 197, 64, false, "vit qk"},
+        {2352, 49, 32, false, "swin attn"},   {2048, 2048, 2048, true, "sq 2048 TN"},
+        {1370, 3072, 768, true, "vitb fc1 tn"}, {1370, 768, 3072, true, "vitb fc2 tn"},
+        {1024, 1024, 1024, true, "sq 1024 TN"},
+        {512, 1024, 4096, false, "prefill 512"}, {16, 4096, 4096, false, "decode 16"},
+        {2048, 2048, 2048, false, "sq 2048 NN"},
     };
     for (const Sh& s : shapes) {
         HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
                                          false, 17, -0.5f, 0.5f);
-        HostTensor hb = make_host_random(std::vector<int64_t>{s.k, s.n}, DataType::f16,
-                                         false, 29, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(s.tb ? std::vector<int64_t>{s.n, s.k}
+                                              : std::vector<int64_t>{s.k, s.n},
+                                         DataType::f16, false, 29, -0.5f, 0.5f);
         HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16,
                                          false);
         DeviceTensor da = to_device(ha);
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
-        std::printf("\n  --- %s  %lldx%lldx%lld ---\n", s.name, (long long)s.m,
-                    (long long)s.n, (long long)s.k);
-        for (int t = 0; t < 8; ++t) {
+        std::printf("\n  --- %s  %lldx%lldx%lld%s ---\n", s.name, (long long)s.m,
+                    (long long)s.n, (long long)s.k, s.tb ? " tb" : "");
+        for (int t = 0; t < kTileMenuRows; ++t) {
             nnops::backend::cuda::F16Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -680,17 +710,21 @@ NNOPS_BENCH(cuda_matmul_onnx_tiles) {
             call.n = int(s.n);
             call.k = int(s.k);
             call.lda = s.k;
-            call.ldb = s.n;
+            call.ldb = s.tb ? s.k : s.n;
             call.ldc = s.n;
-            call.trans_b = false;
+            call.trans_b = s.tb;
             call.tile = t;
             if (!nnops::backend::cuda::f16_dense_call(call, nullptr) ||
                 cudaDeviceSynchronize() != cudaSuccess) {
                 cudaGetLastError();
                 continue;
             }
-            const double ms = cuda_median_ms(
-                [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); });
+            double ms = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                ms = std::min(ms, cuda_median_ms(
+                                      [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); },
+                                      2, 7));
+            }
             std::printf("  %-18s %8.4f ms %8.0f GFLOPS\n", kNames[t], ms,
                         cuda_gflops(ms, flops));
         }
@@ -716,9 +750,14 @@ NNOPS_BENCH(cuda_matmul_onnx_tuning) {
         {49, 3072, 768, "cnx cls fc1"}, {3136, 384, 96, "swin s1 fc1"},
         {16440, 1370, 64, "vitb qk"},  {1370, 1152, 384, "vits qkv"},
         {16440, 64, 1370, "vitb av"},  {1370, 384, 384, "vits proj"},
+        {1370, 768, 3072, "vitb fc2"}, {2048, 2048, 2048, "sq 2048"},
     };
-    const int tiles[] = {5, 7};
-    const int splits[] = {-1, 2, 4, 8};
+    const int tiles[] = {0, 1};
+    // cuBLAS's own launch config on these shapes is 3-way split-K (grid z=3),
+    // so the ladder brackets it: automatic, whole-K, 3 and 4. Whole-K (`0`) is
+    // the baseline the cut has to beat -- the earlier ladder had no such arm,
+    // so a shape's own uncut time was never in the table.
+    const int splits[] = {-1, 0, 3, 4};
     for (const Sh& s : shapes) {
         HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
                                          false, 17, -0.5f, 0.5f);
@@ -765,11 +804,42 @@ NNOPS_BENCH(cuda_matmul_onnx_tuning) {
                 best_s[a] = std::max(best_s[a], cuda_gflops(ms, flops));
             }
         }
+        // Then the deep row under the same ladder: split-K now reaches the
+        // pipelined body, so the narrow tiles' split numbers cannot stand in
+        // for the deep row's.
+        call.tile = 2;
+        double best_d[4] = {0, 0, 0, 0};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int i = 0; i < 4; ++i) {
+                const int a = (rep & 1) ? 3 - i : i;
+                nnops::detail::cuda_splitk.store(splits[a]);
+                const double ms = cuda_median_ms(
+                    [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); }, 2, 7);
+                best_d[a] = std::max(best_d[a], cuda_gflops(ms, flops));
+            }
+        }
+        // And the eight-warp twin under the same ladder: on a starved grid its
+        // 256-thread blocks fill the SMs with half the block count the deep
+        // row needs.
+        call.tile = 3;
+        double best_w[4] = {0, 0, 0, 0};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int i = 0; i < 4; ++i) {
+                const int a = (rep & 1) ? 3 - i : i;
+                nnops::detail::cuda_splitk.store(splits[a]);
+                const double ms = cuda_median_ms(
+                    [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); }, 2, 7);
+                best_w[a] = std::max(best_w[a], cuda_gflops(ms, flops));
+            }
+        }
         nnops::detail::cuda_splitk.store(-1);
-        std::printf("  %-12s %6lldx%5lldx%5lld  t5 %6.0f t7 %6.0f | auto %6.0f s2 %6.0f"
-                    " s4 %6.0f s8 %6.0f GFLOPS\n",
+        std::printf("  %-12s %6lldx%5lldx%5lld  plain %6.0f ras %6.0f | auto %6.0f s0 %6.0f"
+                    " s3 %6.0f s4 %6.0f | deep %6.0f d0 %6.0f d3 %6.0f d4 %6.0f |"
+                    " wide %6.0f w0 %6.0f w3 %6.0f w4 %6.0f GFLOPS\n",
                     s.name, (long long)s.m, (long long)s.n, (long long)s.k, best_t[0],
-                    best_t[1], best_s[0], best_s[1], best_s[2], best_s[3]);
+                    best_t[1], best_s[0], best_s[1], best_s[2], best_s[3], best_d[0],
+                    best_d[1], best_d[2], best_d[3], best_w[0], best_w[1], best_w[2],
+                    best_w[3]);
     }
 }
 
@@ -833,12 +903,26 @@ NNOPS_BENCH(cuda_matmul_f32_split_onnx) {
 /// Add into the destination). Both are measured here against the plain call at
 /// the same geometry.
 NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
-    print_cuda_header("CUDA MatMul f16: the ONNX MLP epilogues (fc1 GELU, fc2 residual)");
+    print_cuda_header("CUDA MatMul f16: the ONNX MLP epilogues, interleaved per round");
     struct Sh { int64_t m, n, k; const char* name; };
     const Sh shapes[] = {
         {1370, 3072, 768, "vitb fc1"}, {1370, 768, 3072, "vitb fc2"},
         {197, 3072, 768, "vit fc1"},   {197, 768, 3072, "vit fc2"},
     };
+    struct Arm { int act; float beta; const char* tag; };
+    const Arm arms[] = {
+        {0, 0.0f, "plain"},
+        {int(EpilogueActivateType::Relu), 0.0f, "relu"},
+        {int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid"},
+        {int(EpilogueActivateType::Silu), 0.0f, "silu"},
+        {int(EpilogueActivateType::Tanh), 0.0f, "tanh"},
+        {int(EpilogueActivateType::Relu6), 0.0f, "relu6"},
+        {int(EpilogueActivateType::HardSwish), 0.0f, "hardswish"},
+        {int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact"},
+        {int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh"},
+        {0, 1.0f, "residual"},
+    };
+    constexpr int kArms = int(sizeof(arms) / sizeof(arms[0]));
     for (const Sh& s : shapes) {
         HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
                                          false, 17, -0.5f, 0.5f);
@@ -851,35 +935,37 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
 
-        const auto run = [&](int act, float beta, const char* tag) {
-            nnops::backend::cuda::F16Call call;
-            call.a = da.view.ptr<void>();
-            call.b = db.view.ptr<void>();
-            call.c = dc.view.ptr<void>();
-            call.m = int(s.m);
-            call.n = int(s.n);
-            call.k = int(s.k);
-            call.lda = s.k;
-            call.ldb = s.n;
-            call.ldc = s.n;
-            call.trans_b = false;
-            call.epilogue = act;
-            call.beta = beta;
-            const double ms = cuda_median_ms(
-                [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); }, 3, 11);
-            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS\n", s.name, tag, ms,
-                        cuda_gflops(ms, flops));
-        };
-        run(0, 0.0f, "plain");
-        run(int(EpilogueActivateType::Relu), 0.0f, "relu");
-        run(int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid");
-        run(int(EpilogueActivateType::Silu), 0.0f, "silu");
-        run(int(EpilogueActivateType::Tanh), 0.0f, "tanh");
-        run(int(EpilogueActivateType::Relu6), 0.0f, "relu6");
-        run(int(EpilogueActivateType::HardSwish), 0.0f, "hardswish");
-        run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
-        run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
-        run(0, 1.0f, "residual");
+        // The clock on this host moves more between arms than an activation
+        // costs, so the arms are interleaved inside one process and each keeps
+        // its best sample: the ratio against `plain` is the deliverable.
+        double best[kArms] = {};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int a = 0; a < kArms; ++a) {
+                const int ai = (rep & 1) ? kArms - 1 - a : a;
+                nnops::backend::cuda::F16Call call;
+                call.a = da.view.ptr<void>();
+                call.b = db.view.ptr<void>();
+                call.c = dc.view.ptr<void>();
+                call.m = int(s.m);
+                call.n = int(s.n);
+                call.k = int(s.k);
+                call.lda = s.k;
+                call.ldb = s.n;
+                call.ldc = s.n;
+                call.trans_b = false;
+                call.epilogue = arms[ai].act;
+                call.beta = arms[ai].beta;
+                const double ms = cuda_median_ms(
+                    [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); }, 2, 7);
+                best[ai] = best[ai] == 0.0 ? ms : std::min(best[ai], ms);
+            }
+        }
+        const double base = best[0];
+        for (int a = 0; a < kArms; ++a) {
+            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS  %+.1f%%\n", s.name,
+                        arms[a].tag, best[a], cuda_gflops(best[a], flops),
+                        100.0 * (best[a] - base) / base);
+        }
     }
 }
 
@@ -1073,7 +1159,7 @@ NNOPS_BENCH(cuda_matmul_f16_nn) {
         const double ms_man = cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), o_ptx, ins); });
 
         from_device(dc_man, hc);
-        expect_same(hc, href, kF16AccumTol, 2e-2f, "cuda_matmul_f16_nn");
+        expect_same(hc, href, f16_acc_tol(side), 2e-2f, "cuda_matmul_f16_nn");
 
         DeviceTensor gda = to_device(ha);
         DeviceTensor gdb = to_device(hb);
@@ -1121,7 +1207,7 @@ NNOPS_BENCH(cuda_matmul_f16_tn) {
             cuda_median_ms([&] { cuda_launch_fn(matmul_call(attrs), o_ptx, ins); });
 
         from_device(dc_man, hc);
-        expect_same(hc, href, kF16AccumTol, 2e-2f, "cuda_matmul_f16_tn");
+        expect_same(hc, href, f16_acc_tol(side), 2e-2f, "cuda_matmul_f16_tn");
 
         // cuBLAS on its own buffers, in the same warm state, so the two rows of
         // a size are one measurement rather than two runs.
@@ -1170,7 +1256,7 @@ NNOPS_BENCH(cuda_matmul_k_ramp) {
         call_ours.ldb = k;
         call_ours.ldc = 1024;
         call_ours.trans_b = true;
-        call_ours.tile = 0;
+        call_ours.tile = 2;
         const double ms = cuda_median_ms([&] {
             nnops::backend::cuda::f32_dense_call(call_ours, nullptr);
         });
@@ -1219,7 +1305,7 @@ NNOPS_BENCH(cuda_matmul_shallow_f) {
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(side) * double(side) * double(side);
-        for (int tile = 0; tile < 4; ++tile) {
+        for (int tile = 0; tile < 3; ++tile) {
             for (int splits : {0, 2, 4}) {
                 knob.store(splits);
                 nnops::backend::cuda::F32Call call;
@@ -1382,12 +1468,8 @@ NNOPS_BENCH(cuda_matmul_splitk_f) {
 /// depth can be compared without rebuilding.
 NNOPS_BENCH(cuda_matmul_simt_tiles) {
     print_cuda_header("CUDA MatMul f32 TN: hand-written SIMT tile sweep");
-    static const char* const kNames[] = {"8x8/2x4 8warp", "8x8/2x2 4warp",
-                                         "8x8/2x2 4warp no-raster",
-                                         "8x8/1x4 64x128", "8x8/2x4 s3",
-                                         "8x4/2x4 128x64 8warp", "8x4 64x64 4blk",
-                                         "8x8 128x64 pad0 4blk",
-                                         "8x4 64x64 padded 4blk"};
+    static const char* const kNames[] = {"8x4 64x64 4blk", "8x8/2x2 4warp",
+                                         "8x8/2x2 4warp no-raster"};
     for (int64_t side : {1024, 2048, 4096}) {
         MatMulAttributes attrs;
         attrs.transpose_b = true;
@@ -1410,7 +1492,7 @@ NNOPS_BENCH(cuda_matmul_simt_tiles) {
         }
 
         const double flops = 2.0 * double(side) * double(side) * double(side);
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 3; ++t) {
             nnops::backend::cuda::F32Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -1451,7 +1533,7 @@ NNOPS_BENCH(cuda_matmul_simt_tiles) {
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(side) * double(side) * double(side);
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 3; ++t) {
             nnops::backend::cuda::F32Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -1493,7 +1575,7 @@ NNOPS_BENCH(cuda_matmul_shortk) {
         // ends up once the ring has something to hide behind.
         {50176, 256, 512, false}, {50176, 256, 1024, false}, {50176, 256, 2048, false},
     };
-    constexpr int kTiles = 8;
+    constexpr int kTiles = 3;
     for (const Sk& s : shapes) {
         HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false, 17,
                                          -0.5f, 0.5f);
@@ -1571,7 +1653,7 @@ NNOPS_BENCH(cuda_matmul_shortk_pose) {
         base.k = int(s.k);
         base.lda = s.k;
         base.ldc = s.n;
-        base.tile = 7;
+        base.tile = 1;
         const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
         double best[2] = {0.0, 0.0};
         for (int rep = 0; rep < 4; ++rep) {
@@ -1723,10 +1805,9 @@ NNOPS_BENCH(cuda_matmul_f32_poses) {
 /// Correctness rides on the smallest size only; the large ones are timings.
 NNOPS_BENCH(cuda_matmul_ptx_tiles) {
     print_cuda_header("CUDA MatMul f16 TN: hand-written PTX tile sweep");
-    static const char* const kNames[] = {"64x64/2x2/bk32/s3", "64x32/2x4/bk32/s3",
-                                         "64x32/1x4/bk32/s3", "64x64/skew-panel",
-                                         "64x64/direct-epi", "32x32/2x2 4blk",
-                                         "32x32/4x4 128x128", "32x32/2x2 raster"};
+    static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
+                                         "128x128/w8",
+                                         "256x256/pipe"};
     for (int64_t side : {384, 1024, 2048, 4096}) {
         MatMulAttributes attrs;
         attrs.transpose_b = true;
@@ -1750,7 +1831,10 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
         }
 
         const double flops = 2.0 * double(side) * double(side) * double(side);
-        for (int t = 0; t < 8; ++t) {
+        // One f16 running sum over the whole reduction: prices the tile arms
+        // without the chunk plane's traffic.
+        nnops::detail::cuda_f16_chunk.store(0);
+        for (int t = 0; t < kTileMenuRows; ++t) {
             nnops::backend::cuda::F16Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -1781,10 +1865,11 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
             std::fprintf(stderr, "tile %d @%lld launch=%d\n", t,
                          static_cast<long long>(side), int(ok));
             std::fflush(stderr);
-            if (side <= 1024) { expect_same(hc, href, kF16AccumTol, 2e-2f, what); }
+            if (side <= 1024) { expect_same(hc, href, f16_acc_tol(side), 2e-2f, what); }
             print_cuda_row(kNames[t], matmul_geometry(side, side, side, false, true),
                            ms, cuda_gflops(ms, flops));
         }
+        nnops::detail::cuda_f16_chunk.store(-1);
     }
 
     // The n-major pose takes its own panel layout, so the menu has to be swept
@@ -1801,7 +1886,7 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
         DeviceTensor db = to_device(hb);
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(side) * double(side) * double(side);
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < kTileMenuRows; ++t) {
             nnops::backend::cuda::F16Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -2400,6 +2485,924 @@ NNOPS_BENCH(cuda_matmul_i8_cublas_tiles) {
                        cuda_gflops(ms, flops));
         std::printf("    ratio auto/cublas %.3f\n", ms / cm);
     }
+}
+
+/// cuBLAS's own f16-accumulate encoding against its f32-accumulate one: the
+/// practical ceiling a tuned library reaches on this card, for the same
+/// products the hand-written kernel runs. `CUBLAS_COMPUTE_16F` is the
+/// f16-accumulate mode; its scalars are halves, not floats.
+NNOPS_BENCH(cuda_matmul_cublas16) {
+    print_cuda_header("CUDA MatMul f16: cuBLAS f16 accumulate vs f32 accumulate");
+    struct Sh { int64_t m, n, k; const char* name; };
+    const Sh shapes[] = {
+        {4096, 4096, 4096, "square 4096"}, {2048, 2048, 2048, "square 2048"},
+        {1024, 1024, 1024, "square 1024"}, {1370, 3072, 768, "vitb fc1"},
+        {1370, 768, 3072, "vitb fc2"},     {197, 3072, 768, "vit fc1"},
+        {16440, 1370, 64, "vitb qk"},      {3136, 384, 96, "swin s1 fc1"},
+    };
+    for (const Sh& s : shapes) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false, 17,
+                                         -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{s.n, s.k}, DataType::f16, false, 29,
+                                         -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        const int ni = int(s.n), mi = int(s.m), ki = int(s.k);
+        const float fone = 1.0f, fzero = 0.0f;
+        const __half hone = __float2half(1.0f), hzero = __float2half(0.0f);
+        const double ms32 = cuda_median_ms([&] {
+            NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki, &fone,
+                                            db.buf.data(), CUDA_R_16F, ki, da.buf.data(),
+                                            CUDA_R_16F, ki, &fzero, dc.buf.data(), CUDA_R_16F,
+                                            ni, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        });
+        const double ms16 = cuda_median_ms([&] {
+            NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki, &hone,
+                                            db.buf.data(), CUDA_R_16F, ki, da.buf.data(),
+                                            CUDA_R_16F, ki, &hzero, dc.buf.data(), CUDA_R_16F,
+                                            ni, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        });
+        cublasDestroy(h);
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        std::printf("  %-12s %6lldx%5lldx%5lld | f32acc %7.4f ms %6.1f TFLOPS |"
+                    " f16acc %7.4f ms %6.1f TFLOPS (%4.2fx)\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k, ms32,
+                    cuda_gflops(ms32, flops) / 1000.0, ms16,
+                    cuda_gflops(ms16, flops) / 1000.0, ms32 / ms16);
+    }
+}
+
+/// cuBLAS's own f16-accumulate product: the same `mma...f16.f16.f16.f16`
+/// opcode the engine runs. The other comparisons in this file hand cuBLAS f32
+/// accumulation, which is twice as slow on GA10x and flatters us; this one is
+/// the apples-to-apples arm.
+void cublas_dense16(cublasHandle_t h, int64_t m, int64_t n, int64_t k, bool tb,
+                    const void* a, const void* b, void* c)
+{
+    const int ni = int(n), mi = int(m), ki = int(k);
+    const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+    if (tb) {
+        NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki, &one, b,
+                                        CUDA_R_16F, ki, a, CUDA_R_16F, ki, &zero, c,
+                                        CUDA_R_16F, ni, CUBLAS_COMPUTE_16F,
+                                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        // Both operands row-major: as column-major views they are B(N,K) and
+        // A(K,M), and C^T = B*A^T is a plain NN product at (m,n) = (n,m).
+        NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, ni, mi, ki, &one, b,
+                                        CUDA_R_16F, ni, a, CUDA_R_16F, ki, &zero, c,
+                                        CUDA_R_16F, ni, CUBLAS_COMPUTE_16F,
+                                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+}
+
+/// The f32-accumulate twin of the call above: same layouts, float scalars.
+void cublas_dense32(cublasHandle_t h, int64_t m, int64_t n, int64_t k, bool tb,
+                    const void* a, const void* b, void* c)
+{
+    const int ni = int(n), mi = int(m), ki = int(k);
+    const float one = 1.0f, zero = 0.0f;
+    if (tb) {
+        NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki, &one, b,
+                                        CUDA_R_16F, ki, a, CUDA_R_16F, ki, &zero, c,
+                                        CUDA_R_16F, ni, CUBLAS_COMPUTE_32F,
+                                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        NNOPS_CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, ni, mi, ki, &one, b,
+                                        CUDA_R_16F, ni, a, CUDA_R_16F, ki, &zero, c,
+                                        CUDA_R_16F, ni, CUBLAS_COMPUTE_32F,
+                                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+}
+
+/// Three arms, one product, all on the same f16 inputs and all rounded to f16
+/// on the way out: the engine's f16 running sum, cuBLAS with
+/// `CUBLAS_COMPUTE_16F`, and cuBLAS with `CUBLAS_COMPUTE_32F`. `16 vs 32` is
+/// cuBLAS's own f16-accumulate error, `ours vs 32` is ours, and `ours vs 16`
+/// shows whether the two f16 kernels agree with each other as closely as each
+/// agrees with the f32 sum.
+NNOPS_BENCH(cuda_matmul_f16_acc_vs_cublas) {
+    print_cuda_header("CUDA MatMul f16: accumulate error, ours vs cuBLAS 16F vs 32F");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {1024, 1024, 1024, true, "1024^3 TN"}, {2048, 2048, 2048, true, "2048^3 TN"},
+        {4096, 4096, 4096, true, "4096^3 TN"}, {1370, 3072, 768, false, "vitb fc1"},
+        {1370, 768, 3072, false, "vitb fc2"},  {197, 3072, 768, false, "vit fc1"},
+        {1370, 1152, 384, false, "vits qkv"},  {3136, 384, 96, false, "swin s1 fc1"},
+    };
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        const std::vector<int64_t> bs =
+            s.tb ? std::vector<int64_t>{s.n, s.k} : std::vector<int64_t>{s.k, s.n};
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false,
+                                         17, -1.0f, 1.0f);
+        HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -1.0f, 1.0f);
+        HostTensor ho = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor h16 = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor h32 = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor d_o = to_device(ho);
+        DeviceTensor d_16 = to_device(h16);
+        DeviceTensor d_32 = to_device(h32);
+        const TensorView ins[] = {da.view, db.view};
+        TensorView out = d_o.view;
+        cuda_launch_fn(matmul_call(attrs), out, ins);
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        cublas_dense16(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                       d_16.view.ptr<void>());
+        cublas_dense32(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                       d_32.view.ptr<void>());
+        cublasDestroy(h);
+        from_device(d_o, ho);
+        from_device(d_16, h16);
+        from_device(d_32, h32);
+        double e_o32 = 0, e_16_32 = 0, e_o16 = 0, max_ref = 0;
+        for (int64_t r = 0; r < s.m; ++r) {
+            const auto* po = reinterpret_cast<const std::byte*>(ho.bytes.data() + r * ho.view.pitch());
+            const auto* p16 = reinterpret_cast<const std::byte*>(h16.bytes.data() + r * h16.view.pitch());
+            const auto* p32 = reinterpret_cast<const std::byte*>(h32.bytes.data() + r * h32.view.pitch());
+            auto fo = to_floats(po, DataType::f16, static_cast<size_t>(s.n));
+            auto f16 = to_floats(p16, DataType::f16, static_cast<size_t>(s.n));
+            auto f32 = to_floats(p32, DataType::f16, static_cast<size_t>(s.n));
+            for (int64_t c = 0; c < s.n; ++c) {
+                e_o32 = std::max(e_o32, std::abs(double(fo[c]) - double(f32[c])));
+                e_16_32 = std::max(e_16_32, std::abs(double(f16[c]) - double(f32[c])));
+                e_o16 = std::max(e_o16, std::abs(double(fo[c]) - double(f16[c])));
+                max_ref = std::max(max_ref, std::abs(double(f32[c])));
+            }
+        }
+        std::printf("  %-12s %6lldx%5lldx%5lld | ours-32 %8.5f | cb16-32 %8.5f |"
+                    " ours-cb16 %8.5f | max|ref| %7.1f\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k, e_o32, e_16_32,
+                    e_o16, max_ref);
+        std::fflush(stdout);
+    }
+}
+
+/// Accuracy and throughput on the same products, in one process: ours at its
+/// automatic route, ours with the k-fold at 1024, cuBLAS 16F and cuBLAS 32F.
+/// The errors are max |value - cuBLAS 32F| over the whole product (the same
+/// reference the chunk bench uses); the throughput is the median GFLOPS of the
+/// four arms measured round-robin, so the clock drifts together.
+NNOPS_BENCH(cuda_matmul_f16_vs_cublas_full) {
+    print_cuda_header("CUDA MatMul f16: accuracy and GFLOPS vs cuBLAS 16F / 32F");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {1024, 1024, 1024, true, "1024^3 TN"}, {2048, 2048, 2048, true, "2048^3 TN"},
+        {4096, 4096, 4096, true, "4096^3 TN"}, {2048, 2048, 2048, false, "2048^3 NN"},
+        {1370, 3072, 768, false, "vitb fc1"},  {1370, 768, 3072, false, "vitb fc2"},
+        {256, 768, 3072, false, "256x768x3072"}, {256, 3072, 768, false, "256x3072x768"},
+        {197, 768, 3072, false, "vit fc2"},    {197, 3072, 768, false, "vit fc1"},
+        {1370, 1152, 384, false, "vits qkv"},  {3136, 384, 96, false, "swin s1 fc1"},
+    };
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        const std::vector<int64_t> bs =
+            s.tb ? std::vector<int64_t>{s.n, s.k} : std::vector<int64_t>{s.k, s.n};
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false,
+                                         17, -1.0f, 1.0f);
+        HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -1.0f, 1.0f);
+        HostTensor h_o = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor h_c = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor h_16 = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor h_32 = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor d_o = to_device(h_o);
+        DeviceTensor d_c = to_device(h_c);
+        DeviceTensor d_16 = to_device(h_16);
+        DeviceTensor d_32 = to_device(h_32);
+        const TensorView ins[] = {da.view, db.view};
+        TensorView out_o = d_o.view, out_c = d_c.view;
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        const auto arm_o = [&] {
+            nnops::detail::cuda_f16_chunk.store(-1);
+            cuda_launch_fn(matmul_call(attrs), out_o, ins);
+        };
+        const auto arm_c = [&] {
+            nnops::detail::cuda_f16_chunk.store(1024);
+            cuda_launch_fn(matmul_call(attrs), out_c, ins);
+        };
+        const auto arm_16 = [&] {
+            cublas_dense16(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                           d_16.view.ptr<void>());
+        };
+        const auto arm_32 = [&] {
+            cublas_dense32(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                           d_32.view.ptr<void>());
+        };
+        const auto measure = [&](int i) {
+            switch (i) {
+            case 0: return cuda_median_ms(arm_o, 2, 7);
+            case 1: return cuda_median_ms(arm_c, 2, 7);
+            case 2: return cuda_median_ms(arm_16, 2, 7);
+            default: return cuda_median_ms(arm_32, 2, 7);
+            }
+        };
+        double best[4] = {1e30, 1e30, 1e30, 1e30};
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int j = 0; j < 4; ++j) {
+                const int i = (j + rep) & 3;
+                best[i] = std::min(best[i], measure(i));
+            }
+        }
+        arm_o();
+        arm_c();
+        arm_16();
+        arm_32();
+        cublasDestroy(h);
+        nnops::detail::cuda_f16_chunk.store(-1);
+        from_device(d_o, h_o);
+        from_device(d_c, h_c);
+        from_device(d_16, h_16);
+        from_device(d_32, h_32);
+        const auto err_vs = [&](const HostTensor& hv) {
+            double e = 0.0;
+            for (int64_t r = 0; r < s.m; ++r) {
+                const auto* pv = reinterpret_cast<const std::byte*>(hv.bytes.data() +
+                                                                    r * hv.view.pitch());
+                const auto* pw = reinterpret_cast<const std::byte*>(h_32.bytes.data() +
+                                                                    r * h_32.view.pitch());
+                auto fv = to_floats(pv, DataType::f16, static_cast<size_t>(s.n));
+                auto fw = to_floats(pw, DataType::f16, static_cast<size_t>(s.n));
+                for (int64_t c = 0; c < s.n; ++c) {
+                    e = std::max(e, std::abs(double(fv[static_cast<size_t>(c)]) -
+                                             double(fw[static_cast<size_t>(c)])));
+                }
+            }
+            return e;
+        };
+        double max_ref = 0.0;
+        for (int64_t r = 0; r < s.m; ++r) {
+            const auto* pw = reinterpret_cast<const std::byte*>(h_32.bytes.data() +
+                                                                r * h_32.view.pitch());
+            auto fw = to_floats(pw, DataType::f16, static_cast<size_t>(s.n));
+            for (int64_t c = 0; c < s.n; ++c) {
+                max_ref = std::max(max_ref, std::abs(double(fw[static_cast<size_t>(c)])));
+            }
+        }
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        const double g_o = cuda_gflops(best[0], flops);
+        const double g_c = cuda_gflops(best[1], flops);
+        const double g_16 = cuda_gflops(best[2], flops);
+        const double g_32 = cuda_gflops(best[3], flops);
+        std::printf("  %-12s %5lldx%5lldx%5lld | ours %8.0f GF e %7.4f | c1024 %8.0f GF"
+                    " e %7.4f | cb16 %8.0f GF e %7.4f | cb32 %8.0f GF | ref %6.1f |"
+                    " %4.2fx\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k, g_o,
+                    err_vs(h_o), g_c, err_vs(h_c), g_16, err_vs(h_16), g_32, max_ref,
+                    g_o / std::max(g_16, 1e-9));
+        std::fflush(stdout);
+    }
+}
+
+/// Every shape the f16 matmul benches pose, ours (auto tile) against cuBLAS's
+/// f16-accumulate kernel, interleaved in one process so the clock drifts
+/// together. Ratio > 1 means the engine is faster.
+NNOPS_BENCH(cuda_matmul_f16_vs_cublas16) {
+    print_cuda_header("CUDA MatMul f16: every bench shape vs cuBLAS f16 accumulate");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {128, 128, 128, false, "128^3"},
+        {256, 256, 256, false, "256^3"},
+        {512, 512, 512, false, "512^3"},
+        {1024, 1024, 1024, false, "1024^3"},
+        {2048, 2048, 2048, false, "2048^3"},
+        {4096, 4096, 4096, false, "4096^3"},
+        {1024, 1024, 1024, true, "1024^3 TN"},
+        {2048, 2048, 2048, true, "2048^3 TN"},
+        {4096, 4096, 4096, true, "4096^3 TN"},
+        {16, 4096, 4096, false, "16x4096x4096"},
+        {512, 1024, 4096, false, "512x1024x4096"},
+        {197, 2304, 768, false, "vit qkv"},
+        {197, 768, 3072, false, "vit fc2"},
+        {197, 768, 768, true, "vit out_proj"},
+        {197, 3072, 768, false, "vit fc1"},
+        {2364, 197, 64, false, "vit qk"},
+        {2364, 64, 197, false, "vit av"},
+        {1370, 1536, 384, false, "vits fc1"},
+        {1370, 384, 1536, false, "vits fc2"},
+        {1370, 1152, 384, false, "vits qkv"},
+        {1370, 384, 384, true, "vits proj"},
+        {8220, 1370, 64, false, "vits qk"},
+        {8220, 64, 1370, false, "vits av"},
+        {1370, 3072, 768, false, "vitb fc1"},
+        {1370, 768, 3072, false, "vitb fc2"},
+        {1370, 2304, 768, false, "vitb qkv"},
+        {16440, 1370, 64, false, "vitb qk"},
+        {16440, 64, 1370, false, "vitb av"},
+        {196, 1536, 384, false, "swin fc1"},
+        {196, 384, 1536, false, "swin fc2"},
+        {196, 1152, 384, false, "swin qkv"},
+        {2352, 49, 32, false, "swin attn"},
+        {2352, 32, 49, false, "swin av"},
+        {3136, 384, 96, false, "swin s1 fc1"},
+        {3136, 96, 384, false, "swin s1 fc2"},
+        {784, 768, 192, false, "cnx fc1"},
+        {784, 192, 768, false, "cnx fc2"},
+        {49, 3072, 768, false, "cnx cls fc1"},
+        {49, 768, 3072, false, "cnx cls fc2"},
+        {1, 1280, 1280, true, "mbv2 head"},
+        {1, 1024, 1024, true, "mbv3 head"},
+        {1, 512, 512, true, "resnet head"},
+        {8, 128, 128, false, "linear"},
+    };
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        const std::vector<int64_t> bs =
+            s.tb ? std::vector<int64_t>{s.n, s.k} : std::vector<int64_t>{s.k, s.n};
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false,
+                                         17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        const TensorView ins[] = {da.view, db.view};
+        TensorView out = dc.view;
+        const auto ours = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        const auto theirs = [&] {
+            cublas_dense16(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(),
+                           db.view.ptr<void>(), dc.view.ptr<void>());
+        };
+        double best_o = 1e30, best_c = 1e30;
+        for (int rep = 0; rep < 4; ++rep) {
+            if (rep & 1) {
+                best_c = std::min(best_c, cuda_median_ms(theirs, 2, 7));
+                best_o = std::min(best_o, cuda_median_ms(ours, 2, 7));
+            } else {
+                best_o = std::min(best_o, cuda_median_ms(ours, 2, 7));
+                best_c = std::min(best_c, cuda_median_ms(theirs, 2, 7));
+            }
+        }
+        // Accuracy: both arms against a 32F-accumulate reference on the same
+        // inputs. The running half sum is what CUBLAS_COMPUTE_16F does too, so
+        // the pair of errors is what says whether an f16-accumulate gap is ours
+        // or the format's.
+        const std::vector<int64_t> os = {s.m, s.n};
+        HostTensor h_ref = make_host_zeroed(os, DataType::f16, false);
+        HostTensor h_o2 = make_host_zeroed(os, DataType::f16, false);
+        HostTensor h_c2 = make_host_zeroed(os, DataType::f16, false);
+        DeviceTensor d_ref = to_device(h_ref);
+        DeviceTensor d_o2 = to_device(h_o2);
+        DeviceTensor d_c2 = to_device(h_c2);
+        cuda_launch_fn(matmul_call(attrs), d_o2.view, ins);
+        cublas_dense16(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                       d_c2.view.ptr<void>());
+        cublas_dense32(h, s.m, s.n, s.k, s.tb, da.view.ptr<void>(), db.view.ptr<void>(),
+                       d_ref.view.ptr<void>());
+        from_device(d_ref, h_ref);
+        from_device(d_o2, h_o2);
+        from_device(d_c2, h_c2);
+        const auto err_vs_ref = [&](const HostTensor& hv) {
+            double e = 0.0;
+            for (int64_t r = 0; r < s.m; ++r) {
+                const auto* pv = reinterpret_cast<const std::byte*>(hv.bytes.data() +
+                                                                    r * hv.view.pitch());
+                const auto* pw = reinterpret_cast<const std::byte*>(h_ref.bytes.data() +
+                                                                    r * h_ref.view.pitch());
+                auto fv = to_floats(pv, DataType::f16, static_cast<size_t>(s.n));
+                auto fw = to_floats(pw, DataType::f16, static_cast<size_t>(s.n));
+                for (int64_t c = 0; c < s.n; ++c) {
+                    e = std::max(e, std::abs(double(fv[static_cast<size_t>(c)]) -
+                                             double(fw[static_cast<size_t>(c)])));
+                }
+            }
+            return e;
+        };
+        double peak = 0.0;
+        for (int64_t r = 0; r < s.m; ++r) {
+            const auto* pw = reinterpret_cast<const std::byte*>(h_ref.bytes.data() +
+                                                                r * h_ref.view.pitch());
+            auto fw = to_floats(pw, DataType::f16, static_cast<size_t>(s.n));
+            for (int64_t c = 0; c < s.n; ++c) {
+                peak = std::max(peak, std::abs(double(fw[static_cast<size_t>(c)])));
+            }
+        }
+        cublasDestroy(h);
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        const double ot = cuda_gflops(best_o, flops) / 1000.0;
+        const double ct = cuda_gflops(best_c, flops) / 1000.0;
+        std::printf("  %-14s %6lldx%5lldx%5lld%s | ours %8.4f ms %6.1f TF |"
+                    " cublas %8.4f ms %6.1f TF | %5.2fx | e %7.4f / %7.4f (pk %5.2f)%s\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k,
+                    s.tb ? " tb" : "  ", best_o, ot, best_c, ct, ot / ct,
+                    err_vs_ref(h_o2), err_vs_ref(h_c2), peak,
+                    ot + 0.05 < ct ? "  <-- BEHIND" : "");
+        std::fflush(stdout);
+    }
+}
+
+/// The fixed cost of a tile: at a fixed grid, GFLOPS against K splits a block's
+/// time into a k-loop slope and a constant -- the prologue, the epilogue and
+/// any fold. The arms are the automatic route and one whole-reduction sum. The
+/// last pair runs several launches between one pair of events, which is what
+/// says how much of the constant is the launch itself.
+NNOPS_BENCH(cuda_matmul_f16_k_ramp) {
+    print_cuda_header("CUDA MatMul f16 at a fixed grid: K ramp");
+    for (int64_t side : {512, 1024, 2048}) {
+        for (int64_t k : {384, 512, 768, 1024, 1536, 2048, 3072, 4096}) {
+            for (int arm = 0; arm < 2; ++arm) {
+                nnops::detail::cuda_f16_chunk.store(arm == 0 ? -1 : 0);
+                run_dense(side, side, k, DataType::f16, false, false, Epilogue{}, false,
+                          arm == 0 ? "f16 auto " : "f16 whole");
+            }
+        }
+    }
+    nnops::detail::cuda_f16_chunk.store(-1);
+    for (int inner : {1, 8}) {
+        run_dense(1024, 1024, 1024, DataType::f16, false, false, Epilogue{}, false,
+                  inner == 1 ? "f16 1024^3" : "f16 1024^3 x8", inner);
+        run_dense(2048, 2048, 2048, DataType::f16, false, false, Epilogue{}, false,
+                  inner == 1 ? "f16 2048^3" : "f16 2048^3 x8", inner);
+    }
+}
+
+/// The f16-accumulate error against an f32-accumulate reference on the same
+/// f16 inputs. The running half sum is what `CUBLAS_COMPUTE_16F` and LeetCUDA's
+/// hgemm both do; this prices the rounding the CPU oracle would otherwise hide
+/// behind the K-scaled tolerance, and shows what `cuda_f16_chunk` buys.
+NNOPS_BENCH(cuda_matmul_f16_acc_error) {
+    print_cuda_header("CUDA MatMul f16: running-half-sum error vs f32 accumulate");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {1024, 1024, 1024, true, "square 1024"}, {2048, 2048, 2048, true, "square 2048"},
+        {4096, 4096, 4096, true, "square 4096"}, {1370, 3072, 768, false, "vitb fc1"},
+        {1370, 768, 3072, false, "vitb fc2"},    {197, 3072, 768, false, "vit fc1"},
+        {2057, 4103, 4096, true, "ragged TN"},   {2057, 4103, 4096, false, "ragged NN"},
+    };
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        const std::vector<int64_t> bs =
+            s.tb ? std::vector<int64_t>{s.n, s.k} : std::vector<int64_t>{s.k, s.n};
+        HostTensor ha =
+            make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false, 17, -1.0f, 1.0f);
+        HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -1.0f, 1.0f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        HostTensor hr = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        DeviceTensor dr = to_device(hr);
+        // The reference: the same f16 products, summed in f32, through the TN
+        // form (B as [N,K]) every comparison in this file uses.
+        HostTensor hbt = make_host_zeroed(std::vector<int64_t>{s.n, s.k}, DataType::f16, false);
+        const std::ptrdiff_t bp = hb.view.pitch(), bt = hbt.view.pitch();
+        for (int64_t kk = 0; kk < s.k; ++kk) {
+            for (int64_t nn = 0; nn < s.n; ++nn) {
+                const int64_t src_off = s.tb ? nn * bp + kk * 2 : kk * bp + nn * 2;
+                *reinterpret_cast<uint16_t*>(hbt.bytes.data() + nn * bt + kk * 2) =
+                    *reinterpret_cast<const uint16_t*>(hb.bytes.data() + src_off);
+            }
+        }
+        DeviceTensor dbt = to_device(hbt);
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        const int ni = int(s.n), mi = int(s.m), ki = int(s.k);
+        const float fone = 1.0f, fzero = 0.0f;
+        NNOPS_CUBLAS_CHECK(cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki, &fone, dbt.buf.data(), CUDA_R_16F, ki,
+            da.buf.data(), CUDA_R_16F, ki, &fzero, dr.buf.data(), CUDA_R_16F, ni,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        cublasDestroy(h);
+        from_device(dr, hr);
+
+        const TensorView ins[] = {da.view, db.view};
+        TensorView out = dc.view;
+        const auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
+        std::printf("  %-12s %6lldx%5lldx%5lld |", s.name, (long long)s.m, (long long)s.n,
+                    (long long)s.k);
+        // The last arm is the forced split: the f32-plane path on the
+        // pipelined rows has no other accuracy check.
+        // The half-reduction arm is the candidate automatic default: one flush
+        // at K/2 is the cheapest cut that shortens every chain by half.
+        // The first arm is what a caller gets with no knob set at all.
+        const int arms[][2] = {{-1, -1}, {0, -1}, {int(s.k / 2), -1}, {512, -1}, {1024, -1},
+                               {0, 2}, {0, 4}};
+        constexpr int kArms = int(sizeof(arms) / sizeof(arms[0]));
+        double best[kArms];
+        double errs[kArms];
+        double refs[kArms];
+        // Errors once, then timing rounds with the arm order alternating: a
+        // fold changes the instantiation, and whichever arm runs first in a
+        // shape reads a colder clock than the rest.
+        for (int a = 0; a < kArms; ++a) {
+            best[a] = 1e18;
+            nnops::detail::cuda_f16_chunk.store(arms[a][0]);
+            nnops::detail::cuda_splitk.store(arms[a][1]);
+            launch();
+            from_device(dc, hc);
+            double max_err = 0.0, max_ref = 0.0;
+            for (int64_t r = 0; r < s.m; ++r) {
+                const std::byte* gp = hc.bytes.data() + static_cast<size_t>(r * hc.view.pitch());
+                const std::byte* wp = hr.bytes.data() + static_cast<size_t>(r * hr.view.pitch());
+                auto gf = to_floats(gp, DataType::f16, static_cast<size_t>(s.n));
+                auto wf = to_floats(wp, DataType::f16, static_cast<size_t>(s.n));
+                for (int64_t c = 0; c < s.n; ++c) {
+                    const double d = std::abs(double(gf[static_cast<size_t>(c)]) -
+                                              double(wf[static_cast<size_t>(c)]));
+                    max_err = std::max(max_err, d);
+                    max_ref = std::max(max_ref, std::abs(double(wf[static_cast<size_t>(c)])));
+                }
+            }
+            errs[a] = max_err;
+            refs[a] = max_ref;
+        }
+        for (int round = 0; round < 3; ++round) {
+            for (int i = 0; i < kArms; ++i) {
+                const int a = (round & 1) != 0 ? kArms - 1 - i : i;
+                nnops::detail::cuda_f16_chunk.store(arms[a][0]);
+                nnops::detail::cuda_splitk.store(arms[a][1]);
+                const double ms = cuda_median_ms(launch, 1, 5);
+                best[a] = std::min(best[a], ms);
+            }
+        }
+        for (int a = 0; a < kArms; ++a) {
+            char tag[16];
+            if (arms[a][1] > 0) {
+                std::snprintf(tag, sizeof(tag), "spl%-2d", arms[a][1]);
+            } else {
+                std::snprintf(tag, sizeof(tag), "     ");
+            }
+            if (arms[a][0] < 0) {
+                std::snprintf(tag, sizeof(tag), "auto ");
+            }
+            std::printf("  chunk %-4d %s max|err| %8.5f (%5.3f%% of %7.2f) %7.3f ms",
+                        arms[a][0], tag, errs[a], 100.0 * errs[a] / std::max(refs[a], 1e-30),
+                        refs[a], best[a]);
+        }
+        nnops::detail::cuda_f16_chunk.store(-1);
+        nnops::detail::cuda_splitk.store(-1);
+        std::printf("\n");
+    }
+}
+
+/// One wide-grid product with an explicit tile, for a counter profile: the
+/// runner's substring filter selects it and ncu takes a single launch. The tile
+/// index is the sweep's, so the same binary profiles whichever arm won.
+NNOPS_BENCH(cuda_matmul_probe) {
+    const int64_t m = 4096, n = 4096, k = 4096;
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f,
+                                     0.5f);
+    HostTensor hb = make_host_random(std::vector<int64_t>{n, k}, DataType::f16, false, 29, -0.5f,
+                                     0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = int(m);
+    call.n = int(n);
+    call.k = int(k);
+    call.lda = k;
+    call.ldb = k;
+    call.ldc = n;
+    call.trans_b = true;
+    call.tile = 2;
+    for (int i = 0; i < 5; ++i) {
+        nnops::backend::cuda::f16_dense_call(call, nullptr);
+    }
+    cudaDeviceSynchronize();
+    std::printf("probe: 4096^3 TN, deep tile, 5 launches\n");
+}
+
+/// One launch each of the two shapes where cuBLAS beats the tile menu on both
+/// axes, for a counter profile: vits fc1 is the shallow-K (K=384) case and
+/// vitb fc2 the medium one. The runner's substring filter selects the row, so
+/// ncu takes exactly one kernel launch.
+NNOPS_BENCH(cuda_matmul_probe_weak) {
+    const int64_t m = 1370, n = 1536, k = 384;
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f,
+                                     0.5f);
+    HostTensor hb = make_host_random(std::vector<int64_t>{k, n}, DataType::f16, false, 29, -0.5f,
+                                     0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = int(m);
+    call.n = int(n);
+    call.k = int(k);
+    call.lda = k;
+    call.ldb = n;
+    call.ldc = n;
+    call.trans_b = false;
+    call.tile = -1;
+    nnops::backend::cuda::f16_dense_call(call, nullptr);
+    cudaDeviceSynchronize();
+    std::printf("probe: vits fc1 1370x1536x384 NN, one launch\n");
+}
+
+NNOPS_BENCH(cuda_matmul_probe_vitb) {
+    const int64_t m = 1370, n = 768, k = 3072;
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f,
+                                     0.5f);
+    HostTensor hb = make_host_random(std::vector<int64_t>{k, n}, DataType::f16, false, 29, -0.5f,
+                                     0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = int(m);
+    call.n = int(n);
+    call.k = int(k);
+    call.lda = k;
+    call.ldb = n;
+    call.ldc = n;
+    call.trans_b = false;
+    call.tile = -1;
+    nnops::backend::cuda::f16_dense_call(call, nullptr);
+    cudaDeviceSynchronize();
+    std::printf("probe: vitb fc2 1370x768x3072 NN, one launch\n");
+}
+
+/// cuBLAS 16F on the two shapes where it beats the tile menu worst, for a
+/// counter profile: its launch configuration is the answer the menu is missing.
+NNOPS_BENCH(cuda_matmul_probe_cublas) {
+    struct Sh { int64_t m, n, k; const char* name; };
+    const Sh shapes[] = {{197, 768, 3072, "vit fc2"}, {1370, 768, 3072, "vitb fc2"}};
+    for (const Sh& s : shapes) {
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false,
+                                         17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(std::vector<int64_t>{s.k, s.n}, DataType::f16, false,
+                                         29, -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        cublasHandle_t h = nullptr;
+        NNOPS_CUBLAS_CHECK(cublasCreate(&h));
+        const auto arm = [&] {
+            cublas_dense16(h, s.m, s.n, s.k, false, da.view.ptr<void>(), db.view.ptr<void>(),
+                           dc.view.ptr<void>());
+        };
+        arm();
+        cudaDeviceSynchronize();
+        cublasDestroy(h);
+        std::printf("probe: cuBLAS 16F %s %lldx%lldx%lld\n", s.name, (long long)s.m,
+                    (long long)s.n, (long long)s.k);
+    }
+}
+
+/// One production launch of this engine on 197x768x3072, so a counter profile
+/// of it sits next to cuBLAS's `256x64` kernel on the same product: the auto
+/// rule's tile and its split, nothing timed. The split path launches the
+/// reduction pass too, which is the second kernel the profiler sees.
+NNOPS_BENCH(cuda_matmul_probe_vitfc2) {
+    const int64_t m = 197, n = 768, k = 3072;
+    HostTensor ha =
+        make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f, 0.5f);
+    HostTensor hb =
+        make_host_random(std::vector<int64_t>{k, n}, DataType::f16, false, 29, -0.5f, 0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = int(m);
+    call.n = int(n);
+    call.k = int(k);
+    call.lda = k;
+    call.ldb = n;
+    call.ldc = n;
+    call.trans_b = false;
+    call.tile = -1;
+    nnops::backend::cuda::f16_dense_call(call, nullptr, true);
+    cudaDeviceSynchronize();
+    std::printf("probe: ours f16 197x768x3072 (auto route)\n");
+}
+
+/// The chunk knob on the shapes that matter: 0 keeps one f16 sum over the
+/// whole reduction (no global plane), the rest flush every N k elements.
+NNOPS_BENCH(cuda_matmul_chunk) {
+    print_cuda_header("CUDA MatMul f16: the chunk size on big and model shapes");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {{4096, 4096, 4096, true, "square 4096"},
+                         {2048, 2048, 2048, true, "square 2048"},
+                         {1370, 3072, 768, false, "vitb fc1"},
+                         {197, 3072, 768, false, "vit fc1"}};
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        const std::vector<int64_t> bs = s.tb ? std::vector<int64_t>{s.n, s.k}
+                                             : std::vector<int64_t>{s.k, s.n};
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false, 17,
+                                         -0.5f, 0.5f);
+        HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        const TensorView ins[] = {da.view, db.view};
+        TensorView out = dc.view;
+        auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        std::printf("  %-12s", s.name);
+        for (int chunk : {0, 256, 512, 1024, 2048}) {
+            nnops::detail::cuda_f16_chunk.store(chunk);
+            const double ms = cuda_median_ms(launch, 2, 7);
+            std::printf("  c%-4d %6.0f", chunk, cuda_gflops(ms, flops));
+        }
+        nnops::detail::cuda_f16_chunk.store(-1);
+        std::printf(" GFLOPS\n");
+    }
+}
+
+/// Temporary: the one case the split-K test fails on, printed element by
+/// element against the CPU oracle.
+NNOPS_BENCH(cuda_matmul_ptx_one) {
+    // One launch on one shape and tile, for a profiler to pick out with
+    // --launch-count 1: the tile sweep's own launches are hard to skip to.
+    const int64_t side = 4096;
+    HostTensor ha = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 17,
+                                     -0.5f, 0.5f);
+    HostTensor hb = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 29,
+                                     -0.5f, 0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{side, side}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    nnops::detail::cuda_f16_chunk.store(0);
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = call.n = call.k = int(side);
+    call.lda = call.ldb = call.ldc = side;
+    call.trans_b = true;
+    call.tile = 2;
+    nnops::backend::cuda::f16_dense_call(call, nullptr);
+    cudaDeviceSynchronize();
+    nnops::detail::cuda_f16_chunk.store(-1);
+    std::printf("  one launch: %lld^3, tile 2\n", (long long)side);
+}
+
+NNOPS_BENCH(cuda_matmul_probe_shape) {
+    // One shape from the environment, launched NNOPS_PROBE_REPS times, so a
+    // profiler (or a k ramp) reaches any product without a rebuild:
+    //   NNOPS_PROBE="1370,1152,384,t" NNOPS_PROBE_REPS=3 bench ... cuda_matmul_probe_shape
+    // The trailing 't' is the transposed-B pose; leave it off for the n-major one.
+    const char* spec = std::getenv("NNOPS_PROBE");
+    if (spec == nullptr) {
+        std::printf("  set NNOPS_PROBE=m,n,k[,t]\n");
+        return;
+    }
+    long long m = 0, n = 0, k = 0;
+    char pose = 0;
+    if (std::sscanf(spec, "%lld,%lld,%lld,%c", &m, &n, &k, &pose) < 3) {
+        std::printf("  bad NNOPS_PROBE '%s'\n", spec);
+        return;
+    }
+    const bool tb = (pose == 't');
+    const char* reps_s = std::getenv("NNOPS_PROBE_REPS");
+    const int reps = reps_s != nullptr ? std::max(1, std::atoi(reps_s)) : 3;
+    const bool force_f16 = std::getenv("NNOPS_PROBE_FORCE") != nullptr;
+    MatMulAttributes attrs;
+    attrs.transpose_b = tb;
+    const std::vector<int64_t> bs =
+        tb ? std::vector<int64_t>{n, k} : std::vector<int64_t>{k, n};
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, false, 17, -0.5f,
+                                     0.5f);
+    HostTensor hb = make_host_random(bs, DataType::f16, false, 29, -0.5f, 0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    const TensorView ins[] = {da.view, db.view};
+    TensorView out = dc.view;
+    // The forced arm reaches the f16 engine on grids the gate declines, which is
+    // how a shape's fallback route is priced against the one it fell back from.
+    nnops::backend::cuda::F16Call call;
+    call.a = da.view.ptr<void>();
+    call.b = db.view.ptr<void>();
+    call.c = dc.view.ptr<void>();
+    call.m = int(m);
+    call.n = int(n);
+    call.k = int(k);
+    call.lda = k;
+    call.ldb = tb ? k : n;
+    call.ldc = n;
+    call.trans_b = tb;
+    const auto arm = [&] {
+        if (force_f16) {
+            nnops::backend::cuda::f16_dense_call(call, nullptr, true);
+        } else {
+            cuda_launch_fn(matmul_call(attrs), out, ins);
+        }
+    };
+    for (int i = 0; i < reps; ++i) {
+        arm();
+    }
+    cudaDeviceSynchronize();
+    const double flops = 2.0 * double(m) * double(n) * double(k);
+    const double ms = cuda_median_ms(arm, 2, 7);
+    std::printf("  probe %lldx%lldx%lld%s%s: %.4f ms %.0f GFLOPS (%d launches first)\n",
+                m, n, k, tb ? " tb" : "  ", force_f16 ? " forced-f16" : "  ", ms,
+                cuda_gflops(ms, flops), reps);
+}
+
+NNOPS_BENCH(cuda_matmul_ptx_quick) {
+    // One shape, every tile, no verification: the fast loop for a mainloop
+    // experiment.
+    static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
+                                         "128x128/w8",
+                                         "256x256/pipe"};
+    const int64_t side = 4096;
+    HostTensor ha = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 17,
+                                     -0.5f, 0.5f);
+    HostTensor hb = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 29,
+                                     -0.5f, 0.5f);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{side, side}, DataType::f16, false);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    const double flops = 2.0 * double(side) * double(side) * double(side);
+    nnops::detail::cuda_f16_chunk.store(0);
+    for (int t = 0; t < kTileMenuRows; ++t) {
+        nnops::backend::cuda::F16Call call;
+        call.a = da.view.ptr<void>();
+        call.b = db.view.ptr<void>();
+        call.c = dc.view.ptr<void>();
+        call.m = call.n = call.k = int(side);
+        call.lda = call.ldb = call.ldc = side;
+        call.trans_b = true;
+        call.tile = t;
+        nnops::backend::cuda::f16_dense_call(call, nullptr);
+        const double ms = cuda_median_ms([&] {
+            nnops::backend::cuda::f16_dense_call(call, nullptr);
+        });
+        print_cuda_row(kNames[t], matmul_geometry(side, side, side, false, true), ms,
+                       cuda_gflops(ms, flops));
+    }
+    nnops::detail::cuda_f16_chunk.store(-1);
+}
+
+NNOPS_BENCH(cuda_matmul_dbg_split) {
+    print_cuda_header("dbg: 33x17x2048 f16 split-K");
+    const int64_t m = 33, n = 17, k = 2048;
+    MatMulAttributes attrs;
+    HostTensor ha = make_host_random(std::vector<int64_t>{m, k}, DataType::f16, true, 17);
+    HostTensor hb = make_host_random(std::vector<int64_t>{k, n}, DataType::f16, true, 29);
+    HostTensor hc = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, true);
+    HostTensor href = make_host_zeroed(std::vector<int64_t>{m, n}, DataType::f16, true);
+    const TensorView cpu_ins[] = {ha.view, hb.view};
+    cpu_run_fn(matmul_call(attrs), href.view, cpu_ins);
+    DeviceTensor da = to_device(ha);
+    DeviceTensor db = to_device(hb);
+    DeviceTensor dc = to_device(hc);
+    const TensorView ins[] = {da.view, db.view};
+    TensorView out = dc.view;
+    for (int chunk : {0, 128, 512}) {
+        nnops::detail::cuda_f16_chunk.store(chunk);
+        cuda_launch_fn(matmul_call(attrs), out, ins);
+        from_device(dc, hc);
+        int bad = 0;
+        for (int64_t r = 0; r < m; ++r) {
+        const std::byte* gp = hc.bytes.data() + static_cast<size_t>(r * hc.view.pitch());
+        const std::byte* wp = href.bytes.data() + static_cast<size_t>(r * href.view.pitch());
+        auto gf = to_floats(gp, DataType::f16, static_cast<size_t>(n));
+        auto wf = to_floats(wp, DataType::f16, static_cast<size_t>(n));
+        for (int64_t cidx = 0; cidx < n; ++cidx) {
+            if (gf[cidx] != wf[cidx]) {
+                if (bad < 12) {
+                    std::printf("  [%lld,%lld] got %.6f want %.6f\n", (long long)r,
+                                (long long)cidx, double(gf[cidx]), double(wf[cidx]));
+                }
+                ++bad;
+            }
+        }
+    }
+        std::printf("  chunk %d: mismatches %d of %lld\n", chunk, bad,
+                    (long long)(m * n));
+    }
+    nnops::detail::cuda_f16_chunk.store(-1);
 }
 
 #endif  // NNOPS_HAS_CUDA

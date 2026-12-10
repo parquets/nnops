@@ -18,6 +18,7 @@
 #include "common/test_helpers.hpp"
 #include "common/cuda_test_helper.hpp"
 
+#include <cstdio>
 #include <vector>
 
 #ifdef NNOPS_HAS_CUDA
@@ -318,6 +319,71 @@ NNOPS_TEST(cuda_conv3d_tap_table)
         w.oc = 8;
         w.dtype = DataType::f16;
         run_case(w, "cuda_conv3d_walk_carry");
+    }
+}
+
+/// The wide-group shapes, which are the only ones the 128-channel tiles can take:
+/// every other conv3d case here has an output group under 128, so the wide tile's
+/// grid never reaches the 1.5 waves its gate asks for and the path went untested.
+NNOPS_TEST(cuda_conv3d_wide_group)
+{
+    for (int64_t oc : {int64_t{128}, int64_t{256}}) {
+        C3Case c;
+        c.id = 8;
+        c.ih = 8;
+        c.iw = 8;
+        c.ic = 128;
+        c.oc = oc;
+        c.dtype = DataType::f16;
+        run_case(c, "cuda_conv3d_wide_group");
+    }
+    // One k tile (K = 27): isolates the 128-voxel fill from the k loop.
+    C3Case one;
+    one.id = 8;
+    one.ih = 8;
+    one.iw = 8;
+    one.ic = 1;
+    one.oc = 128;
+    one.dtype = DataType::f16;
+    run_case(one, "cuda_conv3d_wide_k1tile");
+
+    // A 128-channel group whose volume keeps the grid over the wave line.
+    C3Case d;
+    d.id = 24;
+    d.ih = 24;
+    d.iw = 24;
+    d.ic = 128;
+    d.oc = 128;
+    d.dtype = DataType::f16;
+    d.use_bias = true;
+    run_case(d, "cuda_conv3d_wide_group_d24");
+}
+
+/// The picker's three tiles, taken by geometry rather than forced: a 64-channel
+/// group runs the narrow tile, 96 channels a group on a plane whose grid is deep
+/// enough the 64x128 one, and 128 channels on a volume whose grid fills the
+/// machine the both-axes 128x128. All three are checked against the CPU oracle --
+/// the both-axes tile once read a wrong A panel for the upper half of k while
+/// every 64-voxel test in this file passed, because the GEMM's k-step swizzle was
+/// an XOR on the *absolute* shared address (which needs a 128 B aligned panel
+/// base, and the row table leaves it 64 B off at 128 rows).
+NNOPS_TEST(cuda_conv3d_tile_menu)
+{
+    struct G { int64_t ic, oc, id, ih, iw; };
+    const G shapes[] = {{128, 64, 8, 24, 24},   // narrow: a 64-channel group
+                        {128, 96, 24, 24, 24},  // 64x128: 96 channels, deep grid
+                        {128, 128, 24, 24, 24}, // both axes: 128 channels, deep grid
+                        {64, 128, 8, 8, 8},     // below the wave line: narrow
+                        {128, 128, 6, 5, 7}};   // odd extents, one m block
+    for (const G& g : shapes) {
+        C3Case c;
+        c.id = g.id;
+        c.ih = g.ih;
+        c.iw = g.iw;
+        c.ic = g.ic;
+        c.oc = g.oc;
+        c.dtype = DataType::f16;
+        run_case(c, "cuda_conv3d_tile_menu");
     }
 }
 

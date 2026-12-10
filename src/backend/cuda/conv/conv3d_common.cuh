@@ -46,11 +46,11 @@
 ///   upsampling).
 
 #include "backend/cuda/cuda_common.cuh"
+#include "backend/cuda/matmul/gemm_common.cuh" // device_sm_count, the tile picker's wave
 #include "backend/cuda/matmul/matmul_epilogue.cuh" // gemm_apply_activation
 #include "backend/cuda/matmul/matmul_f16.cuh"
 #include "backend/cuda/matmul/matmul_f32.cuh"
 #include "backend/cuda/matmul/ptx.h"
-#include "detail/bench_knobs.hpp"
 #include "nnops/core/status.hpp"
 
 #include <cuda_bf16.h>
@@ -81,9 +81,17 @@ using C3ShapeH = F16TileShape<32, 16, 2, 4, 64, 2, 1, false, 3>;
 /// against the narrow tile on a 128-channel group; at 64 channels it loses 0.5x,
 /// where the extra half of the tile is padding.
 using C3ShapeHW = F16TileShape<32, 32, 2, 4, 32, 2, 1, false, 3>;
-/// The wide tile with a full-depth k stage: 48 KB of panels, two resident blocks
-/// and no launch-bound register cap, so nothing spills.
-using C3ShapeHWD = F16TileShape<32, 32, 2, 4, 64, 2, 1, false, 2>;
+/// Both axes at once: 128 voxels by 128 channels from sixteen 32x32 warps in one
+/// block, the 64 KB k stage. Both operands are re-read once per tile of the
+/// other axis, so this is the only shape that halves both: measured 1.09-1.24x
+/// over the 64-voxel tile on every grid deep enough to fill the machine. It is
+/// the tile `conv2d` could not have -- there a warp needed 16 atoms and the f16
+/// sum's f32 carry did not fit 128 registers, while sixteen warps of eight atoms
+/// carry 48. One block a SM is the cost, which is the same sixteen warps a SM the
+/// two-block tiles leave. Its k32 twin (0.86-0.95x), a third stage (a tie), the
+/// 128x64 voxel tile (0.44-0.75x) and a two-block chunked fold that accumulated
+/// through the output plane (0.47-0.66x) were all measured and lost.
+using C3ShapeHBD = F16TileShape<32, 32, 4, 4, 64, 2, 1, false, 1>;
 
 /// Whether a group of `ocg` output channels takes the wide tile. Measured on
 /// sm_86: 128 channels 1.06-1.27x and 96 1.14-1.17x, while 64 loses 0.47-0.50x.
@@ -93,11 +101,11 @@ constexpr bool c3_wide16(int ocg) { return ocg > 64; }
 /// The 16-bit tile's geometry for the tile a call picked, for the host's grid.
 constexpr int c3_bm16(int tile)
 {
-    return tile == 1 ? C3ShapeHW::BM : tile == 2 ? C3ShapeHWD::BM : C3ShapeH::BM;
+    return tile == 1 ? C3ShapeHW::BM : tile == 2 ? C3ShapeHBD::BM : C3ShapeH::BM;
 }
 constexpr int c3_bn16(int tile)
 {
-    return tile == 1 ? C3ShapeHW::BN : tile == 2 ? C3ShapeHWD::BN : C3ShapeH::BN;
+    return tile == 1 ? C3ShapeHW::BN : tile == 2 ? C3ShapeHBD::BN : C3ShapeH::BN;
 }
 
 /// The tile an element type runs: the host's grid and the kernel's block both
@@ -300,14 +308,19 @@ __device__ __forceinline__ C3Tap<TRANS> c3_tap_compute(const C3Params& p, int ta
     return out;
 }
 
+/// The clamp is what makes an overrun stage safe: the fill's pipeline primes one
+/// k tile past the end, and with no k tail to predicate (see `c3_fill_a`'s
+/// `FullK`) its copies must still name a tap the weight and activation hold --
+/// index 0 does, and the panel it lands in is never read by the mainloop.
 template <bool TRANS>
 __device__ __forceinline__ C3Tap<TRANS> c3_tap_at(const C3TapTab<TRANS>& tab, const C3Params& p,
                                                   int tap) noexcept
 {
+    const int idx = tap < tab.n ? tap : 0;
     if (tab.used) {
-        return tab.t[tap < tab.n ? tap : 0];
+        return tab.t[idx];
     }
-    return c3_tap_compute<TRANS>(p, tap);
+    return c3_tap_compute<TRANS>(p, idx);
 }
 
 /// Built once a block, before the barrier that publishes it. No default member
@@ -439,7 +452,8 @@ template <class S, class Elem> struct C3PanelB {
 /// is three divisions by runtime values, and the fill spends one such decode a
 /// thread a stage on one or two 16 B copies. Stubbing the decode out was worth
 /// 1.48x on a 27-tap 128-channel plane.
-template <class Elem, int BK, int BM, int THREADS, bool TRANS, class At>
+template <class Elem, int BK, int BM, int THREADS, bool TRANS, bool Interior, bool FullK,
+          class At>
 __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
                                             const C3RowTable<BM, TRANS>& rows,
                                             const C3TapTab<TRANS>& tab, C3Walk walk, int64_t k0,
@@ -456,10 +470,13 @@ __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
     const int col = vec ? tid % (BK / CH) : tid % BK;
     const int first = vec ? col * CH : col;
     const int span = vec ? CH : 1;
-    const int rowsPerPass = THREADS / (vec ? (BK / CH) : BK);
+    constexpr int kRowsV = THREADS / (BK / CH);
+    constexpr int kRowsE = THREADS / BK;
+    const int rowsPerPass = vec ? kRowsV : kRowsE;
+    constexpr bool kRowLoop = BM % kRowsV == 0 && kRowsV <= BM;
 
     const int k = static_cast<int>(k0) + first;
-    const bool k_ok = k < K;
+    const bool k_ok = FullK || k < K;
     // The tap's numbers, from the walk's index and the table (or, past the
     // table's 27 taps, computed from that index).
     int dd = 0, dh = 0, dw = 0, tap_off = 0;
@@ -483,9 +500,31 @@ __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
     }
     const Vec zero = {};
 
+    // The whole-block interior tile whose reduction ends on a k-tile boundary is
+    // the production pose, and there the gather is at its cheapest: every copy is
+    // unconditional, and when a fill pass is a whole number of eight-row swizzle
+    // groups (`kRowLoop`) the panel's chunk index is the same for all of a
+    // thread's rows, so the trip count unrolls to two address adds and a copy.
+    if constexpr (Interior && FullK && kRowLoop) {
+        if (vec) {
+            const int rowStart = tid / (BK / CH);
+#pragma unroll
+            for (int i = 0; i < BM / kRowsV; ++i) {
+                const int row = rowStart + i * kRowsV;
+                cp_async_ca_16B(&at(row, first), in + rows.inbase[row] + tap_off + ch_off);
+            }
+            return walk;
+        }
+    }
     for (int row = tid / (vec ? (BK / CH) : BK); row < BM; row += rowsPerPass) {
         int off = -1;
-        if (k_ok && !rows.past[row]) {
+        // `Interior` is the whole block's verdict (see the kernel): every row's
+        // 27 taps read inside the volume, so the per-row test is dead and the
+        // row's address is its base plus the tap's displacement. Only the k tail
+        // survives, and it is uniform.
+        if constexpr (Interior) {
+            off = k_ok ? rows.inbase[row] + tap_off + ch_off : -1;
+        } else if (k_ok && !rows.past[row]) {
             if constexpr (!TRANS) {
                 const int id = rows.a[row] + dd;
                 const int ih = rows.b[row] + dh;
@@ -508,11 +547,10 @@ __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
             }
         }
         if (vec) {
-            if (off >= 0) {
-                cp_async_ca_16B(&at(row, first), in + off);
-            } else {
-                *reinterpret_cast<Vec*>(&at(row, first)) = zero;
-            }
+            // The rejected tap is the copy's own zero fill (src-size 0), not a
+            // branch and a 16 B store: in the transposed pose at stride two that
+            // store was most of the fill.
+            cp_async_ca_16B_pred(&at(row, first), off >= 0 ? in + off : in, off >= 0);
             continue;
         }
         for (int c = 0; c < span; ++c) {
@@ -530,7 +568,7 @@ __device__ __forceinline__ C3Walk c3_fill_a(const C3Params& p, At at,
 ///
 /// `walk` is one state a k row this thread copies: they advance in lockstep with
 /// the stage, so they are kept together.
-template <class Elem, int BK, int BN, int THREADS, bool TRANS, class At>
+template <class Elem, int BK, int BN, int THREADS, bool TRANS, bool FullK, class At>
 __device__ __forceinline__ void c3_fill_b(const C3Params& p, At at, int n0, int64_t k0,
                                           const Elem* w, const C3TapTab<TRANS>& tab,
                                           C3Walk* walk, int tid, int64_t K) noexcept
@@ -553,13 +591,24 @@ __device__ __forceinline__ void c3_fill_b(const C3Params& p, At at, int n0, int6
         const int koff = walk[row].ic * static_cast<int>(p.w_ic) +
                         c3_tap_at(tab, p, walk[row].tap).woff;
         c3_walk_advance(p, walk[row]);
-        if (k < K && p.w_vec && n + CH <= p.ocg) {
-            cp_async_ca_16B(&at(krow, nr * CH),
-                            w + koff + int64_t(n) * p.w_oc);
+        // A reduction that ends on a k-tile boundary has no k tail to zero-fill;
+        // the pipeline's one overrun stage then copies a tap the mainloop never
+        // reads, which the tap index's clamp makes a valid address.
+        const bool k_ok = FullK || k < K;
+        if (p.w_vec && n + CH <= p.ocg) {
+            // The k tail is the copy's own zero fill; the *n* tail is not -- its
+            // run holds real channels past `ocg`, so it stays on the element
+            // path below (an all-zero 16 B copy loses them).
+            if constexpr (FullK) {
+                cp_async_ca_16B(&at(krow, nr * CH), w + koff + int64_t(n) * p.w_oc);
+            } else {
+                cp_async_ca_16B_pred(&at(krow, nr * CH),
+                                     k_ok ? w + koff + int64_t(n) * p.w_oc : w, k_ok);
+            }
             continue;
         }
         for (int c = 0; c < CH; ++c) {
-            at(krow, nr * CH + c) = (k < K && n + c < p.ocg)
+            at(krow, nr * CH + c) = (k_ok && n + c < p.ocg)
                                         ? w[koff + int64_t(n + c) * p.w_oc]
                                         : static_cast<Elem>(0);
         }
@@ -604,15 +653,49 @@ void conv3d_kernel_f(C3Params p)
     c3_walk_b_init<float, BK, BN, S::threads>(p, walkb, tid);
     __syncthreads();
 
+    bool tile_interior = false;
+    if constexpr (!TRANS) {
+        constexpr int CH = 16 / int(sizeof(float));
+        constexpr int kRowsPerPass = S::threads / (BK / CH);
+        const int dmax = (p.kd - 1) * p.dd, hmax = (p.kh - 1) * p.dh, wmax = (p.kw - 1) * p.dw;
+        bool mine = p.fill_vec != 0;
+        for (int row = tid / (BK / CH); mine && row < BM; row += kRowsPerPass) {
+            mine = !rows.past[row] && rows.a[row] >= 0 && rows.a[row] + dmax < p.id &&
+                   rows.b[row] >= 0 && rows.b[row] + hmax < p.ih && rows.c[row] >= 0 &&
+                   rows.c[row] + wmax < p.iw;
+        }
+        tile_interior = __syncthreads_or(int(!mine)) == 0;
+    }
+
     const int64_t K = int64_t(p.icg) * p.kd * p.kh * p.kw;
     const int kt_end = static_cast<int>((K + BK - 1) / BK);
 
     auto fill = [&](int kt, int stage) {
-        walk = c3_fill_a<float, BK, BM, S::threads, TRANS>(
-            p, C3PanelF<S::LDA>{sAbase + stage * S::a_panel(false)}, rows, tab, walk,
-            int64_t(kt) * BK, in, tid, K);
-        c3_fill_b<float, BK, BN, S::threads, TRANS>(p, C3PanelF<S::LDN>{sBbase + stage * S::b_panel(false)},
-                                                    n0, int64_t(kt) * BK, W, tab, walkb, tid, K);
+        const int64_t k0 = int64_t(kt) * BK;
+        if (tile_interior) {
+            if (K % BK == 0) {
+                walk = c3_fill_a<float, BK, BM, S::threads, TRANS, true, true>(
+                    p, C3PanelF<S::LDA>{sAbase + stage * S::a_panel(false)}, rows, tab, walk, k0,
+                    in, tid, K);
+            } else {
+                walk = c3_fill_a<float, BK, BM, S::threads, TRANS, true, false>(
+                    p, C3PanelF<S::LDA>{sAbase + stage * S::a_panel(false)}, rows, tab, walk, k0,
+                    in, tid, K);
+            }
+        } else {
+            walk = c3_fill_a<float, BK, BM, S::threads, TRANS, false, false>(
+                p, C3PanelF<S::LDA>{sAbase + stage * S::a_panel(false)}, rows, tab, walk, k0, in,
+                tid, K);
+        }
+        if (K % BK == 0) {
+            c3_fill_b<float, BK, BN, S::threads, TRANS, true>(
+                p, C3PanelF<S::LDN>{sBbase + stage * S::b_panel(false)}, n0, k0, W, tab, walkb,
+                tid, K);
+        } else {
+            c3_fill_b<float, BK, BN, S::threads, TRANS, false>(
+                p, C3PanelF<S::LDN>{sBbase + stage * S::b_panel(false)}, n0, k0, W, tab, walkb,
+                tid, K);
+        }
         cp_async_commit_group();
     };
 
@@ -686,6 +769,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks)
 void conv3d_kernel_h(C3Params p)
 {
     constexpr int BM = S::BM, BN = S::BN, BK = S::BK, ST = S::stages;
+    /// f16 accumulates in the tensor core's f16 form; bf16 has only f32.
+    constexpr bool Acc16 = std::is_same_v<Elem, __half>;
 
     extern __shared__ __align__(16) unsigned char c3_smem[];
     Elem* const sAbase = reinterpret_cast<Elem*>(c3_smem);
@@ -717,81 +802,136 @@ void conv3d_kernel_h(C3Params p)
     c3_walk_b_init<Elem, BK, BN, S::threads>(p, walkb, tid);
     __syncthreads();
 
+    // The block's padding verdict, once: every row this block gathers reads
+    // inside the volume for all taps. Forward pose only -- the transposed pose's
+    // residue test is per tap, not per row, so its fill keeps the walk.
+    bool tile_interior = false;
+    if constexpr (!TRANS) {
+        constexpr int CH = 16 / int(sizeof(Elem));
+        constexpr int kRowsPerPass = S::threads / (BK / CH);
+        const int dmax = (p.kd - 1) * p.dd, hmax = (p.kh - 1) * p.dh, wmax = (p.kw - 1) * p.dw;
+        bool mine = p.fill_vec != 0;
+        for (int row = tid / (BK / CH); mine && row < BM; row += kRowsPerPass) {
+            mine = !rows.past[row] && rows.a[row] >= 0 && rows.a[row] + dmax < p.id &&
+                   rows.b[row] >= 0 && rows.b[row] + hmax < p.ih && rows.c[row] >= 0 &&
+                   rows.c[row] + wmax < p.iw;
+        }
+        tile_interior = __syncthreads_or(int(!mine)) == 0;
+    }
+
     const int64_t K = int64_t(p.icg) * p.kd * p.kh * p.kw;
     const int kt_end = static_cast<int>((K + BK - 1) / BK);
 
     auto fill = [&](int kt, int stage) {
-        walk = c3_fill_a<Elem, BK, BM, S::threads, TRANS>(
-            p, C3PanelA<S, Elem>{sAbase + stage * S::kAMax}, rows, tab, walk, int64_t(kt) * BK,
-            in, tid, K);
-        c3_fill_b<Elem, BK, BN, S::threads, TRANS>(p, C3PanelB<S, Elem>{sBbase + stage * S::kBMax},
-                                                   n0, int64_t(kt) * BK, W, tab, walkb, tid, K);
+        const int64_t k0 = int64_t(kt) * BK;
+        if (tile_interior) {
+            if (K % BK == 0) {
+                walk = c3_fill_a<Elem, BK, BM, S::threads, TRANS, true, true>(
+                    p, C3PanelA<S, Elem>{sAbase + stage * S::kAMax}, rows, tab, walk, k0, in, tid,
+                    K);
+            } else {
+                walk = c3_fill_a<Elem, BK, BM, S::threads, TRANS, true, false>(
+                    p, C3PanelA<S, Elem>{sAbase + stage * S::kAMax}, rows, tab, walk, k0, in, tid,
+                    K);
+            }
+        } else {
+            walk = c3_fill_a<Elem, BK, BM, S::threads, TRANS, false, false>(
+                p, C3PanelA<S, Elem>{sAbase + stage * S::kAMax}, rows, tab, walk, k0, in, tid, K);
+        }
+        if (K % BK == 0) {
+            c3_fill_b<Elem, BK, BN, S::threads, TRANS, true>(
+                p, C3PanelB<S, Elem>{sBbase + stage * S::kBMax}, n0, k0, W, tab, walkb, tid, K);
+        } else {
+            c3_fill_b<Elem, BK, BN, S::threads, TRANS, false>(
+                p, C3PanelB<S, Elem>{sBbase + stage * S::kBMax}, n0, k0, W, tab, walkb, tid, K);
+        }
         cp_async_commit_group();
     };
 
+    // The f32 carry the f16 running sum folds into.
     float acc[S::MA][S::NA][4];
+    uint32_t acc16[S::MA][S::NA][2];
 #pragma unroll
-    for (int i = 0; i < S::MA; ++i) {
+    for (int i = 0; i < S::MA; ++i)
 #pragma unroll
-        for (int j = 0; j < S::NA; ++j) {
+        for (int j = 0; j < S::NA; ++j)
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 acc[i][j][t] = 0.0f;
             }
-        }
+    if constexpr (Acc16) {
+        f16_acc16_zero<S>(acc16);
     }
+    constexpr int kFoldTiles = (kAcc16FoldK + BK - 1) / BK;
+
+    // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row.
+    const int cm = lane / 4;
+    const int cn = 2 * (lane % 4);
+
+    /// One lane's element: the bias, the residual, the clip and the epilogue.
+    auto emit = [&](int i, int j, int rr, int cc, float v) {
+        const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+        const int n = n0 + warp_n * S::WN + j * 8 + cn + cc;
+        if (m >= p.m || n >= p.ocg) {
+            return;
+        }
+        const int64_t base = c3_obase(p, m);
+        Elem* dst = out + base + int64_t(n) * p.out_c;
+        if (bias != nullptr) {
+            v += s_load(bias + n);
+        }
+        if (p.add_to && p.pre_act) {
+            v += s_load(dst);
+        }
+        v = gemm_apply_qdq(p.qdq, v);
+        v = fminf(fmaxf(v, p.min_clip), p.max_clip);
+        v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
+        if (p.add_to && !p.pre_act) {
+            v += s_load(dst);
+        }
+        s_store(dst, v);
+    };
 
 #pragma unroll
     for (int t = 0; t < ST - 1; ++t) {
         fill(t, t % ST);
     }
+    // The panels' ldmatrix addressing, resolved once (see `f16_lane_off`).
+    const F16LaneOff<S, false, false> lane_off =
+        f16_lane_off<S, false, false>(warp_m, warp_n, lane);
+    const uint32_t sA_u32 = smem_addr_u32(sAbase);
+    const uint32_t sB_u32 = smem_addr_u32(sBbase);
     for (int kt = 0; kt < kt_end; ++kt) {
         const int stage = kt % ST;
         cp_async_wait_group<ST - 2>();
         __syncthreads();
         fill(kt + ST - 1, (kt + ST - 1) % ST);
-        f16_gemm_tile<S, Elem, false, false>(sAbase + stage * S::kAMax,
-                                             sBbase + stage * S::kBMax, warp_m, warp_n, lane, acc);
+        const uint32_t sA_stage = sA_u32 + uint32_t(stage * 2 * S::kAMax);
+        const uint32_t sB_stage = sB_u32 + uint32_t(stage * 2 * S::kBMax);
+        if constexpr (Acc16) {
+            f16_gemm_tile_acc16_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a,
+                                                           lane_off.b, acc16);
+            if ((kt + 1) % kFoldTiles == 0) {
+                f16_acc16_fold<S>(acc16, acc);
+            }
+        } else {
+            f16_gemm_tile_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a, lane_off.b,
+                                                     acc);
+        }
+    }
+    if constexpr (Acc16) {
+        f16_acc16_fold<S>(acc16, acc);
     }
 
-    // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row.
-    const int cm = lane / 4;
-    const int cn = 2 * (lane % 4);
 #pragma unroll
     for (int i = 0; i < S::MA; ++i) {
-        const int gm = warp_m * S::WM + i * 16 + cm;
 #pragma unroll
         for (int j = 0; j < S::NA; ++j) {
-            const int gn = n0 + warp_n * S::WN + j * 8 + cn;
 #pragma unroll
             for (int rr = 0; rr < 2; ++rr) {
-                const int row = gm + rr * 8;
-                const int m = m0 + row;
-                if (m >= p.m) {
-                    continue;
-                }
-                const int64_t base = c3_obase(p, m);
 #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
-                    const int n = gn + cc;
-                    if (n >= p.ocg) {
-                        continue;
-                    }
-                    float v = acc[i][j][rr * 2 + cc];
-                    Elem* dst = out + base + int64_t(n) * p.out_c;
-                    if (bias != nullptr) {
-                        v += s_load(bias + n);
-                    }
-                    if (p.add_to && p.pre_act) {
-                        v += s_load(dst);
-                    }
-                    v = gemm_apply_qdq(p.qdq, v);
-                    v = fminf(fmaxf(v, p.min_clip), p.max_clip);
-                    v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
-                    if (p.add_to && !p.pre_act) {
-                        v += s_load(dst);
-                    }
-                    s_store(dst, v);
+                    emit(i, j, rr, cc, acc[i][j][rr * 2 + cc]);
                 }
             }
         }
@@ -804,13 +944,50 @@ void conv3d_kernel_h(C3Params p)
 bool transpose_conv3d_depthwise_cuda(const C3Params& p, int64_t batch, bool fp32,
                                      cudaStream_t stream);
 
-/// The 16-bit tile a call takes: the wide one when the group covers it, and the
-/// bench knob overrides on the same terms as the other routes' (0 the production
-/// 64x64, 1 the wide 64x128 at k32, 2 that tile at k64 and two blocks).
-inline int c3_pick_tile16(int ocg) noexcept
+/// The 16-bit tile a call takes: 0 the narrow 64x64, 1 the 64x128, 2 the
+/// both-axes 128x128 -- the both-axes one when the group covers it and its grid
+/// is deep enough, else the 64x128 one, else the 64x64. The pose matters: a
+/// transposed gather at stride > 1 has no activation traffic to halve and takes
+/// the 64x128 tile instead.
+///
+/// The wide tile's grid is half as deep as the narrow one's (64 voxels by 128
+/// channels against 64x64), and a plane under ~1.5 waves pays more for that than
+/// the reuse buys: 8x32x32x128 measured 0.83-0.88x against the narrow tile while
+/// 12x32x32x128 read 1.06x and 32x32x32x128 1.13x. `ocg` alone would take the
+/// wide tile on the first of those, where it is the slow one.
+inline int c3_pick_tile16(const C3Params& p, int64_t batch, bool trans) noexcept
 {
-    const int knob = ::nnops::detail::cuda_c3_wide.load(std::memory_order_relaxed);
-    return knob >= 0 ? knob : (c3_wide16(ocg) ? 1 : 0);
+    if (!c3_wide16(p.ocg)) {
+        return 0;
+    }
+    const int sms = nnops::backend::cuda::detail::device_sm_count();
+    const int64_t sm = int64_t(sms > 0 ? sms : 38);
+    const int64_t slices = batch * p.groups;
+    const bool stride1 = p.sd == 1 && p.sh == 1 && p.sw == 1;
+    // The both-axes tile halves the activation *and* the weight traffic: 1.09-1.24x
+    // over the 64-voxel tile on every grid measured with at least ~a third of the
+    // SMs in blocks of its own size (4 blocks read 0.53x, 16 read 1.19x). It wants
+    // a full 128-channel group -- half its n is padding below that -- and the
+    // transposed pose only takes it at stride 1: a transposed gather is mostly
+    // rejected taps, so its m axis has no traffic to halve and the 64x128 tile wins
+    // (1.18x at 4x16x16x128 s2 against its 0.96x).
+    if (p.ocg >= C3ShapeHBD::BN && (!trans || stride1)) {
+        const int64_t blocks = ceil_div(p.m, int64_t(C3ShapeHBD::BM)) *
+                               ceil_div(int64_t(p.ocg), int64_t(C3ShapeHBD::BN)) * slices;
+        if (blocks * 3 >= sm) {
+            return 2;
+        }
+    }
+    const int64_t blocks = ceil_div(p.m, int64_t(C3ShapeHW::BM)) *
+                           ceil_div(int64_t(p.ocg), int64_t(C3ShapeHW::BN)) * slices;
+    if (trans) {
+        return blocks * 3 >= sm ? 1 : 0;
+    }
+    // The forward pose's 64x128 tile keeps the tighter rule the earlier sweep
+    // tuned: it gives up half the grid's depth, so it wants 1.5 waves of its own
+    // three-block residency.
+    const int64_t wave = sm * C3ShapeHW::MinBlocks;
+    return blocks * 2 >= wave * 3 ? 1 : 0;
 }
 
 template <class S, class Elem, bool TRANS>
@@ -838,7 +1015,7 @@ inline Status c3_launch(const C3Params& p, dim3 grid, int tile, cudaStream_t str
     } else if (tile == 1) {
         return c3_launch_h<C3ShapeHW, Elem, TRANS>(p, grid, stream);
     } else if (tile == 2) {
-        return c3_launch_h<C3ShapeHWD, Elem, TRANS>(p, grid, stream);
+        return c3_launch_h<C3ShapeHBD, Elem, TRANS>(p, grid, stream);
     } else {
         return c3_launch_h<C3ShapeH, Elem, TRANS>(p, grid, stream);
     }

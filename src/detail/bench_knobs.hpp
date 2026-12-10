@@ -24,6 +24,12 @@ inline std::atomic<int> pooling_3x3_roll{0};
 /// the same rules as the auto choice).
 inline std::atomic<int> cuda_splitk{-1};
 
+/// CUDA f16 GEMM chunk: -1 automatic (512 k elements), N > 0 the number of k
+/// elements one f16 running sum covers before it is flushed to the global f16
+/// accumulator and zeroed, 0 for one sum over the whole reduction. This is the
+/// CPU backend's k-block accumulation, tunable for a bench.
+inline std::atomic<int> cuda_f16_chunk{-1};
+
 /// CUDA recurrent bidirectional: 0 runs the two directions concurrently on a
 /// second stream, 1 keeps them on the caller's stream in sequence. A bench
 /// compares the arms; production leaves the default.
@@ -82,17 +88,6 @@ inline std::atomic<int> cuda_conv_direct{-1};
 /// transposed copy where the short-K window holds), 0 keep the HWIO filter as
 /// the engine's n-major B, 1 force the transposed pose.
 inline std::atomic<int> cuda_conv_pw_pose{-1};
-
-/// CUDA Conv2D f16 warp tile: 0 is the production 32x16 tile (eight warps, three
-/// blocks a SM), 1 the 16x16 one (sixteen warps, two blocks) — the same CTA of
-/// output split over twice the warps, which halves the registers an accumulator
-/// fragment costs.
-inline std::atomic<int> cuda_conv_tile{0};
-
-/// CUDA Conv3D/TransposeConv3D 16-bit width: -1 automatic (the 128-channel tile
-/// when the group covers it), 0 the 64-channel tile, 1 the wide one. The A
-/// gather is paid once per n block, so the width is what it trades.
-inline std::atomic<int> cuda_c3_wide{-1};
 
 /// CUDA w4a16 narrow-m route: -1 automatic (the staged read for q8_0, the
 /// per-column one otherwise), 0 stages the block stream through shared memory

@@ -31,6 +31,14 @@ inline constexpr int kGemmMaxBatchRank = 4;
 /// blockIdx.y. The front end refuses a call that would overflow any of them.
 inline constexpr int64_t kGemmMaxGridAxis = 65535;
 
+/// One row of a tile menu: the CTA shape and the `__launch_bounds__` residency
+/// the split heuristic measures the grid against. The f16, f32 and q4 engines
+/// each keep a table of these, so the struct lives here rather than three times
+/// over.
+struct TileDesc {
+    int bm, bn, bk, threads, min_blocks;
+};
+
 /// The dense GEMM's element formats: the f32 SIMT tile, or one of the two
 /// 2-byte tensor-core formats (same MMA shape, different operand format).
 enum class GemmElem {
@@ -240,6 +248,29 @@ inline int64_t device_l2_bytes()
         return int64_t(n);
     }();
     return bytes;
+}
+
+/// The widest cp.async a view's rows support: 16 B when the base and the row
+/// pitch are on the 16 B bound, then 8 B, then 4 B, and 0 for the scalar fill.
+/// Both hand-written engines resolve their `avec`/`bvec` with it; `elem_bytes`
+/// is the operand's element width (2 for the f16/bf16 engine, 4 for the f32
+/// one). A token count such as 1370 (2740 B rows) is only 4 B aligned, and
+/// copying those rows two halves at a time instead of one is what a depth
+/// model's gather-shaped GEMMs need.
+inline int gemm_copy_width(const void* p, int64_t pitch, int elem_bytes)
+{
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    const int64_t bytes = pitch * elem_bytes;
+    if ((base & 15) == 0 && (bytes & 15) == 0) {
+        return 16;
+    }
+    if ((base & 7) == 0 && (bytes & 7) == 0) {
+        return 8;
+    }
+    if ((base & 3) == 0 && (bytes & 3) == 0) {
+        return 4;
+    }
+    return 0;
 }
 
 // ---- split-K --------------------------------------------------------------

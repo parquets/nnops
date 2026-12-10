@@ -123,10 +123,12 @@ inline bool gemm_vectorizable(const GemmParams& p, int64_t elem_size)
            (reinterpret_cast<uintptr_t>(p.b) % 16 == 0) && (p.lda % vec == 0) && (p.ldb % vec == 0);
 }
 
-/// The hand-written 16-bit engine's view of a configured product.
-inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bool bf16)
+/// The fields both hand-written engines read, into either engine's call type.
+/// What the two carry on top (the f16/bf16 flag, the poses) is set by their own
+/// wrappers below.
+template <class Call> inline Call make_dense_call(const GemmParams& p, bool trans_a, bool trans_b)
 {
-    F16Call call;
+    Call call;
     call.a = p.a;
     call.b = p.b;
     call.c = p.c;
@@ -139,7 +141,6 @@ inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bo
     call.alpha = p.alpha;
     call.trans_a = trans_a;
     call.trans_b = trans_b;
-    call.bf16 = bf16;
     call.bias = p.bias;
     call.bias_row = p.bias_row;
     call.beta = p.beta;
@@ -163,43 +164,18 @@ inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bo
     return call;
 }
 
+/// The hand-written 16-bit engine's view of a configured product.
+inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bool bf16)
+{
+    F16Call call = make_dense_call<F16Call>(p, trans_a, trans_b);
+    call.bf16 = bf16;
+    return call;
+}
+
 /// The hand-written f32 engine's view of the same product.
 inline F32Call make_f32_call(const GemmParams& p, bool trans_a, bool trans_b)
 {
-    F32Call call;
-    call.a = p.a;
-    call.b = p.b;
-    call.c = p.c;
-    call.m = p.m;
-    call.n = p.n;
-    call.k = p.k;
-    call.lda = p.lda;
-    call.ldb = p.ldb;
-    call.ldc = p.ldc;
-    call.alpha = p.alpha;
-    call.trans_a = trans_a;
-    call.trans_b = trans_b;
-    call.bias = p.bias;
-    call.bias_row = p.bias_row;
-    call.beta = p.beta;
-    call.residual = p.residual;
-    call.ldr = p.ldr;
-    call.epilogue = int(p.epilogue);
-    call.ep_alpha = p.ep_alpha;
-    call.ep_beta = p.ep_beta;
-    call.min_clip = p.min_clip;
-    call.max_clip = p.max_clip;
-    call.qdq = p.qdq;
-    call.batch_rank = p.batch_rank;
-    call.batch = detail::gemm_batch_count(p);
-    for (int d = 0; d < 4; ++d) {
-        call.bsize[d] = p.batch_size[d];
-        call.a_bstr[d] = p.a_batch[d];
-        call.b_bstr[d] = p.b_batch[d];
-        call.c_bstr[d] = p.c_batch[d];
-        call.r_bstr[d] = p.r_batch[d];
-    }
-    return call;
+    return make_dense_call<F32Call>(p, trans_a, trans_b);
 }
 
 /// A block-packed weight's view of the same product: the dense 16-bit call

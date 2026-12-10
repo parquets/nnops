@@ -24,6 +24,7 @@
 #include "common/cuda_bench_helper.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -491,6 +492,24 @@ NNOPS_BENCH(cuda_conv2d_pointwise) {
         {1, 128, 128, 112, DataType::f16},
         {1, 256, 256, 112, DataType::f16},
         {1, 512, 512, 112, DataType::f16},
+        // The depth as the variable at the two smaller planes that clear the
+        // route's pixel floor, so the crossover can be read as a curve and not
+        // from one row.
+        {1, 64, 64, 64, DataType::f16},
+        {1, 128, 128, 64, DataType::f16},
+        {1, 256, 256, 64, DataType::f16},
+        {1, 512, 512, 64, DataType::f16},
+        {1, 128, 128, 80, DataType::f16},
+        {1, 128, 128, 96, DataType::f16},
+        {1, 256, 256, 80, DataType::f16},
+        {1, 256, 256, 96, DataType::f16},
+        {1, 512, 512, 96, DataType::f16},
+        {1, 64, 64, 224, DataType::f16},
+        {1, 128, 128, 224, DataType::f16},
+        // The shallowest depth the zoo poses on a wide plane.
+        {1, 32, 32, 112, DataType::f16},
+        {1, 32, 64, 224, DataType::f16},
+        {1, 256, 256, 64, DataType::f32},
         // The plane as the variable at K = N = 256.
         {1, 256, 256, 56, DataType::f16},
         {1, 256, 256, 28, DataType::f16},
@@ -537,20 +556,16 @@ NNOPS_BENCH(cuda_conv2d_direct_ab) {
                         {224, 64, 64}, {64, 64, 64},    {56, 64, 64},
                         {112, 256, 256}, {28, 128, 128}};
     auto& direct = nnops::detail::cuda_conv_direct;
-    auto& tile = nnops::detail::cuda_conv_tile;
-    // 0 production, 1 the 16x16 warp tile, 2 the staged band.
-    auto set_arm = [&](int a) {
-        direct.store(a == 2 ? 1 : 0, std::memory_order_relaxed);
-        tile.store(a == 1 ? 1 : 0, std::memory_order_relaxed);
-    };
-    const int kArms = 3;
+    // 0 the tap-by-tap gather, 1 the staged band.
+    auto set_arm = [&](int a) { direct.store(a, std::memory_order_relaxed); };
+    const int kArms = 2;
 
     for (const C3& s : cases) {
         ConvBenchCase c;
         c.dtype = DataType::f16;
         c.ic = s.ic; c.oc = s.oc;
         c.ih = c.iw = s.side;
-        double best[kArms] = {0.0, 0.0, 0.0};
+        double best[kArms] = {0.0, 0.0};
         for (int rep = 0; rep < 4; ++rep) {
             for (int arm = 0; arm < kArms; ++arm) {
                 const int a = (rep & 1) ? kArms - 1 - arm : arm;
@@ -559,10 +574,98 @@ NNOPS_BENCH(cuda_conv2d_direct_ab) {
             }
         }
         direct.store(-1, std::memory_order_relaxed);
-        tile.store(0, std::memory_order_relaxed);
-        std::printf("  %-42s gather %8.0f w16 %8.0f band %8.0f GFLOPS  | %5.3f %5.3f\n",
-                    conv_geometry(c, "nhwc").c_str(), best[0], best[1], best[2],
-                    best[1] / best[0], best[2] / best[0]);
+        std::printf("  %-42s gather %8.0f band %8.0f GFLOPS  | %5.3f\n",
+                    conv_geometry(c, "nhwc").c_str(), best[0], best[1], best[1] / best[0]);
+    }
+}
+
+/// What the f16 accumulate is worth on the conv kernel, isolated: the f16 arm
+/// runs `mma...f16.f16.f16.f16`, and the bf16 arm runs the same tile, same fill,
+/// same epilogue shape with `mma...f32.bf16.bf16.f32`, which on GA10x is the
+/// same rate as an f16 operand pair into f32 (half the f16-accumulate rate). The
+/// two arms therefore differ in the accumulate and little else. `cuda_conv_pw`
+/// is held at 0 so the conv kernel runs on both. For contrast, cuBLAS's own
+/// 4096^3 product is 1.98x from the same opcode swap (`cuda_matmul_cublas16`).
+NNOPS_BENCH(cuda_conv2d_acc16_ab) {
+    print_cuda_header("CUDA Conv2D 1x1: f16 accumulate vs the f32-accumulate twin (bf16)");
+    struct Pw { int64_t side, ic, oc; };
+    const Pw cases[] = {{112, 256, 256}, {112, 128, 128}, {112, 64, 64},
+                        {224, 256, 256}, {56, 256, 256}};
+    nnops::detail::cuda_conv_pw.store(0, std::memory_order_relaxed);
+    for (const Pw& w : cases) {
+        ConvBenchCase c;
+        c.ic = w.ic; c.oc = w.oc;
+        c.ih = c.iw = w.side;
+        c.kh = c.kw = 1; c.ph = c.pw = 0;
+        double best[2] = {0.0, 0.0};
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int arm = 0; arm < 2; ++arm) {
+                const int a = (rep & 1) ? 1 - arm : arm;
+                c.dtype = a == 0 ? DataType::f16 : DataType::bf16;
+                best[a] = std::max(best[a], run_conv(c, a == 0 ? "f16" : "bf16", false, 8));
+            }
+        }
+        std::printf("  %-40s acc16 %8.0f acc32 %8.0f GFLOPS  | %.3fx\n",
+                    conv_geometry(c, "nhwc").c_str(), best[0], best[1],
+                    best[0] / best[1]);
+    }
+    nnops::detail::cuda_conv_pw.store(-1, std::memory_order_relaxed);
+}
+
+/// The f16 running sum's error against a CPU reference that widens every add,
+/// with the k-tile order as the variable: HWIO's tap-slow walk and the tap-fast
+/// one are the same products summed in a different order, so this is what says
+/// whether reordering k costs accuracy. max |err| is printed both absolutely and
+/// as a percentage of the reference's largest output.
+NNOPS_BENCH(cuda_conv2d_f16_acc_error) {
+    print_cuda_header("CUDA Conv2D f16: max |err| vs the CPU f32 sum");
+    struct C3 { int64_t side, ic, oc; };
+    const C3 cases[] = {{224, 256, 256}, {224, 128, 128}, {112, 256, 256}, {56, 256, 256}};
+    for (const C3& s : cases) {
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {3, 3};
+        attrs.stride = {1, 1};
+        attrs.dilation = {1, 1};
+        attrs.padding = {1, 1};
+        const TensorLayout act_layout = TensorLayout::NHWC;
+        HostTensor act = make_host_random(std::vector<int64_t>{1, s.side, s.side, s.ic},
+                                          DataType::f16, false, 23, -0.5f, 0.5f, act_layout);
+        HostTensor wgt = make_host_random(std::vector<int64_t>{3, 3, s.ic, s.oc}, DataType::f16,
+                                          false, 29, -0.25f, 0.25f, TensorLayout::HWIO);
+        const std::vector<int64_t> odims = {1, s.side, s.side, s.oc};
+        const auto call = [&](TensorView& out, std::span<const TensorView> i,
+                              const ComputeContext& cctx) {
+            return conv2d(attrs, out, i[0], i[1], TensorView{}, cctx);
+        };
+        HostTensor ref = make_host_zeroed(odims, DataType::f16, false, act_layout);
+        std::vector<TensorView> ins = {act.view, wgt.view};
+        cpu_run_fn(call, ref.view, ins);
+        DeviceTensor dact = to_device(act);
+        DeviceTensor dwgt = to_device(wgt);
+        std::vector<TensorView> dins = {dact.view, dwgt.view};
+        const std::vector<float> rf =
+            to_floats(ref.bytes.data(), DataType::f16, static_cast<size_t>(ref.view.numel()));
+        float rmax = 0.0f;
+        for (float v : rf) {
+            rmax = std::max(rmax, std::fabs(v));
+        }
+        ConvBenchCase geo;
+        geo.dtype = DataType::f16;
+        geo.ic = s.ic; geo.oc = s.oc;
+        geo.ih = geo.iw = s.side;
+        geo.kh = geo.kw = 3; geo.ph = geo.pw = 1;
+        std::printf("  %-30s", conv_geometry(geo, "nhwc").c_str());
+        HostTensor got = make_host_zeroed(odims, DataType::f16, false, act_layout);
+        DeviceTensor dout = alloc_like(got.view, got);
+        cuda_run_fn(call, dout.view, dins);
+        from_device(dout, got);
+        const std::vector<float> gf =
+            to_floats(got.bytes.data(), DataType::f16, static_cast<size_t>(got.view.numel()));
+        float emax = 0.0f;
+        for (size_t i = 0; i < rf.size(); ++i) {
+            emax = std::max(emax, std::fabs(gf[i] - rf[i]));
+        }
+        std::printf(" max |err| %7.4f (%.2f%%)\n", emax, 100.0f * emax / rmax);
     }
 }
 
@@ -671,6 +774,145 @@ NNOPS_BENCH(cuda_conv2d_onnx_pw) {
 NNOPS_BENCH(cuda_conv2d_wide) {
     print_cuda_header("CUDA Conv2D wide planes (all dtypes)");
     run_table_wide();
+}
+
+/// The layers the classic backbones actually pose, one row a convolution, at the
+/// input resolution the model is run at. The 1x1 stages of ResNet/MobileNet and
+/// the depthwise stages have their own benches; this is the plain and atrous
+/// 3x3s, which is where the time goes in VGG and the ResNet stem/body.
+///
+/// The `%` column is against the f16-accumulate peak (64.3k) for f16 and the
+/// f32-accumulate peak (16.2k) for f32, which is the rate the tile can reach.
+/// The same layers at batch 8. The batch multiplies M, which is what a starved
+/// plane is short of: the grid gets eight times deeper (the wave tail and the
+/// per-block ramp amortize), the filter is reused by every batch, and the split
+/// rule stops cutting the planes that no longer need it.
+NNOPS_BENCH(cuda_conv2d_batch) {
+    print_cuda_header("CUDA Conv2D f16: batch 1 vs 8, the backbone layers");
+    struct L { int64_t ic, oc, ih, k, s, d; const char* name; };
+    const L layers[] = {
+        {64, 64, 224, 3, 1, 1, "vgg16 conv1_2"},
+        {64, 128, 112, 3, 1, 1, "vgg16 conv2_1"},
+        {128, 128, 112, 3, 1, 1, "vgg16 conv2_2"},
+        {128, 256, 56, 3, 1, 1, "vgg16 conv3_1"},
+        {256, 256, 56, 3, 1, 1, "vgg16 conv3_2"},
+        {256, 512, 28, 3, 1, 1, "vgg16 conv4_1"},
+        {512, 512, 14, 3, 1, 1, "vgg16 conv5_1"},
+        {3, 64, 224, 7, 2, 1, "rn18 stem 7x7 s2"},
+        {64, 64, 112, 3, 1, 1, "rn18 layer1"},
+        {64, 128, 112, 3, 2, 1, "rn18 layer2 s2"},
+        {128, 128, 56, 3, 1, 1, "rn18 layer2"},
+        {128, 256, 56, 3, 2, 1, "rn18 layer3 s2"},
+        {256, 256, 28, 3, 1, 1, "rn18 layer3"},
+        {256, 512, 28, 3, 2, 1, "rn18 layer4 s2"},
+        {512, 512, 14, 3, 1, 1, "rn18 layer4"},
+        {64, 64, 56, 3, 1, 1, "rn50 l1 3x3"},
+        {128, 128, 28, 3, 1, 1, "rn50 l2 3x3"},
+        {256, 256, 14, 3, 1, 1, "rn50 l3 3x3"},
+        {512, 512, 7, 3, 1, 1, "rn50 l4 3x3"},
+        {128, 128, 130, 3, 1, 2, "dl3 l2 d2"},
+        {256, 256, 65, 3, 1, 4, "dl3 l3 d4"},
+        {256, 256, 224, 3, 1, 1, "224x224x256"},
+        {256, 256, 224, 3, 2, 1, "224x224x256 s2"},
+    };
+    const double peak = 64.3;
+    for (const L& l : layers) {
+        ConvBenchCase c;
+        c.dtype = DataType::f16;
+        c.ic = l.ic; c.oc = l.oc;
+        c.ih = c.iw = l.ih;
+        c.kh = c.kw = l.k;
+        c.sh = c.sw = l.s;
+        c.dh = c.dw = l.d;
+        c.ph = c.pw = int(l.d * (l.k - 1) / 2);
+        double best[2] = {0.0, 0.0};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int arm = 0; arm < 2; ++arm) {
+                const int a = (rep & 1) ? 1 - arm : arm;
+                c.n = a == 0 ? 1 : 8;
+                best[a] = std::max(best[a], run_conv(c, "f16", false, 8));
+            }
+        }
+        std::printf("  %-18s %-30s b1 %7.0f  b8 %7.0f | %.2fx  (b8 %5.1f%%)\n", l.name,
+                    conv_geometry(c, "nhwc").c_str(), best[0], best[1], best[1] / best[0],
+                    best[1] / (peak * 1000.0) * 100.0);
+    }
+}
+
+NNOPS_BENCH(cuda_conv2d_backbones) {
+    print_cuda_header("CUDA Conv2D: classic backbone layer shapes");
+    struct L { int64_t ic, oc, ih, k, s, d; const char* name; };
+    const L layers[] = {
+        // VGG16 at 224 (the 3-channel stem is the sz=3, K = 27 row)
+        {3, 64, 224, 3, 1, 1, "vgg16 conv1_1"},
+        {64, 64, 224, 3, 1, 1, "vgg16 conv1_2"},
+        {64, 128, 112, 3, 1, 1, "vgg16 conv2_1"},
+        {128, 128, 112, 3, 1, 1, "vgg16 conv2_2"},
+        {128, 256, 56, 3, 1, 1, "vgg16 conv3_1"},
+        {256, 256, 56, 3, 1, 1, "vgg16 conv3_2"},
+        {256, 512, 28, 3, 1, 1, "vgg16 conv4_1"},
+        {512, 512, 28, 3, 1, 1, "vgg16 conv4_2"},
+        {512, 512, 14, 3, 1, 1, "vgg16 conv5_1"},
+        // ResNet-18
+        {3, 64, 224, 7, 2, 1, "rn18 stem 7x7 s2"},
+        {64, 64, 112, 3, 1, 1, "rn18 layer1"},
+        {64, 128, 112, 3, 2, 1, "rn18 layer2 s2"},
+        {128, 128, 56, 3, 1, 1, "rn18 layer2"},
+        {128, 256, 56, 3, 2, 1, "rn18 layer3 s2"},
+        {256, 256, 28, 3, 1, 1, "rn18 layer3"},
+        {256, 512, 28, 3, 2, 1, "rn18 layer4 s2"},
+        {512, 512, 14, 3, 1, 1, "rn18 layer4"},
+        // ResNet-50's bottleneck 3x3s
+        {64, 64, 56, 3, 1, 1, "rn50 l1 3x3"},
+        {128, 128, 28, 3, 1, 1, "rn50 l2 3x3"},
+        {256, 256, 14, 3, 1, 1, "rn50 l3 3x3"},
+        {512, 512, 7, 3, 1, 1, "rn50 l4 3x3"},
+        // DeepLabV3's atrous head (resnet50 at 520)
+        {128, 128, 130, 3, 1, 2, "dl3 l2 d2"},
+        {256, 256, 65, 3, 1, 4, "dl3 l3 d4"},
+        // MobileNetV2/V3's 3x3 stages that are not depthwise (the expand tail)
+        {96, 96, 56, 3, 1, 1, "mbv2 96 @56"},
+        {160, 160, 28, 3, 1, 1, "mbv2 160 @28"},
+        {320, 320, 14, 3, 1, 1, "mbv3 320 @14"},
+    };
+    for (DataType dt : {DataType::f16, DataType::f32}) {
+        const double peak = dt == DataType::f16 ? 64.3 : 16.2;
+        std::printf("\n  --- %s, peak %.1f TFLOPS ---\n", dt == DataType::f16 ? "f16" : "f32",
+                    peak);
+        for (const L& l : layers) {
+            ConvBenchCase c;
+            c.dtype = dt;
+            c.ic = l.ic; c.oc = l.oc;
+            c.ih = c.iw = l.ih;
+            c.kh = c.kw = l.k;
+            c.sh = c.sw = l.s;
+            c.dh = c.dw = l.d;
+            c.ph = c.pw = int(l.d * (l.k - 1) / 2);
+            // The split-count curve, the auto rule's decision under it: a
+            // wave-starved plane wants a cut, but past a few k tiles a split
+            // only buys the reduce kernel's launch.
+            auto& sk = nnops::detail::cuda_splitk;
+            const int kArms = 5;
+            const int kSplit[kArms] = {0, 2, 3, 4, 6};
+            double best[kArms] = {};
+            for (int rep = 0; rep < 3; ++rep) {
+                for (int arm = 0; arm < kArms; ++arm) {
+                    const int a = (rep & 1) ? kArms - 1 - arm : arm;
+                    sk.store(a == 0 ? -1 : kSplit[a], std::memory_order_relaxed);
+                    best[a] = std::max(best[a], run_conv(c, "f16", false, 8));
+                }
+            }
+            sk.store(-1, std::memory_order_relaxed);
+            double top = best[0];
+            for (int arm = 1; arm < kArms; ++arm) {
+                top = std::max(top, best[arm]);
+            }
+            std::printf("  %-18s %-30s auto %7.0f | n2 %6.0f n3 %6.0f n4 %6.0f n6 %6.0f"
+                        " | best %.2f (%5.1f%%)\n",
+                        l.name, conv_geometry(c, "nhwc").c_str(), best[0], best[1], best[2],
+                        best[3], best[4], top / best[0], top / (peak * 1000.0) * 100.0);
+        }
+    }
 }
 
 NNOPS_BENCH(cuda_conv2d_shapes) {

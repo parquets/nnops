@@ -53,7 +53,7 @@ namespace nnops::backend::cuda {
 /// The production row of the dense menu (32x32 warp tiles, four blocks an SM,
 /// eight-CTA raster strips). The decode is issued between the panel copies, so
 /// the tile that fills the machine is still the right one.
-using Q4Tile = Tile7;
+using Q4Tile = TileRaster;
 
 /// The eight values at `j0` (a multiple of 8, and inside one 32-value block) of
 /// a llama.cpp block. Values at `t >= n` are zero, which is how a row whose k
@@ -271,14 +271,14 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
     }
 
     const Elem* const A =
-        static_cast<const Elem*>(p.a) + f16_batch_offset(p.bsize, p.a_bstr, p.batch_rank, batch);
+        static_cast<const Elem*>(p.a) + dense_batch_offset(p.bsize, p.a_bstr, p.batch_rank, batch);
     // B is a block stream: the batch strides were resolved in blocks, so the
     // slice offset scales by the block size before it is a byte address.
     const uint8_t* const Bb = static_cast<const uint8_t*>(p.b) +
-                              f16_batch_offset(p.bsize, p.b_bstr, p.batch_rank, batch) *
+                              dense_batch_offset(p.bsize, p.b_bstr, p.batch_rank, batch) *
                                   block_bytes;
     Elem* const C =
-        static_cast<Elem*>(p.c) + f16_batch_offset(p.bsize, p.c_bstr, p.batch_rank, batch);
+        static_cast<Elem*>(p.c) + dense_batch_offset(p.bsize, p.c_bstr, p.batch_rank, batch);
     const GemmEpilogue epi =
         gemm_epilogue_for_batch<Elem>(p.epi, p.bsize, p.r_bstr, p.batch_rank, batch);
 
@@ -467,7 +467,11 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
                                                acc);
     }
 
-    f16_gemm_writeback<S, Elem>(p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
+    // The shared writeback runs its epilogue in f32 whatever the accumulator
+    // width; this route accumulates in f32, so it hands the sum over as is, and
+    // keeps the runtime-tag dispatch (one instantiation, not twelve).
+    f16_gemm_writeback<S, Elem, F16AccF32<S>, EpilogueTag::Generic>(
+        p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, F16AccF32<S>{acc});
 }
 
 /// The narrow-m GEMV for a block weight: at most sixteen rows, one thread per
@@ -786,39 +790,7 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
         return false;
     }
 
-    F16Params q;
-    q.a = call.gemm.a;
-    q.b = call.gemm.b;
-    q.c = call.gemm.c;
-    q.m = call.gemm.m;
-    q.n = call.gemm.n;
-    q.k = call.gemm.k;
-    q.lda = call.gemm.lda;
-    q.ldb = call.gemm.ldb;
-    q.ldc = call.gemm.ldc;
-    q.alpha = call.gemm.alpha;
-    q.epi.bias = call.gemm.bias;
-    q.epi.bias_row = call.gemm.bias_row;
-    q.epi.alpha = call.gemm.alpha;
-    q.epi.beta = call.gemm.beta;
-    q.epi.residual = call.gemm.residual;
-    q.epi.ldr = call.gemm.ldr;
-    q.epi.type = static_cast<EpilogueActivateType>(call.gemm.epilogue);
-    q.epi.ep_alpha = call.gemm.ep_alpha;
-    q.epi.ep_beta = call.gemm.ep_beta;
-    q.epi.min_clip = call.gemm.min_clip;
-    q.epi.max_clip = call.gemm.max_clip;
-    q.epi.qdq = call.gemm.qdq;
-    q.batch_rank = call.gemm.batch_rank;
-    q.batch = call.gemm.batch > 0 ? call.gemm.batch : 1;
-    q.vec = call.gemm.vec;
-    for (int d = 0; d < 4; ++d) {
-        q.bsize[d] = call.gemm.bsize[d];
-        q.a_bstr[d] = call.gemm.a_bstr[d];
-        q.b_bstr[d] = call.gemm.b_bstr[d];
-        q.c_bstr[d] = call.gemm.c_bstr[d];
-        q.r_bstr[d] = call.gemm.r_bstr[d];
-    }
+    F16Params q = f16_params_from(call.gemm);
 
     const dim3 grid(unsigned((call.gemm.m + S::BM - 1) / S::BM),
                     unsigned((call.gemm.n + S::BN - 1) / S::BN), 1);
@@ -826,14 +798,14 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
     // The fill's arm, read here: a std::atomic is host-side, so the device sees
     // the choice as a kernel argument.
     const int arm = ::nnops::detail::cuda_q4_fill.load(std::memory_order_relaxed);
-    const TileDesc tile{S::BM, S::BN, S::BK, S::threads, S::kSmemBytes, S::MinBlocks};
+    const TileDesc tile{S::BM, S::BN, S::BK, S::threads, S::MinBlocks};
     int splits = f16_splits(call.gemm, tile);
-    float* partial = nullptr;
+    detail::GemmWorkspace partial_ws;
     if (splits > 1) {
-        partial = static_cast<float*>(f16_alloc(
+        partial_ws = detail::gemm_workspace_alloc(
             int64_t(splits) * q.batch * call.gemm.m * call.gemm.n * int64_t(sizeof(float)),
-            stream));
-        if (partial == nullptr) {
+            stream);
+        if (partial_ws.ptr == nullptr) {
             splits = 1;
         }
     }
@@ -855,13 +827,17 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
     };
     if (splits > 1) {
         const dim3 sgrid(grid.x, grid.y, unsigned(splits * q.batch));
-        q.partial = partial;
+        q.partial = static_cast<float*>(partial_ws.ptr);
+        q.split_k = splits;
         launch(sgrid);
         constexpr int kThreads = 256;
         const int64_t plane = int64_t(call.gemm.m) * call.gemm.n;
-        const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), unsigned(splits), 1);
+        // One block per 256 elements, once: the reduce walks every split and
+        // every batch itself (see `f16_gemm_reduce_kernel`), so a y axis would
+        // only repeat the same sum.
+        const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), 1, 1);
         f16_gemm_reduce_kernel<Elem><<<rgrid, kThreads, 0, stream>>>(q);
-        f16_free(partial, stream);
+        detail::gemm_workspace_free(partial_ws, stream);
         return cudaGetLastError() == cudaSuccess;
     }
 

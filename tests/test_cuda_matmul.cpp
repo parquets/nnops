@@ -27,8 +27,8 @@
 /// Only compiled under NNOPS_HAS_CUDA.
 
 #include "nnops/ops/matmul.hpp"
-#include "detail/bench_knobs.hpp"
 #include "nnops/detail/half.hpp"
+#include "detail/bench_knobs.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
 #include "common/cuda_test_helper.hpp"
@@ -78,12 +78,17 @@ struct MatmulCase {
     Epilogue epilogue{};
 };
 
-/// Tolerance pair for the dtype: f16 accumulates through tensor cores here and
-/// through the CPU's widening FMA there, so it gets the shared f16 budget.
-std::pair<float, float> tolerance(DataType dt)
+/// Tolerance pair for the dtype. The f16 engine accumulates in the tensor
+/// core's f16 form by default, so its running sum is rounded every 16 k
+/// products and the bound has to grow with K; the CPU oracle widens every add,
+/// so all of the error is ours. The slope is the aarch64 native-accumulator
+/// one, doubled for margin: 1.5e-4·K is ~0.6 at K = 4096.
+std::pair<float, float> tolerance(DataType dt, int64_t k)
 {
-    return dt == DataType::f16 ? std::pair<float, float>{kF16AccumTol, 2e-2f}
-                               : std::pair<float, float>{1e-4f, 1e-4f};
+    if (dt != DataType::f16) {
+        return {1e-4f, 1e-4f};
+    }
+    return {std::max(kF16AccumTol, static_cast<float>(k) * 3.0e-4f), 2e-2f};
 }
 
 void run_case(const MatmulCase& c, const char* what)
@@ -137,7 +142,8 @@ void run_case(const MatmulCase& c, const char* what)
     cuda_run_fn(matmul_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
-    auto [tol_abs, tol_rel] = tolerance(c.dtype);
+    const int64_t k = c.transpose_a ? c.a_shape.front() : c.a_shape.back();
+    auto [tol_abs, tol_rel] = tolerance(c.dtype, k);
     // A folded Q→DQ round trip is a quantizer: the two engines sum K in
     // different orders, so a product a few ulp either side of a code boundary
     // lands one step apart. One step is the contract's own resolution, not a
@@ -273,7 +279,11 @@ NNOPS_TEST(cuda_matmul_splitk) {
             c.dtype = dt;
             c.a_shape = {s[0], 2048};
             c.b_shape = {2048, s[1]};
-            run_case(c, "cuda_matmul_splitk");
+            char what[64];
+            std::snprintf(what, sizeof(what), "cuda_matmul_splitk %lldx%lld %s",
+                          (long long)s[0], (long long)s[1],
+                          dt == DataType::f16 ? "f16" : "f32");
+            run_case(c, what);
         }
     }
 
@@ -1111,6 +1121,29 @@ NNOPS_TEST(cuda_matmul_q4) {
                 true, "cuda_matmul_q4 batched B");
     run_q4_case({3, 5, 64}, {64, 64}, false, true, DataType::q4_0, 1.0f, 0.0f, Epilogue{}, false,
                 "cuda_matmul_q4 broadcast B");
+
+    // A forced split covers the reduce pass: the main kernel writes one f32
+    // plane per split and the reduce has to sum all of them, so the count has
+    // to reach it through the parameter block. A tile pose (64 rows), since the
+    // narrow-m loop carries its own split plumbing.
+    auto& splitk = nnops::detail::cuda_splitk;
+    splitk.store(4);
+    run_q4_case({64, 2048}, {256, 2048}, false, true, DataType::q4_1, 1.0f, 0.0f, Epilogue{},
+                true, "cuda_matmul_q4 split-K");
+    splitk.store(-1);
+}
+
+NNOPS_TEST(cuda_matmul_f16_narrow_k) {
+    // A narrow-N product at a deep reduction runs the plain (non-pipelined)
+    // row. That body has no fold, so the automatic chunk must not hand it an
+    // accumulator plane: nothing would ever write it and the epilogue would
+    // read its bits as a partial sum. 2048 rows against N = 64 is one wave of
+    // the 64x64 tile, so no split covers for it either.
+    MatmulCase c;
+    c.dtype = DataType::f16;
+    c.a_shape = {2048, 2048};
+    c.b_shape = {2048, 64};
+    run_case(c, "cuda_matmul_f16_narrow_k");
 }
 
 NNOPS_TEST(cuda_matmul_rejects_rank_above_six) {

@@ -127,7 +127,13 @@ Outputs run_case(const ConvCase& c, const char* what)
     cuda_run_fn(call, dout.view, dev_ins);
     from_device(dout, out_dev);
 
-    float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol : 1e-3f;
+    // The f16 conv accumulates in the tensor core's f16 form by default, which
+    // rounds the running sum every 16 k products: the bound grows with K, as in
+    // the matmul suite.
+    const int64_t k_depth = (c.ic / std::max<int64_t>(c.groups, 1)) * c.kh * c.kw;
+    float tol_abs = c.dtype == DataType::f16
+                        ? std::max(kF16AccumTol, static_cast<float>(k_depth) * 3.0e-4f)
+                        : 1e-3f;
     const float tol_rel = c.dtype == DataType::f16 ? 2e-2f : 1e-4f;
     // A folded Q→DQ round trip is a quantizer: the two engines sum K in
     // different orders, so a product a few ulp either side of a code boundary
@@ -209,6 +215,14 @@ NNOPS_TEST(cuda_conv2d_f16_add_to) {
     ConvCase q = p;
     q.dtype = DataType::f32;
     run_case(q, "cuda_conv2d_f16_add_to");
+
+    // The same write-back on the wide-plane tile (128x64 of output), whose
+    // Relu tag is its own instantiation of the kernel.
+    ConvCase w;
+    w.ic = 128; w.oc = 128; w.ih = w.iw = 112; w.kh = w.kw = 3; w.ph = w.pw = 1;
+    w.dtype = DataType::f16;
+    w.use_bias = true; w.add_to = true; w.epilogue = ep;
+    run_case(w, "cuda_conv2d_f16_add_to");
 }
 
 NNOPS_TEST(cuda_conv2d_qdq_epilogue) {
@@ -239,6 +253,12 @@ NNOPS_TEST(cuda_conv2d_qdq_epilogue) {
     f.use_bias = true;
     f.epilogue = full;
     run_case(f, "cuda_conv2d_qdq");
+
+    // And the wide-plane tile's general tag: the round trip, the clip and a
+    // switch-body activation together.
+    ConvCase fw = f;
+    fw.ic = 128; fw.oc = 128; fw.ih = fw.iw = 112; fw.kh = fw.kw = 3; fw.ph = fw.pw = 1;
+    run_case(fw, "cuda_conv2d_qdq");
 
     // The depthwise route has its own epilogue helper; pin it too.
     ConvCase d;
@@ -289,6 +309,19 @@ NNOPS_TEST(cuda_conv2d_wide_planes) {
         {1, 64, 64, 128, 3, 1, 1, DataType::f16},
         {1, 64, 128, 192, 3, 1, 1, DataType::f16},
         {1, 128, 64, 128, 3, 1, 2, DataType::f16},
+        // The wide-plane tile (128x64 of output, 32x32 warps): a plane past its
+        // 12544-pixel line with a reduction past its K = 1152 one -- the two
+        // gates together -- plus an oc that is not a multiple of the tile so the
+        // n edge runs at scale.
+        {1, 128, 128, 112, 3, 1, 1, DataType::f16},
+        {1, 256, 200, 112, 3, 1, 1, DataType::f16},
+        // Deep enough for the tap-fast k order (four k tiles a channel group)
+        // and a group count that is not one of the tile's multiples.
+        {1, 256, 256, 112, 3, 1, 1, DataType::f16},
+        {1, 512, 320, 112, 3, 1, 1, DataType::f16},
+        // The same tile over the longer tap walks the route also covers.
+        {1, 128, 128, 112, 5, 1, 1, DataType::f16},
+        {1, 64, 64, 112, 7, 1, 1, DataType::f16},
         // The 1x1 route on its dense-GEMM pose: past the gate (m = 16384) and in
         // the short-K window, so the filter takes the transposed copy.
         {1, 256, 256, 128, 1, 1, 1, DataType::f16},

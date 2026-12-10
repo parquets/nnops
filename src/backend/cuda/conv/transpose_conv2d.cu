@@ -230,6 +230,8 @@ void tconv_gemm_h_kernel(ConvParams pin)
     constexpr int BN = S::BN;
     constexpr int BK = S::BK;
     constexpr int ST = S::stages;
+    /// f16 accumulates in the tensor core's f16 form; bf16 has only f32.
+    constexpr bool Acc16 = std::is_same_v<Elem, __half>;
 
     const int cls = int(blockIdx.z) % pin.classes;
     const int zg = int(blockIdx.z) / pin.classes;
@@ -309,6 +311,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
     };
 
     float acc[S::MA][S::NA][4];
+    uint32_t acc16[S::MA][S::NA][2];
 #pragma unroll
     for (int i = 0; i < S::MA; ++i)
 #pragma unroll
@@ -317,6 +320,10 @@ void tconv_gemm_h_kernel(ConvParams pin)
             for (int t = 0; t < 4; ++t) {
                 acc[i][j][t] = 0.0f;
             }
+    if constexpr (Acc16) {
+        f16_acc16_zero<S>(acc16);
+    }
+    constexpr int kFoldTiles = (kAcc16FoldK + BK - 1) / BK;
 
     // Prime every stage but one; the loop then keeps exactly ST groups in
     // flight, so `wait_group<ST-2>` retires precisely the tile about to be read.
@@ -324,6 +331,11 @@ void tconv_gemm_h_kernel(ConvParams pin)
     for (int t = 0; t < ST - 1; ++t) {
         fill(t, t % ST);
     }
+    // The panels' ldmatrix addressing, resolved once (see `f16_lane_off`).
+    const F16LaneOff<S, false, false> lane_off =
+        f16_lane_off<S, false, false>(warp_m, warp_n, lane);
+    const uint32_t sA_u32 = smem_addr_u32(sAbase);
+    const uint32_t sB_u32 = smem_addr_u32(sBbase);
     for (int kt = 0; kt < k_tiles; ++kt) {
         const int stage = kt % ST;
         // One barrier a tile: the wait retires this tile's group, the barrier
@@ -332,9 +344,19 @@ void tconv_gemm_h_kernel(ConvParams pin)
         cp_async_wait_group<ST - 2>();
         __syncthreads();
         fill(kt + ST - 1, (kt + ST - 1) % ST);
-        f16_gemm_tile<S, Elem, false, false>(sAbase + stage * S::kAMax,
-                                                  sBbase + stage * S::kBMax, warp_m, warp_n, lane,
-                                                  acc);
+        const uint32_t sA_stage = sA_u32 + uint32_t(stage * 2 * S::kAMax);
+        const uint32_t sB_stage = sB_u32 + uint32_t(stage * 2 * S::kBMax);
+        if constexpr (Acc16) {
+            f16_gemm_tile_acc16_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a,
+                                                           lane_off.b, acc16);
+            if ((kt + 1) % kFoldTiles == 0) { f16_acc16_fold<S>(acc16, acc); }
+        } else {
+            f16_gemm_tile_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a, lane_off.b,
+                                                     acc);
+        }
+    }
+    if constexpr (Acc16) {
+        f16_acc16_fold<S>(acc16, acc);
     }
 
     Elem const* bias =

@@ -75,39 +75,79 @@ __device__ inline Elem conv_weight(const ConvParams& p, const void* base, int n,
 /// im2col pack the reference kernels do; element-at-a-time it cost 40-70% of the
 /// kernel, since a 2-byte scalar load per element halves the traffic a request
 /// can carry.
-template <class Elem, int bK, class SmemA>
+///
+/// The copy is `cp.async`: the padding ring's zero fill becomes the copy's own
+/// src-size operand, and the gather's latency retires at the ring's wait instead
+/// of stalling the warp at the load (ncu put that stall, `long_scoreboard`, third
+/// in the wide tile's mix at 1.66 cycles an issued instruction).
+/// `Interior` is the whole tile's verdict (see `conv_tile_interior`): every row's
+/// nine taps land inside the activation, so the padding test -- three compares
+/// and two selects a vector -- and the copy's zero fill both go away, and the
+/// fill is left as the row loop's addresses and one copy each.
+template <class Elem, int bK, int Rows, bool Interior, class SmemA>
 __device__ inline void conv_fill_a_vec(const ConvParams& p, SmemA sA, int stage, const Elem* in,
-                                       const ConvRows& rows, int k0, ConvTapWalk& walk)
+                                       const ConvRows& rows, int koff, int dh, int dw, bool k_ok)
 {
     constexpr int kGroup = 16 / int(sizeof(Elem)); // one 16 B vector of k
     using Vec = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
 
-    const int K = p.icg * p.kh * p.kw;
     const int kg = int(threadIdx.x) % (bK / kGroup);
-    const int k = k0 + kg * kGroup;
-    conv_tap_seek(p, walk, k);
-    const int ic = walk.ic, kh = walk.kh, kw = walk.kw;
-    const int inc = int(p.in_c), inh = int(p.in_h), inw = int(p.in_w);
-    const int koff = ic * inc + (kh * p.dh) * inh + (kw * p.dw) * inw;
-    const int dh = kh * p.dh, dw = kw * p.dw;
-    const bool k_ok = k < K;
-    const Vec zero = {};
+    const Elem* const base = in + koff;
 
+    // `Rows` is the tile's own count, not a runtime value: the loop then unrolls
+    // whole and the row table is indexed by constants, which is what keeps it in
+    // registers. A rolled loop (a `count` bound or a break) turned every table
+    // read into a select chain over the four slots, worth 40-70 instructions a
+    // tile on the wide planes.
+#pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+        Vec* const dst = reinterpret_cast<Vec*>(&sA(rows.row[i], kg * kGroup, stage));
+        if constexpr (Interior) {
+            // The k tail is still a k tail: the copy stays, zero-filled.
+            cp_async_ca_16B_pred(dst, k_ok ? base + rows.off[i] : in, k_ok);
+        } else {
+            const int ih = rows.oh0[i] + dh;
+            const int iw = rows.ow0[i] + dw;
+            const bool ok = k_ok && rows.ok[i] && unsigned(ih) < unsigned(p.ih) &&
+                            unsigned(iw) < unsigned(p.iw);
+            // `in` is a valid 16 B-aligned address for the zero-filled form, so
+            // the copy never sees an out-of-range pointer even when off.
+            cp_async_ca_16B_pred(dst, ok ? base + rows.off[i] : in, ok);
+        }
+    }
+}
+
+/// The fill's call form, with the tile's row count resolved once: the kernel
+/// picks the copy flavor and the interior verdict, and this binds the row loop
+/// to a constant.
+template <class Elem, class S, int bM, int bK, bool Interior, class SmemA>
+__device__ inline void fill_a_vec(const ConvParams& p, SmemA sA, int stage, const Elem* in,
+                                  const ConvRows& rows, const ConvKDec& d)
+{
+    conv_fill_a_vec<Elem, bK, conv_rows_per_thread<Elem, S::threads, bM, bK>(), Interior>(
+        p, sA, stage, in, rows, d.koff, d.dh, d.dw, d.ok);
+}
+
+/// Whether every row of this thread's share of the tile reads inside the
+/// activation for all nine taps: the A fill's padding test is then dead, and the
+/// tile takes the fill's interior form. ORed across the block -- it is the
+/// tile's verdict, not a thread's -- by the caller, at one barrier before the k
+/// loop; every row of the tile is some thread's, so the OR covers the tile.
+__device__ inline bool conv_tile_interior(const ConvParams& p, const ConvRows& rows)
+{
+    const int dh_max = (p.kh - 1) * p.dh;
+    const int dw_max = (p.kw - 1) * p.dw;
 #pragma unroll
     for (int i = 0; i < ConvRows::kMax; ++i) {
         if (i >= rows.count) {
             break;
         }
-        Vec v = zero;
-        if (k_ok && rows.ok[i]) {
-            const int ih = rows.oh0[i] + dh;
-            const int iw = rows.ow0[i] + dw;
-            if (unsigned(ih) < unsigned(p.ih) && unsigned(iw) < unsigned(p.iw)) {
-                v = *reinterpret_cast<const Vec*>(in + koff + rows.off[i]);
-            }
+        if (!rows.ok[i] || rows.oh0[i] < 0 || rows.oh0[i] + dh_max >= p.ih ||
+            rows.ow0[i] < 0 || rows.ow0[i] + dw_max >= p.iw) {
+            return false;
         }
-        *reinterpret_cast<Vec*>(&sA(rows.row[i], kg * kGroup, stage)) = v;
     }
+    return true;
 }
 
 /// Fill one shared-memory A tile with the gathered activation. Threads spread
@@ -227,13 +267,32 @@ using ConvShapeH = F16TileShape<32, 16, 2, 4, 64, 2, 1, false, 3>;
 /// (see `kConvDeepKTiles`): 32x32 per warp, two stages, the same 64x64 of output.
 using ConvShapeHDeep = F16TileShape<32, 32, 2, 2, 64, 2, 1, false, 1>;
 
-/// The same 64x64 of output split sixteen ways instead of eight. The eight-warp
-/// tile is register-capped at three blocks (80 registers a thread), so 24 warps
-/// is the ceiling; a 16x16 warp tile halves the accumulator fragment and the
-/// blocks that fit become two of sixteen warps, which is 32. It is the search's
-/// arm for the wide planes, where nothing saturates (see the direct kernel's
-/// note): neither engine's pipe is above half.
-using ConvShapeH16 = F16TileShape<16, 16, 4, 4, 64, 2, 1, false, 2>;
+/// Twice the pixels a block: 128x64 of output from eight warps of 32x32, two
+/// blocks a SM. Half the barriers and two-thirds the ldmatrix per HMMA of the
+/// 32x16 warp tile, for the same 48 KB of panels (`kAMax` is BM*LDA here and
+/// BK*LDT there, so the wider panel is the cheaper one); it is the search's arm
+/// for the wide 3x3 planes, where the loop body's instruction count, not the
+/// gather's latency, sets the rate.
+using ConvShapeHWide = F16TileShape<32, 32, 4, 2, 64, 2, 1, false, 2>;
+
+/// Twice the *output* of the wide tile instead of twice the pixels: 128x128 from
+/// eight 64x32 warps, BK = 32. ncu on the wide tile reads L2 at 81% against 13%
+/// of DRAM -- the cost of the same activation being gathered once per n block, of
+/// which there are `N/BN` -- so the lever left is the bytes each block moves, not
+/// its instruction stream. Halving the n blocks halves the activation traffic;
+/// doubling the k-tile count backs out the barrier count, so a tile visit carries
+/// the same 32 HMMA and the same one barrier as before, from 32 KB of panels a
+/// stage pair instead of 48. The warp tile doubles on m and halves on n, which
+/// leaves the ldmatrix per HMMA at 0.375 against 0.5.
+
+/// The cross-tile fragment pipeline the dense GEMM rows run is **not** a conv
+/// lever (measured 2026-12-08, three interleaved arms): on the same 64x64 tile
+/// with two blocks a SM, the pipeline reads 0.80x the production tile on the
+/// deep-k gathers (224x224x128 k3 32068 -> 25652 GFLOPS, 56x56x128 25571 ->
+/// 18246), and the same tile *without* the pipeline is already 0.87x, so the
+/// block it costs is most of the loss. The gather needs 24 warps a SM to hide
+/// its latency; the GEMM's deep tile can afford two CTAs because its loop is
+/// dense and long. `cuda_conv2d_occ_ab` prices the tile count on its own.
 
 /// The gather's (row, col, stage) indexer over the k-major swizzled panel.
 template <class S, class Elem> using ConvHPanel = conv::KMajorPanel<S, Elem>;
@@ -246,6 +305,8 @@ void conv_gemm_h_kernel(ConvParams p)
     constexpr int BN = S::BN;
     constexpr int BK = S::BK;
     constexpr int ST = S::stages;
+    /// f16 accumulates in the tensor core's f16 form; bf16 has only f32.
+    constexpr bool Acc16 = std::is_same_v<Elem, __half>;
 
     extern __shared__ __align__(16) unsigned char conv_smem[];
     Elem* const sAbase = reinterpret_cast<Elem*>(conv_smem);
@@ -274,6 +335,13 @@ void conv_gemm_h_kernel(ConvParams p)
     // keeps every offset it forms inside int).
     Elem const* in = static_cast<Elem const*>(p.input) + in_base;
     const ConvRows rows = conv_rows<Elem, S::threads, BM, BK>(p, m0);
+    constexpr int kGroup = 16 / int(sizeof(Elem)); // one 16 B vector of k
+    const int kg = tid % (BK / kGroup);
+    // The tile's padding verdict, once: if every row this block reads is inside
+    // the activation for all nine taps, the fill's per-vector bound test (three
+    // compares and two selects) is dead for the whole k loop.
+    const bool tile_interior =
+        p.fill_vec && __syncthreads_or(int(!conv_tile_interior(p, rows))) == 0;
 
     int kt_begin = 0, kt_count = 0;
     conv_split_range(K, BK, p.k_splits, blk.split, kt_begin, kt_count);
@@ -296,7 +364,15 @@ void conv_gemm_h_kernel(ConvParams p)
         Elem* const sA = sAbase + stage * S::kAMax;
         Elem* const sB = sBbase + stage * S::kBMax;
         if (p.fill_vec) {
-            conv_fill_a_vec<Elem, BK>(p, ConvHPanel<S, Elem>{sA}, stage, in, rows, k0, tap_walk);
+            const int kv = k0 + kg * kGroup;
+            conv_tap_seek(p, tap_walk, kv);
+            const ConvKDec d = conv_k_dec_at(p, kv, tap_walk);
+            const ConvHPanel<S, Elem> panel{sA};
+            if (tile_interior) {
+                fill_a_vec<Elem, S, BM, BK, true>(p, panel, stage, in, rows, d);
+            } else {
+                fill_a_vec<Elem, S, BM, BK, false>(p, panel, stage, in, rows, d);
+            }
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, ConvHPanel<S, Elem>{sA}, stage, in, m0, k0);
         }
@@ -323,7 +399,10 @@ void conv_gemm_h_kernel(ConvParams p)
         cp_async_commit_group();
     };
 
+    // `acc` is the f32 accumulator, or under Acc16 the f32 carry the chunks of
+    // the f16 running sum fold into.
     float acc[S::MA][S::NA][4];
+    uint32_t acc16[S::MA][S::NA][2];
 #pragma unroll
     for (int i = 0; i < S::MA; ++i)
 #pragma unroll
@@ -332,6 +411,11 @@ void conv_gemm_h_kernel(ConvParams p)
             for (int t = 0; t < 4; ++t) {
                 acc[i][j][t] = 0.0f;
             }
+    if constexpr (Acc16) {
+        f16_acc16_zero<S>(acc16);
+    }
+    constexpr int kFoldTiles = (kAcc16FoldK + BK - 1) / BK;
+    const bool fold_on = (kt_end - kt_begin) > kFoldTiles;
 
     // Prime every stage but one; the loop then keeps exactly ST groups in
     // flight, so `wait_group<ST-2>` retires precisely the tile about to be read.
@@ -339,6 +423,12 @@ void conv_gemm_h_kernel(ConvParams p)
     for (int t = 0; t < ST - 1; ++t) {
         fill(kt_begin + t, (kt_begin + t) % ST);
     }
+    // The panels' ldmatrix addressing, resolved once (see `f16_lane_off`): the
+    // swizzle is a lane constant, so the k loop only adds the stage.
+    const F16LaneOff<S, false, false> lane_off =
+        f16_lane_off<S, false, false>(warp_m, warp_n, lane);
+    const uint32_t sA_u32 = smem_addr_u32(sAbase);
+    const uint32_t sB_u32 = smem_addr_u32(sBbase);
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const int stage = kt % ST;
         // One barrier a tile: the wait retires this tile's group, the barrier
@@ -347,9 +437,21 @@ void conv_gemm_h_kernel(ConvParams p)
         cp_async_wait_group<ST - 2>();
         __syncthreads();
         fill(kt + ST - 1, (kt + ST - 1) % ST);
-        f16_gemm_tile<S, Elem, false, false>(sAbase + stage * S::kAMax,
-                                                  sBbase + stage * S::kBMax, warp_m, warp_n, lane,
-                                                  acc);
+        const uint32_t sA_stage = sA_u32 + uint32_t(stage * 2 * S::kAMax);
+        const uint32_t sB_stage = sB_u32 + uint32_t(stage * 2 * S::kBMax);
+        if constexpr (Acc16) {
+            f16_gemm_tile_acc16_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a,
+                                                           lane_off.b, acc16);
+            if (fold_on && (kt - kt_begin + 1) % kFoldTiles == 0) {
+                f16_acc16_fold<S>(acc16, acc);
+            }
+        } else {
+            f16_gemm_tile_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a, lane_off.b,
+                                                     acc);
+        }
+    }
+    if constexpr (Acc16) {
+        f16_acc16_fold<S>(acc16, acc);
     }
 
     Elem const* bias =
@@ -430,35 +532,39 @@ template <class S, class Elem>
 __device__ __forceinline__ void conv_tile_halo(const Elem* sA, int a_row, const Elem* sB, int warp_m,
                                                int warp_n, int lane, float (&acc)[S::MA][S::NA][4])
 {
-    constexpr int MA = S::MA, NA = S::NA;
-    uint32_t frA[MA][4];
-    uint32_t frB[NA][2];
-    const int ld_row = lane % 16;
-    const int ld_col = (lane / 16) * 8;
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
 #pragma unroll
     for (int ks = 0; ks < S::kKSteps; ++ks) {
-        const int kcol = ks * 16;
+        f16_tile_fragments<S, Elem, false, false>(sA, sB, warp_m, warp_n, lane, ks * 16, frA, frB,
+                                                  a_row);
 #pragma unroll
-        for (int i = 0; i < MA; ++i) {
-            const Elem* src =
-                &sA[f16_swz<S>(a_row + warp_m * S::WM + i * 16 + ld_row, kcol + ld_col)];
-            ldmatrix_x4(&frA[i][0], &frA[i][1], &frA[i][2], &frA[i][3], src);
-        }
+        for (int i = 0; i < S::MA; ++i) {
 #pragma unroll
-        for (int j = 0; j < NA; j += 2) {
-            const Elem* src = &sB[f16_swz_n<S>(kcol + ld_row, warp_n * S::WN + j * 8 + ld_col)];
-            uint32_t r0, r1, r2, r3;
-            ldmatrix_x4_trans(&r0, &r1, &r2, &r3, src);
-            frB[j][0] = r0;
-            frB[j][1] = r1;
-            frB[j + 1][0] = r2;
-            frB[j + 1][1] = r3;
-        }
-#pragma unroll
-        for (int i = 0; i < MA; ++i) {
-#pragma unroll
-            for (int j = 0; j < NA; ++j) {
+            for (int j = 0; j < S::NA; ++j) {
                 f16_mma<Elem>(acc[i][j], frA[i], frB[j]);
+            }
+        }
+    }
+}
+
+/// The band route's f16-accumulate twin.
+template <class S, class Elem>
+__device__ __forceinline__ void conv_tile_halo_acc16(const Elem* sA, int a_row, const Elem* sB,
+                                                     int warp_m, int warp_n, int lane,
+                                                     uint32_t (&acc)[S::MA][S::NA][2])
+{
+    uint32_t frA[S::MA][4];
+    uint32_t frB[S::NA][2];
+#pragma unroll
+    for (int ks = 0; ks < S::kKSteps; ++ks) {
+        f16_tile_fragments<S, Elem, false, false>(sA, sB, warp_m, warp_n, lane, ks * 16, frA, frB,
+                                                  a_row);
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                f16_mma_acc16<Elem>(acc[i][j], frA[i], frB[j]);
             }
         }
     }
@@ -488,6 +594,7 @@ void conv_gemm_h_direct_kernel(ConvParams p)
     constexpr int BN = S::BN;
     constexpr int BK = S::BK;
     constexpr int ST = S::stages;
+    constexpr bool Acc16 = std::is_same_v<Elem, __half>;
     constexpr int HW = conv_band_rows<S>(); ///< band width in pixels
     constexpr int kBand = HW * BK;          ///< halves per band slot
     constexpr int kBStage = S::kBMax;
@@ -579,6 +686,7 @@ void conv_gemm_h_direct_kernel(ConvParams p)
     };
 
     float acc[S::MA][S::NA][4];
+    uint32_t acc16[S::MA][S::NA][2];
 #pragma unroll
     for (int i = 0; i < S::MA; ++i)
 #pragma unroll
@@ -587,6 +695,11 @@ void conv_gemm_h_direct_kernel(ConvParams p)
             for (int t = 0; t < 4; ++t) {
                 acc[i][j][t] = 0.0f;
             }
+    if constexpr (Acc16) {
+        f16_acc16_zero<S>(acc16);
+    }
+    constexpr int kFoldTiles = (kAcc16FoldK + BK - 1) / BK;
+    const bool fold_on = (kt_end - kt_begin) > kFoldTiles;
 
 #pragma unroll
     for (int t = 0; t < ST - 1; ++t) {
@@ -609,7 +722,19 @@ void conv_gemm_h_direct_kernel(ConvParams p)
             band = kh;
         }
         fill(kt + ST - 1, (kt + ST - 1) % ST);
-        conv_tile_halo<S, Elem>(sHalo, kw, sBbase + stage * kBStage, warp_m, warp_n, lane, acc);
+        if constexpr (Acc16) {
+            conv_tile_halo_acc16<S, Elem>(sHalo, kw, sBbase + stage * kBStage, warp_m, warp_n,
+                                          lane, acc16);
+            if (fold_on && (kt - kt_begin + 1) % kFoldTiles == 0) {
+                f16_acc16_fold<S>(acc16, acc);
+            }
+        } else {
+            conv_tile_halo<S, Elem>(sHalo, kw, sBbase + stage * kBStage, warp_m, warp_n, lane,
+                                    acc);
+        }
+    }
+    if constexpr (Acc16) {
+        f16_acc16_fold<S>(acc16, acc);
     }
 
     Elem const* bias =
@@ -718,6 +843,10 @@ void conv_gemm_f_kernel(ConvParams p)
     float const* W = static_cast<float const*>(p.weight) + int64_t(g) * p.ocg * p.w_n;
     float const* in = static_cast<float const*>(p.input) + in_base;
     const ConvRows rows = conv_rows<float, S::threads, BM, BK>(p, m0);
+    constexpr int kGroup = 16 / int(sizeof(float)); // one 16 B vector of k
+    const int kg = tid % (BK / kGroup);
+    const bool tile_interior =
+        p.fill_vec && __syncthreads_or(int(!conv_tile_interior(p, rows))) == 0;
 
     int kt_begin = 0, kt_count = 0;
     conv_split_range(K, BK, p.k_splits, blk.split, kt_begin, kt_count);
@@ -741,7 +870,15 @@ void conv_gemm_f_kernel(ConvParams p)
         float* const sA = sAbase + stage * S::a_panel(false);
         float* const sB = sBbase + stage * S::b_panel(false);
         if (p.fill_vec) {
-            conv_fill_a_vec<float, BK>(p, ConvFPanel<S>{sA}, stage, in, rows, k0, tap_walk);
+            const int kv = k0 + kg * kGroup;
+            conv_tap_seek(p, tap_walk, kv);
+            const ConvKDec d = conv_k_dec_at(p, kv, tap_walk);
+            const ConvFPanel<S> panel{sA};
+            if (tile_interior) {
+                fill_a_vec<float, S, BM, BK, true>(p, panel, stage, in, rows, d);
+            } else {
+                fill_a_vec<float, S, BM, BK, false>(p, panel, stage, in, rows, d);
+            }
         } else {
             conv_fill_a<float, S::threads, BM, BK>(p, ConvFPanel<S>{sA}, stage, in, m0, k0);
         }
@@ -900,9 +1037,14 @@ inline void launch_conv_h_as(ConvParams& p, cudaStream_t stream)
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
 
-    // Quarter wave: the 2-byte block is 2.3x shorter than the f32 one, so its
-    // shallow cuts need a deeper grid to cover the same fixed cost.
-    const detail::GemmWorkspace ws = conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4, stream);
+    // Half a wave, and no cut under 24 k tiles. The layer table
+    // (`cuda_conv2d_backbones`) is what redrew the line: a half-wave plane with a
+    // deep k axis wants the cut badly -- 14x14x512 k3 (VGG conv5_1, rn18 layer4)
+    // 11.8 -> 19.3 TFLOPS, 28x28x256 k3 s2 10.0 -> 14.2 -- while a shallow one
+    // loses by it (56x56x64 k3, 9 k tiles, 13.5 -> 9.7 at two splits) because the
+    // two-tile prologue and the f32 plane are what a split buys.
+    const detail::GemmWorkspace ws =
+        conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 2, stream, 4, 24);
     dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
               p.batch * p.groups * p.k_splits);
     kernel<<<grid, S::threads, smem, stream>>>(p);
@@ -925,6 +1067,18 @@ inline void launch_conv_h_as(ConvParams& p, cudaStream_t stream)
 /// both: 112x112x128 3x3 (K = 1152) still wants the shallow arm, 56x56x256 3x3
 /// (K = 2304) and 28x28x128 5x5 (K = 3200) want the deep one.
 constexpr int kConvDeepK = 1536;
+
+/// The wide-plane tile (128x64 of output, eight 32x32 warps, two blocks a SM)
+/// is the gather kernel's other answer to a dense loop: twice the products per
+/// barrier and two-thirds the ldmatrix per HMMA. Its price is block count and
+/// shared memory, so it wants a plane that still fills the machine when a block
+/// covers 128 pixels and a reduction long enough for the loop to dominate the
+/// prologue. Measured against the production tiles (`cuda_conv2d_occ_ab`, f16,
+/// interleaved): 224x224x128 1.067x, 224x224x256 1.211x, 448x448x256 1.136x,
+/// 112x112x256 1.058-1.119x, 112x112x128 1.006x -- while 56x56x128 0.868x,
+/// 56x56x256 0.940x and 224x224x64 (K = 576) 0.968x lose.
+constexpr int64_t kConvWidePixels = 12544;
+constexpr int kConvWideK = 1152;
 
 inline int conv_k_depth(const ConvParams& p)
 {
@@ -985,17 +1139,35 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
         launch_conv_h_direct<Elem>(p, stream);
         return;
     }
-    if (::nnops::detail::cuda_conv_tile.load(std::memory_order_relaxed) == 1 &&
-        !conv_wants_deep(p)) {
+    // The knob is a bench: it prices its tiles on any shape, the deep k row
+    // included, so the tile choice and the K line can be judged together.
+    // Measured against the production 128x64 tile on the wide 3x3s (f16,
+    // interleaved): the 64x64 tile 0.86-0.90x, its three-stage twin 0.77-0.90x,
+    // the BK=32 three-block twin 0.36x (the 84-register cap spills) and its
+    // four-stage twin 0.71-0.75x. 48 KB of panels is what two blocks a SM buys,
+    // and BK=64 is what keeps the barrier per 32 HMMA.
+    //
+    // Both larger output tiles were measured against the L2 reading below
+    // (`cuda_conv2d_big2_ab`, `cuda_conv2d_nofill_ab`'s traffic argument) and
+    // lost: 128x128 from eight 64x32 warps 0.64-0.80x -- a 16-atom warp tile's
+    // acc16 plus the fold's f32 carry is 96 registers against the 128 two blocks
+    // leave, so it spills 120 B -- and 256x64 from sixteen warps in one block
+    // 0.72-0.84x, where the halved weight traffic does not pay for the one CTA
+    // and the sixteen-warp barrier. A thread's register budget, not the panels,
+    // is what pins the output tile at 8192.
+    // A plane that still fills the machine at 128 pixels a block, over a
+    // reduction long enough to carry the tile's prologue.
+    const bool wide = int64_t(p.oh) * p.ow >= kConvWidePixels && conv_k_depth(p) >= kConvWideK;
+    if (wide) {
         switch (conv_epi_tag(p)) {
         case kConvEpiNone:
-            launch_conv_h_as<Elem, ConvShapeH16, kConvEpiNone>(p, stream);
+            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiNone>(p, stream);
             return;
         case kConvEpiRelu:
-            launch_conv_h_as<Elem, ConvShapeH16, kConvEpiRelu>(p, stream);
+            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiRelu>(p, stream);
             return;
         default:
-            launch_conv_h_as<Elem, ConvShapeH16, kConvEpiGeneral>(p, stream);
+            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiGeneral>(p, stream);
             return;
         }
     }
@@ -1004,9 +1176,15 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
         return;
     }
     switch (conv_epi_tag(p)) {
-    case kConvEpiNone: launch_conv_h_as<Elem, ConvShapeH, kConvEpiNone>(p, stream); break;
-    case kConvEpiRelu: launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu>(p, stream); break;
-    default: launch_conv_h_as<Elem, ConvShapeH, kConvEpiGeneral>(p, stream); break;
+    case kConvEpiNone:
+        launch_conv_h_as<Elem, ConvShapeH, kConvEpiNone>(p, stream);
+        break;
+    case kConvEpiRelu:
+        launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu>(p, stream);
+        break;
+    default:
+        launch_conv_h_as<Elem, ConvShapeH, kConvEpiGeneral>(p, stream);
+        break;
     }
 }
 
@@ -1041,15 +1219,23 @@ inline void launch_conv_f(ConvParams& p, cudaStream_t stream)
 }
 
 /// Where the two engines cross, measured on the pointwise shapes in both
-/// dtypes (`bench_cuda_conv2d pointwise`). The dense GEMM wants a plane wide
-/// enough to fill its grid in either dtype; past that f32 is a win at any
-/// reduction depth (112x112x64 1.69x, 112x112x256 1.39x, 224x224x256 1.27x),
-/// while f16 still needs a deep one — 112x112x256 is 0.92x and only 112x112x512
-/// (1.21x) and 224x224x256 (1.11x) pay. Below 4096 pixels the conv kernel's
-/// split-K covers a starved grid with work the GEMM's own cut does not.
+/// dtypes (`bench_cuda_conv2d pointwise`, interleaved arms). The dense GEMM
+/// wants a plane wide enough to fill its grid; past that f32 is a win at any
+/// reduction depth (112x112x64 1.9x, 64x64x256 1.5x, 224x224x256 1.3x). Below
+/// 4096 pixels the conv kernel's split-K covers a starved grid with work the
+/// GEMM's own cut does not, and it wins there at every depth measured.
 constexpr int64_t kConvPointwiseMinPixels = 4096;
+/// f16 at 12544 pixels is the GEMM's at every depth measured — ic 32 1.40x,
+/// 64 1.22x, 128 a tie (0.94-1.07x across runs), 256 1.24x, 512 1.55x — and at
+/// 50176 by more (ic 32 2.07x, 128 1.24x, 256 1.42x). Between 4096 and 12544
+/// pixels the depth decides: 96^2 clears it at 256 but not 128 (1.37x / 0.90x)
+/// and 64^2 loses at 256 (0.90x) while 512 still pays (1.29x).
+constexpr int64_t kConvPointwiseF16AnyIcPixels = 12544;
 constexpr int64_t kConvPointwiseF16DeepIc = 512;
-constexpr int64_t kConvPointwiseF16WidePixels = 16384;
+/// The middle window: ic >= 256 is the GEMM's from 8192 pixels (96^2 1.37x,
+/// 80^2 1.12x) while 64^2 does not pay (0.90x). 56^2 and below stay with the
+/// conv kernel (256: 0.81x, 28^2: 0.77x).
+constexpr int64_t kConvPointwiseF16WidePixels = 8192;
 
 /// The short-K window where the engine's k-major B pose beats the n-major one.
 /// The n-major panel is read with `ldmatrix.trans`, and while a block is short
@@ -1144,6 +1330,7 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
         const bool fp32 = act.data_type() == DataType::f32;
         const bool take = m >= kConvPointwiseMinPixels &&
                           (fp32 || ic >= kConvPointwiseF16DeepIc ||
+                           m >= kConvPointwiseF16AnyIcPixels ||
                            (ic >= 256 && m >= kConvPointwiseF16WidePixels));
         if (!take) {
             return Status::unsupported;

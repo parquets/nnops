@@ -189,6 +189,7 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
     p.w_kw = wgt.stride_elems(4);
     // A group steps along the weight's IC axis.
     p.w_group = p.icg * p.w_ic;
+    // The packed weight is Conv3D's order, so the same k map applies.
 
     // 16 B copies: a tap's channel run is contiguous and aligned. The weight's
     // output channel run is a stride in this order and becomes contiguous in the
@@ -248,7 +249,7 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
         return Status::unsupported;
     }
 
-    const int tile = fp32 ? 0 : c3_pick_tile16(p.ocg);
+    const int tile = fp32 ? 0 : c3_pick_tile16(p, int64_t(act.shape(0)), true);
     const int64_t bm = fp32 ? int64_t(c3_bm<float, true>()) : int64_t(c3_bm16(tile));
     const int64_t bn = fp32 ? int64_t(c3_bn<float, true>()) : int64_t(c3_bn16(tile));
     const dim3 grid(static_cast<unsigned>(ceil_div(p.m, bm)),

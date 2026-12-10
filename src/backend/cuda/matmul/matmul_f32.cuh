@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "matmul_dense.cuh"
 #include "matmul_epilogue.cuh"
 #include "ptx.h"
 
@@ -94,41 +95,9 @@ struct F32TileShape {
                   "a fill pass must divide both panels into whole row blocks");
 };
 
-struct F32Params {
-    const void* a = nullptr;
-    const void* b = nullptr;
-    void* c = nullptr;
-    int64_t m = 0, n = 0, k = 0;
-    int64_t lda = 0, ldb = 0, ldc = 0;
-    float alpha = 1.0f;
-    /// Batch: up to four leading axes, each a (size, stride) pair with stride 0
-    /// for a broadcast operand -- the same numpy-style contract
-    /// `gemm_batch_layout` produces.
-    int batch_rank = 0;
-    int64_t batch = 1;
-    int64_t bsize[4] = {1, 1, 1, 1};
-    int64_t a_bstr[4] = {0, 0, 0, 0};
-    int64_t b_bstr[4] = {0, 0, 0, 0};
-    int64_t c_bstr[4] = {0, 0, 0, 0};
-    /// The residual's batch strides: `add_to`'s old value is this slice's, so
-    /// the epilogue adds the same batch offset C does -- stride 0 broadcasts,
-    /// exactly as the operands' do.
-    int64_t r_bstr[4] = {0, 0, 0, 0};
-    /// The operator-level epilogue: alpha, bias, beta, clamp, activation,
-    /// residual, in that order.
-    GemmEpilogue epi;
-    /// Split-K scratch: [splits][m][n] f32 planes, or null for the single pass.
-    float* partial = nullptr;
-    /// 1 when both operands take the 16 B fill. The q4 twin still reads it;
-    /// the dense fill switches on `avec`/`bvec` below.
-    int vec = 1;
-    /// Bytes per cp.async panel copy, resolved per operand: 16, 8 or 4. A pitch
-    /// that is a 16 B multiple gets the four-float body; a 1370-element row
-    /// (5480 B, an 8 B multiple) gets the two-float body, and an odd pitch keeps
-    /// the scalar path.
-    int avec = 16;
-    int bvec = 16;
-};
+/// The dense block, unchanged: unlike the 16-bit engine this one carries no
+/// accumulator or split-count extra, so the shared block is the whole of it.
+using F32Params = DenseGemmParams;
 
 /// One staged pair of panels through the register-blocked FFMA nest. The panels
 /// are addressed in `S`'s own layouts, so a kernel that fills them by any means

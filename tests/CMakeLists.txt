@@ -232,6 +232,8 @@ if(NNOPS_BUILD_BENCHMARKS)
     if(NNOPS_BUILD_CUDA)
         # Only the matmul bench carries a cuBLAS reference arm.
         target_link_libraries(bench_cuda_matmul PRIVATE CUDA::cublas)
-
+        # The tile sweeps print only the menu rows this build compiles in.
+        target_compile_definitions(bench_cuda_matmul PRIVATE
+            $<$<BOOL:${NNOPS_CUDA_F16_MEGA}>:NNOPS_F16_MEGA=1>)
     endif()
 endif()

@@ -147,7 +147,7 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     }
 
     const bool fp32 = dt == DataType::f32;
-    const int tile = fp32 ? 0 : c3_pick_tile16(p.ocg);
+    const int tile = fp32 ? 0 : c3_pick_tile16(p, int64_t(act.shape(0)), false);
     const int64_t bm = fp32 ? int64_t(c3_bm<float, false>()) : int64_t(c3_bm16(tile));
     const int64_t bn = fp32 ? int64_t(c3_bn<float, false>()) : int64_t(c3_bn16(tile));
     const dim3 grid(static_cast<unsigned>(ceil_div(p.m, bm)),

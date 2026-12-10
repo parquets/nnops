@@ -3,64 +3,33 @@
 ///        host translation unit such as a benchmark can reach it).
 ///
 /// The kernel itself is nvcc-only (see matmul_f16.cuh); this interface is
-/// what matmul_f16.cu implements.
+/// what matmul_f16.cu implements. The call struct is the shared dense one
+/// (`matmul_dense_host.hpp`) plus this engine's pose:
 
 #pragma once
 
+#include "matmul_dense_host.hpp"
+
 #include <cuda_runtime_api.h>
-#include "../qdq_stage.hpp"
-#include <cstdint>
 
 namespace nnops::backend::cuda {
 
-/// The poses the hand-written kernel covers today: A `[M, K]` row-major, B
-/// k-major `[N, K]` or n-major `[K, N]`, alpha 1, no bias, no epilogue, f16 or
-/// bf16 in and out.
-struct F16Call {
-    const void* a = nullptr;
-    const void* b = nullptr;
-    void* c = nullptr;
-    int m = 0, n = 0, k = 0;
-    int64_t lda = 0, ldb = 0, ldc = 0;
-    float alpha = 1.0f;
+/// The poses the hand-written kernel covers today: A row-major `[M, K]` or
+/// transposed `[K, M]` (the panel keeps the arrival order and the fragment
+/// loads go through ldmatrix.trans), B k-major `[N, K]` (Linear's weight,
+/// MatMul's transposed B) or n-major `[K, N]`, f16 or bf16 in and out, the
+/// batch axis and the operator epilogue.
+struct F16Call : DenseGemmCall {
     bool trans_a = false;
     bool trans_b = true;
     /// The element type of all three operands: f16 when false, bf16 when true.
-    /// The two share every register path and differ only in the mma opcode.
+    /// The two share the panels and the mainloop, and differ in the whole
+    /// accumulator path: f16 takes `mma...f16.f16.f16.f16` (twice the
+    /// tensor-core rate on GA10x) as one running half sum over the reduction --
+    /// or, when `cuda_f16_chunk` asks for it, sums cut into k chunks that flush
+    /// to an f16 plane; bf16 has only the f32-accumulate form, and keeps a
+    /// float sum through a float epilogue.
     bool bf16 = false;
-    /// The operator epilogue: bias and residual point at arrays of the operand
-    /// element type; `epilogue` is EpilogueActivateType as an int.
-    const void* bias = nullptr;
-    bool bias_row = false;
-    float beta = 0.0f;
-    const void* residual = nullptr;
-    int64_t ldr = 0;
-    int epilogue = 0;
-    float ep_alpha = 0.0f;
-    float ep_beta = 1.0f;
-    float min_clip = -3.402823466e+38f;
-    float max_clip = 3.402823466e+38f;
-    /// The folded Q→DQ round trip, applied before the clip.
-    QdqStage qdq;
-    /// Up to four leading batch axes as (size, stride) pairs; a broadcast axis
-    /// carries stride 0.
-    int batch_rank = 0;
-    int64_t batch = 1;
-    int64_t bsize[4] = {1, 1, 1, 1};
-    int64_t a_bstr[4] = {0, 0, 0, 0};
-    int64_t b_bstr[4] = {0, 0, 0, 0};
-    int64_t c_bstr[4] = {0, 0, 0, 0};
-    /// The residual's batch strides, when `residual` is set.
-    int64_t r_bstr[4] = {0, 0, 0, 0};
-    /// Tile index into the compiled candidate list (-1 = the automatic pick).
-    /// A bench sweeps it; every production caller leaves it alone.
-    int tile = -1;
-    /// 1 when both operands take the 16 B fill. Kept for the q4 twin; the
-    /// dense fill uses the per-operand widths below.
-    int vec = 1;
-    /// Bytes per panel copy, resolved per operand by the entry point (16/8/4).
-    int avec = 16;
-    int bvec = 16;
 };
 
 /// Launch one element type's tile menu: the f16 and bf16 kernels are compiled in
