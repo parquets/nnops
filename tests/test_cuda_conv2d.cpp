@@ -179,6 +179,33 @@ NNOPS_TEST(cuda_conv2d_geometry) {
     }
 }
 
+/// A 1x1 convolution to one output channel takes the per-pixel dot route rather
+/// than the dense GEMM's n = 1 tile: depth and segmentation heads end on this
+/// shape, and at 518x518 it is a bandwidth pass over the activation.
+NNOPS_TEST(cuda_conv2d_pw_one_channel) {
+    ConvCase c;
+    c.ic = 32;
+    c.oc = 1;
+    c.kh = c.kw = 1;
+    c.ph = c.pw = 0;
+    c.ih = c.iw = 64; ///< 4096 pixels, where the dense route's gate opens
+    c.dtype = DataType::f16;
+    c.use_bias = true;
+    run_case(c, "cuda_conv2d_pw_one_channel");
+    // The reduction's tail: an ic the 8-wide vector does not divide.
+    ConvCase tail = c;
+    tail.ic = 33;
+    tail.ih = tail.iw = 32;
+    run_case(tail, "cuda_conv2d_pw_one_channel tail");
+    // The epilogue's activation and a batch axis riding the same kernel.
+    Epilogue ep;
+    ep.type = EpilogueActivateType::Relu;
+    ConvCase act = c;
+    act.n = 2;
+    act.epilogue = ep;
+    run_case(act, "cuda_conv2d_pw_one_channel relu");
+}
+
 NNOPS_TEST(cuda_conv2d_groups) {
     ConvCase c;
     c.ic = 8; c.oc = 16; c.groups = 2;

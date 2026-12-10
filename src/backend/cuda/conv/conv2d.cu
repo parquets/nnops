@@ -1334,6 +1334,58 @@ __global__ void conv_weight_transpose_kernel(const Elem* __restrict__ src, Elem*
     }
 }
 
+/// A 1x1 convolution to a single output channel is one dot product a pixel, not
+/// a matrix multiply: as a GEMM it is n = 1, so the dense engine's n tile is
+/// 31/32 dead and its panels cost more than the reduction. What the arithmetic
+/// actually is, is a pass over the activation — 518x518x32 is 17 MB in and
+/// 0.5 MB out, i.e. bandwidth, not FLOPs. One 16 B vector a lane, `LANES` lanes
+/// a pixel (the row of a pixel is `LANES * 8` halves wide per step, so a warp's
+/// loads are contiguous), one shuffle reduce, one store.
+template <int LANES>
+__global__ void conv_pw_dot1_kernel(const __half* __restrict__ in,
+                                    const __half* __restrict__ w,
+                                    const __half* __restrict__ bias, __half* __restrict__ out,
+                                    int64_t m, int k, QdqStage q, int epi, float ea, float eb,
+                                    float lo, float hi)
+{
+    const int lane = int(threadIdx.x) & (LANES - 1);
+    const int64_t pix = int64_t(blockIdx.x) * (blockDim.x / LANES) + int(threadIdx.x) / LANES;
+    // A block whose tail runs past the plane keeps the warp whole -- the reduce
+    // below is a shuffle over all 32 lanes -- and drops the store instead.
+    const __half* const row = in + (pix < m ? pix : m - 1) * int64_t(k);
+    float acc = 0.0f;
+    const int kv = k & ~7; ///< the last whole 16 B vector
+    for (int kk = lane * 8; kk < kv; kk += LANES * 8) {
+        const uint4 a = *reinterpret_cast<const uint4*>(row + kk);
+        const uint4 b = *reinterpret_cast<const uint4*>(w + kk);
+        const __half2* const ah = reinterpret_cast<const __half2*>(&a);
+        const __half2* const bh = reinterpret_cast<const __half2*>(&b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 av = __half22float2(ah[i]);
+            const float2 bv = __half22float2(bh[i]);
+            acc = fmaf(av.x, bv.x, acc);
+            acc = fmaf(av.y, bv.y, acc);
+        }
+    }
+    if (lane == 0) {
+        for (int kk = kv; kk < k; ++kk) {
+            acc = fmaf(__half2float(row[kk]), __half2float(w[kk]), acc);
+        }
+    }
+#pragma unroll
+    for (int off = LANES / 2; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0 && pix < m) {
+        if (bias != nullptr) {
+            acc += __half2float(bias[0]);
+        }
+        out[pix] = __float2half_rn(
+            gemm_finish_epilogue(q, EpilogueActivateType(epi), ea, eb, lo, hi, acc));
+    }
+}
+
 /// A 1x1 weight at unit stride, no padding and one group is a plain GEMM, the
 /// same reduction the CPU route takes as its pointwise plan: the pixel axis is
 /// M, the channels are K, and the HWIO weight's `[IC][OC]` rows are B n-major.
@@ -1385,6 +1437,25 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     const int64_t m = act.shape(0) * ih * iw;
     if (m <= 0 || m > (int64_t(1) << 30) || ic <= 0 || oc <= 0) {
         return Status::unsupported;
+    }
+    // One output channel: the per-pixel dot, which the GEMM pose would price as
+    // a tile 31/32 dead. It reads the same dense A rows and the same contiguous
+    // IC-long weight, so the strides checked above are all it needs.
+    if (act.data_type() == DataType::f16 && oc == 1 && !attrs.add_to && (ic % 8) == 0 &&
+        (reinterpret_cast<uintptr_t>(act.ptr<void>()) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(wgt.ptr<void>()) & 15u) == 0) {
+        constexpr int kLanes = 4;
+        constexpr int kThreads = 256;
+        const int64_t per_block = kThreads / kLanes;
+        const dim3 grid(unsigned(ceil_div(m, per_block)));
+        conv_pw_dot1_kernel<kLanes><<<grid, kThreads, 0, stream>>>(
+            static_cast<const __half*>(act.ptr<void>()),
+            static_cast<const __half*>(wgt.ptr<void>()),
+            bias != nullptr ? static_cast<const __half*>(bias->ptr<void>()) : nullptr,
+            static_cast<__half*>(output.ptr<void>()), m, int(ic),
+            make_qdq_stage(attrs.epilogue), int(attrs.epilogue.type), attrs.epilogue.alpha,
+            attrs.epilogue.beta, attrs.epilogue.min_clip, attrs.epilogue.max_clip);
+        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
     }
     // The knob's 1 forces the arm through this gate so a bench can price both
     // engines on a shape the rule declines; the automatic route stops here.
