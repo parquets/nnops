@@ -269,6 +269,13 @@ using ConvShapeHDeep = F16TileShape<32, 32, 2, 2, 64, 2, 1, false, 1>;
 
 /// Twice the pixels a block: 128x64 of output from eight warps of 32x32, two
 /// blocks a SM. Half the barriers and two-thirds the ldmatrix per HMMA of the
+/// A half-width n tile for an output-channel count the 64-wide tile cannot
+/// fill — the DPT head's 32, whose 3x3 stack is a third of DepthAnything's
+/// convolution time. Same pixels and k depth, four warps instead of eight, so
+/// the mma does not carry a dead n half and the filter panel is half the
+/// bytes.
+using ConvShapeHNarrow = F16TileShape<32, 16, 2, 2, 64, 2, 1, false, 3>;
+
 /// 32x16 warp tile, for the same 48 KB of panels (`kAMax` is BM*LDA here and
 /// BK*LDT there, so the wider panel is the cheaper one); it is the search's arm
 /// for the wide 3x3 planes, where the loop body's instruction count, not the
@@ -379,12 +386,36 @@ void conv_gemm_h_kernel(ConvParams p)
         // The weight is HWIO with the channel innermost, so a whole 16 B vector
         // is eight consecutive output channels of one k, and the k stride is the
         // group's channel count.
-        if (p.weight_vec && n_full && k0 + BK <= K) {
+        //
+        // A tile that overhangs N keeps the vector: the groups inside N are
+        // copied and the rest are zeroed in place. Falling back to the scalar
+        // loop for the whole panel because the last rows are out of range is
+        // what made an output-channel count below the 64-wide tile -- the DPT
+        // head's 32 -- cost three times a full tile at half the MACs.
+        if (p.weight_vec && k0 + BK <= K && n_full) {
             for (int i = tid; i < BK * kNVec; i += S::threads) {
                 const int kr = i / kNVec;
                 const int nv = i - kr * kNVec;
                 cp_async_ca_16B(&sB[f16_swz_n<S>(kr, nv * 8)],
                                 W + int64_t(n0 + nv * 8) * p.w_n + int64_t(k0 + kr) * p.w_ic);
+            }
+        } else if (p.weight_vec && (N - n0) % 8 == 0) {
+            // The same vector over an n and/or a k edge: the groups and rows
+            // inside the filter are copied, the rest zeroed in place. A whole
+            // 16 B vector is one (k, 8 channels) cell, so both edges fall on
+            // vector boundaries; only the reduction's last tile is partial.
+            const int nvg = (N - n0) / 8; ///< 16 B groups this tile's n0.. reads
+            const int krows = std::min(BK, K - k0);
+            for (int i = tid; i < BK * kNVec; i += S::threads) {
+                const int kr = i / kNVec;
+                const int nv = i - kr * kNVec;
+                Elem* const dst = &sB[f16_swz_n<S>(kr, nv * 8)];
+                if (nv < nvg && kr < krows) {
+                    cp_async_ca_16B(dst, W + int64_t(n0 + nv * 8) * p.w_n +
+                                             int64_t(k0 + kr) * p.w_ic);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
             }
         } else {
             for (int i = tid; i < BN * BK; i += S::threads) {
@@ -890,6 +921,21 @@ void conv_gemm_f_kernel(ConvParams p)
                 cp_async_ca_16B(&sB[kr * S::LDN + bColOff],
                                 W + int64_t(n0 + bColOff) * p.w_n + int64_t(k0 + kr) * p.w_ic);
             }
+        } else if (p.weight_vec && (N - n0) % KU == 0) {
+            // A tile over the n or k edge keeps the vector and zeroes what the
+            // filter does not hold, as the f16 fill does: the scalar fallback
+            // for the whole panel is what a narrow output costs otherwise.
+            const int nvg = (N - n0) / KU;
+            const int krows = std::min(BK, K - k0);
+            for (int kr = bRow0; kr < BK; kr += kBStep) {
+                float* const dst = &sB[kr * S::LDN + bColOff];
+                if (bColOff / KU < nvg && kr < krows) {
+                    cp_async_ca_16B(dst, W + int64_t(n0 + bColOff) * p.w_n +
+                                             int64_t(k0 + kr) * p.w_ic);
+                } else {
+                    *reinterpret_cast<float4*>(dst) = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
         } else {
             for (int i = tid; i < BN * BK; i += S::threads) {
                 const int row = i / BK;
@@ -1155,6 +1201,22 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
     // 0.72-0.84x, where the halved weight traffic does not pay for the one CTA
     // and the sixteen-warp barrier. A thread's register budget, not the panels,
     // is what pins the output tile at 8192.
+    // An output-channel count under the 64-wide tile: a 32-wide n tile leaves
+    // no dead n half (the mma and the filter panel both halve), and four warps
+    // a block still fill the plane.
+    if (p.ocg > 0 && p.ocg <= ConvShapeHNarrow::BN) {
+        switch (conv_epi_tag(p)) {
+        case kConvEpiNone:
+            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiNone>(p, stream);
+            return;
+        case kConvEpiRelu:
+            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiRelu>(p, stream);
+            return;
+        default:
+            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiGeneral>(p, stream);
+            return;
+        }
+    }
     // A plane that still fills the machine at 128 pixels a block, over a
     // reduction long enough to carry the tile's prologue.
     const bool wide = int64_t(p.oh) * p.ow >= kConvWidePixels && conv_k_depth(p) >= kConvWideK;

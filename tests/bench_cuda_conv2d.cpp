@@ -938,6 +938,51 @@ NNOPS_BENCH(cuda_conv2d_shapes) {
     }
 }
 
+/// The DPT head DepthAnything-v2 poses, at the 518-square input it is run at:
+/// 3x3 stride-1 convolutions over 32-64 channels on planes from 19 to 518
+/// pixels a side, the 1x1 output projection, and the 14x14 patch embedding.
+///
+/// Every one of them is thin in the output-channel axis — 32 channels against a
+/// 64-wide n tile — and the two full-resolution ones (`output_conv1` 64->32 at
+/// 296, `output_conv2.0` 32->32 at 518) are a third of the model's convolution
+/// time in a 9.3 ms run.
+NNOPS_BENCH(cuda_conv2d_dpt_head) {
+    print_cuda_header("CUDA Conv2D: DepthAnything-v2 DPT head (518 input)");
+    struct L { int64_t ic, oc, side, k, s, p; const char* name; };
+    const L layers[] = {
+        {3, 384, 518, 14, 14, 0, "patch_embed"},
+        {384, 384, 37, 3, 1, 1, "preact 37"},
+        {384, 384, 19, 3, 2, 1, "preact 19 s2"},
+        {384, 48, 37, 1, 1, 0, "layer1_rn 1x1"},
+        {48, 64, 148, 3, 1, 1, "layer1_rn 3x3"},
+        {96, 64, 74, 3, 1, 1, "layer2_rn 3x3"},
+        {192, 64, 37, 3, 1, 1, "layer3_rn 3x3"},
+        {384, 64, 19, 3, 1, 1, "layer4_rn 3x3"},
+        {64, 64, 296, 3, 1, 1, "refinenet 296"},
+        {64, 64, 148, 3, 1, 1, "refinenet 148"},
+        {64, 64, 74, 3, 1, 1, "refinenet 74"},
+        {64, 64, 37, 3, 1, 1, "refinenet 37"},
+        {64, 64, 19, 3, 1, 1, "refinenet 19"},
+        {64, 32, 296, 3, 1, 1, "output_conv1"},
+        {32, 32, 518, 3, 1, 1, "output_conv2.0"},
+        {32, 1, 518, 1, 1, 0, "output_conv2.2"},
+    };
+    for (DataType dt : {DataType::f16, DataType::f32}) {
+        std::printf("\n  --- %s ---\n", dt == DataType::f16 ? "f16" : "f32");
+        for (const L& l : layers) {
+            ConvBenchCase c;
+            c.ic = l.ic;
+            c.oc = l.oc;
+            c.ih = c.iw = l.side;
+            c.kh = c.kw = l.k;
+            c.sh = c.sw = l.s;
+            c.ph = c.pw = l.p;
+            c.dtype = dt;
+            run_conv(c, l.name);
+        }
+    }
+}
+
 NNOPS_BENCH(cuda_depthwise_layers) {
     print_cuda_header("CUDA depthwise (groups = IC, rerouted out of the GEMM)");
     // The depthwise stack a MobileNetV2 block walks, plus the 5x5.
