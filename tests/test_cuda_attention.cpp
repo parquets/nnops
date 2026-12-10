@@ -605,6 +605,18 @@ NNOPS_TEST(cuda_gqa_tensor_core_cache_matches_cpu) {
     expect_cache({1, 128, 4 * 128}, 128, 4, 2, hsh, kF16AccumTol, 5e-2f, "tc f16 head sink");
 }
 
+/// A long run — 1369 keys is 43 chunks — where the f16 output accumulator is
+/// folded into its float sum at every chunk boundary. The tolerance is the one
+/// a single chunk's f16 rounding needs, not one that grows with the run: carried
+/// in f16 the whole way, DepthAnything-vits measured 81% more error end to end.
+NNOPS_TEST(cuda_gqa_tensor_core_long_run) {
+    CacheOpt c;
+    c.dt = DataType::f16;
+    expect_cache({1, 64, 4 * 64}, 1369, 4, 2, c, 4e-3f, 4e-3f, "tc f16 long run");
+    c.past = 512;
+    expect_cache({1, 64, 4 * 64}, 1369, 4, 2, c, 4e-3f, 4e-3f, "tc f16 long run past");
+}
+
 NNOPS_TEST(cuda_mla_tensor_core_matches_cpu) {
     // Dqk 192 (rank 128 + rope 64) by Dv 128 is the third instantiation, and the
     // absorbed form reads V off the key row.

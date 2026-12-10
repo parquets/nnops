@@ -53,12 +53,21 @@ void run_gqa(const char* tag, int64_t B, int64_t H, int64_t Hkv, int64_t D, int6
 {
     std::vector<HostTensor> in(9);
     in[0] = make_host_random(std::vector<int64_t>{B, Sq, H * D}, dt, false, 11, -0.5f, 0.5f);
-    in[1] = make_host_random(std::vector<int64_t>{B, Hkv, Sk, D}, dt, false, 12, -0.5f, 0.5f);
-    in[2] = make_host_random(std::vector<int64_t>{B, Hkv, Sk, D}, dt, false, 13, -0.5f, 0.5f);
+    // K and V follow the contract that will read them: the cache form takes a
+    // [B][Hkv][Sk][D] cache, the explicit form the query's [B][Sk][Hkv*D] order.
+    const std::vector<int64_t> kv_dims =
+        causal ? std::vector<int64_t>{B, Hkv, Sk, D}
+               : std::vector<int64_t>{B, Sk, Hkv * D};
+    in[1] = make_host_random(kv_dims, dt, false, 12, -0.5f, 0.5f);
+    in[2] = make_host_random(kv_dims, dt, false, 13, -0.5f, 0.5f);
 
+    // Only the slots this row fills: an empty one carried through `to_device`
+    // arrives at the op as a present, rank-0 tensor rather than an absent one.
     std::vector<DeviceTensor> dins;
     for (auto& t : in) {
-        dins.push_back(to_device(t));
+        if (!t.view.is_empty()) {
+            dins.push_back(to_device(t));
+        }
     }
     std::vector<TensorView> dv;
     for (auto& d : dins) {
@@ -144,6 +153,27 @@ NNOPS_BENCH(cuda_attention_gqa_prefill) {
     run_gqa("gqa prefill", B, H, Hkv, D, S, S, true, DataType::f32, flops);
     run_gqa("gqa prefill", B, H, Hkv, D, S, S, true, DataType::f16, flops);
     run_gqa("gqa prefill MQA", B, H, 1, D, S, S, true, DataType::f32, flops);
+}
+
+/// The vision transformers' arm: no causal mask (a window or a whole patch grid
+/// attends everywhere), 32- and 64-wide heads, and the three run lengths the
+/// models actually run — Swin's 7x7 window (49, two chunks), the 197-token
+/// patch grid of a 224-input ViT (seven chunks), and DepthAnything's 518-input
+/// grid (1369, forty-three chunks). Run length is the axis the f16 output
+/// accumulator is folded along, so it is the one this arm varies.
+NNOPS_BENCH(cuda_attention_gqa_vision) {
+    const int64_t B = 1, H = 12, Hkv = 12;
+    print_cuda_header("GQA vision attention (non-causal, f16)");
+    for (const int64_t D : {32, 64}) {
+        for (const int64_t S : {49, 197, 1369}) {
+            // Both products over the whole square: 4·B·H·Sq·Sk·D.
+            const double flops = 4.0 * double(B) * H * S * S * D;
+            char tag[48];
+            std::snprintf(tag, sizeof(tag), "gqa vision D=%lld",
+                          static_cast<long long>(D));
+            run_gqa(tag, B, H, Hkv, D, S, S, false, DataType::f16, flops);
+        }
+    }
 }
 
 /// The int8-cache arms. Same run of keys, same query, three operators: the fp

@@ -258,9 +258,11 @@ __device__ __forceinline__ void hmma(float (&d)[4], const uint32_t (&a)[4], uint
 
 /// One mma into two packed-half accumulators: the f16-accumulate opcode, which
 /// runs at twice the f32-accumulate rate on GA10x and halves the accumulator
-/// registers. The Q.K scores take it (the softmax widens them immediately);
-/// the P.V output keeps f32 accumulation, whose running sum is rescaled every
-/// chunk and spans the whole key run.
+/// registers. Both products take it: the Q.K scores (the softmax widens them
+/// immediately) and the P.V output, whose softmax operand is renormalized to
+/// (0, 1] every chunk and whose running sum is folded into a float at every
+/// chunk boundary — the two-level scheme the f16 GEMM uses for its running sum,
+/// with a 32-key segment rather than 512.
 template <class T>
 __device__ __forceinline__ void hmma_acc16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0,
                                            uint32_t b1)
@@ -277,6 +279,29 @@ __device__ __forceinline__ void hmma_acc16(uint32_t (&d)[2], const uint32_t (&a)
     (void)a;
     (void)b0;
     (void)b1;
+#endif
+}
+
+/// The same mma opening a fresh accumulator: C is the zero pair `z`, so the
+/// chunk's f16 sum starts empty without a pass of register clears.
+template <class T>
+__device__ __forceinline__ void hmma_acc16_open(uint32_t (&d)[2], const uint32_t (&a)[4],
+                                                uint32_t b0, uint32_t b1, const uint32_t (&z)[2])
+{
+#if PTX_SM80_ENABLED
+    if constexpr (std::is_same_v<T, __half>) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                     "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};\n"
+                     : "=r"(d[0]), "=r"(d[1])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z[0]),
+                       "r"(z[1]));
+    }
+#else
+    (void)d;
+    (void)a;
+    (void)b0;
+    (void)b1;
+    (void)z;
 #endif
 }
 

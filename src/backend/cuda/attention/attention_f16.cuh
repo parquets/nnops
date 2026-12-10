@@ -38,6 +38,15 @@
 /// A-fragment layout are the same slots (n-tile 2k is the low half of k-step k),
 /// so P is two `cvt.rn.f16x2.f32` per fragment, straight from the exp result.
 ///
+/// Accumulation. Both products use the f16-accumulate opcode, twice the
+/// f32-accumulate rate. The output's running sum is the one place a long f16
+/// chain could drift, so it is two-level the way the f16 GEMM's is: P.V
+/// accumulates one chunk (32 keys, two mma steps) in f16 and is folded into a
+/// float sum at every chunk boundary, so the float sum carries the run and the
+/// f16 rounding is bounded by a chunk. The alternative — one f16 accumulator
+/// for the whole run — is 43 chunks on a 1369-key sequence, and measured 81%
+/// more error on DepthAnything-vits. The per-row denominator is float too.
+///
 /// Pipeline. K and V are on opposite schedules, which is what lets one of them
 /// be single buffered: V is read after the softmax, so its next chunk is issued
 /// at the top of the chunk and has the whole chunk to arrive, while K is read
@@ -221,9 +230,20 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
     }
     __syncthreads(); ///< the panel has been read; the K stages take the region
 
+    // The running output. On the f16-accumulate path `o16` is the mma's own
+    // packed accumulator for *one chunk* -- {lo, hi} the lane's first row, the
+    // next pair its second -- folded into the float `o` at the chunk boundary,
+    // the two-level scheme the f16 GEMM uses (`kAcc16FoldK`), with a 32-key
+    // segment instead of 512. A 1369-key run is 43 chunks: carried in f16 the
+    // whole way, its rounding cost DepthAnything-vits 81% more error.
+    constexpr bool kAcc16 = std::is_same_v<T, __half>;
+    uint32_t o16[kNt][2];
+    const uint32_t z2[2] = {0u, 0u}; ///< the mma's empty C operand
     float o[kNt][4];
 #pragma unroll
     for (int t = 0; t < kNt; ++t) {
+        o16[t][0] = 0u;
+        o16[t][1] = 0u;
         o[t][0] = 0.0f;
         o[t][1] = 0.0f;
         o[t][2] = 0.0f;
@@ -300,7 +320,6 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
         // twice the f32-accumulate opcode rate on GA10x and half the accumulator
         // registers. The softmax widens each score before the scale and the max,
         // and bf16 has only the f32 form, so it keeps the old path.
-        constexpr bool kAcc16 = std::is_same_v<T, __half>;
         float s[kScoreNt][4];
         uint32_t s16[kScoreNt][2];
         if constexpr (kAcc16) {
@@ -391,14 +410,31 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
                 s[t][1] = fmaf(s[t][1], sc, s_load(bb + br0 + jc + 1) * kLog2e);
                 s[t][2] = fmaf(s[t][2], sc, s_load(bb + br1 + jc) * kLog2e);
                 s[t][3] = fmaf(s[t][3], sc, s_load(bb + br1 + jc + 1) * kLog2e);
-                s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
-                s[t][1] =
-                    (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1] : kNegInf;
-                s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
-                s[t][3] = (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n)) ? s[t][3]
+            }
+            // The bias does not stop a whole chunk from being visible, and the
+            // visibility test is the same per-score work the no-bias path skips:
+            // it only has to be reached when this chunk straddles a bound.
+            if (full) {
+#pragma unroll
+                for (int t = 0; t < kScoreNt; ++t) {
+                    mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
+                    mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < kScoreNt; ++t) {
+                    const int jc = jc0 + 8 * t;
+                    s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
+                    s[t][1] =
+                        (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1]
                                                                                        : kNegInf;
-                mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
-                mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+                    s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
+                    s[t][3] = (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n))
+                                  ? s[t][3]
+                                  : kNegInf;
+                    mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
+                    mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+                }
             }
         } else if (full) {
 #pragma unroll
@@ -439,7 +475,19 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
         const bool ok1 = mn1 != kNegInf;
 
         float sum0 = 0.0f, sum1 = 0.0f;
-        if (p.has_bias) {
+        if (p.has_bias && full) {
+            // Every row of this warp has a finite max, so the empty-row guard
+            // selects nothing: same shortcut as the no-bias full chunk.
+#pragma unroll
+            for (int t = 0; t < kScoreNt; ++t) {
+                s[t][0] = ex2(s[t][0] - mn0);
+                s[t][1] = ex2(s[t][1] - mn0);
+                s[t][2] = ex2(s[t][2] - mn1);
+                s[t][3] = ex2(s[t][3] - mn1);
+                sum0 += s[t][0] + s[t][1];
+                sum1 += s[t][2] + s[t][3];
+            }
+        } else if (p.has_bias) {
             // The bias path already holds the score in log2 units (fma above).
 #pragma unroll
             for (int t = 0; t < kScoreNt; ++t) {
@@ -480,12 +528,17 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
         l0 = l0 * rs0 + sum0;
         l1 = l1 * rs1 + sum1;
 
+        // The float sum is what is rescaled: it carries every chunk so far. The
+        // chunk's own f16 sum is built fresh below and folded in with it, so
+        // only the float side is touched here.
+        if constexpr (!kAcc16) {
 #pragma unroll
-        for (int t = 0; t < kNt; ++t) {
-            o[t][0] *= rs0;
-            o[t][1] *= rs0;
-            o[t][2] *= rs1;
-            o[t][3] *= rs1;
+            for (int t = 0; t < kNt; ++t) {
+                o[t][0] *= rs0;
+                o[t][1] *= rs0;
+                o[t][2] *= rs1;
+                o[t][3] *= rs1;
+            }
         }
 
         // P as the A fragments of P.V: n-tile 2k is the low half of k-step k.
@@ -510,8 +563,33 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
             }
 #pragma unroll
             for (int g = 0; g < kNt / 2; ++g) {
-                hmma<T>(o[2 * g], pa[kk], vf[g][0], vf[g][1]);
-                hmma<T>(o[2 * g + 1], pa[kk], vf[g][2], vf[g][3]);
+                if constexpr (kAcc16) {
+                    // The first key step opens the chunk's accumulator: its C
+                    // is the zero pair, so no register clear runs first.
+                    if (kk == 0) {
+                        hmma_acc16_open<T>(o16[2 * g], pa[kk], vf[g][0], vf[g][1], z2);
+                        hmma_acc16_open<T>(o16[2 * g + 1], pa[kk], vf[g][2], vf[g][3], z2);
+                    } else {
+                        hmma_acc16<T>(o16[2 * g], pa[kk], vf[g][0], vf[g][1]);
+                        hmma_acc16<T>(o16[2 * g + 1], pa[kk], vf[g][2], vf[g][3]);
+                    }
+                } else {
+                    hmma<T>(o[2 * g], pa[kk], vf[g][0], vf[g][1]);
+                    hmma<T>(o[2 * g + 1], pa[kk], vf[g][2], vf[g][3]);
+                }
+            }
+        }
+
+        // ---- the chunk fold: o = o * rescale + this chunk's f16 sum ----
+        if constexpr (kAcc16) {
+#pragma unroll
+            for (int t = 0; t < kNt; ++t) {
+                const __half2 h0 = *reinterpret_cast<const __half2*>(&o16[t][0]);
+                const __half2 h1 = *reinterpret_cast<const __half2*>(&o16[t][1]);
+                o[t][0] = fmaf(o[t][0], rs0, __low2float(h0));
+                o[t][1] = fmaf(o[t][1], rs0, __high2float(h0));
+                o[t][2] = fmaf(o[t][2], rs1, __low2float(h1));
+                o[t][3] = fmaf(o[t][3], rs1, __high2float(h1));
             }
         }
 
