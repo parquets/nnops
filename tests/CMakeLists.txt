@@ -220,6 +220,7 @@ if(NNOPS_BUILD_BENCHMARKS)
             bench_cuda_elementwise.cpp
             bench_cuda_rnn.cpp
             bench_cuda_general_ops.cpp
+            bench_cuda_norm.cpp
             bench_cuda_attention.cpp
             bench_cuda_linear_attention.cpp
         )

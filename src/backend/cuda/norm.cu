@@ -167,6 +167,20 @@ __device__ inline void block_sums2(float& a, float& b, float* smem) noexcept
 // Row norms — LayerNorm / RMSNorm / L2Norm
 // ============================================================
 
+/// Multiprocessors on the current device, for the rows-a-block choice below.
+/// Read once: the attribute is fixed for the life of the process's device.
+inline int norm_sm_count()
+{
+    static const int sms = [] {
+        int device = 0;
+        int count = 1;
+        (void)cudaGetDevice(&device);
+        (void)cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+        return count > 0 ? count : 1;
+    }();
+    return sms;
+}
+
 /// HasMean: subtract the row mean (LayerNorm). HasScale: scale, and RMS's
 /// epsilon placement. Without either it is L2Norm, whose epsilon sits under the
 /// root of the plain sum.
@@ -392,6 +406,186 @@ __global__ void norm_row_kernel(const T* __restrict__ x, const T* __restrict__ s
 }
 
 // ============================================================
+// The warp row — one warp a row, several rows a block
+// ============================================================
+
+/// A transformer row is a handful of 16 B vectors: 384 halves are 48 of them,
+/// one and a half warps' worth. The block-per-row kernel above spreads that
+/// over 256 threads — 48 carry the row, the other 208 wait at two barriers —
+/// and a row that small never passes `row_resident_worth`, so it reads the
+/// activation twice. On DepthAnything's [1369, 384] that moved 89 GB/s of this
+/// device's 448.
+///
+/// Here a warp owns the row: a lane takes the 16 B vectors `lane`,
+/// `lane + 32`, … (the loop stretches to any depth), the reduction is five
+/// `__shfl_xor` rounds, and the row staged in shared is what the affine pass
+/// reads. No barrier is crossed, and `kRowsPerBlock` rows share the block so a
+/// plane of 197 rows still fills the machine.
+///
+/// What it gives up: the gate operand and a row whose walk is not dense (a
+/// strided or pitched row keeps the general kernel), and — for now — the
+/// per-element decode, which is why the flat walk is required here.
+template <class T, bool HasMean, bool HasScale, bool HasBias, bool HasRes>
+__global__ void norm_warp_kernel(const T* __restrict__ x, const T* __restrict__ scale,
+                                 const T* __restrict__ bias, const T* __restrict__ res,
+                                 T* __restrict__ y, RowWalk w, float eps, bool scale_scalar,
+                                 bool one_plus, bool add_to, int rows_per_block)
+{
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const float one = one_plus ? 1.0f : 0.0f;
+
+    extern __shared__ float shared_buf[];
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int64_t ri = int64_t(blockIdx.x) * rows_per_block + warp;
+    if (ri >= w.rows) {
+        return;
+    }
+    float* const row = shared_buf + int64_t(warp) * w.size;
+
+    const int64_t xb = axis_group_offset(ri, w.pre);
+    const int64_t rb = HasRes ? axis_group_offset(ri, w.res_pre) : 0;
+    const int64_t yb = axis_group_offset(ri, w.out_pre);
+    const T* const x_row = x + xb;
+    const T* const r_row = HasRes ? res + rb : nullptr;
+    T* const y_row = y + yb;
+
+    const bool s_lane = HasScale && !scale_scalar && aligned16(scale);
+    const bool b_lane = HasBias && !scale_scalar && aligned16(bias);
+
+    const int64_t vec_end = (aligned16(x_row, y_row) && (!HasRes || aligned16(r_row)))
+                                ? (w.size / VEC) * VEC
+                                : 0;
+
+    // ---- pass 1: stage the row and reduce it ----
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t i = int64_t(lane) * VEC; i < vec_end; i += 32 * VEC) {
+        float v[VEC];
+        load_channels<T, VEC>(&x_row[i], v);
+        if (HasRes) {
+            float r[VEC];
+            load_channels<T, VEC>(&r_row[i], r);
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                v[k] += r[k];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            sum += v[k];
+            sum_sq += v[k] * v[k];
+            row[i + k] = v[k];
+        }
+    }
+    for (int64_t i = vec_end + lane; i < w.size; i += 32) {
+        float v = s_load(&x_row[i]);
+        if (HasRes) {
+            v += s_load(&r_row[i]);
+        }
+        sum += v;
+        sum_sq += v * v;
+        row[i] = v;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    }
+
+    const float inv_n = 1.0f / static_cast<float>(w.size);
+    float mean = 0.0f;
+    float inv_std;
+    if (HasMean) {
+        mean = sum * inv_n;
+        float var = sum_sq * inv_n - mean * mean;
+        if (var < 0.0f) {
+            var = 0.0f;
+        }
+        inv_std = rsqrtf(var + eps);
+    } else if (HasScale) {
+        inv_std = rsqrtf(sum_sq * inv_n + eps);
+    } else {
+        inv_std = rsqrtf(sum_sq + eps);
+    }
+
+    // ---- pass 2: the affine, from the staged row ----
+    for (int64_t i = int64_t(lane) * VEC; i < vec_end; i += 32 * VEC) {
+        float v[VEC];
+#pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            v[k] = (row[i + k] - mean) * inv_std;
+        }
+        if (HasScale) {
+            if (scale_scalar) {
+                const float s = s_load(scale) + one;
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] *= s;
+                }
+            } else if (s_lane) {
+                float s[VEC];
+                load_channels<T, VEC>(&scale[i], s);
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] *= s[k] + one;
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] *= s_load(&scale[i + k]) + one;
+                }
+            }
+        }
+        if (HasBias) {
+            if (scale_scalar) {
+                const float b = s_load(bias);
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] += b;
+                }
+            } else if (b_lane) {
+                float b[VEC];
+                load_channels<T, VEC>(&bias[i], b);
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] += b[k];
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    v[k] += s_load(&bias[i + k]);
+                }
+            }
+        }
+        if (add_to) {
+            float o[VEC];
+            load_channels<T, VEC>(&y_row[i], o);
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                v[k] += o[k];
+            }
+        }
+        store_channels<T, VEC>(&y_row[i], v);
+    }
+    for (int64_t i = vec_end + lane; i < w.size; i += 32) {
+        float val = (row[i] - mean) * inv_std;
+        const int64_t si = scale_scalar ? 0 : i;
+        if (HasScale) {
+            val *= s_load(&scale[si]) + one;
+        }
+        if (HasBias) {
+            val += s_load(&bias[si]);
+        }
+        if (add_to) {
+            s_store(&y_row[i], s_load(&y_row[i]) + val);
+        } else {
+            s_store(&y_row[i], val);
+        }
+    }
+}
+
+// ============================================================
 // BatchNorm — per channel, pre-computed statistics
 // ============================================================
 
@@ -565,6 +759,32 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
                  const RowWalk& w, float eps, EpilogueActivateType gate_act, bool scale_scalar,
                  bool one_plus, bool add_to, cudaStream_t stream)
 {
+    // The warp row first: a dense row with no gate is one warp's work, and the
+    // block-per-row kernel below is what a strided row or the gated form needs.
+    const bool flat = w.post.n == 0 && w.post.flat_step == 1 && w.out_post.n == 0 &&
+                      w.out_post.flat_step == 1 &&
+                      (!HasRes || (w.res_post.n == 0 && w.res_post.flat_step == 1));
+    const int64_t warp_row_bytes = w.size * static_cast<int64_t>(sizeof(float));
+    // Four staged rows have to fit the block's shared budget: with fewer the
+    // block is too small to fill the machine, and the block-per-row kernel (a
+    // warp a lane) is already at bandwidth on the rows that deep.
+    if (gate == nullptr && flat && warp_row_bytes * 4 <= kCudaSmemBudget) {
+        // Rows a block: as many as the staged rows allow, but never so many
+        // that the grid stops filling the device -- a 197-row plane at eight
+        // rows a block is 25 blocks on 38 multiprocessors.
+        const int64_t fit = kCudaSmemBudget / (warp_row_bytes + 128);
+        const int64_t spread = w.rows / int64_t(norm_sm_count());
+        const int64_t per_block = std::max<int64_t>(1, std::min({int64_t(8), fit, spread}));
+        const unsigned wgrid = static_cast<unsigned>(
+            std::min<int64_t>(ceil_div(w.rows, per_block), 65535));
+        norm_warp_kernel<T, HasMean, HasScale, HasBias, HasRes>
+            <<<wgrid, static_cast<int>(per_block) * 32,
+               static_cast<size_t>(per_block * warp_row_bytes), stream>>>(
+                x, scale, bias, res, y, w, eps, scale_scalar, one_plus, add_to,
+                static_cast<int>(per_block));
+        return;
+    }
+
     const unsigned grid =
         static_cast<unsigned>(std::min<int64_t>(std::max<int64_t>(w.rows, 1), 65535));
     const int block_size = block_for(w.size);
