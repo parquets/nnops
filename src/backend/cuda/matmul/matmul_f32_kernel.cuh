@@ -446,10 +446,15 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
 /// Internal linkage: this header is included by more than one translation unit,
 /// and a kernel has no `inline`.
 template <EpilogueTag Tag>
-static __global__ void f32_gemm_reduce_kernel(F32Params p)
+static __global__ void f32_gemm_reduce_kernel(F32Params p, int split_count)
 {
     const int64_t plane = int64_t(p.m) * p.n;
-    const int splits = int(gridDim.y);
+    // The split count is a parameter, not gridDim.y: every block sums *all*
+    // planes, so a grid.y > 1 would launch that many identical writers. With
+    // beta != 0 each one reads the destination (the residual) before writing
+    // it, so the redundant writers race and apply beta/epilogue more than
+    // once -- nondeterministic across runs.
+    const int splits = split_count;
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= plane) {
         return;
@@ -601,6 +606,12 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
                     1);
     const TileDesc tile{S::BM, S::BN, S::BK, S::threads, S::MinBlocks};
     int splits = f32_splits(call, tile);
+    if (std::getenv("NNOPS_GEMM_LOG") != nullptr) {
+        std::fprintf(stderr,
+                     "f32 gemm m=%lld n=%lld k=%lld tile=%dx%d splits=%d beta=%g epi=%d\n",
+                     (long long)call.m, (long long)call.n, (long long)call.k, S::BM, S::BN,
+                     splits, double(q.epi.beta), int(q.epi.type));
+    }
     detail::GemmWorkspace partial_ws;
     if (splits > 1) {
         partial_ws = detail::gemm_workspace_alloc(
@@ -630,43 +641,43 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
         launch(dim3(grid.x, grid.y, unsigned(splits * q.batch)));
         constexpr int kThreads = 256;
         const int64_t plane = int64_t(call.m) * call.n;
-        const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), unsigned(splits), 1);
+        const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), 1, 1);
         switch (q.epi.type) {
         case EpilogueActivateType::None:
-            f32_gemm_reduce_kernel<EpilogueTag::None><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::None><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Relu:
-            f32_gemm_reduce_kernel<EpilogueTag::Relu><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Relu><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Gelu:
-            f32_gemm_reduce_kernel<EpilogueTag::Gelu><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Gelu><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::GeluExact:
-            f32_gemm_reduce_kernel<EpilogueTag::GeluExact><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::GeluExact><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::HardSwish:
-            f32_gemm_reduce_kernel<EpilogueTag::HardSwish><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::HardSwish><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Silu:
-            f32_gemm_reduce_kernel<EpilogueTag::Silu><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Silu><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Sigmoid:
-            f32_gemm_reduce_kernel<EpilogueTag::Sigmoid><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Sigmoid><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Relu6:
-            f32_gemm_reduce_kernel<EpilogueTag::Relu6><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Relu6><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Tanh:
-            f32_gemm_reduce_kernel<EpilogueTag::Tanh><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Tanh><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::LeakyRelu:
-            f32_gemm_reduce_kernel<EpilogueTag::LeakyRelu><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::LeakyRelu><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         case EpilogueActivateType::Elu:
-            f32_gemm_reduce_kernel<EpilogueTag::Elu><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Elu><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         default:
-            f32_gemm_reduce_kernel<EpilogueTag::Generic><<<rgrid, kThreads, 0, stream>>>(q);
+            f32_gemm_reduce_kernel<EpilogueTag::Generic><<<rgrid, kThreads, 0, stream>>>(q, splits);
             break;
         }
         detail::gemm_workspace_free(partial_ws, stream);

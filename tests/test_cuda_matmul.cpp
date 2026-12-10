@@ -303,6 +303,18 @@ NNOPS_TEST(cuda_matmul_splitk) {
     b.a_shape = {2, 8, 2048};
     b.b_shape = {2, 2048, 128};
     run_case(b, "cuda_matmul_splitk_batched");
+
+    // The ViT fc2 geometry with a fused residual: 197 rows is two tiles, N=768
+    // is six, and K=3072 cuts four ways, so the reduce grid is large enough for
+    // a redundant writer to race the one that owns the element. beta reads the
+    // destination, so every block must be the only writer of its cells.
+    for (int i = 0; i < 3; ++i) {
+        MatmulCase rag;
+        rag.a_shape = {197, 3072};
+        rag.b_shape = {3072, 768};
+        rag.beta = 1.0f;
+        run_case(rag, "cuda_matmul_splitk_residual_large");
+    }
 }
 
 NNOPS_TEST(cuda_matmul_transposes) {
