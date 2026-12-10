@@ -308,6 +308,22 @@ if(NNOPS_BUILD_CUDA)
     # object to 33 MB. Off by default; turn it on to re-run its sweep.
     option(NNOPS_CUDA_F16_MEGA "Compile the 256x256 f16 megatile row" OFF)
     add_library(nnops_cuda STATIC ${NNOPS_CUDA_SOURCES})
+
+    # Header dependencies the compiler's depfile does not deliver on Windows:
+    # nvcc's `-MD` output is parsed to zero deps by Ninja here, so an edit to a
+    # .cuh never rebuilt the translation units that inline it (matmul_f32.cu.obj
+    # was 13 s older than matmul_epilogue.cuh at one point). Declare every CUDA
+    # header as an object dependency; a header edit then rebuilds the backend,
+    # which is coarse but correct.
+    file(GLOB_RECURSE NNOPS_CUDA_HEADER_DEPS CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/backend/cuda/*.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/backend/cuda/*.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/backend/common/*.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/detail/*.hpp
+        ${CMAKE_SOURCE_DIR}/include/nnops/*.hpp)
+    set_property(SOURCE ${NNOPS_CUDA_SOURCES} APPEND PROPERTY
+        OBJECT_DEPENDS ${NNOPS_CUDA_HEADER_DEPS})
+
     target_link_libraries(nnops_cuda PUBLIC nnops)
     target_include_directories(nnops_cuda PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
