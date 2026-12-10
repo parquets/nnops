@@ -538,6 +538,68 @@ NNOPS_TEST(cuda_gqa_long_shapes_matches_cpu) {
 // block, 16 rows a warp, an f16-accumulate score and an f32-accumulate output.
 // It carries the shapes with a head and value width of 32, 64, 128 or 192/128,
 // an additive bias (read per score) and no keep mask or softcap.
+/// The fused projection form: one [B, Sq, 3, H, D] tensor in, and Q/K/V read as
+/// its axis-2 slices. Those slices are pitched views of the rows a qkv gather
+/// would have copied, so the fused call has to answer exactly what three
+/// materialized operands do — which is what the split arm here computes.
+NNOPS_TEST(cuda_gqa_fused_qkv_matches_split) {
+    const int64_t B = 2, S = 40, H = 4, D = 32;
+    const DataType dt = DataType::f16;
+    HostTensor qkv = make_host_random(std::vector<int64_t>{B, S, 3, H, D}, dt, false, 37);
+
+    // The three operands, laid out the way the export's gathers produce them.
+    HostTensor split[3];
+    for (int i = 0; i < 3; ++i) {
+        split[i] = make_host_zeroed(std::vector<int64_t>{B, S, H * D}, dt, false);
+        const auto* src = reinterpret_cast<const uint16_t*>(qkv.bytes.data());
+        auto* dst = reinterpret_cast<uint16_t*>(split[i].bytes.data());
+        for (int64_t r = 0; r < B * S; ++r) {
+            for (int64_t c = 0; c < H * D; ++c) {
+                dst[r * H * D + c] = src[(r * 3 + i) * H * D + c];
+            }
+        }
+    }
+
+    AttentionAttributes attrs;
+    attrs.num_heads = H;
+    std::vector<TensorView> split_views;
+    for (auto& t : split) {
+        split_views.push_back(t.view);
+    }
+    std::vector<HostTensor> split_in = {split[0], split[1], split[2]};
+    HostTensor want = make_host_zeroed(std::vector<int64_t>{B, S, H * D}, dt, false);
+    TensorView want_view = want.view;
+    NNOPS_EXPECT_TRUE(test::attention_op(attrs, /*causal=*/false)
+                          .compute(Backend::CPU, std::span<TensorView>(&want_view, 1),
+                                   split_views) == Status::ok);
+
+    AttentionAttributes fused = attrs;
+    fused.fused_qkv = true;
+    // The CPU answer is the split one's, element for element...
+    HostTensor got = make_host_zeroed(std::vector<int64_t>{B, S, H * D}, dt, false);
+    TensorView got_view = got.view;
+    std::vector<TensorView> fused_views = {qkv.view};
+    NNOPS_EXPECT_TRUE(test::attention_op(fused, /*causal=*/false)
+                          .compute(Backend::CPU, std::span<TensorView>(&got_view, 1),
+                                   fused_views) == Status::ok);
+    float worst = 0.0f;
+    for (size_t i = 0; i < B * S * H * D; ++i) {
+        const float a = simd::s_load(reinterpret_cast<const nnops::backend::cpu::half*>(
+                                         want.bytes.data()) + i);
+        const float b = simd::s_load(reinterpret_cast<const nnops::backend::cpu::half*>(
+                                         got.bytes.data()) + i);
+        worst = std::max(worst, std::fabs(a - b));
+    }
+    NNOPS_EXPECT_TRUE(worst == 0.0f);
+
+    // ...and so is the device's, through the same one-operand entry.
+    std::vector<HostTensor> fused_in = {qkv};
+    run_op_close(test::attention_op(attrs, /*causal=*/false), split_in, 2e-4f, 2e-3f,
+                 "split qkv");
+    run_op_close(test::attention_op(fused, /*causal=*/false), fused_in, 2e-4f, 2e-3f,
+                 "fused qkv");
+}
+
 NNOPS_TEST(cuda_gqa_tensor_core_matches_cpu) {
     // `causal` is the cache form here (validate() reads it as the route), so
     // the causal cases are cache calls over a written run.

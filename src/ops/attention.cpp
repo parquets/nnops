@@ -10,6 +10,7 @@
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace nnops {
@@ -19,6 +20,60 @@ namespace {
 int64_t kv_heads_of(const AttentionAttributes& attrs)
 {
     return attrs.kv_num_heads > 0 ? attrs.kv_num_heads : attrs.num_heads;
+}
+
+/// The three operands a fused [B, Sq, 3, H, D] projection carries. Axis-2
+/// slice i is the [B, Sq, H·D] matrix of one projection: a row of H·D every
+/// 3·H·D elements, which a pitched view describes exactly. That is the whole
+/// point of the fused form — the rows are read where they already are, with no
+/// copy between the projection and the operator.
+inline bool qkv_slice_shape(const AttentionAttributes& attrs, const TensorDesc& q, TensorDesc& out)
+{
+    if (q.rank != 5 || q.dims[2] != 3 || q.dims[3] != attrs.num_heads || q.dims[4] <= 0) {
+        return false;
+    }
+    out = q;
+    out.rank = 3;
+    out.dims[0] = q.dims[0];
+    out.dims[1] = q.dims[1];
+    out.dims[2] = q.dims[3] * q.dims[4];
+    out.dims.resize(3); ///< the rank, not the fused source's five
+    out.row_stride_elems = 0;
+    return true;
+}
+
+inline bool qkv_slice_descs(const AttentionAttributes& attrs, const TensorDesc& q,
+                            TensorDesc (&out)[3])
+{
+    TensorDesc slice;
+    if (!qkv_slice_shape(attrs, q, slice)) {
+        return false;
+    }
+    out[0] = out[1] = out[2] = slice;
+    return true;
+}
+
+inline bool qkv_slice_views(const AttentionAttributes& attrs, const TensorView& q,
+                            TensorView (&out)[3])
+{
+    TensorDesc slice;
+    if (!qkv_slice_shape(attrs, q.desc(), slice)) {
+        return false;
+    }
+    const int64_t unit = static_cast<int64_t>(data_type_size(q.data_type()));
+    const int64_t hd = q.shape(3) * q.shape(4);
+    const int64_t shape[3] = {q.shape(0), q.shape(1), hd};
+    const int64_t slice_bytes = hd * unit;
+    // One projection block a row: the pitch spans all three, so the sequence
+    // axis steps by 3·H·D and the other two projections sit in the padding.
+    const int64_t pitch = 3 * slice_bytes;
+    char* const base = static_cast<char*>(const_cast<void*>(q.ptr<void>()));
+    for (int i = 0; i < 3; ++i) {
+        out[i] = TensorView(std::span<const int64_t>(shape, 3), q.data_type(),
+                            base + i * slice_bytes, pitch, TensorLayout::Dense,
+                            q.quant_params());
+    }
+    return true;
 }
 
 // ---- explicit form (attention) ----
@@ -180,11 +235,18 @@ Status attention_op_cuda(const AttentionAttributes& attrs, bool causal,
 } // namespace backend::cuda
 #endif
 
-Status attention_output_desc(const AttentionAttributes&, const AttentionInputsDesc& in,
+Status attention_output_desc(const AttentionAttributes& attrs, const AttentionInputsDesc& in,
                              TensorDesc& out)
 {
     if (in.query.rank < 1) {
         return Status::invalid_argument;
+    }
+    // A fused projection's output is one query row of the three it carries.
+    if (attrs.fused_qkv) {
+        if (!qkv_slice_shape(attrs, in.query, out)) {
+            return Status::invalid_argument;
+        }
+        return Status::ok;
     }
     out = in.query;
     return Status::ok;
@@ -204,7 +266,24 @@ Status attention_validate(const AttentionAttributes& attrs, const AttentionInput
                           const TensorDesc& out)
 {
     TensorDesc slots[kMaxInputs];
-    const std::span<const TensorDesc> inputs(slots, flatten(in, slots));
+    size_t slot_count = flatten(in, slots);
+    if (attrs.fused_qkv) {
+        // The three operands are the slices of one projection: fill them in and
+        // let the ordinary explicit checks read the call as the shape it is.
+        if (present(std::span<const TensorDesc>(slots, slot_count), 1) ||
+            present(std::span<const TensorDesc>(slots, slot_count), 2)) {
+            return Status::invalid_argument; // one projection, not three operands
+        }
+        TensorDesc slices[3];
+        if (!qkv_slice_descs(attrs, slots[0], slices)) {
+            return Status::invalid_argument;
+        }
+        slots[0] = slices[0];
+        slots[1] = slices[1];
+        slots[2] = slices[2];
+        slot_count = std::max<size_t>(slot_count, 3);
+    }
+    const std::span<const TensorDesc> inputs(slots, slot_count);
     const TensorDesc out_arr[] = {out};
     const std::span<const TensorDesc> outputs(out_arr, 1);
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 3, kMaxInputs, 1));
@@ -425,15 +504,17 @@ namespace {
 /// rule is the caller's, since it reads the named struct.
 template <class ValidateFn>
 Status check_call(Backend be, std::span<TensorView> outputs, std::span<const TensorView> inputs,
-                  ValidateFn&& validate)
+                  ValidateFn&& validate, bool fused_qkv = false)
 {
     if (outputs.size() != 1 || outputs[0].is_empty()) {
         return Status::invalid_argument;
     }
-    if (inputs.size() < 3) {
+    // A fused projection is one operand; key and value are its slices.
+    const size_t operands = fused_qkv ? 1 : 3;
+    if (inputs.size() < operands) {
         return Status::invalid_argument;
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < operands; ++i) {
         if (inputs[i].is_empty()) {
             return Status::invalid_argument;
         }
@@ -472,12 +553,27 @@ Status attention(const AttentionAttributes& attrs, TensorView& out,
                  const AttentionInputs& in, const ComputeContext& ctx)
 {
     TensorView slots[kMaxInputs];
-    const std::span<const TensorView> views(slots, flatten(in, slots));
+    size_t slot_count = flatten(in, slots);
     TensorView outs[] = {out};
-    NNOPS_TRY(check_call(ctx.backend, outs, views, [&](const TensorDesc& out_d) {
-        return attention_validate(attrs, attention_descs(in), out_d);
-    }));
-    return dispatch(attrs, /*causal=*/false, out, views, ctx);
+    NNOPS_TRY(check_call(ctx.backend, outs, std::span<const TensorView>(slots, slot_count),
+                         [&](const TensorDesc& out_d) {
+                             return attention_validate(attrs, attention_descs(in), out_d);
+                         },
+                         attrs.fused_qkv));
+    if (attrs.fused_qkv) {
+        // One projection in, three operands out: the slices are views of the
+        // projection itself, so the kernels below see the call they always did.
+        TensorView slices[3];
+        if (!qkv_slice_views(attrs, slots[0], slices)) {
+            return Status::invalid_argument;
+        }
+        slots[0] = slices[0];
+        slots[1] = slices[1];
+        slots[2] = slices[2];
+        slot_count = std::max<size_t>(slot_count, 3);
+    }
+    return dispatch(attrs, /*causal=*/false, out,
+                    std::span<const TensorView>(slots, slot_count), ctx);
 }
 
 Status causal_attention(const AttentionAttributes& attrs, TensorView& out,

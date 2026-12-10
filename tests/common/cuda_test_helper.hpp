@@ -1011,7 +1011,7 @@ inline BackendOp attention_op(const AttentionAttributes& attrs, bool causal)
 {
     return {[attrs](std::span<const TensorDesc> d, Backend) {
                 TensorDesc o;
-                return is_ok(attention_output_desc(d, o)) ? std::vector<TensorDesc>{o}
+                return is_ok(attention_output_desc(d, o, attrs)) ? std::vector<TensorDesc>{o}
                                                           : std::vector<TensorDesc>{};
             },
             [attrs, causal](Backend be, std::span<TensorView> o,

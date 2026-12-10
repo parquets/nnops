@@ -141,6 +141,14 @@ struct AttentionAttributes {
     /// The KV cache keeps BNSH regardless.
     AttentionHeadLayout head_layout = AttentionHeadLayout::Auto;
 
+    /// The query is a whole fused projection — [B, Sq, 3, H, D], torch's
+    /// `qkv.reshape(B, S, 3, H, D)` — and key/value are absent: the operator
+    /// reads the three axis-2 slices itself instead of taking three tensors.
+    /// That is the shape a transformer block's qkv split is exported in, and the
+    /// slices are a pitched view of it, so nothing is copied. Explicit contract
+    /// only; key and value must be empty.
+    bool fused_qkv = false;
+
     /// Output gate (Qwen3-Next / 3.5 / 4): multiply the attention output by
     /// `act(gate)`, where the gate is a trailing input shaped exactly like Q
     /// (the output). Sigmoid is the Qwen form; None disables. One elementwise
