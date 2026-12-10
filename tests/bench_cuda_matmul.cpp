@@ -988,7 +988,21 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue_f32) {
         DeviceTensor dc = to_device(hc);
         const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
 
-        const auto run = [&](int act, float beta, const char* tag) {
+        struct Arm { int act; float beta; const char* tag; };
+        const Arm arms[] = {
+            {0, 0.0f, "plain"},
+            {int(EpilogueActivateType::Relu), 0.0f, "relu"},
+            {int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid"},
+            {int(EpilogueActivateType::Silu), 0.0f, "silu"},
+            {int(EpilogueActivateType::Tanh), 0.0f, "tanh"},
+            {int(EpilogueActivateType::Relu6), 0.0f, "relu6"},
+            {int(EpilogueActivateType::HardSwish), 0.0f, "hardswish"},
+            {int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact"},
+            {int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh"},
+            {0, 1.0f, "residual"},
+        };
+        constexpr int kArms = int(sizeof(arms) / sizeof(arms[0]));
+        const auto time = [&](const Arm& a) {
             nnops::backend::cuda::F32Call call;
             call.a = da.view.ptr<void>();
             call.b = db.view.ptr<void>();
@@ -1000,26 +1014,31 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue_f32) {
             call.ldb = s.n;
             call.ldc = s.n;
             call.trans_b = false;
-            call.epilogue = act;
-            call.beta = beta;
+            call.epilogue = a.act;
+            call.beta = a.beta;
             // Forced: the auto ladder hands a sub-wave grid (197x768x3072 is 12
             // blocks) to the narrow-m engine, and this section prices the
             // epilogue on this engine, not the gate.
-            const double ms = cuda_median_ms(
-                [&] { nnops::backend::cuda::f32_dense_call(call, nullptr, true); }, 3, 11);
-            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS\n", s.name, tag, ms,
-                        cuda_gflops(ms, flops));
+            return cuda_median_ms(
+                [&] { nnops::backend::cuda::f32_dense_call(call, nullptr, true); }, 2, 7);
         };
-        run(0, 0.0f, "plain");
-        run(int(EpilogueActivateType::Relu), 0.0f, "relu");
-        run(int(EpilogueActivateType::Sigmoid), 0.0f, "sigmoid");
-        run(int(EpilogueActivateType::Silu), 0.0f, "silu");
-        run(int(EpilogueActivateType::Tanh), 0.0f, "tanh");
-        run(int(EpilogueActivateType::Relu6), 0.0f, "relu6");
-        run(int(EpilogueActivateType::HardSwish), 0.0f, "hardswish");
-        run(int(EpilogueActivateType::GeluExact), 0.0f, "gelu-exact");
-        run(int(EpilogueActivateType::Gelu), 0.0f, "gelu-tanh");
-        run(0, 1.0f, "residual");
+        // Interleaved and best-of-3, like the f16 twin above: the clock on this
+        // host moves more between arms than an activation costs, and a
+        // sequential sweep measured the last two arms -- gelu-tanh and residual
+        // -- 14% *faster* than plain.
+        double best[kArms] = {};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int a = 0; a < kArms; ++a) {
+                const int ai = (rep & 1) ? kArms - 1 - a : a;
+                const double ms = time(arms[ai]);
+                best[ai] = best[ai] == 0.0 ? ms : std::min(best[ai], ms);
+            }
+        }
+        for (int a = 0; a < kArms; ++a) {
+            std::printf("  %-12s %-12s %8.4f ms %8.0f GFLOPS  %+.1f%%\n", s.name,
+                        arms[a].tag, best[a], cuda_gflops(best[a], flops),
+                        100.0 * (best[a] - best[0]) / best[0]);
+        }
     }
 }
 

@@ -502,10 +502,12 @@ __device__ __forceinline__ float gemm_activate(const GemmEpilogue& e, float x)
 }
 
 /// One destination element with its two optional addends handed in. A drain
-/// that owns eight adjacent elements wants to read them as one 16 B vector
-/// each; the per-element form below issues sixteen 2-byte loads for the same
-/// bytes, four sectors a load, and the f16 epilogue's beta arm measured +56%
-/// on 197x768x3072 and +26% on 1370x768x3072 because of it.
+/// that owns eight adjacent elements hands them in, having read them as one
+/// 16 B vector each. Only the f16 drain uses this form: hoisting the two loads
+/// ahead of the expression is what made the f32 engine's gelu-tanh body spill
+/// when the same function served every caller (+12.5% against +4.1% on
+/// 197x3072x768), so the loading form below stays as it was for the other
+/// paths, and this one takes its addends already read.
 template <class Elem, EpilogueTag Tag = EpilogueTag::Generic>
 __device__ __forceinline__ float gemm_epilogue_value(const GemmEpilogue& e, float acc, int64_t m,
                                                      int64_t n, float old_c, float resid)
@@ -534,12 +536,22 @@ template <class Elem, EpilogueTag Tag = EpilogueTag::Generic>
 __device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, float acc, int64_t m,
                                                  int64_t n, const Elem* dst)
 {
-    const float old_c = e.beta != 0.0f ? gemm_epilogue_load<Elem>(dst, n) : 0.0f;
-    const float resid =
-        e.residual != nullptr
-            ? gemm_epilogue_load<Elem>(static_cast<const Elem*>(e.residual), m * e.ldr + n)
-            : 0.0f;
-    return gemm_epilogue_value<Elem, Tag>(e, acc, m, n, old_c, resid);
+    float x = e.alpha * acc;
+    if (e.bias != nullptr) {
+        const auto* b = static_cast<const Elem*>(e.bias);
+        x += gemm_epilogue_load<Elem>(b, e.bias_row ? m : n);
+    }
+    if (e.beta != 0.0f) {
+        x += e.beta * gemm_epilogue_load<Elem>(dst, n);
+    }
+    x = gemm_apply_qdq(e.qdq, x);
+    x = fminf(fmaxf(x, e.min_clip), e.max_clip);
+    x = gemm_activate<Tag>(e, x);
+    if (e.residual != nullptr) {
+        const auto* r = static_cast<const Elem*>(e.residual);
+        x += gemm_epilogue_load<Elem>(r, m * e.ldr + n);
+    }
+    return x;
 }
 
 } // namespace nnops::backend::cuda
