@@ -99,12 +99,12 @@ Status depthwise_conv(const DepthwiseConvAttributes& attrs, TensorView& out,
     NNOPS_TRY(depthwise_conv_validate(attrs, input.desc(), weight.desc(), bias.desc(),
                                       out.desc()));
 
-    // The CPU kernel folds the residual before the epilogue; the CUDA kernel
-    // adds it after, so the pre-activation order is refused rather than applied
-    // on the wrong side.
-    if (ctx.backend != Backend::CPU && attrs.add_to && attrs.residual_pre_activation) {
-        return Status::unsupported;
-    }
+    // Both backends fold a pre-activation residual before the epilogue (the
+    // CUDA vector kernels read the destination into the sum, the CPU does the
+    // same in its epilogue), so the order is honoured rather than refused. It
+    // used to be gated here with the note that CUDA added it after; the kernel
+    // learned the pre-activation form with Conv2D's depthwise route and this
+    // gate outlived it.
 
     const std::span<const TensorView> view_in(ins, n);
     if (ctx.backend == Backend::CPU) {

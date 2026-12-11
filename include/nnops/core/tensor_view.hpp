@@ -364,4 +364,27 @@ private:
     int64_t rank_ = 0;
 };
 
+namespace detail {
+/// True when the view's axes are the storage order with no padding between
+/// them, i.e. one flat index reaches every element by stride alone. A kernel
+/// that assumes "the next group is one group-width further on" needs this: a
+/// pitched row breaks that, and the pitch is only visible here. The CPU's
+/// `is_compact_view` (src/backend/cpu/common/strided_walk.hpp) and the CUDA
+/// movement kernels' `view_is_compact` (move_common.cuh) are the same
+/// predicate; this one lives in `detail` beside the view so an operator entry
+/// can ask it without pulling in either backend header.
+inline bool view_is_compact(const TensorView& v)
+{
+    int64_t want = 1;
+    for (int64_t d = v.rank() - 1; d >= 0; --d) {
+        if (v.shape(d) != 1 && v.stride_elems(d) != want) {
+            return false;
+        }
+        want *= v.shape(d);
+    }
+    return true;
+}
+}  // namespace detail
+
+
 }  // namespace nnops

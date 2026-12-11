@@ -1945,7 +1945,10 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     // slice, so it is the slice's span -- not the pixel count -- that has to fit
     // the int range. `conv_offset_span` is that span.
     if (conv_offset_span(p) >= (int64_t(1) << 30) || p.batch * p.groups > 65535 ||
-        p.ocg <= 0 || act.numel() > (int64_t(1) << 30)) {
+        p.ocg <= 0 || p.icg <= 0 || act.numel() > (int64_t(1) << 30)) {
+        // A reduction of nothing is not a product: the CPU route declines an
+        // input-channel count of zero, and this one used to launch with an
+        // empty k loop and write bias (or the identity) to every output.
         return Status::unsupported;
     }
 

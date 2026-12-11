@@ -17,9 +17,10 @@
 ///     the walk.
 ///
 /// The comparison rules are the CPU's: a strict compare, so a NaN never
-/// replaces a finite value, and the seed is the op's identity (so an all-NaN
-/// row still answers ±1e30 the way the CPU does). Sum and Mean accumulate in
-/// float like the CPU's SIMD path.
+/// replaces a finite value, and the seed is the op's identity -- -inf for a
+/// max and +inf for a min, the values the CPU's ReduceMax/ReduceMin seed with,
+/// so an all-NaN row and a row whose values lie past 1e30 answer the same on
+/// both. Sum and Mean accumulate in float like the CPU's SIMD path.
 ///
 /// f32, f16 and bf16. Workspace: not used.
 
@@ -29,6 +30,7 @@
 #include "nnops/detail/assert.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <span>
 
 namespace nnops::backend::cuda {
@@ -42,9 +44,9 @@ enum RedOp : int { kRedSum = 0, kRedMin = 1, kRedMax = 2, kRedMean = 3 };
 template <int Op> __device__ __forceinline__ float red_init() noexcept
 {
     if constexpr (Op == kRedMin) {
-        return 1e30f;
+        return std::numeric_limits<float>::infinity();
     } else if constexpr (Op == kRedMax) {
-        return -1e30f;
+        return -std::numeric_limits<float>::infinity();
     }
     return 0.0f;
 }
@@ -382,6 +384,49 @@ void reduce_cuda_impl(const ReduceAttributes& attrs, TensorView& output, const T
     }
 }
 
+/// A reduction over an axis with no elements: the CPU stores the op's seed for
+/// every output element -- 0, -inf or +inf, and NaN for a mean -- and the row
+/// and inner walks here returned early, so the destination kept whatever the
+/// arena held. One thread an output element, flat (a compact destination is
+/// what the operator's shape inference produces).
+template <class T, int Op>
+__global__ void reduce_identity_kernel(T* y, int64_t numel)
+{
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < numel) {
+        y[i] = static_cast<T>(red_finish<Op>(red_init<Op>(), 0));
+    }
+}
+
+template <class T>
+Status reduce_empty(TensorView& output, ReduceType type, cudaStream_t stream)
+{
+    if (output.numel() == 0) {
+        return Status::ok;
+    }
+    if (!detail::view_is_compact(output)) {
+        return Status::unsupported;
+    }
+    const int64_t numel = output.numel();
+    const unsigned blocks = static_cast<unsigned>((numel + kCudaBlockSize - 1) / kCudaBlockSize);
+    T* y = output.ptr<T>();
+    switch (to_op(type)) {
+    case kRedMin:
+        reduce_identity_kernel<T, kRedMin><<<blocks, kCudaBlockSize, 0, stream>>>(y, numel);
+        break;
+    case kRedMax:
+        reduce_identity_kernel<T, kRedMax><<<blocks, kCudaBlockSize, 0, stream>>>(y, numel);
+        break;
+    case kRedMean:
+        reduce_identity_kernel<T, kRedMean><<<blocks, kCudaBlockSize, 0, stream>>>(y, numel);
+        break;
+    default:
+        reduce_identity_kernel<T, kRedSum><<<blocks, kCudaBlockSize, 0, stream>>>(y, numel);
+        break;
+    }
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+}
+
 } // anonymous namespace
 
 Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
@@ -427,6 +472,61 @@ Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
     const int64_t last = axes[count - 1];
     for (int64_t d = first; d < last; ++d) {
         if (input.stride_elems(d) != input.shape(d + 1) * input.stride_elems(d + 1)) {
+            return Status::unsupported;
+        }
+    }
+
+    // The walks below step from one output row to the next by one constant
+    // stride, which is only the next row's true distance when the prefix
+    // through the reduced axis is dense. A pitched view -- a padded
+    // channel-last row -- would walk across the gap; the CPU decodes the
+    // offset per axis, so this route declines instead of mis-reading.
+    const auto prefix_dense = [](const TensorView& v, int64_t through) {
+        int64_t want = 1;
+        for (int64_t d = through; d >= 0; --d) {
+            if (v.shape(d) != 1 && v.stride_elems(d) != want) {
+                return false;
+            }
+            want *= v.shape(d);
+        }
+        return true;
+    };
+    if (first > 0 && (!prefix_dense(input, first - 1) || !prefix_dense(output, first - 1))) {
+        return Status::unsupported;
+    }
+
+    // No axes named: ONNX reduces everything, unless the caller asked for the
+    // identity. The CPU copies the input for that form; this route expanded the
+    // empty list to all axes and wrote the total into y[0] of an input-sized
+    // destination.
+    if (attrs.axes.empty() && attrs.noop_with_empty_axes) {
+        if (!detail::view_is_compact(input) || !detail::view_is_compact(output) ||
+            input.numel() != output.numel()) {
+            return Status::unsupported;
+        }
+        const size_t bytes = static_cast<size_t>(input.numel() *
+                                                 static_cast<int64_t>(data_type_size(input.data_type())));
+        if (cudaMemcpyAsync(output.ptr<void>(), input.ptr<void>(), bytes,
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return Status::internal;
+        }
+        return Status::ok;
+    }
+
+    // A reduced axis with no elements: the CPU stores the op's identity.
+    int64_t reduced = 1;
+    for (int64_t d = first; d <= last; ++d) {
+        reduced *= input.shape(d);
+    }
+    if (reduced == 0) {
+        switch (input.data_type()) {
+        case DataType::f32:
+            return reduce_empty<float>(output, attrs.type, stream);
+        case DataType::f16:
+            return reduce_empty<__half>(output, attrs.type, stream);
+        case DataType::bf16:
+            return reduce_empty<__nv_bfloat16>(output, attrs.type, stream);
+        default:
             return Status::unsupported;
         }
     }

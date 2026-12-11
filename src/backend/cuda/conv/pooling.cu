@@ -45,6 +45,7 @@
 #include "nnops/detail/shape_inference.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace nnops::backend::cuda {
 
@@ -99,7 +100,7 @@ __global__ void pooling_flat_kernel(const T* __restrict__ input, T* __restrict__
     float acc[Vec];
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
-        acc[i] = IsMax ? -1e30f : 0.0f;
+        acc[i] = IsMax ? -std::numeric_limits<float>::infinity() : 0.0f;
     }
 
     int64_t valid = 0;
@@ -269,7 +270,7 @@ __global__ void pooling_rows_kernel(const T* __restrict__ input, T* __restrict__
     for (int r = 0; r < ROWS; ++r) {
 #pragma unroll
         for (int i = 0; i < Vec; ++i) {
-            acc[r][i] = IsMax ? -1e30f : 0.0f;
+            acc[r][i] = IsMax ? -std::numeric_limits<float>::infinity() : 0.0f;
         }
     }
 
@@ -400,7 +401,7 @@ __global__ void pooling_linear_kernel(const T* __restrict__ input, T* __restrict
     float acc[Vec];
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
-        acc[i] = is_max ? -1e30f : 0.0f;
+        acc[i] = is_max ? -std::numeric_limits<float>::infinity() : 0.0f;
     }
 
     int64_t valid = 0;
@@ -480,7 +481,7 @@ pooling_global_kernel(const T* __restrict__ input, T* __restrict__ output, int64
     float acc[Vec];
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
-        acc[i] = IsMax ? -1e30f : 0.0f;
+        acc[i] = IsMax ? -std::numeric_limits<float>::infinity() : 0.0f;
     }
 
     if (active) {
@@ -524,9 +525,13 @@ pooling_global_kernel(const T* __restrict__ input, T* __restrict__ output, int64
 
     const int64_t pixels = rows * width;
     if (IsMax) {
+        // The CPU seeds a max with -infinity and answers 0 only when the window
+        // holds no tap at all. This kernel walks the real pixels, so that is
+        // `pixels == 0`; it used to rewrite any result at or below -1e29, which
+        // also caught legitimate maxima (and all-(-inf) rows).
 #pragma unroll
         for (int i = 0; i < Vec; ++i) {
-            acc[i] = (acc[i] <= -1e29f) ? 0.0f : acc[i];
+            acc[i] = (pixels > 0) ? acc[i] : 0.0f;
         }
     } else {
         const float scale = pixels > 0 ? 1.0f / static_cast<float>(pixels) : 0.0f;
@@ -820,7 +825,7 @@ __global__ void pooling_quant_kernel(const InT* __restrict__ input, OutT* __rest
     float acc[Vec];
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
-        acc[i] = IsMax ? -1e30f : 0.0f;
+        acc[i] = IsMax ? -std::numeric_limits<float>::infinity() : 0.0f;
     }
 
     int64_t valid = 0;

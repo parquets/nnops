@@ -128,7 +128,7 @@ __global__ void softmax_kernel(const T* __restrict__ input, T* __restrict__ outp
     // Pass 1 — Block-level max reduction, row into smem when resident
     // ============================================================
 
-    float max_val = -1e30f;
+    float max_val = -std::numeric_limits<float>::infinity();
 
     for (int64_t i = tid * VEC; i < vec_end; i += int64_t(blockDim.x) * VEC) {
         float v[VEC];
@@ -327,7 +327,7 @@ __global__ void softmax_general_kernel(const T* __restrict__ input, T* __restric
         const int64_t y_inner_off = group_offset_out(inner, ii);
 
         // ---- Pass 1: find max, and hold the row when it fits ----
-        float max_val = -1e30f;
+        float max_val = -std::numeric_limits<float>::infinity();
         for (int64_t k = tid; k < D; k += blockDim.x) {
             const float x = s_load(&input[base + inner_off + k * in_axis_stride]);
             max_val = fmaxf(max_val, x);
@@ -431,7 +431,12 @@ void softmax_cuda_impl(const SoftmaxAttributes& attrs, TensorView& output,
 
     const int64_t norm_size = X.shape(axis);
 
-    if (contiguous_axis && norm_size > 0) {
+    // The contiguous walk steps from one group to the next by a constant
+    // group width, which is only the group's true distance when neither view
+    // carries a row pitch: a padded channel-last row jumps further along. The
+    // CPU takes its strided route for that case; so does this entry, through
+    // the general kernel below (both offsets there are decoded per axis).
+    if (contiguous_axis && norm_size > 0 && detail::view_is_compact(X) && detail::view_is_compact(output)) {
         const int64_t num_rows = X.numel() / norm_size;
 
         const int block_size = std::min(static_cast<int>(norm_size), kCudaBlockSize);
