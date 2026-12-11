@@ -151,12 +151,9 @@ inline TOut matmul_int8_requant(int32_t acc, float requant_scale, int32_t zp_out
     const float zpf = static_cast<float>(zp_out);
     const float x =
         std::min(std::max(static_cast<float>(acc) * requant_scale, kMin - zpf), kMax - zpf);
-    // std::round, i.e. FCVTAS: nearest, ties away from zero. The
-    // `trunc(x + copysign(0.5, x))` form this used to be is not the same
-    // function — the add rounds, so a value a hair under a `.5` boundary can
-    // come out one higher here than in the vectorised pass, which converts
-    // straight to int. That showed up as a single differing output element.
-    return static_cast<TOut>(std::lround(x) + zp_out);
+    // ONNX QuantizeLinear: round the quotient nearest-even, then add the zero
+    // point. The vector pass and the arch `requantize_8` do the same.
+    return static_cast<TOut>(static_cast<int32_t>(std::nearbyintf(x)) + zp_out);
 }
 
 /// The s8 form, so a call site needs no template argument.
@@ -165,11 +162,13 @@ inline int8_t matmul_int8_requant(int32_t acc, float requant_scale, int32_t zp_o
     return matmul_int8_requant<int8_t>(acc, requant_scale, zp_out);
 }
 
-/// (s_a / s_out) · s_b: folding the output scale into s_a leaves one multiply per
-/// element even when the weight scale is per-channel.
+/// (s_a · s_b) / s_out: the association ORT's QLinearConv uses
+/// (`input_scale * weight_scale / output_scale`). Folding the output scale into
+/// one of the two scales first is the same product but rounds differently and
+/// flips a code at a tie.
 inline float matmul_int8_requant_scale(float s_a, float s_b, float out_scale) noexcept
 {
-    return (s_a / out_scale) * s_b;
+    return (s_a * s_b) / out_scale;
 }
 
 // =========================================================================
@@ -196,17 +195,6 @@ struct Int8EpilogueRow {
     bool compensate;         ///< the −coef_zp·zp_b[n] half is live
     bool col_term;           ///< the −coef_rb·r_b[n] half is live
 };
-
-#if defined(NNOPS_ARCH_X86_64)
-/// std::round semantics in f32 — nearest, ties away from zero. AVX2 only offers
-/// ties-to-even: add ±0.5, rebuilt from the sign bit, and let the caller
-/// truncate. Exact for |x| <= 255, the span the caller's clamp leaves.
-inline __m256 int8_round_away_f32(__m256 x) noexcept
-{
-    const __m256 half = _mm256_or_ps(_mm256_and_ps(x, _mm256_set1_ps(-0.0f)), _mm256_set1_ps(0.5f));
-    return _mm256_add_ps(x, half);
-}
-#endif
 
 /// Compensate, bias and relu one output row of the raw int32 accumulator, in place.
 inline void int8_epilogue_row_s32(int32_t* c, int64_t n0, int64_t n1,
@@ -363,7 +351,14 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
     const bool biased = (p.bias != 0);
     const bool col_biased = (p.col_bias != nullptr);
     // s_a / s_out once per row: a per-channel weight scale is then one multiply.
-    const float row_k = static_cast<float>(p.s_a) / static_cast<float>(p.out_scale);
+    // The per-channel requant multiplier is `(s_a * s_w) / s_out`, the
+    // association ORT's QLinearConv uses: its real multiplier is
+    // `input_scale * weight_scale / output_scale`. Folding differently —
+    // `(s_a / s_out) * s_w` or `(s_w / s_out) * s_a` — is the same product but
+    // rounds to a different f32 and flips a code at a tie.
+    const float s_af = static_cast<float>(p.s_a);
+    const float out_f = static_cast<float>(p.out_scale);
+    const float req_scalar = (s_af * p.s_b_scalar) / out_f;
     const float zpf = static_cast<float>(p.zp_out);
     int64_t n = n0;
 #if defined(NNOPS_ARCH_X86_64)
@@ -371,8 +366,9 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
     const __m256i vczp = _mm256_set1_epi32(coef_zp);
     const __m256i vbias = _mm256_set1_epi32(p.bias);
     const __m256i vzp = _mm256_set1_epi32(p.zp_out);
-    const __m256 vk = _mm256_set1_ps(row_k);
-    const __m256 vreq = _mm256_set1_ps(row_k * p.s_b_scalar);
+    const __m256 vsa = _mm256_set1_ps(s_af);
+    const __m256 vout = _mm256_set1_ps(out_f);
+    const __m256 vreq = _mm256_set1_ps(req_scalar);
     const __m256 vmin = _mm256_set1_ps(kMin - zpf);
     const __m256 vmax = _mm256_set1_ps(kMax - zpf);
     for (; n + 8 <= n1; n += 8) {
@@ -400,9 +396,13 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
         }
 
         __m256 f = _mm256_cvtepi32_ps(v);
-        f = _mm256_mul_ps(f, p.s_b ? _mm256_mul_ps(vk, _mm256_loadu_ps(p.s_b + n)) : vreq);
+        f = _mm256_mul_ps(
+            f, p.s_b ? _mm256_div_ps(_mm256_mul_ps(vsa, _mm256_loadu_ps(p.s_b + n)), vout) :
+                       vreq);
         f = _mm256_min_ps(_mm256_max_ps(f, vmin), vmax);
-        const __m256i q = _mm256_add_epi32(_mm256_cvttps_epi32(int8_round_away_f32(f)), vzp);
+        // Round the rescaled value nearest-even, then add the zero point (ONNX
+        // QuantizeLinear order). `cvtps` is the nearest-even convert.
+        const __m256i q = _mm256_add_epi32(_mm256_cvtps_epi32(f), vzp);
         const __m128i i16 =
             _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
         __m128i v8;
@@ -418,16 +418,18 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
     const int32x4_t vczp = vdupq_n_s32(coef_zp);
     const int32x4_t vbias = vdupq_n_s32(p.bias);
     const int32x4_t vzp = vdupq_n_s32(p.zp_out);
-    const float32x4_t vk = vdupq_n_f32(row_k);
-    const float32x4_t vreq = vdupq_n_f32(row_k * p.s_b_scalar);
+    const float32x4_t vsa = vdupq_n_f32(s_af);
+    const float32x4_t vout = vdupq_n_f32(out_f);
+    const float32x4_t vreq = vdupq_n_f32(req_scalar);
     const float32x4_t vmin = vdupq_n_f32(kMin - zpf);
     const float32x4_t vmax = vdupq_n_f32(kMax - zpf);
     // With a zero output zero point the store's own saturating narrowing lands
     // on exactly the clamp's bytes, so the float min/max and the integer add are
-    // dead — the three instructions a requantizing store can drop. FCVTAS
-    // saturates, so an out-of-range product still lands on the destination's
-    // end. The choice is branched once per row: a live branch
-    // inside the loop measured the saving back.
+    // dead — the three instructions a requantizing store can drop. The
+    // saturating narrowing handles an out-of-range product either way. The
+    // rounding is nearest-even, like the rest of the quantize paths. The choice
+    // is branched once per row: a live branch inside the loop measured the
+    // saving back.
     const auto rows = [&](auto clamp_tag) {
         for (int64_t j = n0; j + 4 <= n1; j += 4) {
             int32x4_t v = vld1q_s32(c + j);
@@ -449,14 +451,15 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
             }
 
             float32x4_t f = vcvtq_f32_s32(v);
-            f = vmulq_f32(f, p.s_b ? vmulq_f32(vk, vld1q_f32(p.s_b + j)) : vreq);
-            // FCVTAS: nearest, ties away from zero — exactly std::round.
+            f = vmulq_f32(
+                f, p.s_b ? vdivq_f32(vmulq_f32(vsa, vld1q_f32(p.s_b + j)), vout) : vreq);
+            // Nearest-even, then the zero point (ONNX QuantizeLinear order).
             int32x4_t q;
             if constexpr (decltype(clamp_tag)::value) {
                 f = vminq_f32(vmaxq_f32(f, vmin), vmax);
-                q = vaddq_s32(vcvtaq_s32_f32(f), vzp);
+                q = vaddq_s32(vcvtnq_s32_f32(f), vzp);
             } else {
-                q = vcvtaq_s32_f32(f);
+                q = vcvtnq_s32_f32(f);
             }
             const int16x4_t i16 = vqmovn_s32(q);
             if constexpr (kU8) {
@@ -493,7 +496,7 @@ inline void int8_epilogue_row_quant(const int32_t* c, TOut* out, int64_t n0, int
         if (p.relu) {
             v = std::max(v, 0);
         }
-        const float req = row_k * (p.s_b ? p.s_b[n] : p.s_b_scalar);
+        const float req = (s_af * (p.s_b ? p.s_b[n] : p.s_b_scalar)) / out_f;
         out[n] = matmul_int8_requant<TOut>(v, req, p.zp_out);
     }
 }
@@ -506,11 +509,12 @@ template <typename T> using vec_for = decltype(v_load(std::declval<const T*>()))
 /// overloads of v_set1 and v_zero; every type is a min/max decomposition, so one
 /// kernel serves f32x8, f16x8 and all backends.
 /// The Q→DQ round trip on eight f32 lanes — apply_epilogue_qdq's vector twin,
-/// lane for lane (division, nearest-even, then the clamp to the storage range).
+/// lane for lane (round the quotient nearest-even, add the zero point, then the
+/// clamp to the storage range).
 inline v_f32x8 apply_epilogue_qdq_vec(const Epilogue& ep, v_f32x8 vx)
 {
     const v_f32x8 z = v_set1_f32x8(static_cast<float>(ep.qdq_zero_point));
-    vx = v_round_even(v_fmadd(vx, v_set1_f32x8(1.0f / ep.qdq_scale), z));
+    vx = v_add(v_round_even(v_mul(vx, v_set1_f32x8(1.0f / ep.qdq_scale))), z);
     vx = v_min(v_max(vx, v_set1_f32x8(static_cast<float>(ep.qdq_min))),
                v_set1_f32x8(static_cast<float>(ep.qdq_max)));
     return v_mul(v_sub(vx, z), v_set1_f32x8(ep.qdq_scale));
@@ -532,6 +536,22 @@ inline bool epilogue_vector_exact(const Epilogue& ep) noexcept
     default:
         return false;
     }
+}
+
+/// The gate for a *floating-point* destination: an fp pass stores the
+/// dequantized value as-is, so the vector form's f32-level differences from
+/// std::erf/std::exp are invisible to the operator's contract — and the fp
+/// write-back routes already apply exactly this form (apply_epilogue_row), so
+/// the same graph gives the same values whether it rode the fp or the int8
+/// route. Only the exact GELU takes the wider gate today; the other
+/// transcendental activations stay on the scalar loop until their bit-exact
+/// tests move to the fp route's tolerance.
+///
+/// An integer destination keeps `epilogue_vector_exact` in both cases: its
+/// requantize turns the last bits into a code, and a tie must not move.
+inline bool epilogue_vector_fp_out(const Epilogue& ep) noexcept
+{
+    return epilogue_vector_exact(ep) || ep.type == EpilogueActivateType::GeluExact;
 }
 
 template <typename T>
@@ -946,9 +966,11 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
             }
         }
         // A cheap activation (the min/max forms) folds into vectors exactly,
-        // round trip and clip included; the transcendental ones keep the
-        // scalar lane loop, which computes the epilogue in its own order.
-        const bool vec_epi = epilogue_vector_exact(ep);
+        // round trip and clip included. An fp destination also takes the exact
+        // GELU's vector form — the fp routes write the same value — while the
+        // integer destination keeps the scalar lane loop, whose codes a
+        // requantize tie may depend on.
+        const bool vec_epi = kIntOut ? epilogue_vector_exact(ep) : epilogue_vector_fp_out(ep);
         if (vec_epi) {
             f = apply_epilogue_vec(ep, static_cast<const float*>(nullptr), v_f32x8(f)).val;
         } else {
@@ -993,20 +1015,22 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
     const bool biased = (p.bias != 0.0f);
     const bool col_biased = (p.col_bias != nullptr);
     alignas(16) float fbuf[4];
-    for (; n + 4 <= n1; n += 4) {
-        int32x4_t v = vld1q_s32(c + n);
+    // The integer stages and the dequantize, four lanes at a time. The 8-lane
+    // loop below runs it twice per step; the 4-lane loop runs it once.
+    const auto deq4 = [&](int64_t at) -> float32x4_t {
+        int32x4_t v = vld1q_s32(c + at);
         if (p.col_term) {
-            v = vsubq_s32(v, vmulq_s32(vcrb, vld1q_s32(p.r_b + n)));
+            v = vsubq_s32(v, vmulq_s32(vcrb, vld1q_s32(p.r_b + at)));
         }
         if (p.compensate) {
-            const int32x4_t zps = p.zp_b ? vld1q_s32(p.zp_b + n) : vdupq_n_s32(p.zp_b_scalar);
+            const int32x4_t zps =
+                p.zp_b ? vld1q_s32(p.zp_b + at) : vdupq_n_s32(p.zp_b_scalar);
             v = vsubq_s32(v, vmulq_s32(vczp, zps));
         }
         if (p.row_off != 0) {
             v = vaddq_s32(v, vrow);
         }
-
-        const float32x4_t sb = p.s_b ? vld1q_f32(p.s_b + n) : vsbs;
+        const float32x4_t sb = p.s_b ? vld1q_f32(p.s_b + at) : vsbs;
         const float32x4_t vscale = vmulq_f32(vsa, sb);
         float32x4_t f = vmulq_f32(vcvtq_f32_s32(v), vscale);
         if (biased) {
@@ -1015,24 +1039,51 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         if (col_biased) {
             if constexpr (std::is_same_v<TBias, half>) {
                 f = vaddq_f32(
-                    f, vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(p.col_bias + n))));
+                    f, vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(p.col_bias + at))));
             } else {
-                f = vaddq_f32(f, vld1q_f32(p.col_bias + n));
+                f = vaddq_f32(f, vld1q_f32(p.col_bias + at));
             }
         }
         if (p.col_bias_i32 != nullptr) {
-            f = vaddq_f32(f, vmulq_f32(vcvtq_f32_s32(vld1q_s32(p.col_bias_i32 + n)), vscale));
+            f = vaddq_f32(f, vmulq_f32(vcvtq_f32_s32(vld1q_s32(p.col_bias_i32 + at)), vscale));
         }
         if constexpr (!kIntOut) {
             if (p.residual) {
                 if constexpr (std::is_same_v<TOut, half>) {
-                    f = vaddq_f32(f,
-                                  vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(out + n))));
+                    f = vaddq_f32(
+                        f, vcvt_f32_f16(vld1_f16(reinterpret_cast<const __fp16*>(out + at))));
                 } else {
-                    f = vaddq_f32(f, vld1q_f32(out + n));
+                    f = vaddq_f32(f, vld1q_f32(out + at));
                 }
             }
         }
+        return f;
+    };
+
+    if constexpr (!kIntOut) {
+        // The fp destination's transcendental activations (today the exact
+        // GELU) run eight lanes at a time through the f32x8 helpers — the same
+        // vector form the x86 twin and the fp write-back routes use, so the
+        // erf fit replaces std::erf exactly as it does there. The integer
+        // destination keeps the 4-lane body: its requantize turns the last
+        // bits into a code, and a tie must not move.
+        if (!epilogue_vector_exact(ep) && epilogue_vector_fp_out(ep)) {
+            for (; n + 8 <= n1; n += 8) {
+                const v_f32x8 f = apply_epilogue_vec(
+                    ep, static_cast<const float*>(nullptr), v_f32x8(deq4(n), deq4(n + 4)));
+                if constexpr (std::is_same_v<TOut, half>) {
+                    vst1_f16(reinterpret_cast<__fp16*>(out + n), vcvt_f16_f32(f.lo));
+                    vst1_f16(reinterpret_cast<__fp16*>(out + n + 4), vcvt_f16_f32(f.hi));
+                } else {
+                    vst1q_f32(out + n, f.lo);
+                    vst1q_f32(out + n + 4, f.hi);
+                }
+            }
+        }
+    }
+
+    for (; n + 4 <= n1; n += 4) {
+        float32x4_t f = deq4(n);
         // See the x86 twin: the min/max epilogues stay in vectors (the round
         // trip and the clip included); the rest keep the scalar lane loop.
         const bool vec_epi = epilogue_vector_exact(ep);
@@ -1126,12 +1177,12 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         // apply_epilogue clips; it runs after the round trip it also applies.
         f = nnops::apply_epilogue(ep, f);
         if constexpr (kIntOut) {
-            // The vector path's arithmetic, lane for lane: fma into the
-            // destination's grid, nearest-even, saturated.
+            // The vector path's arithmetic, lane for lane: round the quotient
+            // nearest-even, add the zero point, saturate.
             constexpr int32_t kLo = std::is_same_v<TOut, uint8_t> ? 0 : -128;
             constexpr int32_t kHi = std::is_same_v<TOut, uint8_t> ? 255 : 127;
-            const float q = std::fma(f, 1.0f / p.out_scale, static_cast<float>(p.out_zp));
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(std::nearbyintf(f * (1.0f / p.out_scale))) +
+                         p.out_zp;
             qi = std::min(std::max(qi, kLo), kHi);
             out[n] = static_cast<TOut>(qi);
         } else {

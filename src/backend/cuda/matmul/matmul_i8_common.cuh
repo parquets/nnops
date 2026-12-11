@@ -126,9 +126,6 @@ namespace detail {
 template <class Elem> __device__ inline float i8_to_float(Elem x) { return float(x); }
 template <> __device__ inline float i8_to_float<float>(float x) { return x; }
 
-/// round(x) with ties away from zero, the scalar/vector epilogue's rule.
-__device__ inline float i8_round_away(float x) { return truncf(x + copysignf(0.5f, x)); }
-
 /// The compensated value, exactly as `matmul_int8_compensate` expresses it:
 /// raw − zp_a·R_b[n] − (R_a[m] − K·zp_a)·zp_b[n]. `a_shift` moves the whole
 /// formula into the domain the accumulator was built in (0 for the u8 MMA, -128
@@ -146,17 +143,19 @@ __device__ inline int32_t i8_compensate(GemmI8Params q, int32_t raw, int m, int 
 }
 
 /// The s8/u8 requant, spelled so the f32 product, the clamp, the rounding and
-/// the convert match `matmul_int8_requant`.
+/// the convert match `matmul_int8_requant`. @p mult is `(s_a * s_w) / s_out`,
+/// ORT's QLinearConv association, formed by the caller.
 template <class TOut>
-__device__ inline TOut i8_requant(int32_t acc, float row_k, float s_b, float zp_out)
+__device__ inline TOut i8_requant(int32_t acc, float mult, float zp_out)
 {
     constexpr float kMin = std::is_same_v<TOut, uint8_t> ? 0.0f : -128.0f;
     constexpr float kMax = std::is_same_v<TOut, uint8_t> ? 255.0f : 127.0f;
-    const float req = row_k * s_b;
     const float zpf = zp_out;
-    float x = float(acc) * req;
+    float x = float(acc) * mult;
     x = fminf(fmaxf(x, kMin - zpf), kMax - zpf);
-    return static_cast<TOut>(int32_t(i8_round_away(x)) + int32_t(zpf));
+    // Nearest-even, then the zero point: ONNX QuantizeLinear's order, which
+    // the CPU's matmul_int8_requant and arch requantize_8 also use.
+    return static_cast<TOut>(int32_t(rintf(x)) + int32_t(zpf));
 }
 
 /// The integer destination's value: the compensated accumulate, the int32 bias,
@@ -182,9 +181,9 @@ __device__ inline int32_t i8_requant_value(const GemmI8Params& q, int32_t v, int
 {
     const float s_am = q.sc_a != nullptr ? q.sc_a[m] : q.sc_a_scalar;
     const float s_bn = q.sc_b != nullptr ? q.sc_b[n] : q.sc_b_scalar;
-    const float row_k = s_am / q.out_scale;
-    return q.out == I8OutKind::S8 ? int32_t(i8_requant<int8_t>(v, row_k, s_bn, float(q.out_zp))) :
-                                    int32_t(i8_requant<uint8_t>(v, row_k, s_bn, float(q.out_zp)));
+    const float mult = (s_am * s_bn) / q.out_scale;
+    return q.out == I8OutKind::S8 ? int32_t(i8_requant<int8_t>(v, mult, float(q.out_zp))) :
+                                    int32_t(i8_requant<uint8_t>(v, mult, float(q.out_zp)));
 }
 
 /// The dequantizing destination's value: the compensated accumulate scaled by

@@ -421,7 +421,7 @@ inline void mma_i8_sme_epi(int mc, int nc, int kc, TOut* out, int64_t ldm, const
     }                                                                                     \
     out_ = svadd_s32_x(                                                                   \
         pg_,                                                                              \
-        svcvt_s32_f32_x(pg_, svrinta_f32_x(                                               \
+        svcvt_s32_f32_x(pg_, svrintn_f32_x(                                               \
                                  pg_, svmul_f32_x(pg_, svcvt_f32_s32_x(pg_, out_), (sc_)))), \
         vzp);                                                                             \
     out_ = svclamp_s32(out_, vkmin, vkmax)
@@ -498,7 +498,7 @@ inline void mma_i8_sme_epi(int mc, int nc, int kc, TOut* out, int64_t ldm, const
 
 /// The requantizing store for an 8-bit destination:
 ///
-///     out[m,n] = sat(round_away((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
+///     out[m,n] = sat(round_even((acc + bias[n]) * ((s_a * s_b[n]) / s_out)) + zp_out)
 ///
 /// with Relu folded into a floor of zero on the integer side, exactly as the
 /// int8 row pass does it. Same preconditions as the float form.
@@ -506,8 +506,8 @@ template <class TOut>
 __arm_locally_streaming __arm_new("za") __attribute__((target("+sme2")))
 inline void mma_i8_sme_epi_i8(int mc, int nc, int kc, TOut* out, int64_t ldm, const int8_t* a,
                               const int8_t* b, int64_t b_block_stride, const float* s_b,
-                              float s_b_scalar, float row_k, const int32_t* col_bias,
-                              int32_t zp_out, bool relu) noexcept
+                              float s_b_scalar, float s_a, float out_scale,
+                              const int32_t* col_bias, int32_t zp_out, bool relu) noexcept
 {
     constexpr bool kU8 = std::is_same_v<TOut, uint8_t>;
     // A 32x32 output block: four ZA tiles as a 2x2 grid, two m halves by two n
@@ -519,7 +519,8 @@ inline void mma_i8_sme_epi_i8(int mc, int nc, int kc, TOut* out, int64_t ldm, co
     // before the rounding — the same result, one instruction.
     const svint32_t vkmin = svdup_n_s32(kU8 ? 0 : -128);
     const svint32_t vkmax = svdup_n_s32(kU8 ? 255 : 127);
-    const svfloat32_t vrowk = svdup_n_f32(row_k);
+    const svfloat32_t vsa = svdup_n_f32(s_a);
+    const svfloat32_t vout = svdup_n_f32(out_scale);
     const svint32_t vzp = svdup_n_s32(zp_out);
     const svint32_t vzero = svdup_n_s32(0);
     const int m_blocks = (mc + kBlockM - 1) / kBlockM;
@@ -543,10 +544,17 @@ inline void mma_i8_sme_epi_i8(int mc, int nc, int kc, TOut* out, int64_t ldm, co
             static_cast<int64_t>(n0 % sme_nr_max) / sme_za_n * 64;
         const int8_t* const bp = b + b_blk;
         const int c1 = n0 + sme_za_n;
-        const svfloat32_t sc0 = svmul_f32_x(s0, vrowk,
-                                            s_b ? svld1_f32(s0, s_b + n0) : svdup_n_f32(s_b_scalar));
+        // (s_a * s_b) / s_out, ORT's QLinearConv association.
+        const svfloat32_t sc0 =
+            svdiv_f32_x(s0,
+                        svmul_f32_x(s0, vsa,
+                                    s_b ? svld1_f32(s0, s_b + n0) : svdup_n_f32(s_b_scalar)),
+                        vout);
         const svfloat32_t sc1 =
-            svmul_f32_x(s1, vrowk, s_b ? svld1_f32(s1, s_b + c1) : svdup_n_f32(s_b_scalar));
+            svdiv_f32_x(s1,
+                        svmul_f32_x(s1, vsa,
+                                    s_b ? svld1_f32(s1, s_b + c1) : svdup_n_f32(s_b_scalar)),
+                        vout);
         const svint32_t bi0 = col_bias ? svld1_s32(s0, col_bias + n0) : svdup_n_s32(0);
         const svint32_t bi1 = (col_bias && t1) ? svld1_s32(s1, col_bias + c1) : svdup_n_s32(0);
 

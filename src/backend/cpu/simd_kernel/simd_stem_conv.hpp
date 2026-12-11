@@ -565,8 +565,8 @@ inline void stem_pack_w_i8(int8_t* NNOPS_RESTRICT dst, const int8_t* NNOPS_RESTR
 ///
 /// @p bias_adj and @p scale are folded once per call (`try_stem_i8`): the
 /// integer add is associative and stays inside int32, and `scale` is the same
-/// `row_k·s_b` product the row epilogue forms per vector, so folding changes
-/// no byte. Both are indexed by output channel and never null.
+/// `(s_a·s_b)/s_out` product the row epilogue forms per vector, so folding
+/// changes no byte. Both are indexed by output channel and never null.
 template <class TAct, class TOut, int IC, int K>
 void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, int64_t in_rs,
                       const int8_t* NNOPS_RESTRICT wpack,
@@ -621,8 +621,8 @@ void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, 
             // point the saturating narrow is the clamp, exactly as in the row
             // epilogue.
             const int32x4_t qv =
-                zp_out != 0 ? vaddq_s32(vcvtaq_s32_f32(vminq_f32(vmaxq_f32(f, vmin), vmax)), vzp) :
-                              vcvtaq_s32_f32(f);
+                zp_out != 0 ? vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(f, vmin), vmax)), vzp) :
+                              vcvtnq_s32_f32(f);
             lane[q] = vqmovn_s32(qv);
         }
         TOut* const d = orow + ow * OC + oc0;

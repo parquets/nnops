@@ -841,27 +841,18 @@ inline constexpr auto mma_direct_fns_i8 =
 //
 // One call covers the whole K, so no int32 tile reaches memory. The math is
 // int8_epilogue_row_quant's x86 path verbatim — clamp the float to the
-// destination's range first, round away from zero by adding ±0.5 before a
-// truncating convert, then the two saturating packs — so a fused store and a
-// separate row pass agree bit for bit. `col_bias` is the per-column int32 bias
-// with the caller's shift folded in; on this arch the panel's `-128·Σb` seed is
-// already the whole A-side correction, so nothing else joins it here.
-
-/// std::round semantics in f32 — nearest, ties away from zero (AVX2 only has
-/// ties-to-even).
-inline __m256 i8_round_away_ps(__m256 x) noexcept
-{
-    const __m256 half = _mm256_or_ps(_mm256_and_ps(x, _mm256_set1_ps(-0.0f)),
-                                     _mm256_set1_ps(0.5f));
-    return _mm256_add_ps(x, half);
-}
+// destination's range first, round the quotient nearest-even, add the zero
+// point, then the two saturating packs — so a fused store and a separate row
+// pass agree bit for bit. `col_bias` is the per-column int32 bias with the
+// caller's shift folded in; on this arch the panel's `-128·Σb` seed is already
+// the whole A-side correction, so nothing else joins it here.
 
 /// The per-column scale and bias of one eight-column group, zeroing the dead
 /// lanes of a ragged last group instead of reading past the table.
 template <int NG>
 NNOPS_FORCEINLINE void
-i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 (&tb)[NG], __m256 vk, __m256 vreq,
-             const float* s_b, const int32_t* col_bias, const float* tail_bias,
+i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 (&tb)[NG], __m256 vsa, __m256 vout,
+             __m256 vreq, const float* s_b, const int32_t* col_bias, const float* tail_bias,
              int live) noexcept
 {
     for (int g = 0; g < NG; ++g) {
@@ -869,13 +860,13 @@ i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 (&tb)[NG], __m256 vk, _
         if (s_b == nullptr) {
             sc[g] = vreq;
         } else if (col + 8 <= live) {
-            sc[g] = _mm256_mul_ps(vk, _mm256_loadu_ps(s_b + col));
+            sc[g] = _mm256_div_ps(_mm256_mul_ps(vsa, _mm256_loadu_ps(s_b + col)), vout);
         } else {
             alignas(32) float sv[8] = {};
             for (int c = 0; c < 8 && col + c < live; ++c) {
                 sv[c] = s_b[col + c];
             }
-            sc[g] = _mm256_mul_ps(vk, _mm256_loadu_ps(sv));
+            sc[g] = _mm256_div_ps(_mm256_mul_ps(vsa, _mm256_loadu_ps(sv)), vout);
         }
         if (col_bias == nullptr) {
             bi[g] = _mm256_setzero_si256();
@@ -927,24 +918,28 @@ i8_storeq_x86(TOut* dst, int live, __m256i v, __m256 vscale, __m256i vbias, __m2
             f = _mm256_add_ps(f, vtb);
         }
         if (tail->qdq_scale > 0.0f) {
+            // QuantizeLinear order: round the quotient, then add the zero
+            // point. Folding zp into the fma rounds `q + zp` and loses the
+            // fraction a large zp needs for the rounding.
             const __m256 z = _mm256_set1_ps(static_cast<float>(tail->qdq_zp));
-            __m256 k = _mm256_fmadd_ps(f, _mm256_set1_ps(tail->inv_qdq_scale), z);
-            k = _mm256_round_ps(k, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m256 k = _mm256_round_ps(_mm256_mul_ps(f, _mm256_set1_ps(tail->inv_qdq_scale)),
+                                       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            k = _mm256_add_ps(k, z);
             k = _mm256_min_ps(
                 _mm256_max_ps(k, _mm256_set1_ps(static_cast<float>(tail->qdq_min))),
                 _mm256_set1_ps(static_cast<float>(tail->qdq_max)));
             f = _mm256_mul_ps(_mm256_sub_ps(k, z), _mm256_set1_ps(tail->qdq_scale));
         }
-        __m256 d = _mm256_fmadd_ps(f, _mm256_set1_ps(tail->inv_out_scale),
-                                   _mm256_set1_ps(static_cast<float>(tail->out_zp)));
+        __m256 d = _mm256_round_ps(_mm256_mul_ps(f, _mm256_set1_ps(tail->inv_out_scale)),
+                                   _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        d = _mm256_add_ps(d, _mm256_set1_ps(static_cast<float>(tail->out_zp)));
         d = _mm256_min_ps(
             _mm256_max_ps(d, _mm256_set1_ps(static_cast<float>(tail->out_lo))),
             _mm256_set1_ps(static_cast<float>(tail->out_hi)));
-        q = _mm256_cvttps_epi32(
-            _mm256_round_ps(d, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        q = _mm256_cvtps_epi32(d);
     } else {
         f = _mm256_min_ps(_mm256_max_ps(f, vfmin), vfmax);
-        q = _mm256_add_epi32(_mm256_cvttps_epi32(i8_round_away_ps(f)), vzp);
+        q = _mm256_add_epi32(_mm256_cvtps_epi32(f), vzp);
     }
     const __m128i i16 =
         _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
@@ -1002,7 +997,7 @@ template <int MR, class TOut>
 NNOPS_FORCEINLINE void
 mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t ldm,
                         const int8_t* NNOPS_RESTRICT A, const int8_t* NNOPS_RESTRICT B, int ldb,
-                        const float* s_b, float s_b_scalar, float row_k,
+                        const float* s_b, float s_b_scalar, float s_a, float out_scale,
                         const int32_t* col_bias, int32_t zp_out, bool relu,
                         const Int8EpiTail* tail) noexcept
 {
@@ -1016,8 +1011,10 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
     const int ldb_panel = mma_i8_panel_stride(ldb, kbytes);
     constexpr float kLo = std::is_same_v<TOut, uint8_t> ? 0.0f : -128.0f;
     constexpr float kHi = std::is_same_v<TOut, uint8_t> ? 255.0f : 127.0f;
-    const __m256 vk = _mm256_set1_ps(row_k);
-    const __m256 vreq = _mm256_set1_ps(row_k * s_b_scalar);
+    // (s_a * s_b) / s_out, ORT's QLinearConv association.
+    const __m256 vsa = _mm256_set1_ps(s_a);
+    const __m256 vout = _mm256_set1_ps(out_scale);
+    const __m256 vreq = _mm256_set1_ps((s_a * s_b_scalar) / out_scale);
     const float zpf = static_cast<float>(zp_out);
     const __m256 vfmin = _mm256_set1_ps(kLo - zpf);
     const __m256 vfmax = _mm256_set1_ps(kHi - zpf);
@@ -1031,7 +1028,7 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         __m256 sc[2];
         __m256i bi[2];
         __m256 tb[2];
-        i8_col_q_x86<2>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+        i8_col_q_x86<2>(sc, bi, tb, vsa, vout, vreq, s_b ? s_b + n : nullptr,
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, 16);
         for (int r = 0; r < MR; ++r) {
@@ -1050,7 +1047,7 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         __m256 sc[2];
         __m256i bi[2];
         __m256 tb[2];
-        i8_col_q_x86<2>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+        i8_col_q_x86<2>(sc, bi, tb, vsa, vout, vreq, s_b ? s_b + n : nullptr,
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
@@ -1066,7 +1063,7 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         __m256 sc[1];
         __m256i bi[1];
         __m256 tb[1];
-        i8_col_q_x86<1>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+        i8_col_q_x86<1>(sc, bi, tb, vsa, vout, vreq, s_b ? s_b + n : nullptr,
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
@@ -1079,7 +1076,7 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
 /// The kernel signature the requantizing rungs are dispatched through.
 template <class TOut>
 using MmaI8EpiFn = void (*)(int, int, int, TOut*, int64_t, const int8_t*, const int8_t*, int,
-                            const float*, float, float, const int32_t*, int32_t, bool,
+                            const float*, float, float, float, const int32_t*, int32_t, bool,
                             const Int8EpiTail*);
 
 /// The requantizing rungs, consumed by matmul_helper.cpp; rows are {6,4,1}.

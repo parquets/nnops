@@ -888,6 +888,50 @@ NNOPS_TEST(matmul_epilogue_qdq_clip_order) {
     NNOPS_EXPECT_NEAR(relu_buf[0], 102.0f, 1e-6f);
     NNOPS_EXPECT_NEAR(relu_buf[1], 0.0f, 1e-6f);
 }
+
+/// The QDQ epilogue has the same order as QuantizeLinear: round the quotient,
+/// then add the zero point. Folding the zero point into the fma rounds
+/// `x/scale + zp`; with a large zp the f32 sum loses the fraction. The value is
+/// the MobileNetV3 SE case — 0.05834212 / 0.007778957 = 7.4999924, so the code
+/// is 131 and the round trip reads back (131 - 124) * scale. The fma form
+/// rounds 131.5 to even and produced 132 (one extra quantization step).
+NNOPS_TEST(matmul_epilogue_qdq_rounds_before_zero_point) {
+    constexpr float kScale = 0.007778957f;
+    constexpr float kX = 0.05834212f;
+
+    // The scalar stage first, then the same value through a MatMul epilogue
+    // wide enough to reach the vector pass.
+    nnops::Epilogue ep{};
+    ep.qdq_scale = kScale;
+    ep.qdq_zero_point = 124;
+    ep.qdq_min = 0;
+    ep.qdq_max = 255;
+    const float expected = (131.0f - 124.0f) * kScale;
+    NNOPS_EXPECT_NEAR(nnops::apply_epilogue(ep, kX), expected, 1e-7f);
+
+    const int64_t ashape[] = {1, 1};
+    const int64_t bshape[] = {1, 8};
+    float a_data[1] = {1.0f};
+    float b_data[8] = {kX, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    TensorView a(ashape, DataType::f32, a_data);
+    TensorView b(bshape, DataType::f32, b_data);
+
+    MatMulAttributes attrs{};
+    attrs.epilogue = ep;
+    const TensorDesc arr[] = {a.desc(), b.desc()};
+    auto descs = matmul_out_desc(attrs, arr);
+    NNOPS_EXPECT_EQ(descs.size(), 1u);
+    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+    auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
+    const TensorView ins[] = {a, b};
+    matmul_run(attrs, output, ins);
+
+    NNOPS_EXPECT_NEAR(out_buf[0], expected, 1e-7f);
+    for (size_t i = 1; i < out_buf.size(); ++i) {
+        NNOPS_EXPECT_NEAR(out_buf[i], 0.0f, 1e-7f);
+    }
+}
+
 NNOPS_TEST(matmul_epilogue_relu_with_beta) {
     // A: [1, 2], B: [2, 2]  →  C: [1, 2]
     const int64_t ashape[] = {1, 2};

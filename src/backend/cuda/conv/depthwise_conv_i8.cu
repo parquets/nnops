@@ -113,7 +113,7 @@ __device__ __forceinline__ OutT dw_i8_finish(const DwI8Geom& g, int64_t gc, int3
             f = gemm_finish_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min,
                                      g.ep_max, f);
             int32_t qi =
-                int32_t(nearbyintf(__fmaf_rn(f, 1.0f / g.out_scale, float(g.out_zp))));
+                int32_t(nearbyintf(f * (1.0f / g.out_scale))) + g.out_zp;
             if constexpr (std::is_same_v<OutT, uint8_t>) {
                 qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
             } else {
@@ -127,7 +127,8 @@ __device__ __forceinline__ OutT dw_i8_finish(const DwI8Geom& g, int64_t gc, int3
         if (g.relu) {
             v = v < 0 ? 0 : v;
         }
-        return detail::i8_requant<OutT>(v, s_w / g.out_scale, g.sc_x, float(g.out_zp));
+        // (s_a * s_w) / s_out, ORT's QLinearConv association.
+        return detail::i8_requant<OutT>(v, (g.sc_x * s_w) / g.out_scale, float(g.out_zp));
     } else {
         float f = float(v) * (s_w * g.sc_x);
         if (bias != nullptr) {

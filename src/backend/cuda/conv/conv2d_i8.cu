@@ -33,6 +33,7 @@
 #include "conv2d_i8.cuh"
 #include "../matmul/matmul_i8_common.cuh"
 #include "../matmul/matmul_i8_ptx.cuh" // I8TileShape + the PTX helpers
+#include "../quant_activation.cuh"
 
 namespace nnops::backend::cuda {
 namespace {
@@ -388,7 +389,8 @@ __device__ inline int32_t conv_i8_out_code(const ConvParams& p, int gi, int n, i
     }
     f = gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
                              p.max_clip, f);
-    int32_t qi = int32_t(nearbyintf(__fmaf_rn(f, 1.0f / p.out_scale, float(p.out_zp))));
+    int32_t qi =
+        int32_t(nearbyintf(f * (1.0f / p.out_scale))) + p.out_zp;
     if (p.out_kind == int(I8OutKind::U8)) {
         qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
     } else {
@@ -701,12 +703,15 @@ void conv_gemm_i8_kernel(ConvParams p)
                             }
                             const float s_w =
                                 p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
-                            const float row_k = s_w / p.out_scale;
+                            // (s_a * s_w) / s_out, ORT's QLinearConv
+                            // association. Folding differently rounds to a
+                            // different f32 and flips a code at a tie.
+                            const float mult = (p.sc_x * s_w) / p.out_scale;
                             code = kind == I8OutKind::S8
                                        ? int32_t(detail::i8_requant<int8_t>(
-                                             v, row_k, p.sc_x, float(p.out_zp)))
+                                             v, mult, float(p.out_zp)))
                                        : int32_t(detail::i8_requant<uint8_t>(
-                                             v, row_k, p.sc_x, float(p.out_zp)));
+                                             v, mult, float(p.out_zp)));
                         }
                         if (kind == I8OutKind::S8) {
                             reinterpret_cast<int8_t*>(srow)[cs + cc] = int8_t(code);
@@ -873,10 +878,11 @@ __global__ void conv_i8_splitk_reduce_kernel(ConvParams p)
                 p.bias != nullptr ? static_cast<const int32_t*>(p.bias) + gi : nullptr;
             const int32_t q = conv_i8_out_int(p, n, v, bias32);
             const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
-            const float row_k = s_w / p.out_scale;
+            // (s_a * s_w) / s_out, ORT's QLinearConv association.
+            const float mult = (p.sc_x * s_w) / p.out_scale;
             code = kind == I8OutKind::S8
-                       ? int32_t(detail::i8_requant<int8_t>(q, row_k, p.sc_x, float(p.out_zp)))
-                       : int32_t(detail::i8_requant<uint8_t>(q, row_k, p.sc_x, float(p.out_zp)));
+                       ? int32_t(detail::i8_requant<int8_t>(q, mult, float(p.out_zp)))
+                       : int32_t(detail::i8_requant<uint8_t>(q, mult, float(p.out_zp)));
         }
         if (kind == I8OutKind::S8) {
             *conv_out_addr<int8_t>(p, out_base, pixel, n) = int8_t(code);
@@ -968,7 +974,7 @@ template <class AElem> void launch_conv_i8(ConvParams& p, cudaStream_t stream)
 Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
-    const TensorView& act = inputs[0];
+    TensorView act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
@@ -983,6 +989,20 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
         }
         return Status::unsupported;
     };
+    // A floating-point activation against a quantized weight is the QDQ graph's
+    // unoptimized form: quantize it with its own per-tensor parameters first,
+    // exactly as the CPU's `materialize_plane` does, then run the integer
+    // kernel. The scratch is freed on the same stream after the launch.
+    DevScratch act_scratch;
+    {
+        const Status qs = quantize_activation_view(
+            act, attrs.act_quant_dtype, act_scratch,
+            static_cast<cudaStream_t>(ctx.cuda_stream));
+        if (is_error(qs)) {
+            return unsupported("dynamic activation");
+        }
+    }
+
     const DataType adt = act.data_type();
     if (adt != DataType::u8 && adt != DataType::s8) {
         return unsupported("activation dtype");

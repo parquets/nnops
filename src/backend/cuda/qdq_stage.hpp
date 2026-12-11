@@ -39,18 +39,17 @@ inline QdqStage make_qdq_stage(const Epilogue& ep) noexcept
 
 #if defined(__CUDACC__)
 /// The round trip on one scalar — the device twin of
-/// nnops::apply_epilogue_qdq. An fma into the quantize grid, a nearest-even
-/// round, the storage clamp, then back out; identity when disabled.
-/// `nearbyintf` is nearest-even under the default rounding mode, and
-/// `__fmaf_rn` keeps the multiply and add fused, so the folded chain and the
-/// separate kernels agree on the boundary cases.
+/// nnops::apply_epilogue_qdq. QuantizeLinear rounds the quotient and *then*
+/// adds the zero point; folding zp into the fma rounds `x/scale + zp`, and with
+/// a large zero point the f32 sum loses the fractional bits the rounding needs.
+/// The explicit clamp below is to the storage range, after the zero point.
 __device__ inline float gemm_apply_qdq(const QdqStage& q, float x)
 {
     if (!(q.scale > 0.0f)) {
         return x;
     }
     const float z = static_cast<float>(q.zero_point);
-    float v = nearbyintf(__fmaf_rn(x, 1.0f / q.scale, z));
+    float v = nearbyintf(x * (1.0f / q.scale)) + z;
     v = fminf(fmaxf(v, static_cast<float>(q.min)), static_cast<float>(q.max));
     return (v - z) * q.scale;
 }

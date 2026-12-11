@@ -63,7 +63,8 @@ inline void quant_store_int8(v_f32x8 vr, void* y_row, int64_t off, int64_t pack,
     alignas(32) float ftmp[8];
     v_store(ftmp, vr);
     for (int lane = 0; lane < pack; ++lane) {
-        int32_t q = static_cast<int32_t>(std::lround(ftmp[lane]));
+        // Nearest-even, like every other quantize path (ONNX QuantizeLinear).
+        int32_t q = static_cast<int32_t>(std::nearbyintf(ftmp[lane]));
         quant_write_int8(y_row, out_dtype, off + lane, q);
     }
 }

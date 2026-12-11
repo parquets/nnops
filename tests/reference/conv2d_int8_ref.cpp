@@ -29,13 +29,16 @@ namespace nnops::backend::cpu::reference {
 
 namespace {
 
-/// float → integer storage, the same arithmetic as quant_kernel::quantization.
+/// float → integer storage, the same arithmetic as quant_kernel::quantization:
+/// round the quotient nearest-even, then add the (integer) zero point. Folding
+/// the zero point into the multiply rounds `x/scale + zp` instead, and a large
+/// zp loses the fraction the rounding needs.
 template <class QInt>
 inline QInt quantize_value(float x, float inv_scale, float zero) noexcept {
     constexpr int32_t qmin = std::is_same_v<QInt, uint8_t> ? 0 : -128;
     constexpr int32_t qmax = std::is_same_v<QInt, uint8_t> ? 255 : 127;
-    const float v = std::fmaf(x, inv_scale, zero);
-    int32_t q = static_cast<int32_t>(std::nearbyintf(v));
+    int32_t q = static_cast<int32_t>(std::nearbyintf(x * inv_scale)) +
+                static_cast<int32_t>(zero);
     q = std::min(std::max(q, qmin), qmax);
     return static_cast<QInt>(q);
 }
@@ -184,11 +187,11 @@ void conv2d_int8_ref_impl(const Conv2DAttributes& attrs,
                             if (attrs.epilogue.type == EpilogueActivateType::Relu) {
                                 v = std::max(v, 0);
                             }
-                            // (s_x / s_out) · s_w — the epilogue's own order.
-                            // The other way round is the same number up to a
-                            // ulp, which is enough to move an element sitting on
-                            // a rounding boundary, so the reference has to spell
-                            // it the way int8_epilogue_row_quant does.
+                            // (s_x · s_w) / s_out — the epilogue's own order,
+                            // which is also ORT's QLinearConv association. A
+                            // different fold is the same number up to a ulp,
+                            // which is enough to move an element on a rounding
+                            // boundary, so the reference spells it the same way.
                             const float req =
                                 matmul_int8_requant_scale(s_x, s_w, oc_out_scale);
                             out_ptr[out_idx] = matmul_int8_requant<TOut>(v, req, oc_zp_out);

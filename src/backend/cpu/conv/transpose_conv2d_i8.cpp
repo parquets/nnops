@@ -213,8 +213,6 @@ void requant_oc_row_i8(TOut* dp, const Src* rp, int64_t nc, const int32_t* bias,
     const __m256i vzp = _mm256_set1_epi32(zp_out);
     const __m256 vmin = _mm256_set1_ps(kMin - zpf);
     const __m256 vmax = _mm256_set1_ps(kMax - zpf);
-    const __m256 vsign = _mm256_set1_ps(-0.0f);
-    const __m256 vhalf = _mm256_set1_ps(0.5f);
     for (; c + 8 <= nc; c += 8) {
         __m256i v = v_acc_to_i32(rp + c);
         if (bias) {
@@ -225,8 +223,8 @@ void requant_oc_row_i8(TOut* dp, const Src* rp, int64_t nc, const int32_t* bias,
         }
         __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_loadu_ps(req + c));
         f = _mm256_min_ps(_mm256_max_ps(f, vmin), vmax);
-        f = _mm256_add_ps(f, _mm256_or_ps(_mm256_and_ps(f, vsign), vhalf));
-        const __m256i q = _mm256_add_epi32(_mm256_cvttps_epi32(f), vzp);
+        // Round nearest-even, then add the zero point.
+        const __m256i q = _mm256_add_epi32(_mm256_cvtps_epi32(f), vzp);
         const __m128i i16 =
             _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
         const __m128i v8 = kU8 ? _mm_packus_epi16(i16, i16) : _mm_packs_epi16(i16, i16);
@@ -246,7 +244,7 @@ void requant_oc_row_i8(TOut* dp, const Src* rp, int64_t nc, const int32_t* bias,
         }
         float32x4_t f = vmulq_f32(vcvtq_f32_s32(v), vld1q_f32(req + c));
         f = vminq_f32(vmaxq_f32(f, vmin), vmax);
-        const int32x4_t q = vaddq_s32(vcvtaq_s32_f32(f), vzp);
+        const int32x4_t q = vaddq_s32(vcvtnq_s32_f32(f), vzp);
         const int16x4_t i16 = vqmovn_s32(q);
         if constexpr (kU8) {
             const uint8x8_t v8 = vqmovun_s16(vcombine_s16(i16, i16));

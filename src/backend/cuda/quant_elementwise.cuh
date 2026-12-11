@@ -87,10 +87,12 @@ __device__ inline float dequant(uint8_t x, const RowParam& p) noexcept
     return fmaf(static_cast<float>(x), p.scale, p.neg_zero_scale);
 }
 
-/// f32 → s8/u8: scale and shift, round to nearest even, saturate.
+/// f32 → s8/u8: scale, round the quotient to nearest even, add the zero point,
+/// saturate (ONNX QuantizeLinear order). Folding the zero point into the fma
+/// would round `x/scale + zp` and lose the fraction a large zp needs.
 template <class T> __device__ inline T requant(float v, const RowParam& p) noexcept
 {
-    const float q = rintf(fmaf(v, p.inv_scale, p.zero));
+    const float q = rintf(v * p.inv_scale) + p.zero;
     if constexpr (std::is_same_v<T, int8_t>) {
         return static_cast<int8_t>(fminf(fmaxf(q, -128.0f), 127.0f));
     } else {

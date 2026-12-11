@@ -326,12 +326,12 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
                         if constexpr (kFpOut) {
                             s_store(dst + c, v);
                         } else {
-                            const float q =
-                                std::nearbyintf(std::fma(v, 1.0f / out_scale, out_zero));
+                            const int32_t q =
+                                static_cast<int32_t>(std::nearbyintf(v * (1.0f / out_scale))) +
+                                static_cast<int32_t>(out_zero);
                             constexpr int32_t kLo = std::is_same_v<OutT, uint8_t> ? 0 : -128;
                             constexpr int32_t kHi = std::is_same_v<OutT, uint8_t> ? 255 : 127;
-                            const int32_t qi =
-                                std::min(std::max(static_cast<int32_t>(q), kLo), kHi);
+                            const int32_t qi = std::min(std::max(q, kLo), kHi);
                             dst[c] = static_cast<OutT>(qi);
                         }
                     }

@@ -190,6 +190,50 @@ NNOPS_TEST(quantize_linear_u8_zp) {
     NNOPS_EXPECT_EQ(static_cast<int>(out_buf[2]), 127);
 }
 
+/// QuantizeLinear is `saturate(round(x / scale) + zero_point)`: the quotient is
+/// rounded first, the (integer) zero point added after. Folding the zero point
+/// into the scaling fma computes `round(x / scale + zp)` instead; with a large
+/// zp the f32 sum cannot carry the fraction the rounding needs.
+///
+/// This is the MobileNetV3 SE value that used to flip a code: x = 0.05834212,
+/// scale = 0.007778957, zp = 124. The quotient is 7.4999924, so the code is
+/// 7 + 124 = 131. The fma form rounds f32(7.4999924 + 124) = 131.5 to even and
+/// produces 132 — one code, which then propagates through the fc1 layer.
+///
+/// Three lengths cover the 32-wide, 16-wide and scalar-tail paths.
+NNOPS_TEST(quantize_linear_round_before_zero_point) {
+    constexpr float kScale = 0.007778957f;
+    constexpr float kX = 0.05834212f;
+    constexpr uint8_t kZp = 124;
+
+    for (const int64_t n : {32, 16, 8}) {
+        std::vector<float> in_buf(static_cast<size_t>(n), 0.0f);
+        in_buf[0] = kX;
+        const int64_t shape[] = {n};
+        TensorView input(shape, DataType::f32, in_buf.data());
+
+        QuantLinearAttributes attrs;
+        attrs.output_dtype = DataType::u8;
+
+        std::vector<uint8_t> out_buf(static_cast<size_t>(n));
+        TensorView output(shape, DataType::u8, out_buf.data());
+
+        float scale_data[] = {kScale};
+        uint8_t zp_data[] = {kZp};
+        const int64_t s_shape[] = {1};
+        TensorView scale(s_shape, DataType::f32, scale_data);
+        TensorView zp(s_shape, DataType::u8, zp_data);
+
+        const TensorView ins[] = {input, scale, zp};
+        quantize_linear(attrs, output, ins[0], ins[1], ins[2]);
+
+        NNOPS_EXPECT_EQ(static_cast<int>(out_buf[0]), 131);
+        for (int64_t i = 1; i < n; ++i) {
+            NNOPS_EXPECT_EQ(static_cast<int>(out_buf[static_cast<size_t>(i)]), 124);
+        }
+    }
+}
+
 NNOPS_TEST(quantize_linear_2d_per_channel) {
     const int64_t shape[] = {2, 3};
     float in_data[] = {0.0f, 1.0f, 2.0f, 10.0f, 11.0f, 12.0f};

@@ -106,8 +106,7 @@ inline QuantParams per_channel(const float* scale, const int32_t* zp, int64_t n)
 int32_t quant_int(float x, float inv_scale, int32_t zp, bool u8) {
     const int32_t qmin = u8 ? 0 : -128;
     const int32_t qmax = u8 ? 255 : 127;
-    const float v = std::fmaf(x, inv_scale, static_cast<float>(zp));
-    int32_t q = static_cast<int32_t>(std::nearbyintf(v));
+    int32_t q = static_cast<int32_t>(std::nearbyintf(x * inv_scale)) + zp;
     return std::min(std::max(q, qmin), qmax);
 }
 
@@ -2656,11 +2655,11 @@ NNOPS_TEST(conv2d_i8_folded_output_matches_chain) {
         // The chain, spelled exactly as the folded kernel computes it: the
         // quantize's fma and nearest-even, the clip, the requantize.
         auto chain = [&](float x) {
-            float q = std::nearbyintf(std::fma(x, 1.0f / s.s1, static_cast<float>(s.z1)));
+            float q = std::nearbyintf(x * (1.0f / s.s1)) + static_cast<float>(s.z1);
             q = std::min(std::max(q, 0.0f), 255.0f);
             float v = (q - static_cast<float>(s.z1)) * s.s1;
             v = std::min(std::max(v, s.lo), s.hi);
-            float r = std::nearbyintf(std::fma(v, 1.0f / s.s2, static_cast<float>(s.z2)));
+            float r = std::nearbyintf(v * (1.0f / s.s2)) + static_cast<float>(s.z2);
             r = std::min(std::max(r, 0.0f), 255.0f);
             return static_cast<uint8_t>(r);
         };
@@ -2831,14 +2830,14 @@ NNOPS_TEST(conv2d_i8_tailed_store_matches_chain) {
         }
 
         auto chain = [&](float x) {
-            float q = std::nearbyintf(std::fma(x, 1.0f / s.s1, static_cast<float>(s.z1)));
+            float q = std::nearbyintf(x * (1.0f / s.s1)) + static_cast<float>(s.z1);
             q = std::min(std::max(q, 0.0f), 255.0f);
             float v = (q - static_cast<float>(s.z1)) * s.s1;
             v = std::min(std::max(v, s.lo), s.hi);
             if (s.relu) {
                 v = std::max(v, 0.0f);
             }
-            float r = std::nearbyintf(std::fma(v, 1.0f / s.s2, static_cast<float>(s.z2)));
+            float r = std::nearbyintf(v * (1.0f / s.s2)) + static_cast<float>(s.z2);
             r = std::min(std::max(r, 0.0f), 255.0f);
             return static_cast<uint8_t>(r);
         };

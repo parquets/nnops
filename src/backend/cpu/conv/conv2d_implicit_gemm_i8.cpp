@@ -265,7 +265,6 @@ template <class TAct, class TOut> struct I8ConvCtx {
     Int8EpiTail epi_tail{};
     /// The activation's scale for the fused store: s_a when the tail is live
     /// (value domain), else s_a / s_out.
-    float epi_row_k = 0.0f;
 
     int64_t a_pack_stride = 0; ///< packed-A panels at the front of the A region
     int64_t acc_size = 0; ///< per-slot int32 accumulator elements
@@ -426,15 +425,16 @@ template <class TAct, class TOut> void pack_i8_sme_weight_shared(I8ConvCtx<TAct,
 #endif
 }
 
-/// The final code a value maps to: nearest-even(fma(v, 1/s_out, zp)) — the
-/// tailed store's own last fma, so a clip bound's code is exactly where the
-/// store lands when the bound is hit. Clamped to the type's codes here, so an
-/// extreme bound cannot overflow the cast.
+/// The final code a value maps to: nearest-even(v / s_out) + zp — the store's
+/// own order, so a clip bound's code is exactly where the store lands when the
+/// bound is hit. Clamped to the type's codes here, so an extreme bound cannot
+/// overflow the cast.
 inline int32_t i8_out_code(float v, float inv_scale, int32_t zp, int32_t lo, int32_t hi)
 {
-    const float c = std::nearbyintf(std::fma(v, inv_scale, static_cast<float>(zp)));
-    return static_cast<int32_t>(std::min(std::max(c, static_cast<float>(lo)),
-                                         static_cast<float>(hi)));
+    const float c = std::nearbyintf(v * inv_scale);
+    return static_cast<int32_t>(
+        std::min(std::max(c + static_cast<float>(zp), static_cast<float>(lo)),
+                 static_cast<float>(hi)));
 }
 
 template <class TAct, class TOut>
@@ -669,10 +669,9 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     }
 
     // The fused store's tail. A live tail moves the store into the value
-    // domain (the fp row pass's own arithmetic), so the caller's `row_k` is the
-    // activation's scale instead of scale / s_out.
+    // domain: the caller passes s_a with an output scale of 1, so the epilogue
+    // forms `s_a * s_w` and the tail applies `1 / s_out` at the end.
     c.epi_tail = {};
-    c.epi_row_k = c.s_x / c.out_scale;
     if (c.epi_i8_kern) {
         if (attrs.epilogue.qdq_scale > 0.0f) {
             c.epi_tail.qdq_scale = attrs.epilogue.qdq_scale;
@@ -708,7 +707,6 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
             }
             c.epi_tail.out_lo = std::max(kLo, std::min(kHi, lo));
             c.epi_tail.out_hi = std::max(kLo, std::min(kHi, hi));
-            c.epi_row_k = c.s_x;
         }
     }
 }
@@ -844,9 +842,13 @@ bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int6
         }
         if constexpr (I8ConvCtx<TAct, TOut>::kIntOut) {
             if (c.epi_i8) {
+                // A live tail keeps the store in the value domain (the tail
+                // applies 1/s_out itself), so the multiplier is s_a alone.
+                const bool value_domain = c.epi_tail.qdq_scale > 0.0f || c.epi_tail.clip;
                 tile_mma_pack_i8_sme_epi_i8(
                     mc, static_cast<int>(ocnc), kdim4, fdst, static_cast<int64_t>(c.OC),
-                    sme_a, b_panel, c.sme.slot_max, sb_ptr, c.qw->scale, c.s_x / c.out_scale,
+                    sme_a, b_panel, c.sme.slot_max, sb_ptr, c.qw->scale, c.s_x,
+                    value_domain ? 1.0f : c.out_scale,
                     c.b_i32 ? c.b_i32 + g * c.oc_per_group + ocn : nullptr, c.out_zp,
                     c.attrs->epilogue.type == EpilogueActivateType::Relu);
                 return true;
@@ -876,9 +878,13 @@ bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int6
                 tile_pack_lhs_i8(false, mc, kdim4, a_pack, static_cast<int>(ldd_a), a.ptr,
                                  a.lda, c.a_biased);
             }
+            // A live tail keeps the store in the value domain (the tail
+            // applies 1/s_out itself), so the multiplier is s_a alone.
+            const bool value_domain = c.epi_tail.qdq_scale > 0.0f || c.epi_tail.clip;
             tile_mma_pack_i8_epi(mc, static_cast<int>(ocnc), kdim4, fdst,
                                  static_cast<int64_t>(c.OC), a_pack, b_panel, /*ldb=*/0, sb_ptr,
-                                 c.qw->scale, c.epi_row_k, col_bias_i32, c.out_zp,
+                                 c.qw->scale, c.s_x, value_domain ? 1.0f : c.out_scale,
+                                 col_bias_i32, c.out_zp,
                                  c.attrs->epilogue.type == EpilogueActivateType::Relu,
                                  tail);
             return true;
@@ -1411,7 +1417,6 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
             out_scale = epilogue_quant_scale(attrs.epilogue, 0);
             zp_out = epilogue_quant_zero(attrs.epilogue, 0);
         }
-        const float row_k = static_cast<float>(s_x) / static_cast<float>(out_scale);
         const bool relu = ep == EpilogueActivateType::Relu;
 
         const TAct* const in = input.ptr<TAct>();
@@ -1430,15 +1435,17 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
                                        r_b.data());
             // The per-channel epilogue constants, once per call: the bias and
             // the zero-point withdrawal combine into one int32 vector, and the
-            // row scale is the same `row_k·s_b` product the GEMM epilogue
-            // forms per vector. Integer adds are associative here and the
-            // float product is formed in the same order, so folding is exact.
+            // row scale is the same `(s_a·s_b)/s_out` product the GEMM
+            // epilogue forms per vector. Integer adds are associative here and
+            // the float product is formed in the same order, so folding is
+            // exact.
             std::vector<int32_t> bias_adj(static_cast<size_t>(OC));
             std::vector<float> scale(static_cast<size_t>(OC));
             for (int64_t oc = 0; oc < OC; ++oc) {
                 const size_t o = static_cast<size_t>(oc);
                 bias_adj[o] = (bias != nullptr ? bias[oc] : 0) - coef * r_b[o];
-                scale[o] = row_k * (s_b != nullptr ? s_b[oc] : s_b_scalar);
+                // (s_a * s_w) / s_out, ORT's QLinearConv association.
+                scale[o] = (s_x * (s_b != nullptr ? s_b[oc] : s_b_scalar)) / out_scale;
             }
             ctx.cpu.run(0, N * OH, [&](int64_t t) {
                 const int64_t n = t / OH;

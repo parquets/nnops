@@ -240,22 +240,22 @@ void tile_mma_pack_i8_sme_epi(int mc, int nc, int kc, float* out, int64_t ldm,
 
 void tile_mma_pack_i8_sme_epi_i8(int mc, int nc, int kc, int8_t* out, int64_t ldm,
                                  const int8_t* packed_a, const int8_t* b, int64_t block_stride,
-                                 const float* s_b, float s_b_scalar, float row_k,
+                                 const float* s_b, float s_b_scalar, float s_a, float out_scale,
                                  const int32_t* col_bias, int32_t zp_out, bool relu)
 {
     aarch64::mma_i8_sme_epi_i8<int8_t>(mc, nc, kc, out, ldm, packed_a, b,
                                        block_stride > 0 ? block_stride : 0, s_b, s_b_scalar,
-                                       row_k, col_bias, zp_out, relu);
+                                       s_a, out_scale, col_bias, zp_out, relu);
 }
 
 void tile_mma_pack_i8_sme_epi_i8(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
                                  const int8_t* packed_a, const int8_t* b, int64_t block_stride,
-                                 const float* s_b, float s_b_scalar, float row_k,
+                                 const float* s_b, float s_b_scalar, float s_a, float out_scale,
                                  const int32_t* col_bias, int32_t zp_out, bool relu)
 {
     aarch64::mma_i8_sme_epi_i8<uint8_t>(mc, nc, kc, out, ldm, packed_a, b,
                                         block_stride > 0 ? block_stride : 0, s_b, s_b_scalar,
-                                        row_k, col_bias, zp_out, relu);
+                                        s_a, out_scale, col_bias, zp_out, relu);
 }
 
 void tile_mma_pack_i8_sme_epi(int mc, int nc, int kc, half* out, int64_t ldm,
@@ -502,7 +502,7 @@ namespace {
 template <class TOut>
 void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
                                const int8_t* packed_a, const int8_t* packed_b, int ldb,
-                               const float* s_b, float s_b_scalar, float row_k,
+                               const float* s_b, float s_b_scalar, float s_a, float out_scale,
                                const int32_t* col_bias, int32_t zp_out, bool relu,
                                const Int8EpiTail* tail)
 {
@@ -518,7 +518,7 @@ void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
     int m = 0;
     walk_levels_exact(m, mc, MR_I8, [&](int level, int s) {
         fns[level](s, nc, kc, out + m * ldm, ldm, packed_a, packed_b, ldb, s_b, s_b_scalar,
-                   row_k, col_bias, zp_out, relu, tail);
+                   s_a, out_scale, col_bias, zp_out, relu, tail);
         packed_a += ldd_a;
     });
 }
@@ -526,22 +526,22 @@ void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
 
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, int8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
-                          const float* s_b, float s_b_scalar, float row_k,
+                          const float* s_b, float s_b_scalar, float s_a, float out_scale,
                           const int32_t* col_bias, int32_t zp_out, bool relu,
                           const Int8EpiTail* tail)
 {
     tile_mma_pack_i8_epi_impl<int8_t>(mc, nc, kc, out, ldm, packed_a, packed_b, ldb, s_b,
-                                      s_b_scalar, row_k, col_bias, zp_out, relu, tail);
+                                      s_b_scalar, s_a, out_scale, col_bias, zp_out, relu, tail);
 }
 
 void tile_mma_pack_i8_epi(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
                           const int8_t* packed_a, const int8_t* packed_b, int ldb,
-                          const float* s_b, float s_b_scalar, float row_k,
+                          const float* s_b, float s_b_scalar, float s_a, float out_scale,
                           const int32_t* col_bias, int32_t zp_out, bool relu,
                           const Int8EpiTail* tail)
 {
     tile_mma_pack_i8_epi_impl<uint8_t>(mc, nc, kc, out, ldm, packed_a, packed_b, ldb, s_b,
-                                       s_b_scalar, row_k, col_bias, zp_out, relu, tail);
+                                       s_b_scalar, s_a, out_scale, col_bias, zp_out, relu, tail);
 }
 #endif
 

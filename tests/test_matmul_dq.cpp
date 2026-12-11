@@ -191,8 +191,7 @@ template <class QInt>
 QInt quant_one(float x, float scale, int32_t zp) {
     constexpr int32_t qmin = std::is_same_v<QInt, uint8_t> ? 0 : -128;
     constexpr int32_t qmax = std::is_same_v<QInt, uint8_t> ? 255 : 127;
-    int32_t q = static_cast<int32_t>(std::nearbyintf(std::fmaf(x, 1.0f / scale,
-                                                              static_cast<float>(zp))));
+    int32_t q = static_cast<int32_t>(std::nearbyintf(x * (1.0f / scale))) + zp;
     q = std::min(std::max(q, qmin), qmax);
     return static_cast<QInt>(q);
 }
@@ -661,6 +660,41 @@ NNOPS_TEST(matmul_dq_epilogue) {
     run(EpilogueActivateType::Tanh);
     run(EpilogueActivateType::None, 0.0f, -3.0f, 5.0f);       // clip only
     run(EpilogueActivateType::Sigmoid, 0.0f, -0.5f, 1.5f);    // clip + activation
+}
+
+NNOPS_TEST(matmul_dq_epilogue_gelu_exact) {
+    // The exact GELU on an fp destination rides the vector epilogue — the form
+    // the fp write-back routes already apply — so the kernel's erf is the
+    // vector fit, not std::erf, and the comparison is the fp route's
+    // tolerance (test_matmul's matmul_epilogue_gelu_exact uses the same 1e-5).
+    // Before the wider gate this case took the scalar lane loop; the model
+    // timings showed the scalar erf costing more than the int8 GEMM saved on
+    // wide-N MLP tiles (DepthAnything fc1).
+    constexpr int64_t M = 11, K = 33, N = 17;
+    Quad q = make_quad(M, K, N, 113);
+    TensorView a = make_q(M, K, DataType::f32, q.a.data(),
+                          per_token(q.a_s.data(), q.a_zp.data(), M));
+    TensorView b = make_q(K, N, DataType::s8, q.b.data(),
+                          per_channel(q.b_s.data(), q.b_zp.data(), N));
+
+    MatMulAttributes attrs{};
+    attrs.epilogue.type = EpilogueActivateType::GeluExact;
+    const TensorDesc arr[] = {a.desc(), b.desc()};
+    auto descs = matmul_out_desc(attrs, arr);
+
+    std::vector<float> got(static_cast<size_t>(descs[0].numel()));
+    std::vector<float> want(got.size());
+    TensorView output = test::make_channel_first(descs[0], got.data());
+    TensorView ref_out = test::make_channel_first(descs[0], want.data());
+    const TensorView ins[] = {a, b};
+    matmul_run(attrs, output, ins);
+    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ref_out, ins, {});
+
+    // N = 17 leaves the last column out of the vector run, so the scalar tail
+    // (std::erf) is covered by the same comparison.
+    for (size_t i = 0; i < got.size(); ++i) {
+        NNOPS_EXPECT_NEAR(got[i], want[i], 1e-5f * std::max(1.0f, std::abs(want[i])));
+    }
 }
 
 // ============================================================

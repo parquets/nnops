@@ -81,8 +81,7 @@ QuantParams per_channel(const float* scale, const int32_t* zp, int64_t n) {
 int32_t quant_int(float x, float inv_scale, int32_t zp, bool u8) {
     const int32_t qmin = u8 ? 0 : -128;
     const int32_t qmax = u8 ? 255 : 127;
-    const float v = std::fmaf(x, inv_scale, static_cast<float>(zp));
-    int32_t q = static_cast<int32_t>(std::nearbyintf(v));
+    int32_t q = static_cast<int32_t>(std::nearbyintf(x * inv_scale)) + zp;
     return std::min(std::max(q, qmin), qmax);
 }
 

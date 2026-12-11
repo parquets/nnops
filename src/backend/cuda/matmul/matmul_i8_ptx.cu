@@ -202,13 +202,13 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
             const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
             const int32_t P0 = zp0;
             const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
-            const float rk0 = (q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar) / rq_out;
+            const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
             const int32_t zp8 =
                 lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
             const int32_t P8 = zp8;
             const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
-            const float rk8 =
-                lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) / rq_out : 0.0f;
+            const float sa8 =
+                lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
 #pragma unroll
             for (int j = 0; j < NA; ++j) {
                 const int gn = n_tile + warp_n * WN + j * 8 + cn;
@@ -225,6 +225,11 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 const int32_t S1 = hi ? (zp_b != nullptr ? zp_b[gn + 1] : zp_b_scalar) : 0;
                 const int32_t B1 = (hi && bias32 != nullptr) ? bias32[gn + 1] : 0;
                 const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
+                // (s_a * s_b) / s_out, ORT's QLinearConv association.
+                const float m00 = (sa0 * sb0) / rq_out;
+                const float m01 = (sa0 * sb1) / rq_out;
+                const float m80 = (sa8 * sb0) / rq_out;
+                const float m81 = (sa8 * sb1) / rq_out;
                 if (wide) {
                     const int32_t v0 = vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu);
                     const int32_t v1 = hi ? vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu) : 0;
@@ -255,33 +260,31 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                     const uint8_t b0 = uint8_t(
                         s8out ?
                             int32_t(detail::i8_requant<int8_t>(
-                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), rk0, sb0, rq_zp)) :
+                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), m00, rq_zp)) :
                             int32_t(detail::i8_requant<uint8_t>(
-                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), rk0, sb0, rq_zp)));
+                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), m00, rq_zp)));
                     const uint8_t b1 =
                         hi ? uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
                                                  vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu),
-                                                 rk0, sb1, rq_zp)) :
+                                                 m01, rq_zp)) :
                                              int32_t(detail::i8_requant<uint8_t>(
                                                  vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu),
-                                                 rk0, sb1, rq_zp))) :
+                                                 m01, rq_zp))) :
                              uint8_t(0);
                     const uint8_t b2 =
                         lo8 ? uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
                                                   vint(acc[i][j][2], P8, Q8, R0, S0, B0, q.relu),
-                                                  rk8, sb0, rq_zp)) :
+                                                  m80, rq_zp)) :
                                               int32_t(detail::i8_requant<uint8_t>(
                                                   vint(acc[i][j][2], P8, Q8, R0, S0, B0, q.relu),
-                                                  rk8, sb0, rq_zp))) :
+                                                  m80, rq_zp))) :
                               uint8_t(0);
                     const uint8_t b3 =
                         (lo8 && hi) ?
                             uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
-                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), rk8,
-                                                sb1, rq_zp)) :
+                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), m81, rq_zp)) :
                                             int32_t(detail::i8_requant<uint8_t>(
-                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), rk8,
-                                                sb1, rq_zp))) :
+                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), m81, rq_zp))) :
                             uint8_t(0);
                     int8_t* const row8 = rb + 8 * gp.ldc;
                     if (pair2 && hi) {

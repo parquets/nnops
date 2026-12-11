@@ -34,8 +34,8 @@ inline QInt quantize_value(float x, float inv_scale, float zero) noexcept
 {
     constexpr int32_t qmin = std::is_same_v<QInt, uint8_t> ? 0 : -128;
     constexpr int32_t qmax = std::is_same_v<QInt, uint8_t> ? 255 : 127;
-    const float v = std::fmaf(x, inv_scale, zero);
-    int32_t q = static_cast<int32_t>(std::nearbyintf(v));
+    int32_t q = static_cast<int32_t>(std::nearbyintf(x * inv_scale)) +
+                static_cast<int32_t>(zero);
     q = std::min(std::max(q, qmin), qmax);
     return static_cast<QInt>(q);
 }

@@ -50,16 +50,19 @@ using nnops::backend::cpu::float_to_half;
 /// Quantize 16 floats (4×__m128) to 16 int8, natural order.
 template <bool Q_U8>
 inline __m128i quant_block16_f32_i8(__m128 d0, __m128 d1, __m128 d2, __m128 d3, __m128 inv_scale,
-                                    __m128 zero) noexcept
+                                    __m128i zero) noexcept
 {
-    d0 = _mm_fmadd_ps(d0, inv_scale, zero);
-    d1 = _mm_fmadd_ps(d1, inv_scale, zero);
-    d2 = _mm_fmadd_ps(d2, inv_scale, zero);
-    d3 = _mm_fmadd_ps(d3, inv_scale, zero);
-    const __m128i d0_i32 = _mm_cvtps_epi32(d0);
-    const __m128i d1_i32 = _mm_cvtps_epi32(d1);
-    const __m128i d2_i32 = _mm_cvtps_epi32(d2);
-    const __m128i d3_i32 = _mm_cvtps_epi32(d3);
+    // Round the quotient, then add the zero point (ONNX QuantizeLinear). An fma
+    // that folds the zero point in rounds `x/scale + zp`; with a large zp the
+    // f32 sum drops the fraction the rounding needs.
+    d0 = _mm_mul_ps(d0, inv_scale);
+    d1 = _mm_mul_ps(d1, inv_scale);
+    d2 = _mm_mul_ps(d2, inv_scale);
+    d3 = _mm_mul_ps(d3, inv_scale);
+    const __m128i d0_i32 = _mm_add_epi32(_mm_cvtps_epi32(d0), zero);
+    const __m128i d1_i32 = _mm_add_epi32(_mm_cvtps_epi32(d1), zero);
+    const __m128i d2_i32 = _mm_add_epi32(_mm_cvtps_epi32(d2), zero);
+    const __m128i d3_i32 = _mm_add_epi32(_mm_cvtps_epi32(d3), zero);
     const __m128i d01_i16 = _mm_packs_epi32(d0_i32, d1_i32);
     const __m128i d23_i16 = _mm_packs_epi32(d2_i32, d3_i32);
     if constexpr (Q_U8) {
@@ -72,16 +75,16 @@ inline __m128i quant_block16_f32_i8(__m128 d0, __m128 d1, __m128 d2, __m128 d3, 
 /// Quantize 32 floats (4×__m256) to 32 int8, natural order.
 template <bool Q_U8>
 inline __m256i quant_block32_f32_i8(__m256 d0, __m256 d1, __m256 d2, __m256 d3, __m256 inv_scale,
-                                    __m256 zero) noexcept
+                                    __m256i zero) noexcept
 {
-    d0 = _mm256_fmadd_ps(d0, inv_scale, zero);
-    d1 = _mm256_fmadd_ps(d1, inv_scale, zero);
-    d2 = _mm256_fmadd_ps(d2, inv_scale, zero);
-    d3 = _mm256_fmadd_ps(d3, inv_scale, zero);
-    const __m256i d0_i32 = _mm256_cvtps_epi32(d0);
-    const __m256i d1_i32 = _mm256_cvtps_epi32(d1);
-    const __m256i d2_i32 = _mm256_cvtps_epi32(d2);
-    const __m256i d3_i32 = _mm256_cvtps_epi32(d3);
+    d0 = _mm256_mul_ps(d0, inv_scale);
+    d1 = _mm256_mul_ps(d1, inv_scale);
+    d2 = _mm256_mul_ps(d2, inv_scale);
+    d3 = _mm256_mul_ps(d3, inv_scale);
+    const __m256i d0_i32 = _mm256_add_epi32(_mm256_cvtps_epi32(d0), zero);
+    const __m256i d1_i32 = _mm256_add_epi32(_mm256_cvtps_epi32(d1), zero);
+    const __m256i d2_i32 = _mm256_add_epi32(_mm256_cvtps_epi32(d2), zero);
+    const __m256i d3_i32 = _mm256_add_epi32(_mm256_cvtps_epi32(d3), zero);
     const __m256i d01_i16 = _mm256_packs_epi32(d0_i32, d1_i32);
     const __m256i d23_i16 = _mm256_packs_epi32(d2_i32, d3_i32);
     __m256i packed;
@@ -134,10 +137,11 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
         const float inv_scale = 1.0f / scale[m];
         const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
 
+        const int32_t zero_i = static_cast<int32_t>(zero_val);
         const __m256 v_inv_scale = _mm256_set1_ps(inv_scale);
-        const __m256 v_zero = _mm256_set1_ps(zero_val);
+        const __m256i v_zero = _mm256_set1_epi32(zero_i);
         const __m128 v_inv_scale_lo = _mm256_castps256_ps128(v_inv_scale);
-        const __m128 v_zero_lo = _mm256_castps256_ps128(v_zero);
+        const __m128i v_zero_lo = _mm256_castsi256_si128(v_zero);
 
         T* dst_ptr = dst + m * dr_step;
         const float* src_ptr = src + m * sr_step;
@@ -160,8 +164,7 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr + n), q);
         }
         for (; n < N; ++n) {
-            const float q = src_ptr[n] * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(std::nearbyintf(src_ptr[n] * inv_scale)) + zero_i;
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -185,10 +188,11 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
         const float inv_scale = 1.0f / scale[m];
         const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
 
+        const int32_t zero_i = static_cast<int32_t>(zero_val);
         const __m256 v_inv_scale = _mm256_set1_ps(inv_scale);
-        const __m256 v_zero = _mm256_set1_ps(zero_val);
+        const __m256i v_zero = _mm256_set1_epi32(zero_i);
         const __m128 v_inv_scale_lo = _mm256_castps256_ps128(v_inv_scale);
-        const __m128 v_zero_lo = _mm256_castps256_ps128(v_zero);
+        const __m128i v_zero_lo = _mm256_castsi256_si128(v_zero);
 
         T* dst_ptr = dst + m * dr_step;
         const half* src_ptr = src + m * sr_step;
@@ -217,8 +221,9 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr + n), q);
         }
         for (; n < N; ++n) {
-            const float q = half_to_float(src_ptr[n]) * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi =
+                static_cast<int32_t>(std::nearbyintf(half_to_float(src_ptr[n]) * inv_scale)) +
+                zero_i;
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -243,12 +248,13 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
 
     for (int m = 0; m < M; ++m) {
         const float inv_scale = 1.0f / scale[m];
-        const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
+        const int32_t zero_i = (zero == nullptr) ? 0 : static_cast<int32_t>(zero[m]);
         T* dst_ptr = dst + m * dr_step;
         const bfloat16* src_ptr = src + m * sr_step;
         for (int n = 0; n < N; ++n) {
-            const float q = bfloat16_to_float(src_ptr[n]) * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(
+                             std::nearbyintf(bfloat16_to_float(src_ptr[n]) * inv_scale)) +
+                         zero_i;
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -264,11 +270,13 @@ inline void requantize_8(T* NNOPS_RESTRICT dst, const float* NNOPS_RESTRICT src,
                   "requantize_8: T must be int8_t or uint8_t");
     constexpr bool Q_U8 = std::is_same_v<T, uint8_t>;
     const __m128 v_inv = _mm_set1_ps(inv_scale);
-    const __m128 v_zero = _mm_set1_ps(zero);
-    const __m128 d0 = _mm_fmadd_ps(_mm_loadu_ps(src + 0), v_inv, v_zero);
-    const __m128 d1 = _mm_fmadd_ps(_mm_loadu_ps(src + 4), v_inv, v_zero);
-    const __m128i i0 = _mm_cvtps_epi32(d0);
-    const __m128i i1 = _mm_cvtps_epi32(d1);
+    const __m128i v_zero = _mm_set1_epi32(static_cast<int32_t>(zero));
+    // Round the quotient, then add the zero point: an fma that folds the zero
+    // point in rounds `x/scale + zp`, and a large zp loses the fraction.
+    const __m128i i0 =
+        _mm_add_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_loadu_ps(src + 0), v_inv)), v_zero);
+    const __m128i i1 =
+        _mm_add_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_loadu_ps(src + 4), v_inv)), v_zero);
     const __m128i i16 = _mm_packs_epi32(i0, i1);
     __m128i i8;
     if constexpr (Q_U8) {

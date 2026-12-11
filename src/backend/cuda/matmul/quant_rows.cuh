@@ -31,12 +31,13 @@ constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / kCudaWarpSize;
 
 /// The integer store, saturated to the destination's own range: u8 keeps
-/// 0..255, s8 -128..127. The zero point is in that domain too.
+/// 0..255, s8 -128..127. The zero point is in that domain too, and is added
+/// after the quotient is rounded (ONNX QuantizeLinear order).
 template <class D> __device__ inline D quant_value(float v, float inv_scale, float zp) noexcept
 {
     constexpr float kLo = std::is_same_v<D, uint8_t> ? 0.0f : -128.0f;
     constexpr float kHi = std::is_same_v<D, uint8_t> ? 255.0f : 127.0f;
-    return static_cast<D>(fminf(fmaxf(rintf(fmaf(v, inv_scale, zp)), kLo), kHi));
+    return static_cast<D>(fminf(fmaxf(rintf(v * inv_scale) + zp, kLo), kHi));
 }
 
 /// The offline form: one row's parameters come from the staged tables (null for

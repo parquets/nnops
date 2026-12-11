@@ -504,6 +504,12 @@ NNOPS_TEST(cuda_conv2d_i8) {
         // scalar copy-out has to carry the required codes too).
         {1, 16, 8, 8, 24, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::u8, DataType::u8, true, false, 401, true, 128, false, qdq_epi, true},
         {1, 16, 8, 8, 32, 3, 3, 1, 1, 1, 1, 1, 1, 2, DataType::s8, DataType::s8, true, false, 403, true, 0, false, qdq_epi, true},
+
+        // The folded graph's common shape: a plain epilogue, a uint8
+        // destination, and the Conv bias left in f32 (ONNX keeps it there).
+        // The MobileNetV2 divergence first showed up on exactly this pose at
+        // 14x14x576, so it gets its own row at the model's geometry.
+        {1, 576, 14, 14, 96, 1, 1, 1, 1, 1, 1, 0, 0, 1, DataType::u8, DataType::u8, true, false, 407, true, 126, false, Epilogue{}, true},
     };
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
@@ -651,6 +657,14 @@ NNOPS_TEST(cuda_conv2d_i8) {
                     ++bad;
                 }
                 char msg[512];
+                const auto cpu_at = [&](size_t k) {
+                    return od.dtype == DataType::s8 ? int(int8_t(out_cpu[k]))
+                                                    : int(out_cpu[k]);
+                };
+                const auto cuda_at = [&](size_t k) {
+                    return od.dtype == DataType::s8 ? int(int8_t(out_dev[k]))
+                                                    : int(out_dev[k]);
+                };
                 int off = std::snprintf(msg, sizeof(msg),
                               "conv2d_i8 case %zu (cl=%d act=%d out=%d): elem %zu; "
                               "cpu:", ci, int(c.cl), int(c.adt), int(c.odt), bad);
@@ -663,10 +677,11 @@ NNOPS_TEST(cuda_conv2d_i8) {
                 off += std::snprintf(msg + off, sizeof(msg) - size_t(off), " | cuda:");
                 for (size_t k = 0; k < 8 && k < n; ++k) {
                     off += std::snprintf(msg + off, sizeof(msg) - size_t(off), " %d",
-                                         od.dtype == DataType::s8
-                                             ? int(int8_t(out_dev[k]))
-                                             : int(out_dev[k]));
+                                         cuda_at(k));
                 }
+                off += std::snprintf(msg + off, sizeof(msg) - size_t(off),
+                                     " | at bad elem: cpu %d cuda %d", cpu_at(bad),
+                                     cuda_at(bad));
                 throw std::runtime_error(msg);
             }
             continue;
@@ -1068,7 +1083,7 @@ NNOPS_TEST(cuda_conv2d_i8_depthwise) {
             f = nnops::apply_epilogue(attrs.epilogue, f);
             if (int_out) {
                 const bool u8_dst = od.dtype == DataType::u8;
-                float q = std::nearbyintf(std::fma(f, 1.0f / qc.scale, float(qc.zero_point)));
+                float q = std::nearbyintf(f * (1.0f / qc.scale)) + float(qc.zero_point);
                 q = std::min(std::max(q, u8_dst ? 0.0f : -128.0f), u8_dst ? 255.0f : 127.0f);
                 const int x = od.dtype == DataType::s8
                                   ? int(reinterpret_cast<const int8_t*>(out_dw.data())[i])

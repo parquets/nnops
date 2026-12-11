@@ -144,11 +144,14 @@ inline float apply_epilogue_qdq(const Epilogue& ep, float x) noexcept {
     if (!(ep.qdq_scale > 0.0f)) {
         return x;
     }
-    // The quantize half is a QuantizeLinear's own arithmetic — a multiply by
-    // the reciprocal through an fma, then nearest-even — so a folded chain and
-    // the separate kernel agree on the boundary cases.
+    // QuantizeLinear rounds the quotient, then adds the zero point
+    // (ONNX: `saturate(round(x / y_scale) + y_zero_point)`). Folding the zero
+    // point into the fma rounds `x / scale + zp` instead: with a large zero
+    // point the f32 sum loses the fractional bits the rounding needs, and a
+    // value a hair below a `.5` boundary lands on it. Round first, add the
+    // (integer) zero point after.
     const float z = static_cast<float>(ep.qdq_zero_point);
-    float q = std::nearbyintf(std::fma(x, 1.0f / ep.qdq_scale, z));
+    float q = std::nearbyintf(x * (1.0f / ep.qdq_scale)) + z;
     q = std::min(std::max(q, static_cast<float>(ep.qdq_min)),
                  static_cast<float>(ep.qdq_max));
     return (q - z) * ep.qdq_scale;

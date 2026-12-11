@@ -750,8 +750,8 @@ i8_sdot_store(TOut* const (&row)[MR], int col0, int live, int32x4_t (&acc)[NG][M
 template <int MR, int NG, class TOut>
 __attribute__((always_inline)) inline void
 i8_sdot_tail(TOut* const (&row)[MR], int n, int live, int kg, const int8_t* A, const int8_t* B,
-             float32x4_t vk, float32x4_t vreq, const float* s_b, const int32_t* col_bias,
-             const float* tail_bias, int32x4_t vlo, int32x4_t vzp,
+             float32x4_t vk, float32x4_t vout, float32x4_t vreq, const float* s_b,
+             const int32_t* col_bias, const float* tail_bias, int32x4_t vlo, int32x4_t vzp,
              const Int8EpiTail* tail) noexcept
 {
     int32x4_t acc[NG][MR];
@@ -759,7 +759,7 @@ i8_sdot_tail(TOut* const (&row)[MR], int n, int live, int kg, const int8_t* A, c
     float32x4_t sc[NG];
     int32x4_t bi[NG];
     float32x4_t tb[NG];
-    i8_col_q_live<NG>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+    i8_col_q_live<NG>(sc, bi, tb, vk, vout, vreq, s_b ? s_b + n : nullptr,
                       col_bias ? col_bias + n : nullptr, tail_bias ? tail_bias + n : nullptr,
                       live);
     i8_sdot_store<MR, NG, TOut>(row, n, live, acc, sc, bi, tb, vlo, vzp, tail);
@@ -769,7 +769,7 @@ template <int MR, class TOut>
 __attribute__((always_inline)) inline void
 mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t ldm,
                         const int8_t* NNOPS_RESTRICT A, const int8_t* NNOPS_RESTRICT B, int ldb,
-                        const float* s_b, float s_b_scalar, float row_k,
+                        const float* s_b, float s_b_scalar, float s_a, float out_scale,
                         const int32_t* col_bias, int32_t zp_out, bool relu,
                         const Int8EpiTail* tail) noexcept
 {
@@ -778,8 +778,10 @@ mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
     const int kbytes = (kc + 3) & ~3;
     const int kg = kbytes >> 2;
     const int ldb_panel = mma_i8_panel_stride(ldb, kbytes);
-    const float32x4_t vk = vdupq_n_f32(row_k);
-    const float32x4_t vreq = vdupq_n_f32(row_k * s_b_scalar);
+    // (s_a * s_b) / s_out, ORT's QLinearConv association.
+    const float32x4_t vk = vdupq_n_f32(s_a);
+    const float32x4_t vout = vdupq_n_f32(out_scale);
+    const float32x4_t vreq = vdupq_n_f32((s_a * s_b_scalar) / out_scale);
     const int32x4_t vlo = vdupq_n_s32(relu ? 0 : INT32_MIN);
     const int32x4_t vzp = vdupq_n_s32(zp_out);
 
@@ -790,7 +792,7 @@ mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
         float32x4_t sc[3];
         int32x4_t bi[3];
         float32x4_t tb[3];
-        i8_col_q<3>(sc, bi, tb, vk, vreq, s_b ? s_b + n : nullptr,
+        i8_col_q<3>(sc, bi, tb, vk, vout, vreq, s_b ? s_b + n : nullptr,
                     col_bias ? col_bias + n : nullptr,
                     (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr);
         i8_sdot_store<MR, 3, TOut>(row, n, 12, acc, sc, bi, tb, vlo, vzp, tail);
@@ -800,11 +802,11 @@ mma_pack_mr_nr12_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
     // The live remainder narrows to the groups it needs: 4, 8 or 12 columns.
     const int live = nc - n;
     if (live > 8) {
-        i8_sdot_tail<MR, 3, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
+        i8_sdot_tail<MR, 3, TOut>(row, n, live, kg, A, B, vk, vout, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     } else if (live > 4) {
-        i8_sdot_tail<MR, 2, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
+        i8_sdot_tail<MR, 2, TOut>(row, n, live, kg, A, B, vk, vout, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     } else if (live > 0) {
-        i8_sdot_tail<MR, 1, TOut>(row, n, live, kg, A, B, vk, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
+        i8_sdot_tail<MR, 1, TOut>(row, n, live, kg, A, B, vk, vout, vreq, s_b, col_bias, (tail != nullptr && tail->bias != nullptr) ? tail->bias : nullptr, vlo, vzp, tail);
     }
 }
 

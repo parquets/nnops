@@ -42,21 +42,19 @@ using nnops::backend::cpu::float_to_half;
 //  Block helpers — register-level quantize / dequantize primitives
 // =========================================================================
 
-/// Quantize 16 floats (4×float32x4_t) to 16 int8 (1×int8x16_t) in natural order;
-/// each lane is one FMA `zero + d * inv_scale`.
+/// Quantize 16 floats (4×float32x4_t) to 16 int8 (1×int8x16_t) in natural order.
+/// The quotient is rounded first and the integer zero point added after: an FMA
+/// folding the zero point in rounds `x/scale + zp`, and a large zp loses the
+/// fraction the rounding needs.
 template <bool Q_U8>
 inline int8x16_t quant_block16_f32_i8(float32x4_t d0, float32x4_t d1, float32x4_t d2,
                                       float32x4_t d3, float32x4_t inv_scale,
-                                      float32x4_t zero) noexcept
+                                      int32x4_t zero) noexcept
 {
-    d0 = vfmaq_f32(zero, d0, inv_scale);
-    d1 = vfmaq_f32(zero, d1, inv_scale);
-    d2 = vfmaq_f32(zero, d2, inv_scale);
-    d3 = vfmaq_f32(zero, d3, inv_scale);
-    const int32x4_t i0 = vcvtnq_s32_f32(d0);
-    const int32x4_t i1 = vcvtnq_s32_f32(d1);
-    const int32x4_t i2 = vcvtnq_s32_f32(d2);
-    const int32x4_t i3 = vcvtnq_s32_f32(d3);
+    const int32x4_t i0 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(d0, inv_scale)), zero);
+    const int32x4_t i1 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(d1, inv_scale)), zero);
+    const int32x4_t i2 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(d2, inv_scale)), zero);
+    const int32x4_t i3 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(d3, inv_scale)), zero);
     const int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
     const int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
     if constexpr (Q_U8) {
@@ -125,7 +123,7 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
         const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
 
         const float32x4_t v_inv_scale = vdupq_n_f32(inv_scale);
-        const float32x4_t v_zero = vdupq_n_f32(zero_val);
+        const int32x4_t v_zero = vdupq_n_s32(static_cast<int32_t>(zero_val));
 
         T* dst_ptr = dst + m * dr_step;
         const float* src_ptr = src + m * sr_step;
@@ -154,8 +152,8 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
             vst1q_s8(reinterpret_cast<int8_t*>(dst_ptr + n), q);
         }
         for (; n < N; ++n) {
-            const float q = src_ptr[n] * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(std::nearbyintf(src_ptr[n] * inv_scale)) +
+                         static_cast<int32_t>(zero_val);
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -185,7 +183,7 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
         const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
 
         const float32x4_t v_inv_scale = vdupq_n_f32(inv_scale);
-        const float32x4_t v_zero = vdupq_n_f32(zero_val);
+        const int32x4_t v_zero = vdupq_n_s32(static_cast<int32_t>(zero_val));
 
         T* dst_ptr = dst + m * dr_step;
         const half* src_ptr = src + m * sr_step;
@@ -220,8 +218,9 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
             vst1q_s8(reinterpret_cast<int8_t*>(dst_ptr + n), q);
         }
         for (; n < N; ++n) {
-            const float q = half_to_float(src_ptr[n]) * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(
+                             std::nearbyintf(half_to_float(src_ptr[n]) * inv_scale)) +
+                         static_cast<int32_t>(zero_val);
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -252,7 +251,7 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
         const float zero_val = (zero == nullptr) ? 0.0f : zero[m];
 
         const float32x4_t v_inv_scale = vdupq_n_f32(inv_scale);
-        const float32x4_t v_zero = vdupq_n_f32(zero_val);
+        const int32x4_t v_zero = vdupq_n_s32(static_cast<int32_t>(zero_val));
 
         T* dst_ptr = dst + m * dr_step;
         const bfloat16* src_ptr = src + m * sr_step;
@@ -287,8 +286,9 @@ inline void quantization(int M, int N, T* NNOPS_RESTRICT dst, int dr_step,
             vst1q_s8(reinterpret_cast<int8_t*>(dst_ptr + n), q);
         }
         for (; n < N; ++n) {
-            const float q = bfloat16_to_float(src_ptr[n]) * inv_scale + zero_val;
-            int32_t qi = static_cast<int32_t>(std::nearbyintf(q));
+            int32_t qi = static_cast<int32_t>(
+                             std::nearbyintf(bfloat16_to_float(src_ptr[n]) * inv_scale)) +
+                         static_cast<int32_t>(zero_val);
             qi = std::min(std::max(qi, qmin), qmax);
             dst_ptr[n] = static_cast<T>(qi);
         }
@@ -309,11 +309,12 @@ inline void requantize_8(T* NNOPS_RESTRICT dst, const float* NNOPS_RESTRICT src,
                   "requantize_8: T must be int8_t or uint8_t");
     constexpr bool Q_U8 = std::is_same_v<T, uint8_t>;
     const float32x4_t v_inv = vdupq_n_f32(inv_scale);
-    const float32x4_t v_zero = vdupq_n_f32(zero);
-    const float32x4_t d0 = vfmaq_f32(v_zero, vld1q_f32(src + 0), v_inv);
-    const float32x4_t d1 = vfmaq_f32(v_zero, vld1q_f32(src + 4), v_inv);
-    const int32x4_t i0 = vcvtnq_s32_f32(d0);
-    const int32x4_t i1 = vcvtnq_s32_f32(d1);
+    const int32x4_t v_zero = vdupq_n_s32(static_cast<int32_t>(zero));
+    // Round the quotient, then add the zero point.
+    const int32x4_t i0 =
+        vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 0), v_inv)), v_zero);
+    const int32x4_t i1 =
+        vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 4), v_inv)), v_zero);
     const int16x8_t i16 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
     int8x8_t i8;
     if constexpr (Q_U8) {
