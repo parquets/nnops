@@ -33,72 +33,6 @@ int f16_auto_tile_slots()
     return sm > 0 ? sm * residents : 0;
 }
 
-/// Whether the batch axes describe one dense `[batch*m, k]` slice: axis d's
-/// stride is (the sizes below it) times one slice. A size-1 axis advances
-/// nothing, so whatever stride it carries is irrelevant.
-inline bool dense_batch_strides(const int64_t* size, const int64_t* stride, int rank, int64_t m,
-                                int64_t ld)
-{
-    int64_t step = m * ld;
-    for (int d = rank - 1; d >= 0; --d) {
-        const int64_t n = size[d] > 0 ? size[d] : 1;
-        if (n == 1) {
-            continue;
-        }
-        if (stride[d] != step) {
-            return false;
-        }
-        step *= n;
-    }
-    return true;
-}
-
-/// Fold a broadcast-batched product into one taller matrix.
-///
-/// A transformer's projections are a batched MatMul whose weight is a single
-/// matrix: Swin-T poses its window attention as `[64, 49, 96] x [96, 288]` and
-/// its MLP as `[1, 56, 56, 96] x [96, 384]`, and both reach this engine as
-/// batch = 64 / 56 calls of m = 49 / 56. The batch axis then buys nothing the
-/// m axis does not -- the grid is m tiles x n tiles x batch either way -- while
-/// it costs the tile picker its view of the whole product: the m = 56 slices
-/// are 12% dead rows of a 64-row tile and the reduction stays 3 k tiles, so the
-/// product is priced as a starved short-K GEMM. Flattened, the same work is one
-/// 3136-row product that the deep/wide rows can take.
-///
-/// The fold is exact when B is shared by every batch (all its strides zero) and
-/// A's, C's and the residual's batch axes are the dense slices of the flattened
-/// matrix. A row bias would have to be re-indexed by the local row, so it
-/// declines the fold; a broadcast (stride-zero) residual or activation would
-/// too.
-bool f16_fold_batch(F16Call& call)
-{
-    if (call.batch <= 1 || call.batch_rank <= 0 || call.bias_row || call.m <= 0) {
-        return false;
-    }
-    for (int d = 0; d < call.batch_rank; ++d) {
-        if (call.b_bstr[d] != 0) {
-            return false;
-        }
-    }
-    const int64_t m = call.m;
-    if (!dense_batch_strides(call.bsize, call.a_bstr, call.batch_rank, m, call.lda) ||
-        !dense_batch_strides(call.bsize, call.c_bstr, call.batch_rank, m, call.ldc)) {
-        return false;
-    }
-    if (call.residual != nullptr &&
-        !dense_batch_strides(call.bsize, call.r_bstr, call.batch_rank, m, call.ldr)) {
-        return false;
-    }
-    const int64_t total = m * call.batch;
-    if (total > (int64_t{1} << 30)) {
-        return false;
-    }
-    call.m = int(total);
-    call.batch = 1;
-    call.batch_rank = 0;
-    return true;
-}
-
 /// The narrow-n row: an output of at most 48 channels leaves most of a 64-wide
 /// n tile computing columns that do not exist, and on the mobile nets' layers
 /// the 64x16 tile measured ahead of the plain row everywhere from 196x40x96
@@ -130,10 +64,10 @@ bool f16_dense_call(const F16Call& call_in, cudaStream_t stream, bool force)
     call.avec = detail::gemm_copy_width(call.a, call.lda, 2);
     call.bvec = detail::gemm_copy_width(call.b, call.ldb, 2);
     call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
-    // A broadcast-batched product is one taller matrix (see `f16_fold_batch`):
+    // A broadcast-batched product is one taller matrix (see `fold_broadcast_batch`):
     // the batch axis and the m axis fill the grid the same way, and only the
     // flattened shape lets the tile menu see the whole product.
-    f16_fold_batch(call);
+    fold_broadcast_batch(call);
 
     // An explicit tile skips the gate -- that is how a sweep reaches every
     // shape -- but it does not pick one: an unnamed tile still means the row

@@ -25,6 +25,12 @@ bool f32_dense_call(const F32Call& call_in, cudaStream_t stream, bool force)
     call.avec = detail::gemm_copy_width(call.a, call.lda, 4);
     call.bvec = detail::gemm_copy_width(call.b, call.ldb, 4);
     call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
+    // A broadcast-batched product is one taller matrix (see
+    // `fold_broadcast_batch`): the batch axis and the m axis fill the grid the
+    // same way, and only the flattened shape lets the tile menu see the whole
+    // product. The f32 path is the f16 transformer's and the same window-posed
+    // MatMuls reach it.
+    fold_broadcast_batch(call);
     const bool named = call.tile >= 0 && call.tile < kTileCount;
     const bool forced = named || force;
     const int tile = named ? call.tile : kDefaultTile;
