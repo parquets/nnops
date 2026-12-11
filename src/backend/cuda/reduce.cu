@@ -478,20 +478,24 @@ Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
 
     // The walks below step from one output row to the next by one constant
     // stride, which is only the next row's true distance when the prefix
-    // through the reduced axis is dense. A pitched view -- a padded
-    // channel-last row -- would walk across the gap; the CPU decodes the
-    // offset per axis, so this route declines instead of mis-reading.
-    const auto prefix_dense = [](const TensorView& v, int64_t through) {
-        int64_t want = 1;
-        for (int64_t d = through; d >= 0; --d) {
-            if (v.shape(d) != 1 && v.stride_elems(d) != want) {
-                return false;
-            }
-            want *= v.shape(d);
+    // before the group chains: axis d must be exactly axis d+1's entire run
+    // farther out. A pitched view -- a padded channel-last row -- breaks the
+    // chain and would be walked across the gap; the CPU decodes the offset per
+    // axis, so this route declines instead of mis-reading.
+    // Axes above the row axis: the linear outer index steps by
+    // stride_elems(first-1), which is the next row's true distance only when
+    // those axes chain. (The row axis itself may be pitched -- that is what the
+    // walk reads -- and the run inside it is checked above.)
+    for (int64_t d = 0; d + 1 < first; ++d) {
+        if (input.shape(d) != 1 &&
+            input.stride_elems(d) != input.shape(d + 1) * input.stride_elems(d + 1)) {
+            return Status::unsupported;
         }
-        return true;
-    };
-    if (first > 0 && (!prefix_dense(input, first - 1) || !prefix_dense(output, first - 1))) {
+    }
+    // The output side is the same walk over its own pitch; a reduce destination
+    // is compact in every caller seen, so a padded one declines here rather
+    // than guess how its rows chain.
+    if (!detail::view_is_compact(output)) {
         return Status::unsupported;
     }
 

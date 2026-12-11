@@ -46,20 +46,36 @@
 
 namespace nnops::backend::cpu {
 
+/// Whether the write-back runs the in-place epilogue rather than letting the
+/// MMA store carry the whole thing.
+///
+/// A plain Relu is folded into the store bounds (and the clip with it), so it
+/// needs no pass. Everything else does -- but so does a QDQ round trip under a
+/// Relu, which the store cannot express: the round trip is a stage of its own,
+/// and a Relu + qdq epilogue used to fall through here and drop it.
+inline bool has_inplace_epilogue(const MatMulAttributes& attrs) noexcept
+{
+    if (!epilogue_is_active(attrs.epilogue)) {
+        return false;
+    }
+    return attrs.epilogue.type != EpilogueActivateType::Relu || attrs.epilogue.qdq_scale > 0.0f;
+}
+
 /// Only the final k-block clamps; partial sums accumulate unclamped.
+///
+/// The clamp goes into the MMA store when that store is the epilogue. When the
+/// in-place pass runs (see `has_inplace_epilogue`) it owns the order -- qdq,
+/// then clamp, then activation -- and the store hands it an unclamped sum:
+/// clipping the accumulator first would apply the clip on both sides of the
+/// round trip, `clamp(qdq(clamp(x)))`, which is not the contract
+/// (include/nnops/core/epilogue.hpp) and not what the CUDA routes compute.
 inline std::pair<float, float> kblock_clamp(const MatMulAttributes& attrs, bool last_k) noexcept
 {
-    if (!last_k) {
-        const float inf = std::numeric_limits<float>::infinity();
+    const float inf = std::numeric_limits<float>::infinity();
+    if (!last_k || has_inplace_epilogue(attrs)) {
         return {-inf, inf};
     }
     return {attrs.epilogue.min_clip, attrs.epilogue.max_clip};
-}
-
-/// Non-clamp epilogues (Relu is folded into the MMA clamp) run in place.
-inline bool has_inplace_epilogue(const MatMulAttributes& attrs) noexcept
-{
-    return epilogue_is_active(attrs.epilogue) && attrs.epilogue.type != EpilogueActivateType::Relu;
 }
 
 /// M, N and K of the product, honouring the transpose flags.

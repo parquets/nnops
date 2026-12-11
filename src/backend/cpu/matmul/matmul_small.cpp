@@ -55,16 +55,19 @@ void prime_bias_pass(const MatMulAttributes& attrs, TensorView& output, const Ba
     }
 }
 
-/// Apply the clamp and activation epilogue in place over each batch element's
-/// M×N output, the same order the tiled route folds into its last k-block.
+/// Apply the epilogue in place over each batch element's MxN output, in the
+/// contract order the tiled route now leaves to its in-place pass: the QDQ
+/// round trip first, then the clamp, then the activation -- all inside
+/// `apply_epilogue`. Clipping the stored value before that call would put the
+/// clip on both sides of the round trip (`clamp(qdq(clamp(x)))`), and keying
+/// the early-out on the type and the clip alone dropped a round trip that came
+/// with neither.
 template <typename T>
 void apply_epilogue_pass(const MatMulAttributes& attrs, TensorView& output, const BatchWalk& batch,
                          T* c_base, int ldc, int M, int N)
 {
     const Epilogue& ep = attrs.epilogue;
-    const float inf = std::numeric_limits<float>::infinity();
-    const bool clamp = ep.min_clip > -inf || ep.max_clip < inf;
-    if (ep.type == EpilogueActivateType::None && !clamp) {
+    if (!epilogue_is_active(ep)) {
         return;
     }
     for (int64_t bi = 0; bi < batch.total; ++bi) {
@@ -80,7 +83,6 @@ void apply_epilogue_pass(const MatMulAttributes& attrs, TensorView& output, cons
                 } else {
                     f = half_to_float(slot);
                 }
-                f = std::min(std::max(f, ep.min_clip), ep.max_clip);
                 if constexpr (std::is_same_v<T, float>) {
                     slot = apply_epilogue(ep, f);
                 } else {

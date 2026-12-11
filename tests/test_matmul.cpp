@@ -833,6 +833,61 @@ NNOPS_TEST(matmul_epilogue_clip_composes) {
     NNOPS_EXPECT_NEAR(c[3], 2.0f, 1e-6f);
 }
 
+/// The QDQ round trip sits between the accumulator and the clip
+/// (`qdq -> clamp -> activation`, include/nnops/core/epilogue.hpp). The CPU
+/// route used to clip the accumulator in the MMA store and again in the
+/// in-place epilogue, which is `clamp(qdq(clamp(x)))` -- a different value
+/// wherever the round trip is not idempotent on the clip boundary. 100.5 with
+/// scale 3 and a 100 clip: pre-clipped it quantizes 100/3 to 33 and lands on
+/// 99, the contract order quantizes 33.5 to 34 and clips 102 to 100.
+NNOPS_TEST(matmul_epilogue_qdq_clip_order) {
+    const int64_t ashape[] = {1, 2};
+    const int64_t bshape[] = {2, 2};
+    float a_data[2] = {1.0f, 1.0f};
+    float b_data[4] = {50.25f, -50.25f, 50.25f, -50.25f};
+
+    TensorView a(ashape, DataType::f32, a_data);
+    TensorView b(bshape, DataType::f32, b_data);
+
+    MatMulAttributes attrs{};
+    attrs.epilogue.qdq_scale = 3.0f;
+    attrs.epilogue.qdq_zero_point = 0;
+    attrs.epilogue.qdq_min = -128;
+    attrs.epilogue.qdq_max = 127;
+    attrs.epilogue.min_clip = -100.0f;
+    attrs.epilogue.max_clip = 100.0f;
+
+    const TensorDesc arr[] = {a.desc(), b.desc()};
+    auto descs = matmul_out_desc(attrs, arr);
+    NNOPS_EXPECT_EQ(descs.size(), 1u);
+    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+    auto output = nnops::test::make_channel_first(descs[0], out_buf.data());
+
+    const TensorView ins[] = {a, b};
+    matmul_run(attrs, output, ins);
+
+    // A x B = [100.5, -100.5]: the round trip first, then the clip.
+    float* c = out_buf.data();
+    NNOPS_EXPECT_NEAR(c[0], 100.0f, 1e-6f);
+    NNOPS_EXPECT_NEAR(c[1], -100.0f, 1e-6f);
+
+    // A plain Relu under a round trip is the in-place pass too: it used to be
+    // folded into the store bounds, which cannot express the round trip, so
+    // the QDQ stage was dropped. qdq(100.5) = 102, relu keeps it.
+    MatMulAttributes relu{};
+    relu.epilogue.type = EpilogueActivateType::Relu;
+    relu.epilogue.qdq_scale = 3.0f;
+    relu.epilogue.qdq_min = 0;
+    relu.epilogue.qdq_max = 255;
+    auto relu_desc = matmul_out_desc(relu, arr);
+    std::vector<float> relu_buf(static_cast<size_t>(relu_desc[0].numel()));
+    auto relu_out = nnops::test::make_channel_first(relu_desc[0], relu_buf.data());
+    matmul_run(relu, relu_out, ins);
+    // qdq(100.5) = 102; qdq(-100.5) quantizes below the u8 zero point and reads
+    // back 0, which Relu keeps.
+    NNOPS_EXPECT_NEAR(relu_buf[0], 102.0f, 1e-6f);
+    NNOPS_EXPECT_NEAR(relu_buf[1], 0.0f, 1e-6f);
+}
 NNOPS_TEST(matmul_epilogue_relu_with_beta) {
     // A: [1, 2], B: [2, 2]  →  C: [1, 2]
     const int64_t ashape[] = {1, 2};
