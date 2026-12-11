@@ -915,6 +915,41 @@ NNOPS_BENCH(cuda_conv2d_backbones) {
     }
 }
 
+/// Where the input-channel axis stops hurting: the same 3x3 plane at 224
+/// (64 out) over 3..64 input channels. The stem poses ic = 3, which is one
+/// k tile of twenty-seven gathered elements, and the answer is that the
+/// reduction is not what the block costs -- 88 us at ic = 3 against 110 at
+/// ic = 32, ten times the products. A direct one-warp-a-pixel kernel was
+/// written against this (a staged row window, the filter in shared) and lost
+/// 2-3x to the tile on every stem pose, so the tile keeps them; what the row
+/// prices is the per-block cost a replacement has to beat: ~1.2 us a block
+/// (24.6 us over 196 blocks at the MobileNetV2 stem).
+NNOPS_BENCH(cuda_conv2d_ic_sweep) {
+    print_cuda_header("CUDA Conv2D f16 3x3 @224: the input-channel axis");
+    for (int64_t ic : {3, 4, 8, 16, 32, 64}) {
+        ConvBenchCase c;
+        c.dtype = DataType::f16;
+        c.ic = ic; c.oc = 64;
+        c.ih = c.iw = 224;
+        run_conv(c, "ic");
+    }
+    // The stem's own stride and input channels, against the same product with
+    // the stride removed: stride 2 changes the gather, not the reduction.
+    ConvBenchCase s2;
+    s2.dtype = DataType::f16;
+    s2.ic = 3; s2.oc = 32;
+    s2.ih = s2.iw = 224; s2.sh = s2.sw = 2; s2.ph = s2.pw = 1;
+    run_conv(s2, "mbv2 stem");
+    ConvBenchCase s2b = s2;
+    s2b.sh = s2b.sw = 1; s2b.ph = s2b.pw = 0;
+    run_conv(s2b, "3->32 s1");
+    ConvBenchCase r7;
+    r7.dtype = DataType::f16;
+    r7.ic = 3; r7.oc = 64; r7.kh = r7.kw = 7; r7.sh = r7.sw = 2; r7.ph = r7.pw = 3;
+    r7.ih = r7.iw = 224;
+    run_conv(r7, "rn18 stem");
+}
+
 NNOPS_BENCH(cuda_conv2d_shapes) {
     print_cuda_header("CUDA Conv2D stride, dilation and small planes (f32 nhwc)");
     // The shapes the implicit GEMM is most likely to mis-tile: planes whose
