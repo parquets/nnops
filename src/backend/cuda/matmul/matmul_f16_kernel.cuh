@@ -226,6 +226,72 @@ __device__ __forceinline__ void f16_gemm_writeback(const F16Params& p, Elem* con
     // Every slot of the tile is written -- the tail is masked on the way out, not
     // on the way in -- so the staging pass needs no bounds test.
     Elem* const stage = smem;
+    // The plain form: alpha 1, no beta term, no qdq round trip. Then the six
+    // uniform tests the general element makes are all false, the bias is read
+    // once per column pair, and the pass is arithmetic plus a pack. This is the
+    // transformer's every GEMM (5, 7 of them a block in ViT/Swin/DA) and the
+    // staged loop was paying a BSSY/BSYNC pair a test for each element.
+    const bool plain_epi = epi.alpha == 1.0f && !(epi.qdq.scale > 0.0f);
+    if (plain_epi) {
+        float b0[S::NA];
+        float b1[S::NA];
+        const Elem* const bias = static_cast<const Elem*>(epi.bias);
+#pragma unroll
+        for (int j = 0; j < S::NA; ++j) {
+            const int gn = n0 + j * 8 + cn;
+            b0[j] = (bias != nullptr && gn < N) ? float(bias[gn]) : 0.0f;
+            b1[j] = (bias != nullptr && gn + 1 < N) ? float(bias[gn + 1]) : 0.0f;
+        }
+        const Elem* const resid = static_cast<const Elem*>(epi.residual);
+        const int64_t ldr = epi.ldr;
+        // `beta * C_old` is how a MatMul carries `add_to` (the destination is
+        // the residual); it is read before the clamp, the residual after the
+        // activation -- the general element's order.
+        const float beta = epi.beta;
+        const int64_t ldc = p.ldc;
+        const auto old_c = [&](int gm, int gn) {
+            return beta != 0.0f ? beta * float(C[int64_t(gm) * ldc + gn]) : 0.0f;
+        };
+        const auto element = [&](float x) {
+            x = fminf(fmaxf(x, epi.min_clip), epi.max_clip);
+            return gemm_activate<Tag>(epi, x);
+        };
+#pragma unroll
+        for (int i = 0; i < S::MA; ++i) {
+            const int em = warp_m * S::WM + i * 16 + cm;
+            const int gm = m0 + i * 16 + cm;
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int en = warp_n * S::WN + j * 8 + cn;
+                const int gn = n0 + j * 8 + cn;
+                // Selections, not statements: the pass must stay branch-free.
+                const bool in_hi = gm < M && gn < N;
+                const bool in_lo = gm + 8 < M && gn < N;
+                const bool in_col = gn + 1 < N;
+                float v0 = in_hi ? element(acc(i, j, 0) + b0[j] + old_c(gm, gn)) : 0.0f;
+                float v1 = (in_hi && in_col) ? element(acc(i, j, 1) + b1[j] + old_c(gm, gn + 1)) : 0.0f;
+                float v2 = in_lo ? element(acc(i, j, 2) + b0[j] + old_c(gm + 8, gn)) : 0.0f;
+                float v3 =
+                    (in_lo && in_col) ? element(acc(i, j, 3) + b1[j] + old_c(gm + 8, gn + 1)) : 0.0f;
+                // The residual is added after the activation, the same order
+                // the general element keeps; a null pointer makes the load a
+                // predicated no-op rather than a branch.
+                v0 += (resid != nullptr && in_hi) ? float(resid[int64_t(gm) * ldr + gn]) : 0.0f;
+                v1 += (resid != nullptr && in_hi && in_col)
+                          ? float(resid[int64_t(gm) * ldr + gn + 1])
+                          : 0.0f;
+                v2 += (resid != nullptr && in_lo) ? float(resid[int64_t(gm + 8) * ldr + gn]) : 0.0f;
+                v3 += (resid != nullptr && in_lo && in_col)
+                          ? float(resid[int64_t(gm + 8) * ldr + gn + 1])
+                          : 0.0f;
+                *reinterpret_cast<uint32_t*>(&stage[f16_epi_offset<S>(em, en)]) =
+                    gemm_pack2<Elem>(v0, v1);
+                *reinterpret_cast<uint32_t*>(&stage[f16_epi_offset<S>(em + 8, en)]) =
+                    gemm_pack2<Elem>(v2, v3);
+            }
+        }
+        __syncthreads();
+    } else {
 #pragma unroll
     for (int i = 0; i < S::MA; ++i) {
         const int em = warp_m * S::WM + i * 16 + cm;
@@ -257,6 +323,7 @@ __device__ __forceinline__ void f16_gemm_writeback(const F16Params& p, Elem* con
         }
     }
     __syncthreads();
+    }
 
     // 16 B per thread per pass: eight consecutive columns of one row. The chunk
     // the swizzle moved them to is the chunk this thread reads, so the store
