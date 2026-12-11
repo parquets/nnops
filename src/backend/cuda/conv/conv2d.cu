@@ -260,11 +260,15 @@ inline int conv_epi_tag(const ConvParams& p)
 /// The clip stays: it is two instructions and the bounds default to
 /// +/-infinity, so the identity is free and a Clipped graph -- MobileNetV2's
 /// relu6 is a Clip(0, 6) on a None activation -- keeps the same path.
-template <class Elem>
+///
+/// Both dtypes take it: the f16 tile's fragment and the f32 tile's lane block
+/// are different shapes, so each has its own straight-line loop
+/// (`conv_epilogue_stream` and `conv_epilogue_stream_f`), but the flags that
+/// decide whether one applies are the same and the f32 kernel was paying the
+/// same per-element branches.
 __device__ inline bool conv_epilogue_stream_ok(const ConvParams& p)
 {
-    constexpr bool kTwoByte = sizeof(Elem) == 2;
-    return kTwoByte && p.k_splits <= 1 && !p.pre_act && !p.add_to && !(p.qdq.scale > 0.0f);
+    return p.k_splits <= 1 && !p.pre_act && !p.add_to && !(p.qdq.scale > 0.0f);
 }
 
 /// The straight-line epilogue: the accumulator fragment's four elements, the
@@ -334,6 +338,61 @@ __device__ inline void conv_epilogue_stream(const ConvParams& p, const float (&a
                         dst[p.out_c] = gemm_from_float<Elem>(v1);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The f32 tile's straight-line epilogue.
+///
+/// The f32 lane owns eight consecutive columns of a row, not the fragment's two,
+/// so the store side is stronger here: a channel-dense destination takes both
+/// 16 B stores of the lane's run when the row base is a multiple of four, and
+/// the scalar form is left to the tile's n edge. The arithmetic is the same
+/// plain form -- bias per column (hoisted: the run is eight values, read once
+/// for four rows), the clip, the activation tag.
+template <class S, int Epi>
+__device__ inline void conv_epilogue_stream_f(const ConvParams& p,
+                                              const float (&acc)[S::LaneRow][S::LaneCol],
+                                              const float* bias, int64_t out_base, int m0, int n0,
+                                              int M, int N, int row0, int col0)
+{
+    const int base_n = n0 + col0;
+    const int n_room = N - base_n;
+    float b[S::LaneCol];
+#pragma unroll
+    for (int c = 0; c < S::LaneCol; ++c) {
+        b[c] = (bias != nullptr && c < n_room) ? bias[base_n + c] : 0.0f;
+    }
+    // The run is a multiple of four in every tile here (warpCols = 4*LaneCol),
+    // so one alignment test a row covers the whole run.
+    const bool vec4 = p.out_c == 1 && n_room >= S::LaneCol;
+#pragma unroll
+    for (int r = 0; r < S::LaneRow; ++r) {
+        const int m = m0 + row0 + r * 8;
+        const int64_t row_base = conv_pixel_base(p, out_base, m);
+        float v[S::LaneCol];
+#pragma unroll
+        for (int c = 0; c < S::LaneCol; ++c) {
+            float x = acc[r][c] + b[c];
+            v[c] = conv_activate<Epi>(p, fminf(fmaxf(x, p.min_clip), p.max_clip));
+        }
+        if (m >= M) {
+            continue;
+        }
+        float* const dst = static_cast<float*>(p.output) + row_base + int64_t(base_n) * p.out_c;
+        if (vec4 && (row_base & 3) == 0) {
+            float4* const out4 = reinterpret_cast<float4*>(dst);
+#pragma unroll
+            for (int c = 0; c < S::LaneCol; c += 4) {
+                out4[c / 4] = make_float4(v[c], v[c + 1], v[c + 2], v[c + 3]);
+            }
+            continue;
+        }
+#pragma unroll
+        for (int c = 0; c < S::LaneCol; ++c) {
+            if (c < n_room) {
+                dst[int64_t(c) * p.out_c] = v[c];
             }
         }
     }
@@ -612,7 +671,7 @@ void conv_gemm_h_kernel(ConvParams p)
     }
 
     if constexpr (sizeof(Elem) == 2) {
-        if (conv_epilogue_stream_ok<Elem>(p)) {
+        if (conv_epilogue_stream_ok(p)) {
             // The plain form: one block-uniform branch instead of six per
             // element (see `conv_epilogue_stream_ok`). The bias stays a
             // template because a conv either has one or does not, and its load
@@ -912,6 +971,20 @@ void conv_gemm_h_direct_kernel(ConvParams p)
         part = p.partial + int64_t(blockIdx.z) * int64_t(M) * N;
     }
 
+    if constexpr (sizeof(Elem) == 2) {
+        if (conv_epilogue_stream_ok(p)) {
+            constexpr bool kPack2 = true;
+            if (bias != nullptr) {
+                conv_epilogue_stream<Elem, S, Epi, true, kPack2>(
+                    p, acc, bias, out_base, m0, n0, M, N, warp_m, warp_n, lane);
+            } else {
+                conv_epilogue_stream<Elem, S, Epi, false, kPack2>(
+                    p, acc, bias, out_base, m0, n0, M, N, warp_m, warp_n, lane);
+            }
+            return;
+        }
+    }
+
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
 #pragma unroll
@@ -1124,6 +1197,13 @@ void conv_gemm_f_kernel(ConvParams p)
     const int lcol = lane / 8;
     const int row0 = warp_m * S::warpRows + lrow;
     const int col0 = warp_n * S::warpCols + lcol * S::LaneCol;
+    if (conv_epilogue_stream_ok(p)) {
+        // The plain form (see its note): one block-uniform branch in place of
+        // the six the general loop tests per element, and the lane's run of
+        // eight columns as two 16 B stores.
+        conv_epilogue_stream_f<S, Epi>(p, acc, bias, out_base, m0, n0, M, N, row0, col0);
+        return;
+    }
 #pragma unroll
     for (int r = 0; r < S::LaneRow; ++r) {
         const int m = m0 + row0 + r * 8;
