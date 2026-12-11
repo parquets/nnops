@@ -109,6 +109,33 @@ struct DwGeom {
     bool pre_act;
 };
 
+/// The three activations a mobile backbone poses, at compile time. The general
+/// form above is one switch per element; in a depthwise kernel that runs four
+/// vectors a thread it is the same per-element bookkeeping the conv tile's
+/// epilogue just shed, so the tag moves into the kernel instead.
+constexpr int kDwEpiNone = 0;
+constexpr int kDwEpiRelu = 1;
+constexpr int kDwEpiRelu6 = 2;
+constexpr int kDwEpiGeneral = 3;
+
+template <int Epi> __device__ inline float dw_epilogue(const DwGeom& g, float x)
+{
+    if constexpr (Epi == kDwEpiGeneral) {
+        return device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max, x);
+    } else {
+        x = gemm_apply_qdq(g.qdq, x);
+        x = fminf(fmaxf(x, g.ep_min), g.ep_max);
+        if constexpr (Epi == kDwEpiNone) {
+            return x;
+        } else if constexpr (Epi == kDwEpiRelu) {
+            return fmaxf(x, 0.0f);
+        } else {
+            return fminf(fmaxf(x, 0.0f), 6.0f);
+        }
+    }
+}
+
+
 /// The block both vector kernels share: x lanes walk channel vectors (a
 /// warp covers consecutive chunks of one pixel, so each lane's 16 B abuts its
 /// neighbour's), y lanes walk output columns. Every index a thread needs then
@@ -126,7 +153,7 @@ inline DwBlock dw_block(int64_t chunks)
 
 /// One output vector per thread, flat over the plane. The fallback for anything
 /// the row-walking kernel below does not cover.
-template <typename T, int Vec>
+template <typename T, int Vec, int Epi>
 __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
                                                 const T* __restrict__ weight,
                                                 const T* __restrict__ bias, // may be nullptr
@@ -198,9 +225,7 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
     }
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
-        acc[i] =
-            device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
-                                  acc[i]);
+        acc[i] = dw_epilogue<Epi>(g, acc[i]);
     }
 
     if (g.add_to && !g.pre_act) {
@@ -221,7 +246,7 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
 /// registers across the walk.
 constexpr int kDwRows = 2;
 
-template <typename T, int Vec, int K, int ROWS>
+template <typename T, int Vec, int K, int ROWS, int Epi>
 __global__ void depthwise_conv_last_rows_kernel(const T* __restrict__ input,
                                                 const T* __restrict__ weight,
                                                 const T* __restrict__ bias, // may be nullptr
@@ -324,8 +349,7 @@ __global__ void depthwise_conv_last_rows_kernel(const T* __restrict__ input,
         }
 #pragma unroll
         for (int i = 0; i < Vec; ++i) {
-            res[i] = device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
-                                           res[i]);
+            res[i] = dw_epilogue<Epi>(g, res[i]);
         }
         if (g.add_to && !g.pre_act) {
             float prev[Vec];
@@ -342,6 +366,31 @@ __global__ void depthwise_conv_last_rows_kernel(const T* __restrict__ input,
 // ============================================================
 // Host-side launcher
 // ============================================================
+
+/// The launch with the epilogue tag resolved: the row walk picks its window
+/// depth and the flat kernel takes the rest.
+template <typename T, int Vec, int Epi>
+inline void dw_launch_epi(const T* in, const T* w, const T* b, T* out, const DwGeom& g, bool rows,
+                          dim3 grid, dim3 block, cudaStream_t stream)
+{
+    if (rows) {
+        switch (int(g.KH)) {
+        case 1:
+            depthwise_conv_last_rows_kernel<T, Vec, 1, kDwRows, Epi>
+                <<<grid, block, 0, stream>>>(in, w, b, out, g);
+            return;
+        case 3:
+            depthwise_conv_last_rows_kernel<T, Vec, 3, kDwRows, Epi>
+                <<<grid, block, 0, stream>>>(in, w, b, out, g);
+            return;
+        default:
+            depthwise_conv_last_rows_kernel<T, Vec, 5, kDwRows, Epi>
+                <<<grid, block, 0, stream>>>(in, w, b, out, g);
+            return;
+        }
+    }
+    depthwise_conv_last_flat_kernel<T, Vec, Epi><<<grid, block, 0, stream>>>(in, w, b, out, g);
+}
 
 template <typename T, int Vec>
 void depthwise_launch(DwGeom g, int64_t c_begin, int64_t c_count, const TensorView& input,
@@ -374,23 +423,20 @@ void depthwise_launch(DwGeom g, int64_t c_begin, int64_t c_count, const TensorVi
     const T* b = bias != nullptr ? bias->ptr<T>() : nullptr;
     T* out = output.ptr<T>();
 
-    if (rows) {
-        switch (int(g.KH)) {
-        case 1:
-            depthwise_conv_last_rows_kernel<T, Vec, 1, kDwRows>
-                <<<grid, block, 0, stream>>>(in, w, b, out, g);
-            return;
-        case 3:
-            depthwise_conv_last_rows_kernel<T, Vec, 3, kDwRows>
-                <<<grid, block, 0, stream>>>(in, w, b, out, g);
-            return;
-        default:
-            depthwise_conv_last_rows_kernel<T, Vec, 5, kDwRows>
-                <<<grid, block, 0, stream>>>(in, w, b, out, g);
-            return;
-        }
+    switch (int(g.ep_type)) {
+    case int(EpilogueActivateType::None):
+        dw_launch_epi<T, Vec, kDwEpiNone>(in, w, b, out, g, rows, grid, block, stream);
+        return;
+    case int(EpilogueActivateType::Relu):
+        dw_launch_epi<T, Vec, kDwEpiRelu>(in, w, b, out, g, rows, grid, block, stream);
+        return;
+    case int(EpilogueActivateType::Relu6):
+        dw_launch_epi<T, Vec, kDwEpiRelu6>(in, w, b, out, g, rows, grid, block, stream);
+        return;
+    default:
+        dw_launch_epi<T, Vec, kDwEpiGeneral>(in, w, b, out, g, rows, grid, block, stream);
+        return;
     }
-    depthwise_conv_last_flat_kernel<T, Vec><<<grid, block, 0, stream>>>(in, w, b, out, g);
 }
 
 template <typename T>
