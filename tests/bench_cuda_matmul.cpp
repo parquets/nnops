@@ -3303,6 +3303,11 @@ NNOPS_BENCH(cuda_matmul_probe_shape) {
     const char* reps_s = std::getenv("NNOPS_PROBE_REPS");
     const int reps = reps_s != nullptr ? std::max(1, std::atoi(reps_s)) : 3;
     const bool force_f16 = std::getenv("NNOPS_PROBE_FORCE") != nullptr;
+    // NNOPS_PROBE_TILE names a row of the tile table for the forced-f16 arm, so
+    // a shape can be priced on every tile without a rebuild (0 plain, 1 raster,
+    // 2 deep, 3 wide, 4 mega, 5 narrow); unset means the gate's own pick.
+    const char* tile_s = std::getenv("NNOPS_PROBE_TILE");
+    const int probe_tile = tile_s != nullptr ? std::atoi(tile_s) : -1;
     MatMulAttributes attrs;
     attrs.transpose_b = tb;
     const std::vector<int64_t> bs =
@@ -3329,6 +3334,7 @@ NNOPS_BENCH(cuda_matmul_probe_shape) {
     call.ldb = tb ? k : n;
     call.ldc = n;
     call.trans_b = tb;
+    call.tile = probe_tile;
     const auto arm = [&] {
         if (force_f16) {
             nnops::backend::cuda::f16_dense_call(call, nullptr, true);
@@ -3342,8 +3348,12 @@ NNOPS_BENCH(cuda_matmul_probe_shape) {
     cudaDeviceSynchronize();
     const double flops = 2.0 * double(m) * double(n) * double(k);
     const double ms = cuda_median_ms(arm, 2, 7);
-    std::printf("  probe %lldx%lldx%lld%s%s: %.4f ms %.0f GFLOPS (%d launches first)\n",
-                m, n, k, tb ? " tb" : "  ", force_f16 ? " forced-f16" : "  ", ms,
+    char tile_tag[32] = {};
+    if (probe_tile >= 0) {
+        std::snprintf(tile_tag, sizeof(tile_tag), " tile=%d", probe_tile);
+    }
+    std::printf("  probe %lldx%lldx%lld%s%s%s: %.4f ms %.0f GFLOPS (%d launches first)\n",
+                m, n, k, tb ? " tb" : "  ", force_f16 ? " forced-f16" : "  ", tile_tag, ms,
                 cuda_gflops(ms, flops), reps);
 }
 

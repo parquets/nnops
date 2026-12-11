@@ -509,6 +509,12 @@ NNOPS_BENCH(cuda_conv2d_pointwise) {
         // The shallowest depth the zoo poses on a wide plane.
         {1, 32, 32, 112, DataType::f16},
         {1, 32, 64, 224, DataType::f16},
+        // MobileNetV2's own planes: the expand that is the model's single
+        // largest kernel, the two 56^2 expands, and the 14^2 tail.
+        {1, 16, 96, 112, DataType::f16},
+        {1, 24, 144, 56, DataType::f16},
+        {1, 576, 96, 14, DataType::f16},
+        {1, 96, 576, 14, DataType::f16},
         {1, 256, 256, 64, DataType::f32},
         // The plane as the variable at K = N = 256.
         {1, 256, 256, 56, DataType::f16},
