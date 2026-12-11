@@ -35,23 +35,26 @@ __device__ __forceinline__ void f16_cp_async_cg16(void* smem, const void* gmem)
 #endif
 }
 
-/// The output stores, streamed: C is written once and read by nobody here, and
-/// a 32 MB destination written through a 3 MB L2 evicts the panels that are
-/// about to be re-read. `.cs` marks the lines evict-first on the way out.
+/// The output stores. These used to be `.cs` (evict-first): the argument was
+/// that C is written once and nobody here reads it back, and a 32 MB
+/// destination written through a 3 MB L2 evicts the panels about to be
+/// re-read. On the ViT backbones that hint measured a wash (6.73 against 6.74
+/// ms end to end), but on a CNN every layer's activation is the next layer's
+/// panel, the whole working set is a few MB, and the hint sends each output
+/// past the L2 the consumer wants it in. Plain stores keep it there.
 __device__ __forceinline__ void f16_st_cs16(void* p, uint4 v)
 {
-    asm volatile("st.global.cs.v4.b32 [%0], {%1, %2, %3, %4};\n" ::"l"(p), "r"(v.x), "r"(v.y),
-                 "r"(v.z), "r"(v.w));
+    *reinterpret_cast<uint4*>(p) = v;
 }
 
 __device__ __forceinline__ void f16_st_cs8(void* p, uint2 v)
 {
-    asm volatile("st.global.cs.v2.b32 [%0], {%1, %2};\n" ::"l"(p), "r"(v.x), "r"(v.y));
+    *reinterpret_cast<uint2*>(p) = v;
 }
 
 __device__ __forceinline__ void f16_st_cs4(void* p, uint32_t v)
 {
-    asm volatile("st.global.cs.b32 [%0], %1;\n" ::"l"(p), "r"(v));
+    *reinterpret_cast<uint32_t*>(p) = v;
 }
 
 /// The epilogue's element source, one f32 per fragment element. bf16 hands its
