@@ -1678,7 +1678,15 @@ inline int f16_splits(const F16Call& call, const TileDesc& tile)
         return 1;
     }
     const int64_t slots = int64_t(sm) * std::max(tile.min_blocks, 1);
-    if (blocks * 2 > slots || k_tiles < 24) {
+    // A single-digit row count is the CNNs' classifier head and the encoder
+    // products of a batch-one graph: the tiled grid is then ceil(n/64) blocks,
+    // ten to sixteen on this card, a tenth of a wave. There the whole product
+    // is latency, and the k floor below (sixteen tiles a split) would keep the
+    // cut away from exactly the shapes it exists for: ResNet18's 1x1000x512
+    // measures 22.0 us whole and 13.6 cut eight ways, MobileNetV2's 1x1000x1280
+    // 45.8 whole and 18.9 cut eight.
+    const bool starved = blocks * 4 <= slots && call.m <= 16;
+    if (blocks * 2 > slots || (k_tiles < 24 && !starved)) {
         return 1;
     }
 
@@ -1687,18 +1695,21 @@ inline int f16_splits(const F16Call& call, const TileDesc& tile)
     // give every SM exactly one while 48 leave ten SMs holding two -- and the
     // wall clock follows the doubled SMs. The slots ceiling (two blocks a SM)
     // only decides the cut when the grid cannot reach one block a SM at all.
-    int64_t splits = sm / blocks;
+    int64_t splits = starved ? (slots + blocks - 1) / blocks : sm / blocks;
     if (splits < 2) {
         splits = std::min<int64_t>((slots + blocks - 1) / blocks, 16);
     }
-    splits = std::min<int64_t>(splits, 4);
+    splits = std::min<int64_t>(splits, starved ? 8 : 4);
     // A split has to leave a worthwhile k loop behind it: a slice of sixteen k
     // tiles. Twelve let a two-way cut loose on a 24-tile reduction, and that is
     // where the cut costs more than the parallelism buys -- 197x768x768 and
     // 49x3072x768 both measure whole-K ahead of the automatic cut (0.0084 ->
     // 0.0110 ms, 0.0097 -> 0.0139), while 196x384x1536 wants three slices and
     // 197x768x3072 four.
-    splits = std::min<int64_t>(splits, k_tiles / 16);
+    // A starved grid's splits are short on purpose -- two k tiles each is
+    // what eight ways over a 512-deep product leaves -- so its floor is the
+    // pipeline's own two-tile ring, not the sixteen the wider grids want.
+    splits = std::min<int64_t>(splits, k_tiles / (starved ? 2 : 16));
     const int64_t plane = int64_t(call.m) * call.n * int64_t(sizeof(float));
     const int64_t l2 = detail::device_l2_bytes();
     if (l2 > 0) {

@@ -3503,6 +3503,58 @@ NNOPS_BENCH(cuda_matmul_backbone) {
     }
 }
 
+/// The CNNs' classifier head: one row of pixels against 1000 classes. The
+/// tiled engine puts ceil(n/64) blocks on the machine -- sixteen for ResNet18's
+/// 512-wide input, on sixteen SMs -- and TRT does the same product in 8 us
+/// against our 31. The arms are the levers that could close it: the split (the
+/// grid is a tenth of a wave), the narrow-m FFMA loop (which the n-major pose
+/// reaches but the Gemm's k-major weight does not), and the plain tile.
+NNOPS_BENCH(cuda_matmul_classifier) {
+    print_cuda_header("CUDA MatMul f16: the classifier head (m=1)");
+    struct Sh { int64_t m, n, k; bool tb; const char* name; };
+    const Sh shapes[] = {
+        {1, 1000, 512, true, "resnet18 fc"},  {1, 1000, 1280, true, "mbv2 fc"},
+        {1, 1000, 512, false, "resnet18 nn"}, {1, 1000, 576, true, "mbv3 fc01"},
+        {1, 1000, 1024, true, "mbv3 fc2"},
+    };
+    for (const Sh& s : shapes) {
+        MatMulAttributes attrs;
+        attrs.transpose_b = s.tb;
+        HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16, false,
+                                         17, -0.5f, 0.5f);
+        HostTensor hb = make_host_random(
+            std::vector<int64_t>{s.tb ? s.n : s.k, s.tb ? s.k : s.n}, DataType::f16, false, 29,
+            -0.5f, 0.5f);
+        HostTensor hc = make_host_zeroed(std::vector<int64_t>{s.m, s.n}, DataType::f16, false);
+        DeviceTensor da = to_device(ha);
+        DeviceTensor db = to_device(hb);
+        DeviceTensor dc = to_device(hc);
+        std::vector<TensorView> ins = {da.view, db.view};
+        TensorView out = dc.view;
+        auto launch = [&] { cuda_launch_fn(matmul_call(attrs), out, ins); };
+        const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+        // {auto, split 0, split 2, split 4, split 8, narrow-m forced}
+        const int splits[5] = {-1, 0, 2, 4, 8};
+        double best[6] = {};
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int a = 0; a < 6; ++a) {
+                const int arm = (rep & 1) ? 5 - a : a;
+                nnops::detail::cuda_splitk.store(arm < 5 ? splits[arm] : 0);
+                nnops::detail::cuda_narrow_m.store(arm == 5 ? 1 : -1);
+                const double ms = cuda_median_ms(launch, 2, 9, 8);
+                best[arm] = std::max(best[arm], cuda_gflops(ms, flops));
+            }
+        }
+        nnops::detail::cuda_splitk.store(-1);
+        nnops::detail::cuda_narrow_m.store(-1);
+        const auto us = [&](double g) { return g > 0.0 ? flops / (g * 1e6) * 1e3 : 0.0; };
+        std::printf("  %-12s %5lldx%5lldx%5lld%s auto %6.2f us  s0 %6.2f  s2 %6.2f"
+                    "  s4 %6.2f  s8 %6.2f | narrow-m %6.2f us\n",
+                    s.name, (long long)s.m, (long long)s.n, (long long)s.k, s.tb ? " tb" : "  ",
+                    us(best[0]), us(best[1]), us(best[2]), us(best[3]), us(best[4]), us(best[5]));
+    }
+}
+
 /// A fixed 1370x1536 output over a K ramp, on the plain and wide rows: the
 /// slope is the mainloop's rate and the intercept is everything a CTA pays
 /// once -- the panel prime, the epilogue's stage and the output write. The
