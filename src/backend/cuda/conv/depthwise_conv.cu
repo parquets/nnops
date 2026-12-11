@@ -104,6 +104,9 @@ struct DwGeom {
     QdqStage qdq;
     bool has_bias;
     bool add_to;
+    /// The residual is folded into the sum before the epilogue (the ResNet
+    /// block's relu(conv + identity)) instead of after it.
+    bool pre_act;
 };
 
 /// The block both vector kernels share: x lanes walk channel vectors (a
@@ -184,6 +187,15 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
         }
     }
 
+    T* out = out_img + od * g.out_d_stride + oh * g.out_row_stride + ow * g.out_pix_stride;
+    if (g.pre_act) {
+        float prev[Vec];
+        load_channels<T, Vec>(out, prev);
+#pragma unroll
+        for (int i = 0; i < Vec; ++i) {
+            acc[i] += prev[i];
+        }
+    }
 #pragma unroll
     for (int i = 0; i < Vec; ++i) {
         acc[i] =
@@ -191,8 +203,7 @@ __global__ void depthwise_conv_last_flat_kernel(const T* __restrict__ input,
                                   acc[i]);
     }
 
-    T* out = out_img + od * g.out_d_stride + oh * g.out_row_stride + ow * g.out_pix_stride;
-    if (g.add_to) {
+    if (g.add_to && !g.pre_act) {
         float prev[Vec];
         load_channels<T, Vec>(out, prev);
 #pragma unroll
@@ -297,13 +308,26 @@ __global__ void depthwise_conv_last_rows_kernel(const T* __restrict__ input,
             break;
         }
         float res[Vec];
+        T* out = out_plane + (oh0 + r) * g.out_row_stride;
+        if (g.pre_act) {
+            float prev[Vec];
+            load_channels<T, Vec>(out, prev);
+#pragma unroll
+            for (int i = 0; i < Vec; ++i) {
+                res[i] = acc[r][i] + prev[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < Vec; ++i) {
+                res[i] = acc[r][i];
+            }
+        }
 #pragma unroll
         for (int i = 0; i < Vec; ++i) {
             res[i] = device_apply_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
-                                           acc[r][i]);
+                                           res[i]);
         }
-        T* out = out_plane + (oh0 + r) * g.out_row_stride;
-        if (g.add_to) {
+        if (g.add_to && !g.pre_act) {
             float prev[Vec];
             load_channels<T, Vec>(out, prev);
 #pragma unroll
@@ -419,6 +443,7 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     g.ep_max = attrs.epilogue.max_clip;
     g.qdq = make_qdq_stage(attrs.epilogue);
     g.add_to = attrs.add_to;
+    g.pre_act = attrs.add_to && attrs.residual_pre_activation;
 
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 

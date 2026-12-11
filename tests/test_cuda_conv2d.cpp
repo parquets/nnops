@@ -45,6 +45,7 @@ struct ConvCase {
     DataType dtype = DataType::f32;
     bool use_bias = false;
     bool add_to = false;
+    bool pre_act = false;
     ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
     Epilogue epilogue{};
 };
@@ -67,6 +68,7 @@ Outputs run_case(const ConvCase& c, const char* what)
     attrs.algorithm = c.algorithm;
     attrs.epilogue = c.epilogue;
     attrs.add_to = c.add_to;
+    attrs.residual_pre_activation = c.pre_act;
 
     const TensorLayout act_layout = TensorLayout::NHWC;
     const TensorLayout wgt_layout = TensorLayout::HWIO;
@@ -250,6 +252,53 @@ NNOPS_TEST(cuda_conv2d_f16_add_to) {
     w.dtype = DataType::f16;
     w.use_bias = true; w.add_to = true; w.epilogue = ep;
     run_case(w, "cuda_conv2d_f16_add_to");
+}
+
+/// The ResNet block's order: `relu(conv + identity)` rather than
+/// `relu(conv) + identity`. The destination is pre-seeded with the residual
+/// either way; the pre-activation form folds it in before the clamp and the
+/// activation, which is the CUDA epilogue's beta slot on the dense route and
+/// the store's own read on the tiled ones. Both routes and both dtypes.
+NNOPS_TEST(cuda_conv2d_pre_activation_residual) {
+    Epilogue relu;
+    relu.type = EpilogueActivateType::Relu;
+
+    // The implicit-GEMM tile with the residual folded in before the Relu tag.
+    ConvCase c;
+    c.ic = 8; c.oc = 16; c.dtype = DataType::f16;
+    c.use_bias = true; c.add_to = true; c.pre_act = true; c.epilogue = relu;
+    run_case(c, "cuda_conv2d_pre_activation_residual");
+
+    // The 1x1 route (dense GEMM, where the term is beta * C) with a clamp that
+    // must apply to the sum.
+    Epilogue pe;
+    pe.type = EpilogueActivateType::LeakyRelu;
+    pe.alpha = 0.1f;
+    pe.min_clip = -0.5f;
+    pe.max_clip = 0.5f;
+    ConvCase p;
+    p.ic = 32; p.oc = 48; p.kh = p.kw = 1; p.ph = p.pw = 0;
+    p.dtype = DataType::f16;
+    p.use_bias = true; p.add_to = true; p.pre_act = true; p.epilogue = pe;
+    run_case(p, "cuda_conv2d_pre_activation_residual");
+
+    ConvCase q = p;
+    q.dtype = DataType::f32;
+    run_case(q, "cuda_conv2d_pre_activation_residual");
+
+    // A wide plane: the 128x64 tile whose Relu tag is its own instantiation.
+    ConvCase w;
+    w.ic = 128; w.oc = 128; w.ih = w.iw = 112; w.kh = w.kw = 3; w.ph = w.pw = 1;
+    w.dtype = DataType::f16;
+    w.use_bias = true; w.add_to = true; w.pre_act = true; w.epilogue = relu;
+    run_case(w, "cuda_conv2d_pre_activation_residual");
+
+    // The depthwise route reads the same contract.
+    ConvCase d;
+    d.ic = d.oc = 32; d.groups = 32; d.dtype = DataType::f16;
+    d.kh = d.kw = 3; d.ph = d.pw = 1;
+    d.use_bias = true; d.add_to = true; d.pre_act = true; d.epilogue = relu;
+    run_case(d, "cuda_conv2d_pre_activation_residual");
 }
 
 NNOPS_TEST(cuda_conv2d_qdq_epilogue) {

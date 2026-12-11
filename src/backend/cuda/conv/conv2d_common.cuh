@@ -55,6 +55,11 @@ struct ConvParams {
     float max_clip = std::numeric_limits<float>::infinity();
     QdqStage qdq;
     bool add_to = false;
+    /// An add_to whose residual is folded into the sum *before* the epilogue:
+    /// the ResNet block's `relu(conv + identity)` against MobileNetV2's
+    /// `relu6(conv) + identity`. The destination holds the residual either way;
+    /// this only moves where it is read.
+    bool pre_act = false;
     bool weight_vec = false;
     bool fill_vec = false;
 
@@ -306,12 +311,13 @@ __device__ inline Elem* conv_row_addr(const ConvParams& p, int64_t row_base, int
 }
 
 /// Post-accumulation store, including the residual an add_to conv adds after
-/// the activation.
+/// the activation. A pre-activation add has already been folded in, so this
+/// only writes.
 template <class Elem>
 __device__ inline void conv_store(const ConvParams& p, int64_t base, int pixel, int n, float v)
 {
     Elem* dst = conv_out_addr<Elem>(p, base, pixel, n);
-    if (p.add_to) {
+    if (p.add_to && !p.pre_act) {
         v += float(*dst);
     }
     *dst = Elem(v);
@@ -325,7 +331,7 @@ template <class Elem>
 __device__ inline void conv_row_store(const ConvParams& p, int64_t row_base, int n, float v)
 {
     Elem* dst = conv_row_addr<Elem>(p, row_base, n);
-    if (p.add_to) {
+    if (p.add_to && !p.pre_act) {
         v += float(*dst);
     }
     *dst = Elem(v);

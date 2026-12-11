@@ -526,6 +526,9 @@ void conv_gemm_h_kernel(ConvParams p)
                     if (bias != nullptr) {
                         v += float(bias[n]);
                     }
+                    if (p.pre_act) {
+                        v += float(*conv_row_addr<Elem>(p, row_base, n));
+                    }
                     v = gemm_apply_qdq(p.qdq, v);
                     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
                     v = conv_activate<Epi>(p, v);
@@ -805,6 +808,9 @@ void conv_gemm_h_direct_kernel(ConvParams p)
                     if (bias != nullptr) {
                         v += float(bias[n]);
                     }
+                    if (p.pre_act) {
+                        v += float(*conv_row_addr<Elem>(p, row_base, n));
+                    }
                     v = gemm_apply_qdq(p.qdq, v);
                     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
                     v = conv_activate<Epi>(p, v);
@@ -1006,6 +1012,9 @@ void conv_gemm_f_kernel(ConvParams p)
             if (bias != nullptr) {
                 v += bias[n];
             }
+            if (p.pre_act) {
+                v += float(*conv_row_addr<float>(p, row_base, n));
+            }
             v = gemm_apply_qdq(p.qdq, v);
             v = fminf(fmaxf(v, p.min_clip), p.max_clip);
             v = conv_activate<Epi>(p, v);
@@ -1049,6 +1058,9 @@ template <class Elem> __global__ void conv_splitk_reduce_kernel(ConvParams p)
     float v = sum;
     if (p.bias != nullptr) {
         v += gemm_to_float(static_cast<const Elem*>(p.bias)[int64_t(g) * p.ocg + n]);
+    }
+    if (p.pre_act) {
+        v += float(*conv_out_addr<Elem>(p, out_base, pixel, n));
     }
     v = gemm_apply_qdq(p.qdq, v);
     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
@@ -1515,9 +1527,12 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     p.max_clip = attrs.epilogue.max_clip;
     p.qdq = make_qdq_stage(attrs.epilogue);
     // add_to reads the destination back after the activation, which is exactly
-    // what the dense epilogue's residual pointer does (CUDA refuses the
-    // pre-activation form, so there is no other order to honour).
-    if (attrs.add_to) {
+    // what the dense epilogue's residual pointer does. The pre-activation form
+    // is the epilogue's beta slot instead: it adds `beta * C` before the clamp
+    // and the activation, which is the ResNet block's relu(conv + identity).
+    if (attrs.add_to && attrs.residual_pre_activation) {
+        p.beta = 1.0f;
+    } else if (attrs.add_to) {
         p.residual = output.ptr<void>();
         p.ldr = oc;
     }
@@ -1622,6 +1637,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.max_clip = attrs.epilogue.max_clip;
     p.qdq = make_qdq_stage(attrs.epilogue);
     p.add_to = attrs.add_to;
+    p.pre_act = attrs.add_to && attrs.residual_pre_activation;
 
     // The weight's own strides. `w_k_dense` says the k axis (IC/G·KH·KW) is
     // contiguous, which is what lets the kernel pose the weight as a plain

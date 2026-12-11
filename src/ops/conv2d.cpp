@@ -464,9 +464,6 @@ Status conv2d(const Conv2DAttributes& attrs_in, TensorView& out, TensorView inpu
         if (attrs.algorithm == ConvAlgorithm::Winograd) {
             return Status::unsupported;
         }
-        if (attrs.add_to && attrs.residual_pre_activation) {
-            return Status::unsupported;
-        }
     }
 
     const std::span<const TensorView> view_in(ins, n);
