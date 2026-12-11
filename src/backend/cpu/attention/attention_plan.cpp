@@ -141,8 +141,13 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
         // query's row scales, the int32 accumulator tile) then rides in every
         // slot, so the head-batch and split rules below see the same per-task
         // size the kernel uses.
-        const bool qk8 = qk_i8_enabled(cfg, kv8, Dqk);
+        // An fp K/V with cfg.quantize_kv is quantized into scratch below, so
+        // from here on the integer products see the same shape an s8 cache
+        // gives them: the per-task scratch and the tile caps are one geometry.
+        const bool dyn_kv = kv_dyn_i8_enabled(cfg, kv8, split, Dqk);
+        const bool qk8 = dyn_kv || qk_i8_enabled(cfg, kv8, Dqk);
         const bool pv8 = pv_i8_enabled(cfg, kv8, kFlashBcMax);
+        const bool kv_i8 = kv8 || dyn_kv;
         bool fp_sme = false;
 #if defined(NNOPS_ARCH_SME)
         if constexpr (kSmeBuilt && fp_sme_capable<T>) {
@@ -160,6 +165,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
         plan.flash_qk_i8 = qk8;
         plan.flash_pv_i8 = pv8;
         plan.flash_fp_sme = fp_sme;
+        plan.flash_kv_dyn = dyn_kv;
 
         // GQA head batching: the group's query heads share one K/V head, so one
         // task can pack and stream each K/V tile once for all of them. Only do
@@ -183,7 +189,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
                         continue;
                     }
                     const int64_t per_task =
-                        flash_per_task_elems<T>(Br, Bc, Dqk, Dv, cand, kv8, qk8, pv8);
+                        flash_per_task_elems<T>(Br, Bc, Dqk, Dv, cand, kv_i8, qk8, pv8);
                     const int64_t slots =
                         plan_slot_count(num_threads, use_thread_slots, tasks);
                     if (static_cast<size_t>(slots) * static_cast<size_t>(per_task) *
@@ -211,7 +217,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
             while (splits > 1 && (Sk + splits - 1) / splits < min_slice) {
                 --splits;
             }
-            const int64_t task_elems = flash_per_task_elems<T>(Br, Bc, Dqk, Dv, hb, kv8, qk8, pv8);
+            const int64_t task_elems = flash_per_task_elems<T>(Br, Bc, Dqk, Dv, hb, kv_i8, qk8, pv8);
             while (splits > 1) {
                 const int64_t tasks = units * splits;
                 const int64_t slots =
@@ -231,7 +237,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
         }
         plan.flash_splits = static_cast<int>(splits);
         const int64_t tasks = units * splits;
-        const int64_t per_task = flash_per_task_elems<T>(Br, Bc, Dqk, Dv, hb, kv8, qk8, pv8);
+        const int64_t per_task = flash_per_task_elems<T>(Br, Bc, Dqk, Dv, hb, kv_i8, qk8, pv8);
         plan.num_slots =
             plan_slot_count(num_threads, use_thread_slots, std::max(tasks, B * H * NQ));
         size_t bytes =
@@ -241,6 +247,17 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
                     static_cast<size_t>(tasks) * static_cast<size_t>(hb) *
                         static_cast<size_t>(Br) * static_cast<size_t>(Dv + 2) * sizeof(float) +
                     static_cast<size_t>(plan.num_slots) * static_cast<size_t>(Dv) * sizeof(float);
+        }
+        if (dyn_kv) {
+            // The whole run, dense per head: [s8 K][s8 V][f32 k scales][f32 v
+            // scales]. One buffer per call, not per task — every task reads
+            // the head's rows through the cache form's addressing.
+            const size_t rows = static_cast<size_t>(B * Hkv * Sk);
+            plan.flash_dyn_bytes =
+                static_cast<int64_t>(align_up_bytes(rows * static_cast<size_t>(Dqk), 16) +
+                                     align_up_bytes(rows * static_cast<size_t>(Dv), 16) +
+                                     align_up_bytes(rows * 2 * sizeof(float), 16));
+            bytes += static_cast<size_t>(plan.flash_dyn_bytes);
         }
         plan.workspace_size = bytes;
         return plan;

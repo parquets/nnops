@@ -111,16 +111,23 @@ public:
         Sk = hs.Sk + hs.Sk_past; // the whole [past | new] run
         scale = (cfg.scale == 0.0f) ? (1.0f / std::sqrt(static_cast<float>(hs.Dqk))) : cfg.scale;
 
-        kv8 = kv_is_int8(inputs);
+        // `kv8` is the effective integer-K/V flag: an s8 cache, or an fp K/V
+        // the plan asked this call to quantize into its workspace tail
+        // (cfg.quantize_kv). The latter is filled in after the head strides are
+        // known, below.
+        const bool kv8_cache = kv_is_int8(inputs);
+        dyn_kv = plan.flash_kv_dyn;
+        kv8 = kv8_cache || dyn_kv;
         NNOPS_ASSERT(!(kv8 && split)); // a quantized cache has no past segment
+        NNOPS_ASSERT(!dyn_kv || !kv8_cache);
         // Dynamic-query int8 Q·Kᵀ and int8 P·V: the plan resolved both (and
         // sized the slot for them).
         qk8 = plan.flash_qk_i8;
         pv8 = plan.flash_pv_i8;
         NNOPS_ASSERT(!qk8 || kv8);
         NNOPS_ASSERT(!pv8 || kv8);
-        k8_ptr = kv8 ? K.ptr<int8_t>() : nullptr;
-        v8_ptr = kv8 ? V.ptr<int8_t>() : nullptr;
+        k8_ptr = kv8_cache ? K.ptr<int8_t>() : nullptr;
+        v8_ptr = kv8_cache ? V.ptr<int8_t>() : nullptr;
         q_ptr = Q.ptr<T>();
         k_ptr = kv8 ? nullptr : K.ptr<T>();
         v_ptr = kv8 ? nullptr : V.ptr<T>();
@@ -150,6 +157,13 @@ public:
         if (split) {
             head_strides(Kp, hs.kv_layout, hs.Dqk, kp_b, kp_h);
             head_strides(Vp, hs.kv_layout, v_head_stride, vp_b, vp_h);
+        }
+        if (dyn_kv) {
+            // Quantize the run once, from the fp layouts just resolved: every
+            // task then reads it like an s8 cache (dense [B, H_kv, Sk, D] +
+            // per-token scales), so no route code below learns a new form.
+            prepare_kv_i8(K, V, static_cast<char*>(scratch) + (plan.workspace_size -
+                                                               static_cast<size_t>(plan.flash_dyn_bytes)));
         }
 
         Br = plan.Br;
@@ -427,6 +441,67 @@ private:
                 }
             }
         }
+    }
+
+    /// Quantize the fp K/V run into the workspace tail, once per call, in the
+    /// form the s8-cache route reads: dense [B, H_kv, Sk, D] bytes and one
+    /// symmetric scale per row. The fp layouts are the ones resolved above —
+    /// each row is a head's Dqk/Dv contiguous values — so this is a straight
+    /// row walk, split across the pool. After it the strides become the dense
+    /// buffer's, and every int8 branch below runs unchanged.
+    void prepare_kv_i8(const TensorView& K, const TensorView& V, char* base)
+    {
+        const int64_t rows = B * Hkv * Sk;
+        int8_t* k8 = reinterpret_cast<int8_t*>(base);
+        int8_t* v8 = k8 + align_up_bytes(static_cast<size_t>(rows * Dqk), 16);
+        float* ksc = reinterpret_cast<float*>(
+            v8 + align_up_bytes(static_cast<size_t>(rows * Dv), 16));
+        float* vsc = ksc + rows;
+
+        const T* ksrc = K.ptr<T>();
+        const T* vsrc = V.ptr<T>();
+        const int64_t kb = k_b, kh = k_h, krs = k_rs;
+        const int64_t vb = v_b, vh = v_h, vrs = v_rs;
+        const int nqk = static_cast<int>(Dqk);
+        const int ndv = static_cast<int>(Dv);
+        ctx.cpu.run(0, B * Hkv, [&](int64_t t) {
+            const int64_t b = t / Hkv;
+            const int64_t h = t % Hkv;
+            const T* kr = ksrc + b * kb + h * kh;
+            int8_t* kd = k8 + t * Sk * Dqk;
+            float* ks = ksc + t * Sk;
+            for (int64_t r = 0; r < Sk; ++r) {
+                const float amax = row_absmax<T>(kr + r * krs, Dqk);
+                ks[r] = amax > 0.0f ? amax / 127.0f : 1.0f;
+                kernel::quant_kernel::quantization<int8_t>(
+                    1, nqk, kd + r * Dqk, nqk, kr + r * krs, static_cast<int>(krs), &ks[r],
+                    nullptr);
+            }
+            // V is quantized even though the dynamic form keeps P·V fp: the
+            // fp product reads it back through the cache path's dequantizing
+            // pack, so one buffer serves both switches.
+            const T* vr = vsrc + b * vb + h * vh;
+            int8_t* vdst = v8 + t * Sk * Dv;
+            float* vs = vsc + t * Sk;
+            for (int64_t r = 0; r < Sk; ++r) {
+                const float amax = row_absmax<T>(vr + r * vrs, Dv);
+                vs[r] = amax > 0.0f ? amax / 127.0f : 1.0f;
+                kernel::quant_kernel::quantization<int8_t>(
+                    1, ndv, vdst + r * Dv, ndv, vr + r * vrs, static_cast<int>(vrs), &vs[r],
+                    nullptr);
+            }
+        });
+
+        k8_ptr = k8;
+        v8_ptr = v8;
+        k_b = Hkv * Sk * Dqk;
+        k_h = Sk * Dqk;
+        k_rs = Dqk;
+        v_b = Hkv * Sk * Dv;
+        v_h = Sk * Dv;
+        v_rs = Dv;
+        kscale = KvScale{ksc, /*per_token=*/true};
+        vscale = KvScale{vsc, /*per_token=*/true};
     }
 
     /// S = Q[i0:i0+Br] @ K[j0:j0+Bc]^T, plus the int8 route's score finalize
@@ -1006,6 +1081,7 @@ private:
     float scale = 1.0f;
 
     bool kv8 = false, qk8 = false, pv8 = false;
+    bool dyn_kv = false; ///< the s8 K/V is this call's own quantization
     const int8_t* k8_ptr = nullptr;
     const int8_t* v8_ptr = nullptr;
     const T* q_ptr = nullptr;

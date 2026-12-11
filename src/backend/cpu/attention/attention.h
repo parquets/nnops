@@ -191,6 +191,12 @@ struct AttentionPlan {
     /// The plan decides it because the engine and the tile caps are one
     /// choice: the ZA routes take the wide causal pair.
     bool flash_fp_sme = false;
+    /// The K/V arrive fp and the flash route quantizes them per row into s8
+    /// scratch before the stream starts (cfg.quantize_kv), so both products run
+    /// on the integer MMA. The buffers live in the workspace tail; the kernel
+    /// derives their place from flash_dyn_bytes.
+    bool flash_kv_dyn = false;
+    int64_t flash_dyn_bytes = 0; ///< [K][V][k scales][v scales] in the tail
     /// Decode head batching: query heads one task serves. Under GQA/MQA the
     /// group's heads share a KV head, so one pass over K/V feeds all of them
     /// instead of each head re-reading the run.

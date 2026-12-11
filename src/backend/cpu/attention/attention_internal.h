@@ -350,6 +350,17 @@ inline bool qk_i8_enabled(const AttentionConfig& cfg, bool kv8, int64_t Dqk)
            i8_k_round64(Dqk) == Dqk;
 }
 
+/// Whether the fp K/V can be quantized per call for the integer products
+/// (cfg.quantize_kv): the explicit form's flash route, an fp K/V, no past
+/// segment (a quantized cache has none), separate K and V tensors, and the same
+/// head-width constraints an s8 cache needs — the two products then share the
+/// integer pack's geometry. Anything else keeps the fp route.
+inline bool kv_dyn_i8_enabled(const AttentionConfig& cfg, bool kv8, bool split, int64_t Dqk)
+{
+    return cfg.quantize_kv && !kv8 && !split && !cfg.v_is_k && Dqk > 0 &&
+           Dqk <= KC_CAP_I8 && i8_k_round64(Dqk) == Dqk;
+}
+
 /// M panels walk_levels_exact emits for @p rows on the int8 ladder.
 inline int i8_m_panels(int rows)
 {

@@ -202,6 +202,33 @@ struct AttentionAttributes {
     /// (that one is nearly free numerically). Same eligibility minus the head
     /// width: an s8 cache on the flash route. Off by default.
     bool quantize_pv = false;
+
+    /// Dynamic int8 K/V for Q·Kᵀ, on the explicit form: K and V arrive fp, and
+    /// the flash route quantizes each row on the fly (its own symmetric scale,
+    /// zero point 0) into an s8 buffer before the stream starts. Q·Kᵀ then runs
+    /// on the integer MMA, with the per-row scale folded into the score exactly
+    /// as an s8 cache's is; P·V keeps the fp kernel and reads the s8 V back
+    /// through the cache path's dequantizing pack.
+    ///
+    /// P·V is deliberately not quantized here. Its 8-bit probability grid
+    /// quantizes the attention weights themselves, and with per-token V scales
+    /// over ViT features — a few dozen× spread across a tile, with the odd
+    /// dominant channel — the folded probabilities lose enough to move the
+    /// output far more than the Q·Kᵀ step does (measured on DepthAnything:
+    /// output error 1.26 with it, 0.18 without). An s8 cache keeps the switch
+    /// (`quantize_pv`), where the writer controls the scale spread.
+    ///
+    /// This is the full-attention twin of `quantize_query`: the graph carries
+    /// no QDQ around attention (the projection is the quantized boundary), so
+    /// the quantization is the kernel's, and the result differs from the fp
+    /// route by int8 accuracy — turn it on only where that is the intended
+    /// contract.
+    ///
+    /// Eligibility is the flash route's own (long runs), an fp K/V, no past
+    /// segment, separate K and V tensors, and a head width the integer pack's
+    /// k group divides and fits in one k block; anything else runs the fp
+    /// path, so the attribute is a hint, not a contract. Off by default.
+    bool quantize_kv = false;
 };
 
 /// The explicit form's inputs, named. See the file header for each shape.

@@ -99,6 +99,11 @@ struct AttentionConfig {
     /// int8 probabilities in P·V (the CPU flash route's second integer
     /// product). No CUDA kernel implements it yet.
     bool quantize_pv = false;
+    /// The explicit form's K/V arrive fp and the CPU flash route quantizes
+    /// both per row into s8 scratch, so Q·Kᵀ runs on the integer MMA (the
+    /// full-attention twin of quantize_q; P·V stays fp — see the attribute's
+    /// doc for why). No CUDA kernel implements it yet.
+    bool quantize_kv = false;
 
     int64_t kv_heads() const noexcept { return num_kv_heads > 0 ? num_kv_heads : num_heads; }
 };
@@ -121,6 +126,7 @@ inline AttentionConfig make_attention_config(const AttentionAttributes& attrs, b
     cfg.mask_filter_value = attrs.mask_filter_value;
     cfg.quantize_q = attrs.quantize_query;
     cfg.quantize_pv = attrs.quantize_pv;
+    cfg.quantize_kv = attrs.quantize_kv;
 
     if (causal) {
         // Cache form: Q, k_cache, v_cache, kv_seqlens, position_ids, k_scale,

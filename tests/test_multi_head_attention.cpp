@@ -148,6 +148,7 @@ struct Case {
     bool per_tensor = false;
     int64_t sink = 0;              // always-visible leading cache rows
     std::vector<int64_t> pos_ids;  // per-batch first query row; empty = derived
+    bool quantize_kv = false;      // explicit form: dynamic int8 K/V, both products
 };
 
 float head_elem(const TensorView& v, bool bshd, int64_t b, int64_t s, int64_t h, int64_t d,
@@ -259,6 +260,7 @@ Built build(const Case& c, uint64_t seed)
     b.attrs.sink_tokens = c.sink;
     b.attrs.output_gate = c.gate;
     b.attrs.head_layout = c.layout;
+    b.attrs.quantize_kv = c.quantize_kv;
 
     const bool bshd = c.layout == AttentionHeadLayout::BSHD;
     const bool merged = c.kshape.size() == 3;
@@ -412,6 +414,7 @@ bool fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_out =
     pcfg.softcap = c.softcap;
     pcfg.window = c.window;
     pcfg.bshd = c.layout == AttentionHeadLayout::BSHD;
+    pcfg.quantize_kv = c.quantize_kv;
     if (c.causal) {
         pcfg.seqlens_slot = 3;
         pcfg.seqlens_is_length = true;
@@ -455,11 +458,16 @@ bool fast_vs_ref(const Case& c, bool& used_flash, cpu::AttentionPlan* plan_out =
     auto ref_out = test::make_channel_first(out_descs[0], ref_buf.data());
     nnops::backend::cpu::reference::attention_ref(b.attrs.causal, b.attrs, ref_out, b.ins, {});
 
+    // Dynamic int8 K/V is an approximation of the fp reference by construction
+    // (per-row symmetric K/V codes, a 255-level probability grid), so those
+    // cases compare at int8 accuracy rather than the fp tolerance.
+    const float atol = c.quantize_kv ? 2e-2f : 1e-4f;
+    const float rtol = c.quantize_kv ? 2e-2f : 1e-3f;
     for (int64_t i = 0; i < out_numel; ++i) {
         const float diff = std::abs(fast_buf[static_cast<size_t>(i)] -
                                     ref_buf[static_cast<size_t>(i)]);
-        const float thr = 1e-4f + 1e-3f * std::max(std::abs(fast_buf[static_cast<size_t>(i)]),
-                                                   std::abs(ref_buf[static_cast<size_t>(i)]));
+        const float thr = atol + rtol * std::max(std::abs(fast_buf[static_cast<size_t>(i)]),
+                                                 std::abs(ref_buf[static_cast<size_t>(i)]));
         if (diff > thr) {
             std::printf("        worst mismatch at %lld: fast %.6f vs ref %.6f\n",
                         (long long)i, (double)fast_buf[static_cast<size_t>(i)],
@@ -792,6 +800,65 @@ NNOPS_TEST(attention_flash_matches_ref) {
         const bool ok = fast_vs_ref(c, flash);
         NNOPS_EXPECT_TRUE(flash);
         NNOPS_EXPECT_TRUE(ok);
+    }
+}
+
+NNOPS_TEST(attention_flash_int8_kv_matches_ref) {
+    // The explicit form over a full run, with cfg.quantize_kv: the kernel
+    // quantizes the fp K/V per row into its workspace tail and runs both
+    // products on the integer MMA. The reference is the fp triangle, so this
+    // pins the approximate route's error envelope (see fast_vs_ref's int8
+    // tolerance) and that the plan took the flash route.
+    const Case cases[] = {
+        {{1, 320, 64},  {1, 320, 64},  2, 0.0f, false, false, 0, 1},
+        {{1, 512, 256}, {1, 512, 256}, 2, 0.0f, false, false, 0, 1},
+        {{1, 1370, 384}, {1, 1370, 384}, 6, 0.0f, false, false, 0, 1},
+    };
+    for (const auto& base : cases) {
+        Case c = base;
+        c.quantize_kv = true;
+        bool flash = false;
+        cpu::AttentionPlan plan;
+        const bool ok = fast_vs_ref(c, flash, &plan);
+        NNOPS_EXPECT_TRUE(flash);
+        // The integer route must actually be taken; a fallback would leave the
+        // values right and the test blind. P·V stays fp on the dynamic form:
+        // its 8-bit probability grid is the lossy step (see the attribute doc).
+        NNOPS_EXPECT_TRUE(plan.flash_kv_dyn);
+        NNOPS_EXPECT_TRUE(plan.flash_qk_i8);
+        NNOPS_EXPECT_TRUE(!plan.flash_pv_i8);
+        NNOPS_EXPECT_TRUE(ok);
+    }
+}
+
+NNOPS_TEST(attention_fused_qkv_int8_kv_matches_ref) {
+    // The fused-projection form the ViT exports use ([B, S, 3, H, D], one
+    // operand) against its own fp run. Attention fusion hands the operator
+    // exactly this shape, and the int8 route quantizes the K/V *slices* of the
+    // projection, so the two must agree to int8 accuracy — a scale or head
+    // offset that is wrong for a pitched slice shows up here, not in the
+    // split-input cases above.
+    constexpr int64_t B = 1, S = 1370, H = 6, D = 64;
+    auto [qv, q] = test::make_random_tensor({B, S, 3, H, D}, -1.0f, 1.0f, 9001);
+    const int64_t oshape[] = {B, S, H * D};
+    const size_t on = static_cast<size_t>(B * S * H * D);
+
+    AttentionAttributes attrs{};
+    attrs.num_heads = H;
+    attrs.fused_qkv = true;
+    const TensorView ins[] = {q};
+
+    std::vector<float> fp_buf(on), i8_buf(on);
+    TensorView fp_out(oshape, DataType::f32, fp_buf.data());
+    NNOPS_EXPECT_TRUE(is_ok(attention_run(false, attrs, fp_out, ins)));
+
+    attrs.quantize_kv = true;
+    TensorView i8_out(oshape, DataType::f32, i8_buf.data());
+    NNOPS_EXPECT_TRUE(is_ok(attention_run(false, attrs, i8_out, ins)));
+
+    for (size_t i = 0; i < on; ++i) {
+        const float thr = 2e-2f + 2e-2f * std::abs(fp_buf[i]);
+        NNOPS_EXPECT_NEAR(i8_buf[i], fp_buf[i], thr);
     }
 }
 

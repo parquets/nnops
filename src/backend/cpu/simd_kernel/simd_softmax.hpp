@@ -255,11 +255,19 @@ inline float softmax_row_exp_sum(const T* x, T* y, int64_t n, float ref_max, flo
 }
 
 /// y[t] = round(levels · exp((x[t] − ref)·inv_T) · fold[t]), written as bytes,
-/// and returns Σ exp((x[t] − ref)·inv_T) — the fp denominator. One pass over
-/// the row: the int8 P·V path's exp step, which would otherwise materialize the
-/// fp probabilities only to read them back for quantization. @p fold folds a
-/// per-key factor (the KV cache's V scale) into the same multiply and may be
-/// null.
+/// and returns the row's denominator. One pass over the row: the int8 P·V
+/// path's exp step, which would otherwise materialize the fp probabilities only
+/// to read them back for quantization. @p fold folds a per-key factor (the KV
+/// cache's V scale) into the same multiply and may be null.
+///
+/// The denominator follows the operand. With a fold, the per-key factor is
+/// undone again on the product's way out, so the exact Σe is what normalizes
+/// it. Without one, the bytes *are* the weights: a weight whose code rounds to
+/// zero contributes nothing to the numerator, and dividing by the exact Σe
+/// would count that lost share as a zero contribution — a systematic bias
+/// toward smaller outputs, which is what a peaked softmax over a long tail
+/// produces. The sum returned is then Σ code/levels, the same weights the
+/// product applies.
 ///
 /// The bytes may be written over the row they come from: the store of lane
 /// block i lands in bytes [L·i, L·i+L) and the loads of later blocks reach
@@ -275,20 +283,31 @@ inline float softmax_row_exp_quant(const T* x, uint8_t* y, int64_t n, float ref,
     const v_f32x8 v_neg_ref = v_set1_f32x8(-ref);
     const v_f32x8 v_inv_T = v_set1_f32x8(inv_T);
     const v_f32x8 v_levels = v_set1_f32x8(levels);
+    const v_f32x8 v_inv_levels = v_set1_f32x8(1.0f / levels);
     for (; i + L <= n; i += L) {
         v_f32x8 e = v_exp(v_mul(v_add(v_load_f32(x + i), v_neg_ref), v_inv_T));
-        v_sum = v_add(v_sum, e);
         if (fold != nullptr) {
+            v_sum = v_add(v_sum, e);
             e = v_mul(e, v_load(fold + i));
+            v_store_f32_to_u8(v_mul(e, v_levels), y + i);
+        } else {
+            const v_f32x8 q = v_round_even(v_mul(e, v_levels));
+            v_sum = v_add(v_sum, v_mul(q, v_inv_levels));
+            v_store_f32_to_u8(q, y + i);
         }
-        v_store_f32_to_u8(v_mul(e, v_levels), y + i);
     }
     float sum = v_reduce_sum(v_sum);
     for (; i < n; ++i) {
         const float e = std::exp((s_load(&x[i]) - ref) * inv_T);
-        sum += e;
-        const float q = e * (fold != nullptr ? fold[i] : 1.0f) * levels;
-        y[i] = static_cast<uint8_t>(q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : std::nearbyintf(q)));
+        float q;
+        if (fold != nullptr) {
+            sum += e;
+            q = e * fold[i] * levels;
+        } else {
+            q = std::nearbyintf(e * levels);
+            sum += q * (1.0f / levels);
+        }
+        y[i] = static_cast<uint8_t>(q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q));
     }
     return sum;
 }
