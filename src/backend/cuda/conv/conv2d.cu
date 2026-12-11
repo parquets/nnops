@@ -204,14 +204,19 @@ __device__ inline void conv_fill_a(const ConvParams& p, SmemA sA, int stage, con
 /// The activation tags a conv kernel is compiled for.
 ///
 /// `EpilogueActivateType` has ten kinds, and a kernel per kind would be ten
-/// instantiations a dtype -- but a CNN's graph carries two of them. Those two
-/// are dispatched at compile time, so their kernel holds no switch at all, and
-/// the other eight share one run-time switch. The tail is out of the hot path
-/// either way; what this buys is a store site of a couple of instructions
-/// instead of a copy of every arm.
+/// instantiations a dtype -- but a CNN's graph carries a handful. The four a
+/// mobile backbone poses -- none, relu, relu6 and hard-swish -- are dispatched
+/// at compile time, so their kernel holds no switch at all, and the rest share
+/// one run-time switch. The tail is out of the hot path either way; what this
+/// buys is a store site of a couple of instructions instead of a copy of every
+/// arm. relu6 is MobileNetV2's every conv (a Clip(0, 6) fused as the type), and
+/// its run-time switch was the whole difference between this kernel at 42 us
+/// and the same shape under an fma-and-store epilogue.
 constexpr int kConvEpiNone = 0;
 constexpr int kConvEpiRelu = 1;
 constexpr int kConvEpiGeneral = 2;
+constexpr int kConvEpiRelu6 = 3;
+constexpr int kConvEpiHardSwish = 4;
 
 template <int Epi> __device__ inline float conv_activate(const ConvParams& p, float v)
 {
@@ -219,21 +224,119 @@ template <int Epi> __device__ inline float conv_activate(const ConvParams& p, fl
         return v;
     } else if constexpr (Epi == kConvEpiRelu) {
         return fmaxf(v, 0.0f);
+    } else if constexpr (Epi == kConvEpiRelu6) {
+        return fminf(fmaxf(v, 0.0f), 6.0f);
+    } else if constexpr (Epi == kConvEpiHardSwish) {
+        const float r = fminf(fmaxf(v + 3.0f, 0.0f), 6.0f);
+        return v * r * (p.ep_beta / 6.0f);
     } else {
         return gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
     }
 }
 
-/// Which of the three a call needs.
+/// Which of the tags a call needs.
 inline int conv_epi_tag(const ConvParams& p)
 {
-    if (p.epilogue == EpilogueActivateType::None) {
-        return kConvEpiNone;
+    switch (p.epilogue) {
+    case EpilogueActivateType::None: return kConvEpiNone;
+    case EpilogueActivateType::Relu: return kConvEpiRelu;
+    case EpilogueActivateType::Relu6: return kConvEpiRelu6;
+    case EpilogueActivateType::HardSwish: return kConvEpiHardSwish;
+    default: return kConvEpiGeneral;
     }
-    if (p.epilogue == EpilogueActivateType::Relu) {
-        return kConvEpiRelu;
+}
+
+/// Whether the epilogue is the plain form `conv_epilogue_stream` handles.
+///
+/// The general element loop tests six block-uniform conditions per element --
+/// the split plane, the bias, the pre-activation read, the qdq round trip, the
+/// clip bounds and the residual add -- and an unrolled short-K epilogue pays a
+/// BSSY/BSYNC pair and a branch for each of them. ncu on a 1x1 conv whose whole
+/// arithmetic is a bias add reads 1.72M warp instructions for 0.45M outputs,
+/// and the SASS is a ladder of divergence bookkeeping around a 2 B store. The
+/// six flags are uniform, so they belong to one branch for the block, not to
+/// every element.
+///
+/// The clip stays: it is two instructions and the bounds default to
+/// +/-infinity, so the identity is free and a Clipped graph -- MobileNetV2's
+/// relu6 is a Clip(0, 6) on a None activation -- keeps the same path.
+template <class Elem>
+__device__ inline bool conv_epilogue_stream_ok(const ConvParams& p)
+{
+    constexpr bool kTwoByte = sizeof(Elem) == 2;
+    return kTwoByte && p.k_splits <= 1 && !p.pre_act && !p.add_to && !(p.qdq.scale > 0.0f);
+}
+
+/// The straight-line epilogue: the accumulator fragment's four elements, the
+/// bias (template: present or not) and the activation tag's own arithmetic,
+/// then one store. The fragment holds two adjacent columns of one row, and a
+/// channel-dense destination makes them one 4 B half2 store -- `Pack2`, decided
+/// once for the call -- so the tile's edge is the only reason to write halves
+/// one at a time.
+template <class Elem, class S, int Epi, bool HasBias, bool Pack2>
+__device__ inline void conv_epilogue_stream(const ConvParams& p, const float (&acc)[S::MA][S::NA][4],
+                                            const Elem* bias, int64_t out_base, int m0, int n0,
+                                            int M, int N, int warp_m, int warp_n, int lane)
+{
+    const int cm = lane / 4;
+    const int cn = 2 * (lane % 4);
+    // The bias term depends on the column pair alone, so it is read once here
+    // and carried across every tile row. Per element it is a 2 B global load
+    // four times over -- the unrolled body would reload it for each atom row of
+    // each destination row -- and on a 1x1 conv that is a real share of the
+    // kernel.
+    float b0[S::NA];
+    float b1[S::NA];
+#pragma unroll
+    for (int j = 0; j < S::NA; ++j) {
+        const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+        if constexpr (HasBias) {
+            b0[j] = float(bias[gn < N ? gn : 0]);
+            b1[j] = float(bias[gn + 1 < N ? gn + 1 : 0]);
+        } else {
+            b0[j] = 0.0f;
+            b1[j] = 0.0f;
+        }
     }
-    return kConvEpiGeneral;
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            // A slot outside the product still computes: the store is what the
+            // bound masks, and nothing here reads through the destination.
+            const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+            const int64_t row_base = conv_pixel_base(p, out_base, m);
+            Elem* const row = static_cast<Elem*>(p.output) + row_base;
+            const bool row_ok = m < M;
+            // The pair store packs two channels into 4 B, so it needs a
+            // channel-dense destination and a 4 B-aligned slot: `gn` is even
+            // and the row base is even, so the slot lands on a 4 B boundary.
+            const bool pair_row = Pack2 && p.out_c == 1 && ((row_base & 1) == 0);
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+                const bool in0 = gn < N;
+                const bool in1 = gn + 1 < N;
+                float v0 = acc[i][j][rr * 2] + b0[j];
+                float v1 = acc[i][j][rr * 2 + 1] + b1[j];
+                v0 = fminf(fmaxf(v0, p.min_clip), p.max_clip);
+                v1 = fminf(fmaxf(v1, p.min_clip), p.max_clip);
+                v0 = conv_activate<Epi>(p, v0);
+                v1 = conv_activate<Epi>(p, v1);
+                Elem* const dst = row + int64_t(gn) * p.out_c;
+                if (pair_row && row_ok && in0 && in1) {
+                    *reinterpret_cast<uint32_t*>(dst) = gemm_pack2<Elem>(v0, v1);
+                } else {
+                    if (row_ok && in0) {
+                        dst[0] = gemm_from_float<Elem>(v0);
+                    }
+                    if (row_ok && in1) {
+                        dst[p.out_c] = gemm_from_float<Elem>(v1);
+                    }
+                }
+            }
+        }
+    }
 }
 
 
@@ -506,6 +609,24 @@ void conv_gemm_h_kernel(ConvParams p)
     if (p.k_splits > 1) {
         // blockIdx.z already is zg·splits + split, which is the plane index.
         part = p.partial + int64_t(blockIdx.z) * int64_t(M) * N;
+    }
+
+    if constexpr (sizeof(Elem) == 2) {
+        if (conv_epilogue_stream_ok<Elem>(p)) {
+            // The plain form: one block-uniform branch instead of six per
+            // element (see `conv_epilogue_stream_ok`). The bias stays a
+            // template because a conv either has one or does not, and its load
+            // would otherwise be a second per-element branch.
+            constexpr bool kPack2 = true;
+            if (bias != nullptr) {
+                conv_epilogue_stream<Elem, S, Epi, true, kPack2>(
+                    p, acc, bias, out_base, m0, n0, M, N, warp_m, warp_n, lane);
+            } else {
+                conv_epilogue_stream<Elem, S, Epi, false, kPack2>(
+                    p, acc, bias, out_base, m0, n0, M, N, warp_m, warp_n, lane);
+            }
+            return;
+        }
     }
 
     // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row.
@@ -1196,6 +1317,12 @@ template <class Elem> inline void launch_conv_h_direct(ConvParams& p, cudaStream
     case kConvEpiRelu:
         launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiRelu>(p, stream);
         break;
+    case kConvEpiRelu6:
+        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiRelu6>(p, stream);
+        break;
+    case kConvEpiHardSwish:
+        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiHardSwish>(p, stream);
+        break;
     default:
         launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiGeneral>(p, stream);
         break;
@@ -1236,6 +1363,12 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
         case kConvEpiRelu:
             launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiRelu>(p, stream);
             return;
+        case kConvEpiRelu6:
+            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiRelu6>(p, stream);
+            return;
+        case kConvEpiHardSwish:
+            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiHardSwish>(p, stream);
+            return;
         default:
             launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiGeneral>(p, stream);
             return;
@@ -1251,6 +1384,12 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
             return;
         case kConvEpiRelu:
             launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiRelu>(p, stream);
+            return;
+        case kConvEpiRelu6:
+            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiRelu6>(p, stream);
+            return;
+        case kConvEpiHardSwish:
+            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiHardSwish>(p, stream);
             return;
         default:
             launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiGeneral>(p, stream);
@@ -1268,14 +1407,35 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
         case kConvEpiRelu:
             launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiRelu>(p, stream);
             return;
+        case kConvEpiRelu6:
+            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiRelu6>(p, stream);
+            return;
+        case kConvEpiHardSwish:
+            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiHardSwish>(p, stream);
+            return;
         default:
             launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiGeneral>(p, stream);
             return;
         }
     }
     if (conv_wants_deep(p)) {
-        launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiGeneral>(p, stream);
-        return;
+        switch (conv_epi_tag(p)) {
+        case kConvEpiNone:
+            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiNone>(p, stream);
+            return;
+        case kConvEpiRelu:
+            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiRelu>(p, stream);
+            return;
+        case kConvEpiRelu6:
+            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiRelu6>(p, stream);
+            return;
+        case kConvEpiHardSwish:
+            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiHardSwish>(p, stream);
+            return;
+        default:
+            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiGeneral>(p, stream);
+            return;
+        }
     }
     switch (conv_epi_tag(p)) {
     case kConvEpiNone:
@@ -1283,6 +1443,12 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
         break;
     case kConvEpiRelu:
         launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu>(p, stream);
+        break;
+    case kConvEpiRelu6:
+        launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu6>(p, stream);
+        break;
+    case kConvEpiHardSwish:
+        launch_conv_h_as<Elem, ConvShapeH, kConvEpiHardSwish>(p, stream);
         break;
     default:
         launch_conv_h_as<Elem, ConvShapeH, kConvEpiGeneral>(p, stream);
@@ -1316,6 +1482,8 @@ inline void launch_conv_f(ConvParams& p, cudaStream_t stream)
     switch (conv_epi_tag(p)) {
     case kConvEpiNone: launch_conv_f_as<ConvShapeF, kConvEpiNone>(p, stream); break;
     case kConvEpiRelu: launch_conv_f_as<ConvShapeF, kConvEpiRelu>(p, stream); break;
+    case kConvEpiRelu6: launch_conv_f_as<ConvShapeF, kConvEpiRelu6>(p, stream); break;
+    case kConvEpiHardSwish: launch_conv_f_as<ConvShapeF, kConvEpiHardSwish>(p, stream); break;
     default: launch_conv_f_as<ConvShapeF, kConvEpiGeneral>(p, stream); break;
     }
 }
@@ -1327,17 +1495,16 @@ inline void launch_conv_f(ConvParams& p, cudaStream_t stream)
 /// 4096 pixels the conv kernel's split-K covers a starved grid with work the
 /// GEMM's own cut does not, and it wins there at every depth measured.
 constexpr int64_t kConvPointwiseMinPixels = 4096;
-/// f16 at 12544 pixels is the GEMM's at every depth measured — ic 32 1.40x,
-/// 64 1.22x, 128 a tie (0.94-1.07x across runs), 256 1.24x, 512 1.55x — and at
-/// 50176 by more (ic 32 2.07x, 128 1.24x, 256 1.42x). Between 4096 and 12544
-/// pixels the depth decides: 96^2 clears it at 256 but not 128 (1.37x / 0.90x)
-/// and 64^2 loses at 256 (0.90x) while 512 still pays (1.29x).
-constexpr int64_t kConvPointwiseF16AnyIcPixels = 12544;
+/// The f16 side was re-measured after the conv tile's epilogue became the
+/// straight-line one (`conv_epilogue_stream`), which moved the crossing a long
+/// way: the conv kernel now wins every shallow plane, and 112^2 at ic 16 is
+/// 0.64x the GEMM, 56^2 at 24 0.58x, 14^2 at 96 0.54x. The GEMM keeps three
+/// windows -- a deep reduction on a plane that fills its grid (ic 512 at 4096
+/// pixels and up: 64^2 1.15x, 96^2 1.45x, 112^2 1.47x) and a 256-deep one on a
+/// very wide plane (224^2 1.11x; 96^2 is already 0.95x for the conv).
+constexpr int64_t kConvPointwiseF16DeepPixels = 4096;
 constexpr int64_t kConvPointwiseF16DeepIc = 512;
-/// The middle window: ic >= 256 is the GEMM's from 8192 pixels (96^2 1.37x,
-/// 80^2 1.12x) while 64^2 does not pay (0.90x). 56^2 and below stay with the
-/// conv kernel (256: 0.81x, 28^2: 0.77x).
-constexpr int64_t kConvPointwiseF16WidePixels = 8192;
+constexpr int64_t kConvPointwiseF16WidePixels = 16384;
 
 /// The short-K window where the engine's k-major B pose beats the n-major one.
 /// The n-major panel is read with `ldmatrix.trans`, and while a block is short
@@ -1501,10 +1668,10 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     // engines on a shape the rule declines; the automatic route stops here.
     if (knob < 0) {
         const bool fp32 = act.data_type() == DataType::f32;
-        const bool take = m >= kConvPointwiseMinPixels &&
-                          (fp32 || ic >= kConvPointwiseF16DeepIc ||
-                           m >= kConvPointwiseF16AnyIcPixels ||
-                           (ic >= 256 && m >= kConvPointwiseF16WidePixels));
+        const bool take =
+            m >= kConvPointwiseMinPixels &&
+            (fp32 || (ic >= kConvPointwiseF16DeepIc && m >= kConvPointwiseF16DeepPixels) ||
+             (ic >= 256 && m >= kConvPointwiseF16WidePixels));
         if (!take) {
             return Status::unsupported;
         }
