@@ -267,6 +267,29 @@ NNOPS_TEST(cuda_matmul_f16_paired_tile) {
     }
 }
 
+NNOPS_TEST(cuda_matmul_f16_narrow_n) {
+    // The narrow-n row takes every f16 product of at most 48 output channels,
+    // which is the mobile nets' projection shape: a very wide pixel axis
+    // against a handful of channels. 16 is one whole 16-wide n tile, 24 and 40
+    // are the tail (40 leaves three tiles, the last two thirds live), and the
+    // transposed pose is the conv route's: its 1x1 filter arrives [oc][ic] and
+    // the engine reads the k-major B panel.
+    struct Sh { int64_t m, n, k; bool tb; };
+    const Sh shapes[] = {{12544, 16, 32, false}, {3136, 24, 96, false},
+                         {784, 32, 144, false},  {196, 40, 96, true},
+                         {3136, 48, 96, false}};
+    for (const Sh& s : shapes) {
+        MatmulCase c;
+        c.dtype = DataType::f16;
+        c.transpose_b = s.tb;
+        c.use_bias = true;
+        c.a_shape = {s.m, s.k};
+        c.b_shape = s.tb ? std::vector<int64_t>{s.n, s.k}
+                         : std::vector<int64_t>{s.k, s.n};
+        run_case(c, "cuda_matmul_f16_narrow_n");
+    }
+}
+
 NNOPS_TEST(cuda_matmul_splitk) {
     // Grids one or two tiles deep against a long reduction: the launcher cuts k
     // and reduces the planes, so these are the shapes that reach that pass.

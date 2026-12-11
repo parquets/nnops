@@ -1586,14 +1586,27 @@ using TileMega = F16TileShape<64, 128, 4, 2, 32, 3, 1, false, 1, 8>;
 /// halves, which is what keeps the registers inside the 128/thread a two-CTA
 /// 256-thread block allows.
 using TileWide = F16TileShape<64, 32, 2, 4, 32, 3, 1, false, 2, 8>;
+/// The narrow-n row: a mobile net's projection layer is a wide pixel axis
+/// against a handful of output channels -- MobileNetV2's features.1 projects
+/// 32 channels to 16 over 12544 pixels -- and a 64-wide n tile computes three
+/// quarters of its products for columns that do not exist. This row halves the
+/// n tile twice: 64 rows of pixels against 16 channels, a 32x16 warp atom and
+/// the two-warp CTA that such a row needs. Its 15 KB of panels fit six CTAs an
+/// SM, so the smaller tile costs no occupancy, and the n-major shape gains a
+/// second and third n tile where the pixel axis was the only axis filling the
+/// machine. Measured against the plain row on the mobile nets' layers, from
+/// 196x40x96 to 12544x16x32: +19% at the smallest, +68% at the largest; at
+/// n = 64 it is a wash and above it the plain row wins.
+using TileNarrow = F16TileShape<32, 16, 2, 1, 32, 3, 1, true, 6>;
 
-constexpr int kTileCount = 5;
+constexpr int kTileCount = 6;
 constexpr TileDesc kTileTable[kTileCount] = {
     {TilePlain::BM, TilePlain::BN, TilePlain::BK, TilePlain::threads, TilePlain::MinBlocks},
     {TileRaster::BM, TileRaster::BN, TileRaster::BK, TileRaster::threads, TileRaster::MinBlocks},
     {TileDeep::BM, TileDeep::BN, TileDeep::BK, TileDeep::threads, TileDeep::MinBlocks},
     {TileWide::BM, TileWide::BN, TileWide::BK, TileWide::threads, TileWide::MinBlocks},
     {TileMega::BM, TileMega::BN, TileMega::BK, TileMega::threads, TileMega::MinBlocks},
+    {TileNarrow::BM, TileNarrow::BN, TileNarrow::BK, TileNarrow::threads, TileNarrow::MinBlocks},
 };
 
 /// The automatic row: the raster tile, with the plain walk below the grid depth
@@ -1616,6 +1629,10 @@ constexpr int kF16RasterWaves = 6;
 constexpr int kF16TileDeep = 2;
 constexpr int kF16TileWide = 3;
 constexpr int kF16TileMega = 4;
+/// The narrow-n row, named only for a pointwise product whose output is narrow
+/// enough that a 64-wide n tile would be mostly dead columns (see
+/// `f16_narrow_tile`).
+constexpr int kF16TileNarrow = 5;
 
 /// How many k ranges to cut. The split exists to fill the machine, so the grid
 /// is measured against the tile's *resident slots* (`SMs x blocks per SM`), not
@@ -2010,6 +2027,8 @@ inline bool f16_dispatch_hi(const F16Call& call, int tile, cudaStream_t stream)
         }
 #endif
         return false;
+    case 5:
+        return f16_run<TileNarrow, Elem>(call, stream);
     default:
         return false;
     }

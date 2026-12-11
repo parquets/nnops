@@ -61,7 +61,7 @@
 /// Menu rows this build compiles: the 256x256 megatile is opt-in (it never won
 /// a measured shape and dominated the build). A sweep past the compiled rows
 /// would only print empty timings.
-constexpr int kTileMenuRows = NNOPS_F16_MEGA ? 5 : 4;
+constexpr int kTileMenuRows = 6;
 
 #define NNOPS_CUBLAS_CHECK(call)                                              \
     do {                                                                      \
@@ -669,7 +669,7 @@ NNOPS_BENCH(cuda_matmul_onnx_tiles) {
     print_cuda_header("CUDA MatMul f16 NN: the tile menu on the ONNX shapes");
     static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
                                          "128x128/w8",
-                                         "256x256/pipe"};
+                                         "256x256/pipe", "64x16/narrow"};
     struct Sh { int64_t m, n, k; bool tb; const char* name; };
     const Sh shapes[] = {
         {197, 3072, 768, false, "vit fc1"},   {197, 768, 3072, false, "vit fc2"},
@@ -1826,7 +1826,7 @@ NNOPS_BENCH(cuda_matmul_ptx_tiles) {
     print_cuda_header("CUDA MatMul f16 TN: hand-written PTX tile sweep");
     static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
                                          "128x128/w8",
-                                         "256x256/pipe"};
+                                         "256x256/pipe", "64x16/narrow"};
     for (int64_t side : {384, 1024, 2048, 4096}) {
         MatMulAttributes attrs;
         attrs.transpose_b = true;
@@ -3352,7 +3352,7 @@ NNOPS_BENCH(cuda_matmul_ptx_quick) {
     // experiment.
     static const char* const kNames[] = {"64x64/4blk", "64x64/raster", "128x128/pipe",
                                          "128x128/w8",
-                                         "256x256/pipe"};
+                                         "256x256/pipe", "64x16/narrow"};
     const int64_t side = 4096;
     HostTensor ha = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 17,
                                      -0.5f, 0.5f);
@@ -3449,6 +3449,12 @@ NNOPS_BENCH(cuda_matmul_backbone) {
         {1370, 1536, 384, false, "vits fc1"},  {1370, 384, 1536, false, "vits fc2"},
         {197, 2304, 768, false, "vitb qkv"},   {197, 768, 768, true, "vitb proj"},
         {197, 3072, 768, false, "vitb fc1"},   {197, 768, 3072, false, "vitb fc2"},
+        // The mobile nets' projection layers: a very wide pixel axis against
+        // 16-32 output channels, which is what the narrow-n rows exist for.
+        {12544, 16, 32, false, "mbv2 pw16"},   {3136, 24, 96, false, "mbv2 pw24"},
+        {784, 32, 144, false, "mbv2 pw32"},    {3136, 16, 16, false, "mbv3 pw16"},
+        {196, 40, 96, false, "mbv3 pw40"},     {3136, 48, 96, false, "mbv3 pw48"},
+        {3136, 64, 96, false, "n64 probe"},    {784, 64, 192, false, "n64 probe 784"},
     };
     for (const Sh& s : shapes) {
         HostTensor ha = make_host_random(std::vector<int64_t>{s.m, s.k}, DataType::f16,
@@ -3473,20 +3479,15 @@ NNOPS_BENCH(cuda_matmul_backbone) {
         call.ldc = s.n;
         call.trans_b = s.tb;
         const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
-        // {auto, plain, raster, deep, wide, auto-nofold, auto-s2, auto-s4},
-        // each timed in its own window so the host clock drifts under every arm
-        // alike. The split arms are the starved 197-row grids' question: the
-        // automatic cut declines a grid that already fills half the machine,
-        // but "fills the machine" is not "feeds every SM a whole tile's worth".
-        const int tiles_of[8] = {-1, 0, 1, 2, 3, -1, -1, -1};
-        const int splits_of[8] = {-1, -1, -1, -1, -1, -1, 2, 4};
-        double best[8] = {};
+        // {auto, plain, raster, deep, wide, narrow, auto-nofold}, each timed in
+        // its own window so the host clock drifts under every arm alike.
+        const int tiles_of[7] = {-1, 0, 1, 2, 3, 5, -1};
+        double best[7] = {};
         for (int rep = 0; rep < 4; ++rep) {
-            for (int a = 0; a < 8; ++a) {
-                const int arm = (rep & 1) ? 7 - a : a;
+            for (int a = 0; a < 7; ++a) {
+                const int arm = (rep & 1) ? 6 - a : a;
                 call.tile = tiles_of[arm];
-                nnops::detail::cuda_f16_chunk.store(arm == 5 ? 0 : -1);
-                nnops::detail::cuda_splitk.store(splits_of[arm]);
+                nnops::detail::cuda_f16_chunk.store(arm == 6 ? 0 : -1);
                 const double ms = cuda_median_ms(
                     [&] { nnops::backend::cuda::f16_dense_call(call, nullptr, true); },
                     2, 7, 8);
@@ -3494,12 +3495,11 @@ NNOPS_BENCH(cuda_matmul_backbone) {
             }
         }
         nnops::detail::cuda_f16_chunk.store(-1);
-        nnops::detail::cuda_splitk.store(-1);
         std::printf("  %-10s %5lldx%5lldx%5lld%s auto %6.0f plain %6.0f ras %6.0f"
-                    " deep %6.0f wide %6.0f | nofold %6.0f s2 %6.0f s4 %6.0f GFLOPS\n",
+                    " deep %6.0f wide %6.0f | narrow %6.0f nofold %6.0f GFLOPS\n",
                     s.name, (long long)s.m, (long long)s.n, (long long)s.k,
                     s.tb ? " tb" : "  ", best[0], best[1], best[2], best[3], best[4],
-                    best[5], best[6], best[7]);
+                    best[5], best[6]);
     }
 }
 
