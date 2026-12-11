@@ -950,6 +950,33 @@ NNOPS_BENCH(cuda_conv2d_ic_sweep) {
     run_conv(r7, "rn18 stem");
 }
 
+/// One conv from the environment, launched twice, so a profiler reaches any
+/// pose without a rebuild:
+///   NNOPS_CONV_PROBE="ic,oc,side,k,s" bench_cuda_conv2d cuda_conv2d_probe_one
+/// The second launch is the one a `--launch-skip 1 --launch-count 1` run
+/// profiles, the first being the module load and the first-touch.
+NNOPS_BENCH(cuda_conv2d_probe_one) {
+    const char* spec = std::getenv("NNOPS_CONV_PROBE");
+    if (spec == nullptr) {
+        std::printf("  set NNOPS_CONV_PROBE=ic,oc,side,k,s[,d]\n");
+        return;
+    }
+    long long ic = 0, oc = 0, side = 0, k = 0, st = 0, dil = 1;
+    if (std::sscanf(spec, "%lld,%lld,%lld,%lld,%lld,%lld", &ic, &oc, &side, &k, &st, &dil) < 5) {
+        std::printf("  bad NNOPS_CONV_PROBE '%s'\n", spec);
+        return;
+    }
+    ConvBenchCase c;
+    c.dtype = DataType::f16;
+    c.ic = ic; c.oc = oc; c.ih = c.iw = side;
+    c.kh = c.kw = k;
+    c.sh = c.sw = st;
+    c.dh = c.dw = dil;
+    c.ph = c.pw = int(dil * (k - 1) / 2);
+    run_conv(c, "probe", true, 1);
+    run_conv(c, "probe", true, 1);
+}
+
 NNOPS_BENCH(cuda_conv2d_shapes) {
     print_cuda_header("CUDA Conv2D stride, dilation and small planes (f32 nhwc)");
     // The shapes the implicit GEMM is most likely to mis-tile: planes whose

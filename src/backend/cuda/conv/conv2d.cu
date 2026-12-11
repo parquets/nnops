@@ -276,6 +276,18 @@ using ConvShapeHDeep = F16TileShape<32, 32, 2, 2, 64, 2, 1, false, 1>;
 /// bytes.
 using ConvShapeHNarrow = F16TileShape<32, 16, 2, 2, 64, 2, 1, false, 3>;
 
+/// The shallow-reduction row: a 32x32 block of output from four 16x16 warps,
+/// BK = 32. A three-channel stem is one or two k tiles, so the block is its
+/// prologue and its epilogue, and ncu reads the 64x32 narrow row at 25%
+/// occupancy -- 122 registers and 24.6 KB of panels hold it at four blocks an
+/// SM, 0.51 eligible warps a scheduler and 8.45 cycles an issued instruction.
+/// This row is a quarter of that accumulator and an eighth of those panels, so
+/// six to eight blocks fit and the plane splits into twice the pixels a block.
+using ConvShapeHShallow = F16TileShape<16, 16, 2, 2, 32, 2, 1, false, 6>;
+/// The reduction this row takes: one or two of its 32-deep k tiles, which is a
+/// stem's three channels and a strided gather.
+constexpr int kConvShallowK = 64;
+
 /// 32x16 warp tile, for the same 48 KB of panels (`kAMax` is BM*LDA here and
 /// BK*LDT there, so the wider panel is the cheaper one); it is the search's arm
 /// for the wide 3x3 planes, where the loop body's instruction count, not the
@@ -1213,6 +1225,22 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
     // 0.72-0.84x, where the halved weight traffic does not pay for the one CTA
     // and the sixteen-warp barrier. A thread's register budget, not the panels,
     // is what pins the output tile at 8192.
+    // A reduction that fits one 32-deep k tile, on a plane wide enough to
+    // carry the extra blocks: the shallow row (see its note).
+    if (conv_k_depth(p) <= kConvShallowK && int64_t(p.oh) * p.ow >= 4096 &&
+        (p.sh > 1 || p.sw > 1) && p.ocg > 0 && p.ocg <= 64) {
+        switch (conv_epi_tag(p)) {
+        case kConvEpiNone:
+            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiNone>(p, stream);
+            return;
+        case kConvEpiRelu:
+            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiRelu>(p, stream);
+            return;
+        default:
+            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiGeneral>(p, stream);
+            return;
+        }
+    }
     // An output-channel count under the 64-wide tile: a 32-wide n tile leaves
     // no dead n half (the mma and the filter panel both halve), and four warps
     // a block still fill the plane.
