@@ -920,6 +920,10 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
     // compared bitwise.
     const bool biased = (p.bias != 0.0f);
     const bool col_biased = (p.col_bias != nullptr);
+    // The integer store's requantizing constants, hoisted out of the lane loop
+    // (the value is the same one `requantize_8` takes per call).
+    const __m256 v_inv_out = _mm256_set1_ps(1.0f / p.out_scale);
+    const __m256i v_zp_out = _mm256_set1_epi32(p.out_zp);
     alignas(32) float fbuf[8];
     for (; n + 8 <= n1; n += 8) {
         __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + n));
@@ -987,14 +991,27 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         }
 
         if constexpr (kIntOut) {
-            // Never plain: the value is requantized on the way out.
-            _mm256_store_ps(fbuf, f);
-            if (!vec_epi) {
+            // Never plain: the value is requantized on the way out. The vector
+            // form already has it in registers — round, offset, saturate and
+            // store with `requantize_8`'s arithmetic, without its stack round
+            // trip; the scalar lane path still goes through the call.
+            if (vec_epi) {
+                const __m256i qi = _mm256_add_epi32(
+                    _mm256_cvtps_epi32(_mm256_mul_ps(f, v_inv_out)), v_zp_out);
+                const __m128i i16 = _mm_packs_epi32(_mm256_castsi256_si128(qi),
+                                                    _mm256_extracti128_si256(qi, 1));
+                const __m128i i8 = std::is_same_v<TOut, uint8_t> ?
+                                       _mm_packus_epi16(i16, i16) :
+                                       _mm_packs_epi16(i16, i16);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(out + n), i8);
+            } else {
+                _mm256_store_ps(fbuf, f);
                 for (int i = 0; i < 8; ++i) {
                     fbuf[i] = nnops::apply_epilogue(ep, fbuf[i]);
                 }
+                quant_kernel::requantize_8<TOut>(out + n, fbuf, 1.0f / p.out_scale,
+                                                 p.out_zp);
             }
-            quant_kernel::requantize_8<TOut>(out + n, fbuf, 1.0f / p.out_scale, p.out_zp);
         } else if (vec_epi) {
             if constexpr (std::is_same_v<TOut, half>) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(out + n),

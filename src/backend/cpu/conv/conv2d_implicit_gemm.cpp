@@ -1086,7 +1086,15 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     static_assert(16 * aarch64::sme_mr <= kMaxMBlock, "kMaxMBlock must cover the int8 tile");
     plan.m_block = sme_route ? 2 * aarch64::sme_mr : (sme_i8_route ? 16 * aarch64::sme_mr : kMBlock);
 #else
-    plan.m_block = kMBlock;
+    // The pixel tile is the unit a packed weight's whole B panel set is
+    // re-walked over and a per-tile A pack/accumulator setup is paid for. A
+    // 24-row kMBlock (4 x MR_I8) is a quarter of that walk for a 1x1 conv,
+    // where the arithmetic per pixel is only IC*OC: a 32->32 conv at 160x160
+    // spent more time in the walk than in the MMA. The pointwise int8 route
+    // takes a whole row run instead (the tile loop clamps to the row tail and
+    // re-splits a short tail); the multi-tap routes keep kMBlock, whose A
+    // gather would grow the per-slot scratch with the tile.
+    plan.m_block = (quant && plan.pointwise) ? 256 : kMBlock;
 #endif
     plan.oh_chunks = 1;
     plan.oc_chunks = 1;
