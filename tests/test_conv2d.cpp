@@ -2461,7 +2461,16 @@ NNOPS_TEST(conv2d_i8_epilogues) {
             c.bias = with_bias != 0;
             c.ep = ep;
             c.seed = static_cast<uint64_t>(2000 + idx);
-            expect_q_match(c, idx++, {}, /*exact=*/true);
+            // The transcendentals on an fp destination ride the vector
+            // epilogue — the form the fp write-back routes already apply — so
+            // they compare at that route's tolerance, the rule that moved
+            // GeluExact first; the exact forms stay bit for bit.
+            const bool exact = ep == EpilogueActivateType::None ||
+                               ep == EpilogueActivateType::Relu ||
+                               ep == EpilogueActivateType::Relu6 ||
+                               ep == EpilogueActivateType::LeakyRelu ||
+                               ep == EpilogueActivateType::HardSwish;
+            expect_q_match(c, idx++, {}, exact);
         }
     }
 }

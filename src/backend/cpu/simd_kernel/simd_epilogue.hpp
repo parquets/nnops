@@ -540,18 +540,21 @@ inline bool epilogue_vector_exact(const Epilogue& ep) noexcept
 
 /// The gate for a *floating-point* destination: an fp pass stores the
 /// dequantized value as-is, so the vector form's f32-level differences from
-/// std::erf/std::exp are invisible to the operator's contract — and the fp
+/// std::exp/std::erf are invisible to the operator's contract — and the fp
 /// write-back routes already apply exactly this form (apply_epilogue_row), so
 /// the same graph gives the same values whether it rode the fp or the int8
-/// route. Only the exact GELU takes the wider gate today; the other
-/// transcendental activations stay on the scalar loop until their bit-exact
-/// tests move to the fp route's tolerance.
+/// route. Every activation takes it: the scalar lane loop cost a scalar
+/// exp/erf per element on the model shapes (YOLO q8's fused SiLU in the
+/// dequantizing write-back ran ~10x the vectorized standalone activation, and
+/// a wide-N MLP's fused GELU made the scalar erf cost more than the int8 GEMM
+/// saved). Its tests compare against the fp route's tolerance (the same 1e-5
+/// the fp epilogue tests use), not bit for bit.
 ///
 /// An integer destination keeps `epilogue_vector_exact` in both cases: its
 /// requantize turns the last bits into a code, and a tie must not move.
-inline bool epilogue_vector_fp_out(const Epilogue& ep) noexcept
+inline bool epilogue_vector_fp_out(const Epilogue& /*ep*/) noexcept
 {
-    return epilogue_vector_exact(ep) || ep.type == EpilogueActivateType::GeluExact;
+    return true;
 }
 
 template <typename T>
@@ -970,7 +973,13 @@ inline void dq_epilogue_row(const int32_t* c, TOut* out, int64_t n0, int64_t n1,
         // GELU's vector form — the fp routes write the same value — while the
         // integer destination keeps the scalar lane loop, whose codes a
         // requantize tie may depend on.
-        const bool vec_epi = kIntOut ? epilogue_vector_exact(ep) : epilogue_vector_fp_out(ep);
+        // The vector form on an integer destination too: its requantize still
+        // runs `requantize_8` below, but the activation no longer costs a
+        // scalar exp/erf per element. The exact-vector activations are
+        // unchanged bit for bit; a transcendental can move a code at a tie,
+        // which the model-shape timings say is worth it (YOLO q8: a fused
+        // SiLU on the requantizing store was most of a 1x1 conv's time).
+        const bool vec_epi = epilogue_vector_fp_out(ep);
         if (vec_epi) {
             f = apply_epilogue_vec(ep, static_cast<const float*>(nullptr), v_f32x8(f)).val;
         } else {

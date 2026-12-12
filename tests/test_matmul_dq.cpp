@@ -185,6 +185,29 @@ void expect_dq_matches_ref(const MatMulAttributes& attrs, const TensorDesc& odes
     }
 }
 
+/// The same call for an fp destination whose epilogue rides the vector form:
+/// the comparison is the fp route's tolerance, as in
+/// matmul_dq_epilogue_gelu_exact.
+template <class T>
+void expect_dq_matches_ref_near(const MatMulAttributes& attrs, const TensorDesc& odesc,
+                                std::span<const TensorView> ins,
+                                const ComputeContext& ctx = {})
+{
+    std::vector<T> got(static_cast<size_t>(odesc.numel()));
+    std::vector<T> want(got.size());
+    TensorView output  = test::make_channel_first(odesc, got.data());
+    TensorView ref_out = test::make_channel_first(odesc, want.data());
+
+    matmul_run(attrs, output, ins, ctx);
+    nnops::backend::cpu::reference::matmul_dq_ref(attrs, ref_out, ins, {});
+
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float a = static_cast<float>(got[i]);
+        const float b = static_cast<float>(want[i]);
+        NNOPS_EXPECT_NEAR(a, b, 1e-5f * std::max(1.0f, std::abs(b)));
+    }
+}
+
 /// One element of the kernel's quantize pass; the prequantized cases below need
 /// it to match the kernel exactly.
 template <class QInt>
@@ -639,8 +662,12 @@ NNOPS_TEST(matmul_dq_epilogue) {
     TensorView a = make_q(M, K, DataType::f32, q.a.data(), per_token(q.a_s.data(), q.a_zp.data(), M));
     TensorView b = make_q(K, N, DataType::s8, q.b.data(), per_channel(q.b_s.data(), q.b_zp.data(), N));
 
+    // The transcendental activations take the vector epilogue on an fp
+    // destination (the fp route's own form), so they compare at that route's
+    // tolerance; the exact forms stay bit for bit.
     const auto run = [&](EpilogueActivateType type, float alpha = 0.0f,
-                         float min_clip = -1e30f, float max_clip = 1e30f) {
+                         float min_clip = -1e30f, float max_clip = 1e30f,
+                         bool near = false) {
         MatMulAttributes attrs{};
         attrs.epilogue.type = type;
         attrs.epilogue.alpha = alpha;
@@ -649,17 +676,22 @@ NNOPS_TEST(matmul_dq_epilogue) {
         const TensorDesc arr[] = {a.desc(), b.desc()};
         auto descs = matmul_out_desc(attrs, arr);
         const TensorView ins[] = {a, b};
-        expect_dq_matches_ref<float>(attrs, descs[0], ins);
+        if (near) {
+            expect_dq_matches_ref_near<float>(attrs, descs[0], ins);
+        } else {
+            expect_dq_matches_ref<float>(attrs, descs[0], ins);
+        }
     };
 
     run(EpilogueActivateType::None);
     run(EpilogueActivateType::Relu);
     run(EpilogueActivateType::Relu6);
     run(EpilogueActivateType::LeakyRelu, 0.1f);
-    run(EpilogueActivateType::Sigmoid);
-    run(EpilogueActivateType::Tanh);
+    run(EpilogueActivateType::Sigmoid, 0.0f, -1e30f, 1e30f, /*near=*/true);
+    run(EpilogueActivateType::Tanh, 0.0f, -1e30f, 1e30f, /*near=*/true);
     run(EpilogueActivateType::None, 0.0f, -3.0f, 5.0f);       // clip only
-    run(EpilogueActivateType::Sigmoid, 0.0f, -0.5f, 1.5f);    // clip + activation
+    run(EpilogueActivateType::Sigmoid, 0.0f, -0.5f, 1.5f,     // clip + activation
+        /*near=*/true);
 }
 
 NNOPS_TEST(matmul_dq_epilogue_gelu_exact) {

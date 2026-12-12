@@ -27,6 +27,7 @@
 #include "common/dtype_dispatch.hpp"
 #include "common/strided_walk.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace nnops::backend::cpu {
@@ -41,6 +42,14 @@ bool is_compact(const TensorView& v) { return is_compact_view(v); }
 
 /// Transpose `batch` dense [M × K] slices to [K × M]: the tiled kernel, one
 /// matrix per task.
+///
+/// One task per slice is the natural split, but a single image's channel move
+/// (`N,H,W,C -> N,C,H,W` with N == 1) is one slice, and on YOLO's shapes those
+/// 1.6 MB copies then ran on one worker and did not scale at all: 68 of them
+/// were 12% of the 1T time and 28% of the 4T one. When the slices cannot fill
+/// the grid, the longer axis is cut into bands of the destination — cutting M
+/// writes a contiguous run of every destination row, cutting K writes whole
+/// destination rows — and each band is its own task.
 template <typename T>
 void permute_batched_transpose_impl(TensorView& output, std::span<const TensorView> inputs,
                                     int64_t batch, int64_t M, int64_t K,
@@ -50,12 +59,43 @@ void permute_batched_transpose_impl(TensorView& output, std::span<const TensorVi
     T* out_ptr = output.ptr<T>();
     const int64_t slice_elems = M * K;
 
-    auto body = [&](int64_t b) {
-        kernel::tiled_transpose_2d<T>(in_ptr + b * slice_elems, out_ptr + b * slice_elems, M, K,
-                                      K, M);
-    };
+    // A slice smaller than this does not repay a second task.
+    constexpr int64_t kMinSplitElems = int64_t(1) << 16;
+    const int64_t per_slice =
+        (slice_elems >= kMinSplitElems && batch > 0)
+            ? std::max<int64_t>(1, (int64_t(ctx.cpu.thread_count()) + batch - 1) / batch)
+            : 1;
+    if (per_slice <= 1) {
+        auto body = [&](int64_t b) {
+            kernel::tiled_transpose_2d<T>(in_ptr + b * slice_elems,
+                                          out_ptr + b * slice_elems, M, K, K, M);
+        };
+        ctx.cpu.run(0, batch, body);
+        return;
+    }
 
-    ctx.cpu.run(0, batch, body);
+    const bool cut_m = M >= K;
+    const int64_t long_axis = cut_m ? M : K;
+    const int64_t band = std::max<int64_t>(1, (long_axis + per_slice - 1) / per_slice);
+    const int64_t bands = (long_axis + band - 1) / band;
+
+    auto body = [&](int64_t task) {
+        const int64_t b = task / bands;
+        const int64_t start = (task % bands) * band;
+        const int64_t len = std::min(band, long_axis - start);
+        const T* slice_in = in_ptr + b * slice_elems;
+        T* slice_out = out_ptr + b * slice_elems;
+        if (cut_m) {
+            // Source rows [start, start+len): destination columns.
+            kernel::tiled_transpose_2d<T>(slice_in + start * K, slice_out + start, len, K,
+                                          K, M);
+        } else {
+            // Source columns [start, start+len): destination rows.
+            kernel::tiled_transpose_2d<T>(slice_in + start, slice_out + start * M, M, len,
+                                          K, M);
+        }
+    };
+    ctx.cpu.run(0, batch * bands, body);
 }
 
 template <typename T>
