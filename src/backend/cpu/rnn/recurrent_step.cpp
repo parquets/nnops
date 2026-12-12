@@ -13,6 +13,8 @@
 
 #include "backend/cpu/rnn/recurrent_internal.h"
 
+#include "backend/cpu/matmul/matmul_pack_walk.h"
+
 namespace nnops::backend::cpu {
 
 namespace {
@@ -358,6 +360,28 @@ void run_phase(const StepCtx<bfloat16>& s, PhaseKind kind, const ComputeContext&
 }
 #endif
 
+/// The A-panel cascade the packed projection walks: the same {6,4,2,1}-style
+/// ladder the generic MatMul's pack uses, per element type.
+template <typename T> constexpr const int* proj_mr_levels()
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return MR_F32;
+    } else if constexpr (std::is_same_v<T, half>) {
+        return MR_F16;
+    } else {
+#ifdef NNOPS_ARCH_AARCH64
+        return MR_BF16;
+#else
+        return nullptr;
+#endif
+    }
+}
+
+template <typename T> constexpr int proj_mr_max()
+{
+    return proj_mr_levels<T>()[0];
+}
+
 /// The input projection over one chunk — the same tile kernel the recurrent
 /// product uses, only with `rows·B` rows in m instead of B. That is what makes a
 /// recurrent layer's projection cost a GEMM's rather than a GEMV's: every
@@ -369,9 +393,18 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
                    int64_t w_nr, int64_t rows, int64_t cols, int64_t input, int64_t kc, int64_t nc,
                    const ComputeContext& ctx)
 {
-    // Wide row blocks, since a chunk's m is hundreds of rows; then split them
-    // until the grid is deep enough to keep every worker busy.
+    // Split the column range across the team before narrowing m: every worker
+    // then streams its own slice of W, instead of every worker walking the
+    // whole panel. With one N block the m narrowing below hands each worker
+    // the full weight (4 workers read 4x the bytes); N first keeps the traffic
+    // at one copy. A caller's `nc` is the cap, so a narrower width still wins.
     const int64_t threads = std::max<int64_t>(ctx.cpu.thread_count(), 1);
+    const int64_t w_block = std::max<int64_t>(w_nr, 1);
+    const int64_t spread =
+        std::min<int64_t>(threads, std::max<int64_t>(cols / (4 * w_block), 1));
+    int64_t nc_split = (cols + spread - 1) / spread;
+    nc_split = std::min(nc, (nc_split + w_block - 1) / w_block * w_block);
+    nc = std::max<int64_t>(nc_split, w_block);
     const int64_t n_blocks = (cols + nc - 1) / nc;
     int64_t mc = 64;
     for (;;) {
@@ -402,8 +435,8 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
         T* c_tile = c + m0 * ldc + n0;
         const T* a = x + m0 * x_ld;
         const T* b_panel = packed_w + (n0 / w_nr) * w_ldd;
+        ScratchArray<T> a_packed(ctx);  // packed A, per (m block, k block)
 #if defined(NNOPS_ARCH_SME)
-        ScratchArray<T> a_packed(ctx);  // the ZA path's packed A, per (m block, k block)
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
             if (za) {
                 constexpr int64_t kZaRows = 2 * aarch64::sme_mr;
@@ -433,10 +466,24 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
                 }
             }
 #endif
-            tile_mma_direct(static_cast<int>(mcnt), static_cast<int>(ncnt), static_cast<int>(kcnt),
-                            c_tile, static_cast<int>(ldc), a + k, static_cast<int>(x_ld),
-                            b_panel + k * w_nr, -w_ldd, /*stage=*/nullptr, -INFINITY, INFINITY,
-                            k == 0);
+            // Pack the A rows once per k block and run the packed tile. The
+            // direct kernel re-reads the strided A rows for every 16-column B
+            // panel; on the projection shape that is the difference between
+            // ~109 and ~148 GFLOPS (the generic MatMul takes this path).
+            const int64_t ldd_a =
+                geom_ldd_flt<T>(proj_mr_max<T>(), static_cast<int64_t>(kcnt));
+            int panels = 0;
+            int cursor = 0;
+            walk_levels(cursor, static_cast<int>(mcnt), proj_mr_levels<T>(),
+                        [&](int, int) { ++panels; });
+            a_packed.reset(static_cast<size_t>(panels) * static_cast<size_t>(ldd_a));
+            tile_pack_lhs(false, static_cast<int>(mcnt), static_cast<int>(kcnt),
+                          a_packed.data(), static_cast<int>(ldd_a), a + k,
+                          static_cast<int>(x_ld), 1.0f);
+            tile_mma_pack(static_cast<int>(mcnt), static_cast<int>(ncnt),
+                          static_cast<int>(kcnt), c_tile, static_cast<int>(ldc),
+                          a_packed.data(), b_panel + k * w_nr, -w_ldd, -INFINITY,
+                          INFINITY, /*zero_mode=*/k == 0);
         }
     };
 

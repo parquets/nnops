@@ -49,6 +49,10 @@
 
 #include "backend/cpu/rnn/recurrent_internal.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 namespace nnops::backend::cpu {
 
 namespace {
@@ -594,6 +598,14 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
         qs.s = reinterpret_cast<float*>(arena.take_bytes(run.plan.slots * run.plan.s_elems * 4));
     }
 
+    // One-off phase timing for kernel work; off unless asked for.
+    const bool timing = std::getenv("NNOPS_RNN_TIMING") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto phase_ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto pack_start = Clock::now();
+
     DirWeights<T> dw;
     if (run.prepacked) {
         weights_from_blob(run, d, dw);
@@ -606,6 +618,11 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
         pack_fp_weights(run, d, arena, ctx, dw);
     }
 
+    double pack_ms = 0.0;
+    if (timing) {
+        pack_ms = phase_ms(pack_start, Clock::now());
+    }
+
     load_state(run.init_h, d, run.B, run.H, run.hp, ds.h_a);
     if (run.is_lstm) {
         load_state(run.init_c, d, run.B, run.H, run.hp, ds.c_a);
@@ -613,6 +630,9 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
 
     const bool fwd = (run.D > 1) ? (d == 0) : (run.p.direction != RnnDirection::Reverse);
     const int64_t nchunks = run.Tn > 0 ? (run.Tn + run.plan.chunk - 1) / run.plan.chunk : 0;
+
+    double project_ms = 0.0;
+    double step_ms = 0.0;
 
     for (int64_t ch = 0; ch < nchunks; ++ch) {
         const int64_t t0 =
@@ -622,6 +642,7 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
             continue;
         }
 
+        const auto project_start = Clock::now();
         // One GEMM over the whole gate width: both phases of a chunk read the
         // same X rows, and neither's input projection waits on the other's
         // recurrence.
@@ -633,10 +654,14 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
         } else {
             project_chunk<T>(run.x->template ptr<T>(static_cast<size_t>(t0 * run.B)), run.x_rows,
                              ds.in_proj, run.ldc, dw.w, run.plan.wgeo.ldd, run.plan.wgeo.nr,
-                             nrows * run.B, run.plan.total_cols, run.I, run.plan.kc,
+                             nrows * run.B, run.plan.total_cols, run.I, run.plan.proj_kc,
                              run.plan.total_cols, ctx);
         }
 
+        if (timing) {
+            project_ms += phase_ms(project_start, Clock::now());
+        }
+        const auto steps_start = Clock::now();
         const int64_t t_step = fwd ? 1 : -1;
         const int64_t t_first = fwd ? t0 : t0 + nrows - 1;
 
@@ -649,6 +674,29 @@ void run_direction(const Run<T>& run, int64_t d, void* base, size_t bytes,
                 std::swap(ds.c_a, ds.c_b);
             }
         }
+        if (timing) {
+            step_ms += phase_ms(steps_start, Clock::now());
+        }
+    }
+
+    if (timing) {
+        const double total_ms = pack_ms + project_ms + step_ms;
+        const double proj_flops =
+            2.0 * static_cast<double>(run.Tn * std::max<int64_t>(run.B, 1)) *
+            static_cast<double>(run.plan.total_cols) * static_cast<double>(run.I);
+        const double step_flops =
+            2.0 * static_cast<double>(run.Tn * std::max<int64_t>(run.B, 1)) *
+            static_cast<double>(run.plan.total_cols) * static_cast<double>(run.H);
+        std::fprintf(stderr,
+                     "rnn-timing d=%lld T=%lld B=%lld I=%lld H=%lld chunk=%lld "
+                     "pack=%.3f proj=%.3f (%.1f GF) step=%.3f (%.1f GF) "
+                     "total=%.3f\n",
+                     static_cast<long long>(d), static_cast<long long>(run.Tn),
+                     static_cast<long long>(run.B), static_cast<long long>(run.I),
+                     static_cast<long long>(run.H),
+                     static_cast<long long>(run.plan.chunk), pack_ms, project_ms,
+                     proj_flops / (project_ms * 1e6), step_ms,
+                     step_flops / (step_ms * 1e6), total_ms);
     }
 
     store_state(run.yh, d, run.B, run.H, run.hp, ds.h_a, run.seq_len);

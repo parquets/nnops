@@ -92,10 +92,15 @@ Status build_plan(const RecurrentParams& p, const ComputeContext& ctx, RecPlan& 
     const int64_t esz = static_cast<int64_t>(data_type_size(p.dtype));
     const int64_t H = p.hidden;
     plan.q8 = p.weight_dtype == DataType::s8;
+    // A wider k block than the MatMul plan's 128: two thirds of a recurrent
+    // layer here is the projection, and 128 left it at ~100 GFLOPS where the
+    // generic GEMM at the same shape reaches ~149. 512 still fits the 6-row A
+    // strip and one B panel in L1. f16/bf16 keep their kernels' own caps.
+    constexpr int64_t kFpKcCap = 512;
     const int64_t kc_cap = plan.q8 ? kQ8Kc :
                                      (p.dtype == DataType::f16  ? KC_CAP_F16 :
                                       p.dtype == DataType::bf16 ? KC_CAP_BF16 :
-                                                                  KC_CAP_F32);
+                                                                  kFpKcCap);
 
     const bool lbr = p.mode == RecurrentMode::Gru && p.linear_before_reset;
     plan.nphases = num_phases(p.mode, lbr);
@@ -137,6 +142,9 @@ Status build_plan(const RecurrentParams& p, const ComputeContext& ctx, RecPlan& 
     }
 
     plan.kc = std::max<int64_t>(1, std::min<int64_t>(H, kc_cap));
+    // The projection's k blocks walk the input width, not H; give it its own
+    // cap so a short hidden does not throttle a wide input.
+    plan.proj_kc = std::max<int64_t>(1, std::min<int64_t>(p.input, kc_cap));
     // bf16's B panels are k-group major (four k rows per 64-element group) and
     // a k block is addressed at its first group, so every block but the last has
     // to start on one. The caps are multiples of four already; this rounds a

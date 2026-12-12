@@ -134,6 +134,7 @@ struct RecPlan {
     int64_t total_cols = 0;       ///< the gate row stride
     int64_t hp = 0;               ///< hidden padded to blocks of 8
     int64_t kc = 0;               ///< recurrent k-block
+    int64_t proj_kc = 0;          ///< input-projection k-block (over the input width)
     int64_t chunk = 0;            ///< timesteps per input-projection chunk
     /// X·W^T as one matrix for the whole gate row, so the projection is one GEMM.
     MatMulPackedB wgeo;
