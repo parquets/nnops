@@ -1458,6 +1458,41 @@ NNOPS_BENCH(conv2d_i8_deeplab_shapes) {
     }
 }
 
+NNOPS_BENCH(conv2d_i8_pointwise_model_shapes) {
+    // The 1x1 geometries the detection graphs call (YOLOv8n's C2f and head
+    // planes), run as a quantized graph does: u8 in and u8 out on the folded
+    // Q2 grid, with the int32 bias the QuantOutputFusion pass hands the conv.
+    // These are the shapes the pointwise route's whole-row tile was sized
+    // against; the 3x3 rows are the multi-tap reference points beside them.
+    const std::vector<Shape> shapes = {
+        {"pw 160x160  32->32", 1,  32, 160, 160,  32, 1, 1},
+        {"pw 160x160  48->32", 1,  48, 160, 160,  32, 1, 1},
+        {"pw 160x160  32->16", 1,  32, 160, 160,  16, 1, 1},
+        {"pw  80x80   64->64", 1,  64,  80,  80,  64, 1, 1},
+        {"pw  80x80  128->64", 1, 128,  80,  80,  64, 1, 1},
+        {"pw  40x40  128->32", 1, 128,  40,  40,  32, 1, 1},
+        {"pw  40x40   96->16", 1,  96,  40,  40,  16, 1, 1},
+        {"k3  80x80   64->64", 1,  64,  80,  80,  64, 3, 3, 1, 1, 1, 1},
+        {"k3 160x160  32->32", 1,  32, 160, 160,  32, 3, 3, 1, 1, 1, 1},
+    };
+    const ComputeContext ctx = nnops::test::bench_context();
+    std::printf("    %-30s %9s %8s\n", "layer", "ms", "GOPS");
+    for (const auto& c : shapes) {
+        AbPackedI8 l(c, /*folded=*/true, /*i32_bias=*/true);
+        for (int i = 0; i < 3; ++i) {
+            l.run_packed(ctx);
+        }
+        constexpr int iters = 10;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            l.run_packed(ctx);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        std::printf("    %-30s %9.3f %8.1f\n", c.name, ms, l.work / ms / 1e6);
+    }
+}
+
 NNOPS_BENCH(conv2d_i8_layer1_folded_probe) {
     // The QDQ-folded twin: u8 destination, the quantize/dequantize round trip
     // and the clip in the epilogue — what a quantized model actually runs.

@@ -1689,10 +1689,14 @@ NNOPS_TEST(conv2d_plan_blocks) {
 
         NNOPS_EXPECT_TRUE(plan.workspace_size > 0);
         // The float SME route works in 32-row ZA tiles; its gate is 32 output
-        // channels per group.
+        // channels per group. Every other route takes a whole row run for a
+        // pointwise conv — the walk over the packed B panel set is a larger
+        // share than the MMA there — and the 24-row tile for a multi-tap one.
         const bool sme_route = nnops::backend::cpu::aarch64::available_sme() &&
                                c.wshape[0] >= 32;
-        NNOPS_EXPECT_EQ(plan.m_block, sme_route ? int64_t{32} : int64_t{24});
+        const int64_t want_m_block =
+            sme_route ? int64_t{32} : (plan.pointwise ? int64_t{256} : int64_t{24});
+        NNOPS_EXPECT_EQ(plan.m_block, want_m_block);
         NNOPS_EXPECT_TRUE(plan.icn_block >= 1 && plan.icn_block <= c.wshape[1]);
         // A raw filter's plan geometry is the NEON panel set even when the ZA
         // route runs, so the oc tile is not rounded to 32 here.
@@ -1807,7 +1811,7 @@ struct QCase {
 /// last-bit dequant difference is not worth failing on). @p packed_w repeats
 /// the call with a prepacked filter and requires it byte for byte.
 std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
-                       bool exact = false, bool packed_w = false)
+                       bool exact = false, bool packed_w = false, int int_tol = 0)
 {
     const int64_t N = c.ishape[0], IC = c.ishape[1];
     const int64_t IH = c.ishape[2], IW = c.ishape[3];
@@ -2000,9 +2004,14 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
         for (int64_t i = 0; i < out_n; ++i) {
             const float a = as_float(got[static_cast<size_t>(i)]);
             const float b = as_float(want[i]);
-            const bool same = (exact || int_out)
-                ? (a == b)
-                : (std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)));
+            // An integer destination is bit-exact unless the case says the
+            // epilogue may move a code at a rounding tie (a transcendental
+            // activation now rides the vector form).
+            const bool same = int_out && int_tol > 0
+                ? (std::abs(a - b) <= float(int_tol))
+                : (exact || int_out)
+                      ? (a == b)
+                      : (std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)));
             if (!same) {
                 if (first < 0) { first = i; }
                 ++nbad;
@@ -2027,9 +2036,9 @@ std::string run_q_case(const QCase& c, const ComputeContext& ctx = {},
 
 /// Run a case and throw with the diagnostic when the routes disagree.
 void expect_q_match(const QCase& c, int idx, const ComputeContext& ctx = {},
-                    bool exact = false, bool packed_w = false)
+                    bool exact = false, bool packed_w = false, int int_tol = 0)
 {
-    const std::string diff = run_q_case(c, ctx, exact, packed_w);
+    const std::string diff = run_q_case(c, ctx, exact, packed_w, int_tol);
     if (!diff.empty()) {
         throw std::runtime_error("conv2d int8 vs reference (case " +
                                  std::to_string(idx) + "): " + diff);
@@ -2472,6 +2481,51 @@ NNOPS_TEST(conv2d_i8_epilogues) {
                                ep == EpilogueActivateType::HardSwish;
             expect_q_match(c, idx++, {}, exact);
         }
+    }
+}
+
+NNOPS_TEST(conv2d_i8_pointwise_tiles) {
+    // The pointwise int8 route walks a whole row run per tile (the tile loop
+    // clamps to the row tail and re-splits a short one), and its channel block
+    // need not be a multiple of four (the gather path). The cases cross the
+    // 256-row tile with a tail, span several tiles, use a width of one, an OC
+    // beyond one 16-column panel and a live sub-vector tail; the last two put
+    // a transcendental activation on an integer destination, where the vector
+    // epilogue may move a code at a rounding tie (hence the one-code
+    // tolerance).
+    struct Case {
+        int64_t IC, IH, IW, OC;
+        DataType act;
+        bool bias;
+        EpilogueActivateType ep;
+        int int_tol;
+        uint64_t seed;
+    };
+    const Case cases[] = {
+        {30, 3, 97, 32, DataType::u8, true, EpilogueActivateType::Relu, 0, 4100},
+        {32, 13, 41, 24, DataType::u8, false, EpilogueActivateType::None, 0, 4101},
+        {16, 7, 7, 40, DataType::s8, true, EpilogueActivateType::None, 0, 4102},
+        {64, 5, 64, 64, DataType::u8, true, EpilogueActivateType::Silu, 1, 4103},
+        {8, 1, 1, 16, DataType::u8, false, EpilogueActivateType::None, 0, 4104},
+        {12, 2, 3, 20, DataType::s8, true, EpilogueActivateType::Sigmoid, 1, 4105},
+    };
+    int idx = 0;
+    for (const Case& k : cases) {
+        QCase c;
+        c.ishape = {1, k.IC, k.IH, k.IW};
+        c.wshape = {k.OC, k.IC, 1, 1};
+        c.kh = c.kw = 1;
+        c.act = k.act;
+        c.out = DataType::s8;
+        c.zp_x = k.act == DataType::u8 ? 128 : -5;
+        c.asym_w = true;
+        c.bias = k.bias;
+        c.ep = k.ep;
+        c.s_out = 0.0625f;
+        c.zp_out = -3;
+        c.seed = k.seed;
+        expect_q_match(c, 4200 + idx++, {}, /*exact=*/false, /*packed_w=*/false,
+                       k.int_tol);
     }
 }
 
