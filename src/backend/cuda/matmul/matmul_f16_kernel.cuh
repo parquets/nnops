@@ -452,9 +452,8 @@ __device__ __forceinline__ void f16_gemm_epilogue(const F16Params& p, Elem* cons
 }
 
 /// The epilogue, built after the mainloop: the residual is this slice's, so it
-/// rides the same batch offset C does, and the exact-GELU table is a
-/// `__device__` symbol of this translation unit -- its address can only be
-/// taken here.
+/// rides the same batch offset C does, and the exact-GELU table pointer came in
+/// on the host call.
 template <class S, class Elem, class AccRead>
 __device__ __forceinline__ void f16_gemm_finish(const F16Params& p, Elem* const smem, int m_tile,
                                                 int n_tile, int warp_m, int warp_n, int lane,
@@ -462,7 +461,6 @@ __device__ __forceinline__ void f16_gemm_finish(const F16Params& p, Elem* const 
 {
     GemmEpilogue epi =
         gemm_epilogue_for_batch<Elem>(p.epi, p.bsize, p.r_bstr, p.batch_rank, batch);
-    epi.act_lut = kGeluPhiLut;
     epi.fast_math = true;
     f16_gemm_epilogue<S, Elem>(p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
 }
@@ -848,7 +846,6 @@ __device__ __forceinline__ void f16_gemm_finish_pipe(const F16Params& p, Elem* c
     __syncthreads();
     GemmEpilogue epi =
         gemm_epilogue_for_batch<Elem>(p.epi, p.bsize, p.r_bstr, p.batch_rank, batch);
-    epi.act_lut = kGeluPhiLut;
     epi.fast_math = true;
     const int M = int(p.m), N = int(p.n);
     const int tid = int(threadIdx.x);
@@ -1608,7 +1605,6 @@ __global__ void f16_gemm_reduce_kernel(F16Params p)
             int64_t(m) * p.ldc;
         GemmEpilogue epi =
             gemm_epilogue_for_batch<Elem>(p.epi, p.bsize, p.r_bstr, p.batch_rank, b);
-        epi.act_lut = kGeluPhiLut;
         epi.fast_math = true;
         dst[n] = gemm_from_float<Elem>(gemm_epilogue_element<Elem, Tag>(epi, sum, m, n, dst));
     }
@@ -1893,6 +1889,7 @@ template <class S, class Elem, bool Pipe = false> bool f16_run(const F16Call& ca
     }
 
     F16Params q = f16_params_from(call);
+    q.epi.act_lut = gelu_phi_lut();
 
     const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM), unsigned((call.n + S::BN - 1) / S::BN),
                     1);

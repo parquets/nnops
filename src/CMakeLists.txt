@@ -222,6 +222,8 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/matmul/matmul_q4.cu
         backend/cuda/matmul/matmul_f32.cu
         backend/cuda/matmul/matmul_i8.cu
+        # The exact-GELU Phi table, one definition for every engine.
+        backend/cuda/matmul/matmul_epilogue_lut.cu
         backend/cuda/conv/conv2d.cu
         backend/cuda/conv/conv2d_i8.cu
         backend/cuda/conv/transpose_conv2d.cu

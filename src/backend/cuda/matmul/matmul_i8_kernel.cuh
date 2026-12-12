@@ -901,6 +901,10 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
         return Status::unsupported;
     }
 
+    // The exact-GELU table is one device buffer per process, uploaded on first
+    // use; the epilogue reads this pointer.
+    q.g.epi.act_lut = gelu_phi_lut();
+
     q.a_row_major = !trans_a;
     q.b_row_major = trans_b;
     q.a_vec = !trans_a && i8_operand_vectorizable(p.a, p.lda);

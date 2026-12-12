@@ -53,6 +53,11 @@ struct GemmEpilogue {
     const float2* act_lut = nullptr;
 };
 
+/// The exact-GELU Phi table's device copy, uploaded once per process and shared
+/// by every engine; null when the upload failed, in which case the epilogues
+/// fall back to `erff`. Defined in matmul_epilogue_lut.cu.
+const float2* gelu_phi_lut();
+
 /// Everything a dense GEMM needs besides the element type and the two
 /// transpose flags (which are template parameters, since they pick the copy
 /// atoms). Strides are in elements; batch strides are 0 for a broadcast axis.

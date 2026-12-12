@@ -246,7 +246,10 @@ __device__ inline float i8_finish_value(const GemmParams& p, float f)
     case EpilogueActivateType::Relu:
         return fmaxf(f, 0.0f);
     case EpilogueActivateType::GeluExact:
-        return f * gelu_phi_at(kGeluPhiLut, f);
+        // The host hands in the shared Phi table; without one, the exact form.
+        return p.epi.act_lut != nullptr
+                   ? f * gelu_phi_at(p.epi.act_lut, f)
+                   : 0.5f * f * (1.0f + erff(f * 0.7071067811865476f));
     default:
         return gemm_apply_epilogue(p.epi.type, p.epi.ep_alpha, p.epi.ep_beta, f);
     }

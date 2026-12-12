@@ -154,11 +154,9 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
         static_cast<float*>(p.c) + dense_batch_offset(p.bsize, p.c_bstr, p.batch_rank, batch);
 
     /// The residual is this slice's, so it rides the same batch offset C does.
-    // The tables are translation-unit symbols, so their addresses can only be
-    // taken here (a host-side reference is the host address, which faults).
+    /// The exact-GELU table pointer came in on the host call.
     GemmEpilogue epi =
         gemm_epilogue_for_batch<float>(p.epi, p.bsize, p.r_bstr, p.batch_rank, batch);
-    epi.act_lut = kGeluPhiLut;
 
     const int vrow = tid / S::kVecPerRow;
     const int vcol = (tid % S::kVecPerRow) * KU;
@@ -472,7 +470,6 @@ static __global__ void f32_gemm_reduce_kernel(F32Params p, int split_count)
             dense_batch_offset(p.bsize, p.c_bstr, p.batch_rank, b) + int64_t(m) * p.ldc;
         GemmEpilogue epi =
             gemm_epilogue_for_batch<float>(p.epi, p.bsize, p.r_bstr, p.batch_rank, b);
-        epi.act_lut = kGeluPhiLut;
             dst[n] = gemm_epilogue_element<float, Tag>(epi, sum, m, n, dst);
     }
 }
@@ -601,6 +598,7 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
     }
 
     F32Params q = f32_params_from(call);
+    q.epi.act_lut = gelu_phi_lut();
 
     const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM), unsigned((call.n + S::BN - 1) / S::BN),
                     1);
