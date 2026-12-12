@@ -36,6 +36,8 @@
 
 #pragma once
 
+#include "moe_plan.cuh"
+
 #include "matmul_f16_kernel.cuh"
 #include "matmul_narrow.cuh"
 #include "matmul_q4_host.hpp"
@@ -216,10 +218,12 @@ __device__ __forceinline__ float q4_decode1(const uint8_t* blk, int j, DataType 
     return with_min ? d * static_cast<float>(q) + m : d * static_cast<float>(q - 8);
 }
 
-/// The w4a16 tile kernel: the 16-bit tile with the B panel decoded from blocks.
+/// The w4a16 tile: the 16-bit tile with the B panel decoded from blocks.
+/// `blk_m_in` / `blk_n_in` name the tile explicitly for a grouped launch (see
+/// the f16 body).
 template <class S, class Elem, bool TransA, bool TransB>
-__global__ __launch_bounds__(S::threads, S::MinBlocks)
-void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
+__device__ __forceinline__ void q4_gemm_body(F16Params p, int64_t b_row_blocks, int fmt_i,
+                                             int fill_arm, int blk_m_in = -1, int blk_n_in = -1)
 {
     constexpr int BM = S::BM, BN = S::BN, BK = S::BK, ST = S::stages;
     constexpr int MA = S::MA, NA = S::NA;
@@ -238,27 +242,35 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
     const int warp_n = warp - warp_m * S::wn;
     // The same strip rasterization the dense kernel runs: the CTAs of one strip
     // walk n before m, so the strip's B blocks are the ones still in the cache.
-    int blk_m = int(blockIdx.x), blk_n = int(blockIdx.y);
+    int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
+    int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
     if constexpr (S::Raster > 0) {
-        const int bm = int(gridDim.x), bn = int(gridDim.y);
-        const int gsize = S::Raster * bn;
-        const int full = bm / S::Raster;
-        const int bid = blk_n * bm + blk_m;
-        if (bid < full * gsize) {
-            const int gid = bid / gsize;
-            const int idx = bid - gid * gsize;
-            blk_m = gid * S::Raster + idx % S::Raster;
-            blk_n = idx / S::Raster;
-        } else {
-            const int rem = bm - full * S::Raster;
-            const int idx = bid - full * gsize;
-            blk_m = full * S::Raster + idx % rem;
-            blk_n = idx / rem;
+        if (blk_m_in < 0 && blk_n_in < 0) {
+            const int bm = int(gridDim.x), bn = int(gridDim.y);
+            const int gsize = S::Raster * bn;
+            const int full = bm / S::Raster;
+            const int bid = blk_n * bm + blk_m;
+            if (bid < full * gsize) {
+                const int gid = bid / gsize;
+                const int idx = bid - gid * gsize;
+                blk_m = gid * S::Raster + idx % S::Raster;
+                blk_n = idx / S::Raster;
+            } else {
+                const int rem = bm - full * S::Raster;
+                const int idx = bid - full * gsize;
+                blk_m = full * S::Raster + idx % rem;
+                blk_n = idx / rem;
+            }
         }
     }
     const int m_tile = blk_m * BM;
     const int n_tile = blk_n * BN;
     const int M = int(p.m), N = int(p.n), K = int(p.k);
+    // A grouped launch's m grid is the route count's upper bound; a tile that
+    // starts past this expert's rows owns nothing.
+    if (m_tile >= M) {
+        return;
+    }
     const int k_tiles = (K + BK - 1) / BK;
     const int bsz = int(p.batch > 0 ? p.batch : 1);
     const int splits = int(gridDim.z) / bsz;
@@ -474,6 +486,51 @@ void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
         p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, F16AccF32<S>{acc});
 }
 
+template <class S, class Elem, bool TransA, bool TransB>
+__global__ __launch_bounds__(S::threads, S::MinBlocks)
+void q4_gemm_kernel(F16Params p, int64_t b_row_blocks, int fmt_i, int fill_arm)
+{
+    q4_gemm_body<S, Elem, TransA, TransB>(p, b_row_blocks, fmt_i, fill_arm);
+}
+
+/// One launch for a whole MoE stage over block-packed experts: `blockIdx.x` is a
+/// flat (expert, m tile) index and `blockIdx.y` the n tile (see
+/// f16_gemm_grouped_kernel).
+template <class S, class Elem, bool TransB>
+__global__ __launch_bounds__(S::threads, S::MinBlocks)
+void q4_gemm_grouped_kernel(F16Params p, const GemmGroupEntry* group, int64_t b_row_blocks,
+                            int fmt_i, int fill_arm, const int32_t* mt_off, int experts)
+{
+    const int idx = int(blockIdx.x);
+    if (idx >= mt_off[experts]) {
+        return;
+    }
+    const int e = moe_mtile_expert(mt_off, experts, idx);
+    const int mt = idx - mt_off[e];
+    const GemmGroupEntry g = group[e];
+    if (mt * S::BM >= g.m) {
+        return;
+    }
+    p.a = g.a;
+    p.b = g.b;
+    p.c = g.c;
+    p.partial = static_cast<float*>(g.partial);
+    p.m = g.m;
+    p.epi.bias = g.bias;
+    q4_gemm_body<S, Elem, false, TransB>(p, b_row_blocks, fmt_i, fill_arm, mt,
+                                         int(blockIdx.y));
+}
+
+template <class S, class Elem, bool TransB> bool q4_grouped_prepare()
+{
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   reinterpret_cast<const void*>(&q4_gemm_grouped_kernel<S, Elem, TransB>),
+                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::kSmemBytes) == cudaSuccess;
+    }();
+    return ok;
+}
+
 /// The narrow-m GEMV for a block weight: at most sixteen rows, one thread per
 /// column, the weight staged through shared memory as a block stream.
 ///
@@ -641,7 +698,8 @@ void q4_small_nt_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block
     if (c0 + tid >= N) {
         return;
     }
-    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * int64_t(M) * N;
+    const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * plane_m * N;
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < M) {
@@ -751,7 +809,8 @@ void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, in
         }
     }
 
-    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * int64_t(M) * N;
+    const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * plane_m * N;
     if (col >= N) {
         return;
     }

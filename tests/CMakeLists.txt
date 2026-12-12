@@ -147,6 +147,7 @@ if(NNOPS_BUILD_CUDA)
         test_cuda_general_ops.cpp
         test_cuda_attention.cpp
         test_cuda_linear_attention.cpp
+        test_cuda_moe.cpp
     )
 endif()
 
@@ -223,6 +224,7 @@ if(NNOPS_BUILD_BENCHMARKS)
             bench_cuda_norm.cpp
             bench_cuda_attention.cpp
             bench_cuda_linear_attention.cpp
+            bench_cuda_moe.cpp
         )
     endif()
 

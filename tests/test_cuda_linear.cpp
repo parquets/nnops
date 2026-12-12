@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #ifdef NNOPS_HAS_CUDA
@@ -540,6 +541,182 @@ NNOPS_TEST(cuda_linear_q4_bf16) {
 // ============================================================
 // Offline-quantized activations (fp x with QuantParams × s8 weight)
 // ============================================================
+
+// ============================================================
+// The gated form (SwiGLU / GeGLU)
+// ============================================================
+
+struct GatedCase {
+    std::vector<int64_t> x_shape;
+    int64_t n = 0;          // output features; the weight is [2n, k]
+    DataType dtype = DataType::f32;
+    bool use_bias = false;
+    bool add_to = false;
+    bool padded = true;
+    Epilogue epilogue{};
+    EpilogueActivateType gate_act = EpilogueActivateType::Silu;
+    float gate_alpha = 1.0f;
+    float gate_beta = 0.0f;
+    float gate_limit = std::numeric_limits<float>::infinity();
+};
+
+/// The weight carries gate and value halves ([2N, K]); the output is [..., N]
+/// and the CPU route is the oracle for the combine and the residual order.
+void run_gated_case(const GatedCase& c, const char* what)
+{
+    LinearAttributes attrs;
+    attrs.gated = true;
+    attrs.gate_activation = c.gate_act;
+    attrs.gate_alpha = c.gate_alpha;
+    attrs.gate_beta = c.gate_beta;
+    attrs.gate_limit = c.gate_limit;
+    attrs.epilogue = c.epilogue;
+    attrs.add_to = c.add_to;
+
+    const int64_t k = c.x_shape.back();
+    HostTensor x = make_host_random(c.x_shape, c.dtype, c.padded, 11);
+    HostTensor w = make_host_random(std::vector<int64_t>{2 * c.n, k}, c.dtype, false, 13);
+    HostTensor bias;
+    if (c.use_bias) {
+        bias = make_host_random(std::vector<int64_t>{2 * c.n}, c.dtype, false, 19, -0.25f, 0.25f);
+    }
+
+    std::vector<TensorDesc> descs = {x.view.desc(), w.view.desc()};
+    if (c.use_bias) { descs.push_back(bias.view.desc()); }
+    const std::vector<TensorDesc> outs = desc_one(
+        attrs,
+        [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) {
+            return linear_output_desc(at, d, o);
+        },
+        descs);
+    NNOPS_EXPECT_TRUE(!outs.empty());
+    const TensorDesc od = outs.front();
+    NNOPS_EXPECT_EQ(od.dims[static_cast<size_t>(od.rank - 1)], c.n);
+
+    const auto seed = [&](uint64_t s) {
+        return c.add_to ? make_host_random(od.dims, od.dtype, c.padded, s, 0.0f, 0.5f)
+                        : make_host_zeroed(od.dims, od.dtype, c.padded);
+    };
+    HostTensor out_ref = seed(37);
+    HostTensor out_dev = seed(37);
+
+    std::vector<TensorView> cpu_ins = {x.view, w.view};
+    if (c.use_bias) { cpu_ins.push_back(bias.view); }
+    cpu_run_fn(linear_call(attrs), out_ref.view, cpu_ins);
+
+    DeviceTensor dx = to_device(x);
+    DeviceTensor dw = to_device(w);
+    std::vector<TensorView> dev_ins = {dx.view, dw.view};
+    DeviceTensor dbias;
+    if (c.use_bias) {
+        dbias = to_device(bias);
+        dev_ins.push_back(dbias.view);
+    }
+    DeviceTensor dout = alloc_like(out_dev.view, out_dev);
+    cuda_run_fn(linear_call(attrs), dout.view, dev_ins);
+    from_device(dout, out_dev);
+
+    const float tol = c.dtype == DataType::f16 ? kF16AccumTol : 1e-4f;
+    expect_same(out_dev, out_ref, tol, c.dtype == DataType::f16 ? 2e-2f : 1e-4f, what);
+}
+
+NNOPS_TEST(cuda_linear_gated_f32) {
+    for (int64_t m : {1, 7, 64, 65}) {
+        GatedCase c;
+        c.x_shape = {m, 96};
+        c.n = 48;
+        c.use_bias = true;
+        run_gated_case(c, "cuda_linear_gated_f32");
+    }
+}
+
+NNOPS_TEST(cuda_linear_gated_f16) {
+    GatedCase c;
+    c.x_shape = {65, 96};
+    c.n = 63;
+    c.dtype = DataType::f16;
+    c.use_bias = true;
+    run_gated_case(c, "cuda_linear_gated_f16");
+
+    GatedCase d;
+    d.x_shape = {1, 2048};
+    d.n = 128;
+    d.dtype = DataType::f16;
+    run_gated_case(d, "cuda_linear_gated_f16 decode");
+}
+
+NNOPS_TEST(cuda_linear_gated_batched) {
+    {
+        GatedCase c;
+        c.x_shape = {2, 3, 40};
+        c.n = 33;
+        c.use_bias = true;
+        run_gated_case(c, "cuda_linear_gated_batched");
+    }
+    {
+        GatedCase c;
+        c.x_shape = {4, 2, 5, 48};
+        c.n = 17;
+        run_gated_case(c, "cuda_linear_gated_batched 4d");
+    }
+}
+
+NNOPS_TEST(cuda_linear_gated_activations) {
+    // Every gate activation the operator admits, including GPT-OSS's alpha /
+    // beta / finite clamp so the clamped branch runs.
+    const EpilogueActivateType acts[] = {
+        EpilogueActivateType::Silu,    EpilogueActivateType::Gelu,
+        EpilogueActivateType::Relu,    EpilogueActivateType::Sigmoid,
+        EpilogueActivateType::Tanh,    EpilogueActivateType::None,
+    };
+    const char* names[] = {"silu", "gelu", "relu", "sigmoid", "tanh", "none"};
+    for (int i = 0; i < 6; ++i) {
+        GatedCase c;
+        c.x_shape = {37, 65};
+        c.n = 43;
+        c.use_bias = true;
+        c.gate_act = acts[i];
+        c.gate_alpha = 1.702f;
+        c.gate_beta = 1.0f;
+        c.gate_limit = 7.0f;
+        run_gated_case(c, names[i]);
+    }
+}
+
+NNOPS_TEST(cuda_linear_gated_epilogue_add_to) {
+    Epilogue relu;
+    relu.type = EpilogueActivateType::Relu;
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        GatedCase c;
+        c.x_shape = {37, 65};
+        c.n = 43;
+        c.dtype = dt;
+        c.use_bias = true;
+        c.add_to = true;
+        c.epilogue = relu;
+        c.gate_alpha = 1.702f;
+        c.gate_beta = 1.0f;
+        c.gate_limit = 7.0f;
+        run_gated_case(c, dt == DataType::f16 ? "gated add_to f16" : "gated add_to f32");
+    }
+
+    // A short-K split is the pose the dense launcher cuts; the gated route runs
+    // the GEMM through the same ladder.
+    GatedCase s;
+    s.x_shape = {8, 4096};
+    s.n = 256;
+    s.use_bias = true;
+    run_gated_case(s, "cuda_linear_gated_splitk");
+}
+
+NNOPS_TEST(cuda_linear_gated_dense_strides) {
+    GatedCase c;
+    c.x_shape = {37, 65};
+    c.n = 43;
+    c.use_bias = true;
+    c.padded = false;
+    run_gated_case(c, "cuda_linear_gated_dense_strides");
+}
 
 NNOPS_TEST(cuda_linear_dq) {
     // The fused route MatMul gained, through Linear's [N, K] weight pose. x is

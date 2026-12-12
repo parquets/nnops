@@ -22,6 +22,9 @@ namespace nnops::backend::cuda {
 struct F16Call : GemmParams {
     bool trans_a = false;
     bool trans_b = true;
+    /// The chunked f16 accumulator's k tiles (0 = one running sum). The
+    /// grouped deep row takes the dense engine's cut at half the reduction.
+    int chunk_tiles = 0;
     /// The element type of all three operands: f16 when false, bf16 when true.
     /// The two share the panels and the mainloop, and differ in the whole
     /// accumulator path: f16 takes `mma...f16.f16.f16.f16` (twice the
@@ -42,6 +45,19 @@ bool f16_tile_bf16(const F16Call& call, int tile, cudaStream_t stream);
 /// `force` skips the grid-fill gate: a shallow product runs on this tile too,
 /// at whatever rate it gets.
 bool f16_dense_call(const F16Call& call, cudaStream_t stream, bool force = false);
+
+/// One launch for a whole MoE stage: every expert's product at once.
+///
+/// `group` is one device-side entry per expert (its rows and its A/B/C/bias
+/// bases) and `experts` its length; `call.m` is the route count that bounds any
+/// expert's rows. One block per (expert, m tile, n tile), as in the plain
+/// engine. `call.n`, `call.k`, the strides and the epilogue are uniform across
+/// experts, and `trans_b` must be true. False when the call is outside this
+/// pose or a launch failed.
+/// `off`/`mt_off` are the route offsets and the m-tile prefix the launcher
+/// builds on the device (see moe_plan.cuh).
+bool f16_grouped_call(const F16Call& call, const GemmGroupEntry* group, int experts,
+                      const int32_t* off, int32_t* mt_off, cudaStream_t stream);
 
 /// The automatic tile's grid for an (m, n) product and the resident slots it is
 /// measured against. The narrow-m gate reads the pair to decide whether the

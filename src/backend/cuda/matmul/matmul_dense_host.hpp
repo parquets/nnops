@@ -81,6 +81,10 @@ struct GemmParams {
     // plain single-pass kernel and `partial` unused.
     int k_splits = 1;
     float* partial = nullptr; ///< [batch][split][m][n], row-major
+    /// The row count of one split's plane slice. A grouped launch's planes are
+    /// `[split][routes][n]`, because every expert's slice starts at its route
+    /// offset; 0 means the dense layout, whose stride is m.
+    int64_t split_plane_ld = 0;
 
     /// A caller's split count for the narrow-m loop, 0 for the automatic
     /// choice. The loop's own rule sizes the split by K and the L2 planes and
@@ -128,6 +132,26 @@ inline GemmEpilogue gemm_epilogue(const Epilogue& epi)
     e.qdq = make_qdq_stage(epi);
     return e;
 }
+
+/// One expert's slice of a grouped GEMM — MoE's per-expert FFN, where every
+/// expert has its own row count and its own A/B/C base. The dense tile reads
+/// this in place of the batch axis; `blockIdx.z` selects the entry and the grid
+/// carries an upper bound on the rows, so no expert offset ever comes back to
+/// the host. Plain data on purpose: one array lives in device memory and the
+/// kernels read it by index.
+struct GemmGroupEntry {
+    const void* a = nullptr;
+    const void* b = nullptr;
+    void* c = nullptr;
+    const void* bias = nullptr; ///< the expert's column slice, on the c operand
+    /// This expert's slice of the split plane, when one is in use: the route
+    /// offset times the stage's n, in the plane's element width.
+    void* partial = nullptr;
+    /// This expert's slice of the chunk-fold plane (see GemmParams::gacc),
+    /// same layout and width rules.
+    void* acc = nullptr;
+    int m = 0; ///< this expert's rows
+};
 
 /// Whether the batch axes describe one dense `[batch*m, k]` slice: axis d's
 /// stride is (the sizes below it) times one slice. A size-1 axis advances

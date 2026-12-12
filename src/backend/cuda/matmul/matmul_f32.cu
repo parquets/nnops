@@ -10,6 +10,70 @@
 
 namespace nnops::backend::cuda {
 
+bool f32_grouped_call(const F32Call& call_in, const GemmGroupEntry* group, int experts,
+                      const int32_t* off, int32_t* mt_off, cudaStream_t stream)
+{
+    // The 64x64 four-block row: a routed FFN's tiles are many, and this is the
+    // row that fills the machine without a 128-wide tile's prologue.
+    using S = Tile9;
+    if (group == nullptr || off == nullptr || mt_off == nullptr || experts <= 0 ||
+        call_in.m <= 0 || call_in.n <= 0 || call_in.k <= 0 || call_in.trans_a ||
+        !call_in.trans_b) {
+        return false;
+    }
+    F32Call call = call_in;
+    call.avec = detail::gemm_copy_width(call.a, call.lda, 4);
+    call.bvec = detail::gemm_copy_width(call.b, call.ldb, 4);
+    call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
+
+    const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
+                    unsigned((call.n + S::BN - 1) / S::BN),
+                    unsigned(call.k_splits > 0 ? call.k_splits : 1));
+    if (grid.y > 65535 || grid.z > 65535) {
+        return false;
+    }
+    if (!f32_grouped_prepare<S, true>()) {
+        return false;
+    }
+
+    F32Params q = f32_params_from(call);
+    q.epi.act_lut = gelu_phi_lut();
+    q.k_splits = call.k_splits > 0 ? call.k_splits : 1;
+
+    // A thin average route count takes the 32x64 row: half the m waste.
+    if (call.m <= 16 * experts) {
+        using D = TileThin32;
+        const dim3 dgrid(unsigned((call.m + D::BM - 1) / D::BM + experts),
+                         unsigned((call.n + D::BN - 1) / D::BN), unsigned(q.k_splits));
+        if (dgrid.y <= 65535 && dgrid.z <= 65535 && f32_grouped_prepare<D, true>()) {
+            moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, D::BM);
+            f32_gemm_grouped_kernel<D, true>
+                <<<dgrid, D::threads, D::panel_bytes(false, true), stream>>>(q, group, mt_off,
+                                                                             experts);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+
+    // A full 128 rows an expert halves the panel re-reads on the deep row.
+    if (call.m >= 128 * experts) {
+        using D = Tile1;
+        const dim3 dgrid(unsigned((call.m + D::BM - 1) / D::BM + experts),
+                         unsigned((call.n + D::BN - 1) / D::BN), unsigned(q.k_splits));
+        if (dgrid.y <= 65535 && dgrid.z <= 65535 && f32_grouped_prepare<D, true>()) {
+            moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, D::BM);
+            f32_gemm_grouped_kernel<D, true>
+                <<<dgrid, D::threads, D::panel_bytes(false, true), stream>>>(q, group, mt_off,
+                                                                             experts);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+
+    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+    f32_gemm_grouped_kernel<S, true>
+        <<<grid, S::threads, S::panel_bytes(false, true), stream>>>(q, group, mt_off, experts);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool f32_dense_call(const F32Call& call_in, cudaStream_t stream, bool force)
 {
     if (call_in.m <= 0 || call_in.n <= 0 || call_in.k <= 0) {

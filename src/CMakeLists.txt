@@ -214,6 +214,11 @@ if(NNOPS_BUILD_CUDA)
         # depthwise, and spatial pooling.
         backend/cuda/matmul/matmul.cu
         backend/cuda/matmul/linear.cu
+        # Linear's gated form and MoE share the gate×value combine (one kernel
+        # set for the two layouts); MoE's experts are routed FFNs over the same
+        # dense engines.
+        backend/cuda/matmul/gate_combine.cu
+        backend/cuda/matmul/moe.cu
         backend/cuda/matmul/matmul_f16.cu
         backend/cuda/matmul/matmul_f16_tail.cu
         backend/cuda/matmul/matmul_bf16.cu

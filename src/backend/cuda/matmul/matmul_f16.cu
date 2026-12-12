@@ -33,6 +33,87 @@ int f16_auto_tile_slots()
     return sm > 0 ? sm * residents : 0;
 }
 
+bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int experts,
+                      const int32_t* off, int32_t* mt_off, cudaStream_t stream)
+{
+    if (group == nullptr || off == nullptr || mt_off == nullptr || experts <= 0 ||
+        call_in.m <= 0 || call_in.n <= 0 || call_in.k <= 0 || call_in.trans_a ||
+        !call_in.trans_b || call_in.bf16) {
+        return false;
+    }
+    F16Call call = call_in;
+    // The widest cp.async every expert's slice supports. The group's A bases are
+    // the gather plus a whole-row count, so the row pitch decides for all of
+    // them -- the same rule the plain call applies to its own base.
+    call.avec = detail::gemm_copy_width(call.a, call.lda, 2);
+    call.bvec = detail::gemm_copy_width(call.b, call.ldb, 2);
+    call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
+
+    F16Params q = f16_params_from(call);
+    q.epi.act_lut = gelu_phi_lut();
+    q.chunk_tiles = call.chunk_tiles > 0 ? call.chunk_tiles : 0;
+    q.gacc = nullptr;
+    q.split_k = call.k_splits > 0 ? call.k_splits : 1;
+    // The f16 tile accumulates in halves, so a split plane holds that half sum
+    // and the grouped reduce widens each before adding.
+    q.partial16 = q.partial != nullptr ? 1 : 0;
+
+    // A routed FFN's rows per expert decide the tile: a batch with a full 128
+    // rows a piece halves the panel re-reads on the deep row, while a few rows
+    // a piece would waste its m.
+    if (moe_deep_rows(call.m, experts)) {
+        // The pipelined row is the one the chunk fold is compiled for: its
+        // flush stages through the panel buffer, so the plane is written in
+        // 16 B runs instead of the scattered 4 B pairs a split plane costs.
+        using S = TileDeep;
+        const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
+                        unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
+        if (grid.y > 65535 || grid.z > 65535) {
+            return false;
+        }
+        moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+        if (q.chunk_tiles > 0) {
+            if (!f16_grouped_prepare<S, __half, true, true, true>()) {
+                return false;
+            }
+            f16_gemm_grouped_kernel<S, __half, true, true, true>
+                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
+        } else {
+            if (!f16_grouped_prepare<S, __half, true, true>()) {
+                return false;
+            }
+            f16_gemm_grouped_kernel<S, __half, true, true>
+                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // A thin average route count takes the 16-row row: no idle rows for the
+    // 16-row-per-expert case the many-expert layers pose.
+    if (moe_thin_rows(call.m, experts)) {
+        using S = TileThin16;
+        const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
+                        unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
+        if (grid.y <= 65535 && grid.z <= 65535 && f16_grouped_prepare<S, __half, true>()) {
+            moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+            f16_gemm_grouped_kernel<S, __half, true>
+                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+
+    using S = TileRaster;
+    const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
+                    unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
+    if (grid.y > 65535 || grid.z > 65535 || !f16_grouped_prepare<S, __half, true>()) {
+        return false;
+    }
+    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+    f16_gemm_grouped_kernel<S, __half, true>
+        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 /// The narrow-n row: an output of at most 48 channels leaves most of a 64-wide
 /// n tile computing columns that do not exist, and on the mobile nets' layers
 /// the 64x16 tile measured ahead of the plain row everywhere from 196x40x96

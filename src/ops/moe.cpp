@@ -11,6 +11,7 @@
 namespace nnops {
 
 NNOPS_DECLARE_CPU(MoEAttributes, moe_cpu)
+NNOPS_DECLARE_CUDA(MoEAttributes, moe_cuda)
 
 namespace {
 
@@ -105,6 +106,10 @@ Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,
     switch (ctx.backend) {
     case Backend::CPU:
         return backend::cpu::moe_cpu(attrs, out, std::span<const TensorView>(slots, n), ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::moe_cuda(attrs, out, std::span<const TensorView>(slots, n), ctx);
+#endif
     default:
         return Status::unsupported;
     }

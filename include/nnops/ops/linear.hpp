@@ -12,6 +12,8 @@
 ///   u8 × s8, s8 × s8 (quantized)     → output follows `output_dtype`:
 ///                                      f32/f16 dequantizes, s32/s8/u8 stays
 ///                                      integral
+///   gated (CPU and CUDA f32/f16)     → the weight is [2N, K]; the output is
+///                                      the SwiGLU/GeGLU combine of the halves
 ///
 /// The quantized path folds the QuantParams carried by the two input
 /// TensorViews into each int32 accumulate — X's per-tensor / per-token, W's

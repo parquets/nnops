@@ -122,9 +122,17 @@ Status linear_gated_impl(const LinearAttributes& attrs, TensorView& output,
     if (!tmp) {
         return Status::out_of_memory;
     }
-    int64_t tshape[2] = {rows, n2};
-    TensorView mt(std::span<const int64_t>(tshape, 2), flt_data_type<T>(), tmp.get(),
-                  n2 * static_cast<int64_t>(sizeof(T)));
+    // The temporary keeps the output's leading dims: a batched activation
+    // against a rank-2 destination falls out of MatMul's flatten and its batch
+    // walk then collapses every slice onto the same rows.
+    int64_t tshape[TensorView::kMaxRank] = {};
+    const int64_t rank = std::max<int64_t>(output.rank(), 2);
+    for (int64_t d = 0; d + 1 < rank; ++d) {
+        tshape[d] = output.shape(d);
+    }
+    tshape[rank - 1] = n2;
+    TensorView mt(std::span<const int64_t>(tshape, static_cast<size_t>(rank)), flt_data_type<T>(),
+                  tmp.get(), n2 * static_cast<int64_t>(sizeof(T)));
 
     MatMulAttributes ma;
     ma.transpose_b = true;

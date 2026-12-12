@@ -1,4 +1,6 @@
 #pragma once
+
+#include "moe_plan.cuh"
 /// @file matmul_f32_kernel.cuh
 /// @brief The f32 GEMM's kernels, tile menu and split-K plumbing, shared by the
 ///        three translation units that instantiate them.
@@ -89,9 +91,11 @@ __device__ __forceinline__ void f32_gemm_writeback(const F32Params& p,
     }
 }
 
-/// The f32 tile: 8x8 per thread, cp.async ring, padded panels.
+/// The f32 tile: 8x8 per thread, cp.async ring, padded panels. `blk_m_in` /
+/// `blk_n_in` name the tile explicitly for a grouped launch (see the f16 body).
 template <class S, bool TransA, bool TransB>
-__global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32Params p)
+__device__ __forceinline__ void f32_gemm_body(F32Params p, int blk_m_in = -1,
+                                              int blk_n_in = -1)
 {
     constexpr int BM = S::BM, BN = S::BN, BK = S::BK, ST = S::stages;
     constexpr int KU = S::KU, LR = S::LaneRow, LC = S::LaneCol;
@@ -113,27 +117,35 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
     const int warp_n = warp - warp_m * S::wn;
     // L2 rasterization: the CTAs of one strip walk n before m, so the strip's
     // B panels are the ones still in the cache.
-    int blk_m = int(blockIdx.x), blk_n = int(blockIdx.y);
+    int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
+    int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
     if constexpr (S::Raster > 0) {
-        const int bm = int(gridDim.x), bn = int(gridDim.y);
-        const int gsize = S::Raster * bn;
-        const int full = bm / S::Raster;
-        const int bid = blk_n * bm + blk_m;
-        if (bid < full * gsize) {
-            const int gid = bid / gsize;
-            const int idx = bid - gid * gsize;
-            blk_m = gid * S::Raster + idx % S::Raster;
-            blk_n = idx / S::Raster;
-        } else {
-            const int rem = bm - full * S::Raster;
-            const int idx = bid - full * gsize;
-            blk_m = full * S::Raster + idx % rem;
-            blk_n = idx / rem;
+        if (blk_m_in < 0 && blk_n_in < 0) {
+            const int bm = int(gridDim.x), bn = int(gridDim.y);
+            const int gsize = S::Raster * bn;
+            const int full = bm / S::Raster;
+            const int bid = blk_n * bm + blk_m;
+            if (bid < full * gsize) {
+                const int gid = bid / gsize;
+                const int idx = bid - gid * gsize;
+                blk_m = gid * S::Raster + idx % S::Raster;
+                blk_n = idx / S::Raster;
+            } else {
+                const int rem = bm - full * S::Raster;
+                const int idx = bid - full * gsize;
+                blk_m = full * S::Raster + idx % rem;
+                blk_n = idx / rem;
+            }
         }
     }
     const int m_tile = blk_m * BM;
     const int n_tile = blk_n * BN;
     const int M = int(p.m), N = int(p.n), K = int(p.k);
+    // A grouped launch's m grid is the route count's upper bound; a tile that
+    // starts past this expert's rows owns nothing.
+    if (m_tile >= M) {
+        return;
+    }
     const int k_tiles = (K + BK - 1) / BK;
 
     const int splits = int(gridDim.z / unsigned(p.batch > 0 ? p.batch : 1));
@@ -370,7 +382,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
     // A split's block stops at its accumulator; the reduce pass owns the sum and
     // the alpha.
     if (p.partial != nullptr) {
-        float* part = p.partial + (int64_t(batch) * splits + split) * M * N;
+        const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+        float* part = p.partial + (int64_t(batch) * splits + split) * plane_m * N;
 #pragma unroll
         for (int r = 0; r < LR; ++r) {
             const int gm = m_tile + acc_row(r);
@@ -440,6 +453,51 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32P
     }
 }
 
+template <class S, bool TransA, bool TransB>
+__global__ __launch_bounds__(S::threads, S::MinBlocks) void f32_gemm_kernel(F32Params p)
+{
+    f32_gemm_body<S, TransA, TransB>(p);
+}
+
+/// One launch for a whole MoE stage, the f32 twin of the f16 grouped entry:
+/// `blockIdx.x` is a flat (expert, m tile) index, `blockIdx.y` the n tile, and
+/// every block computes one tile (see f16_gemm_grouped_kernel).
+template <class S, bool TransB>
+__global__ __launch_bounds__(S::threads, S::MinBlocks)
+void f32_gemm_grouped_kernel(F32Params p, const GemmGroupEntry* group, const int32_t* mt_off,
+                             int experts)
+{
+    const int idx = int(blockIdx.x);
+    if (idx >= mt_off[experts]) {
+        return;
+    }
+    const int e = moe_mtile_expert(mt_off, experts, idx);
+    const int mt = idx - mt_off[e];
+    const GemmGroupEntry g = group[e];
+    if (mt * S::BM >= g.m) {
+        return;
+    }
+    p.a = g.a;
+    p.b = g.b;
+    p.c = g.c;
+    p.partial = static_cast<float*>(g.partial);
+    p.m = g.m;
+    p.epi.bias = g.bias;
+    f32_gemm_body<S, false, TransB>(p, mt, int(blockIdx.y));
+}
+
+/// The dynamic-shared-memory opt-in for the grouped instantiation.
+template <class S, bool TransB> bool f32_grouped_prepare()
+{
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   reinterpret_cast<const void*>(&f32_gemm_grouped_kernel<S, TransB>),
+                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::panel_bytes(false, true)) ==
+               cudaSuccess;
+    }();
+    return ok;
+}
+
 /// Sum the split-K planes and write the destination, one thread per element.
 /// Internal linkage: this header is included by more than one translation unit,
 /// and a kernel has no `inline`.
@@ -494,6 +552,10 @@ using Tile2 = F32TileShape<8, 8, 2, 2, 16, 2, 4, 0, 4, 3>; ///< the same, no ras
 /// wave fill cuBLAS's own 4-block tile gets, without the register cap that
 /// killed the earlier attempt. It is also the short-K row (K <= 1024).
 using Tile9 = F32TileShape<8, 4, 1, 4, 16, 2, 4, 8, 4, 4>;
+/// The grouped thin-shape row: a 32x64 CTA of four 32x16 warps, half the m
+/// waste of the 64x64 row when an expert owns a handful of rows, with 18 KB of
+/// panels. Named only by the grouped launcher.
+using TileThin32 = F32TileShape<4, 4, 1, 4, 16, 2, 4, 8, 4, 4>;
 
 constexpr int kTileCount = 3;
 /// One row per index `f32_dense_call` dispatches. Row 0 is the default (the

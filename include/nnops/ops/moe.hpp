@@ -21,12 +21,14 @@
 /// two-(or three-)layer MLP stacked along a leading expert axis, and the
 /// per-expert GEMMs drive the library's MatMul (transpose_b).
 ///
-/// Implemented today (CPU): f32/f16, all three router_gating functions,
-/// routed_scaling_factor, the Relu/Gelu/Silu/Identity activations, and the
-/// gated forms SwiGLU / GeGLU in all three layouts — `Separate` (two
+/// Implemented today on both backends: f32/f16, all three router_gating
+/// functions, routed_scaling_factor, the Relu/Gelu/Silu/Identity activations,
+/// and the gated forms SwiGLU / GeGLU in all three layouts — `Separate` (two
 /// matrices), and the fused `Interleaved`/`Block` ones, where fc1 holds both
-/// halves and one GEMM covers them. use_sparse_mixer exists in the interface
-/// but is rejected by an assertion.
+/// halves and one GEMM covers them. The CPU route reads block-packed q4_1
+/// expert weights; the CUDA route reads dense f32/f16 weights and, for an f16
+/// activation, the block-packed Q4_0/Q4_1/Q8_0 forms on its w4a16 engine.
+/// use_sparse_mixer exists in the interface but is rejected by an assertion.
 ///
 /// Inputs, as the named slots of MoEInputs (an optional slot is omitted by
 /// leaving it default — an empty TensorView):

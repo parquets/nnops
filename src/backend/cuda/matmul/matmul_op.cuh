@@ -308,12 +308,15 @@ inline GemmEpilogue gemm_epilogue(const Epilogue& epi, const TensorView* bias, f
 
 /// One configured dense product, from the extents down. MatMul and Linear
 /// resolve M, N and K (and the residual) in their own front ends; the fill, the
-/// batch fold and the engine ladder are the same call for both.
+/// batch fold and the engine ladder are the same call for both. `splits_hint`
+/// opens the narrow-m loop first (see GemmParams): Linear's gated form sets it
+/// for a short M, where that loop's f32 accumulation is both the faster engine
+/// and the one whose halves the gate×value combine wants.
 inline Status dense_gemm_route(const TensorView& a, const TensorView& b, TensorView& c,
                                const TensorView* bias, int64_t M, int64_t N, int64_t K,
                                float alpha, float beta, bool trans_a, bool trans_b,
                                const Epilogue& epi, const TensorView* residual,
-                               cudaStream_t stream)
+                               cudaStream_t stream, int splits_hint = 0)
 {
     GemmParams p;
     p.a = a.ptr<void>();
@@ -326,6 +329,7 @@ inline Status dense_gemm_route(const TensorView& a, const TensorView& b, TensorV
     p.ldb = b.row_stride_elems();
     p.ldc = c.row_stride_elems();
     p.epi = gemm_epilogue(epi, bias, alpha, beta, residual, p.ldc);
+    p.splits_hint = splits_hint;
     if (!gemm_batch_layout(a, b, c, residual, p)) {
         return Status::unsupported;
     }

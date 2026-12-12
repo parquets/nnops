@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "moe_plan.cuh"
+
 #include "gemm_common.cuh"
 #include "matmul_f16.cuh"
 #include "matmul_f16_host.hpp"
@@ -130,7 +132,8 @@ __device__ __forceinline__ void f16_gemm_writeback(const F16Params& p, Elem* con
         const int splits = int(gridDim.z) / bsz;
         const int batch = int(blockIdx.z) / splits;
         const int split = int(blockIdx.z) - batch * splits;
-        const int64_t base = (int64_t(batch) * splits + split) * M * N;
+        const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+        const int64_t base = (int64_t(batch) * splits + split) * plane_m * N;
         // The narrow plane holds the half sum the accumulator already is; the
         // reduce widens each half to f32 before adding, so the two planes sum
         // to the same value and this only halves the traffic.
@@ -937,9 +940,14 @@ __device__ __forceinline__ void f16_gemm_finish_pipe(const F16Params& p, Elem* c
 /// accumulator: `f16_gemm_kernel` names the half body, `bf16_gemm_kernel` the
 /// float one. `Pipe` is the cross-tile fragment pipeline, taken by the deep
 /// tiles: it is what keeps the tensor pipe busy through the per-tile barrier.
+/// `blk_m_in`/`blk_n_in` name the tile explicitly for a grouped launch — the
+/// MoE entry walks an expert's m tiles in one block, so its coordinates are not
+/// blockIdx's. They also switch the strip raster off: a remapped coordinate
+/// would move the tile the caller named.
 template <class S, class Elem, bool TransA, bool TransB, class AccT, bool Pipe = false,
           bool Fold = false>
-__device__ __forceinline__ void f16_gemm_body(const F16Params& p)
+__device__ __forceinline__ void f16_gemm_body(const F16Params& p, int blk_m_in = -1,
+                                              int blk_n_in = -1)
 {
     constexpr int BM = S::BM, BN = S::BN, BK = S::BK, ST = S::stages;
     constexpr int MA = S::MA, NA = S::NA;
@@ -973,22 +981,25 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
         f16_lane_off<S, TransA, TransB>(warp_m, warp_n, lane);
     // L2 rasterization: the CTAs of one strip walk n before m, so the strip's
     // B panels are the ones still in the cache (the f32 engine's scheme).
-    int blk_m = int(blockIdx.x), blk_n = int(blockIdx.y);
+    int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
+    int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
     if constexpr (S::Raster > 0) {
-        const int bm = int(gridDim.x), bn = int(gridDim.y);
-        const int gsize = S::Raster * bn;
-        const int full = bm / S::Raster;
-        const int bid = blk_n * bm + blk_m;
-        if (bid < full * gsize) {
-            const int gid = bid / gsize;
-            const int idx = bid - gid * gsize;
-            blk_m = gid * S::Raster + idx % S::Raster;
-            blk_n = idx / S::Raster;
-        } else {
-            const int rem = bm - full * S::Raster;
-            const int idx = bid - full * gsize;
-            blk_m = full * S::Raster + idx % rem;
-            blk_n = idx / rem;
+        if (blk_m_in < 0 && blk_n_in < 0) {
+            const int bm = int(gridDim.x), bn = int(gridDim.y);
+            const int gsize = S::Raster * bn;
+            const int full = bm / S::Raster;
+            const int bid = blk_n * bm + blk_m;
+            if (bid < full * gsize) {
+                const int gid = bid / gsize;
+                const int idx = bid - gid * gsize;
+                blk_m = gid * S::Raster + idx % S::Raster;
+                blk_n = idx / S::Raster;
+            } else {
+                const int rem = bm - full * S::Raster;
+                const int idx = bid - full * gsize;
+                blk_m = full * S::Raster + idx % rem;
+                blk_n = idx / rem;
+            }
         }
     }
     const int M = int(p.m), N = int(p.n), K = int(p.k);
@@ -1026,6 +1037,12 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
     const int n_tile = (can_shift && N >= BN && blk_n * BN + BN > N && (N - BN) % 8 == 0)
                            ? N - BN
                            : blk_n * BN;
+    // A grouped launch's m grid is the route count's upper bound -- the host
+    // does not know each expert's row count -- so a tile that starts past this
+    // expert's rows owns nothing. The plain grid never reaches this.
+    if (m_tile >= M) {
+        return;
+    }
     // This block's own slice of the product: the moved-back tile overhangs the
     // previous one, and only the cells past this origin belong to this block
     // when the accumulator is written to a plane.
@@ -1306,7 +1323,8 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p)
             // The plane's width is the call's: a half plane's base advances
             // by halves, not by floats, or every split past the first lands
             // past the end of what was allocated.
-            const int64_t off = (int64_t(batch) * splits + split) * int64_t(M) * N;
+            const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+            const int64_t off = (int64_t(batch) * splits + split) * plane_m * N;
             part = p.partial16 != 0
                        ? reinterpret_cast<float*>(reinterpret_cast<__half*>(p.partial) + off)
                        : p.partial + off;
@@ -1574,6 +1592,58 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void bf16_gemm_kernel(F16
     f16_gemm_body<S, __nv_bfloat16, TransA, TransB, float>(p);
 }
 
+/// One launch for a whole MoE stage: `blockIdx.x` is a flat (expert, m tile)
+/// index and `blockIdx.y` the n tile. Every block computes exactly one tile,
+/// exactly as the plain engine's does -- wrapping the body in an m loop instead
+/// cost it its registers (ptxas spilled the tile state across iterations, and
+/// the local traffic doubled the DRAM reads). The flat axis keeps `gridDim.z`
+/// at one, which is what leaves the body's split-K arithmetic alone.
+///
+/// `mt_off` is the device-built prefix of per-expert m-tile counts (see
+/// moe_plan.cuh), so `blockIdx.x` is a tight flat index: the host sizes the grid
+/// by `ceil(total/BM) + E` -- the bound on the real tile count -- without ever
+/// seeing the route offsets, and the few blocks past the total exit on one read.
+///
+/// `group` carries the expert's rows and its A/B/C/bias bases, which replace
+/// whatever the batch offsets would have addressed.
+template <class S, class Elem, bool TransB, bool Pipe = false, bool Fold = false>
+__global__ __launch_bounds__(S::threads, S::MinBlocks)
+void f16_gemm_grouped_kernel(F16Params p, const GemmGroupEntry* group, const int32_t* mt_off,
+                             int experts)
+{
+    const int idx = int(blockIdx.x);
+    if (idx >= mt_off[experts]) {
+        return;
+    }
+    const int e = moe_mtile_expert(mt_off, experts, idx);
+    const int mt = idx - mt_off[e];
+    const GemmGroupEntry g = group[e];
+    if (mt * S::BM >= g.m) {
+        return;
+    }
+    p.a = g.a;
+    p.b = g.b;
+    p.c = g.c;
+    p.partial = static_cast<float*>(g.partial);
+    p.gacc = g.acc;
+    p.m = g.m;
+    p.epi.bias = g.bias;
+    f16_gemm_body<S, Elem, false, TransB, Elem, Pipe, Fold>(p, mt, int(blockIdx.y));
+}
+
+/// The dynamic-shared-memory opt-in for the grouped instantiation.
+template <class S, class Elem, bool TransB, bool Pipe = false, bool Fold = false>
+bool f16_grouped_prepare()
+{
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   reinterpret_cast<const void*>(
+                       &f16_gemm_grouped_kernel<S, Elem, TransB, Pipe, Fold>),
+                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::kSmemBytes) == cudaSuccess;
+    }();
+    return ok;
+}
+
 /// Sum the split-K planes and write the destination, one thread per element.
 template <class Elem, EpilogueTag Tag = EpilogueTag::Generic>
 __global__ void f16_gemm_reduce_kernel(F16Params p)
@@ -1664,6 +1734,16 @@ using TileWide = F16TileShape<64, 32, 2, 4, 32, 3, 1, false, 2, 8>;
 /// 196x40x96 to 12544x16x32: +19% at the smallest, +68% at the largest; at
 /// n = 64 it is a wash and above it the plain row wins.
 using TileNarrow = F16TileShape<32, 16, 2, 1, 32, 3, 1, true, 6>;
+
+/// The grouped thin-shape row: a 32x64 CTA of four 32x16 warps. Half the m
+/// waste of the plain row when an expert owns a handful of rows, and its 18 KB
+/// of panels leave five CTAs resident where the plain row leaves four. Named
+/// only by the grouped launcher -- a dense product never poses it.
+using TileThin = F16TileShape<32, 16, 1, 4, 32, 3, 1, true, 4>;
+/// The 16-row thin row: one m16 atom and four warps along n. An expert with
+/// sixteen rows -- a 64-expert layer over a prefill batch -- then computes no
+/// idle rows at all. Two stages keep the panels at 18 KB for five residents.
+using TileThin16 = F16TileShape<16, 64, 1, 2, 32, 2, 1, true, 4>;
 
 constexpr int kTileCount = 6;
 constexpr TileDesc kTileTable[kTileCount] = {

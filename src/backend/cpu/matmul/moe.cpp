@@ -119,10 +119,12 @@ inline EpilogueActivateType gate_act_of(MoEActivation act) noexcept
 ///
 /// @p b is raw weight storage of @p bdt, which may be block-packed: the caller
 /// offsets it by whole rows either way, and MatMul is what knows the format.
+/// @p b_pitch is the weight's own row pitch in bytes, which a padded source
+/// keeps — a dense `[N, K]` view here would read the slices at the wrong rows.
 template <typename T>
-void expert_gemm(const T* a, int64_t lda, int64_t M, int64_t K, const void* b, int64_t N,
-                 DataType bdt, const T* bias, const Epilogue& ep, T* out, int64_t ld, DataType dt,
-                 const ComputeContext& ctx)
+void expert_gemm(const T* a, int64_t lda, int64_t M, int64_t K, const void* b, int64_t b_pitch,
+                 int64_t N, DataType bdt, const T* bias, const Epilogue& ep, T* out, int64_t ld,
+                 DataType dt, const ComputeContext& ctx)
 {
     if (M == 0 || N == 0 || K == 0) {
         return;
@@ -133,7 +135,7 @@ void expert_gemm(const T* a, int64_t lda, int64_t M, int64_t K, const void* b, i
     const int64_t c_shape[] = {M, N};
 
     TensorView a_view(a_shape, dt, const_cast<T*>(a), lda * static_cast<int64_t>(sizeof(T)));
-    TensorView b_view(b_shape, bdt, const_cast<void*>(b));
+    TensorView b_view(b_shape, bdt, const_cast<void*>(b), b_pitch);
     // beta = 0: the GEMM overwrites its slice, so no clear pass is needed.
     TensorView c_view(c_shape, dt, out, ld * static_cast<int64_t>(sizeof(T)));
 
@@ -220,6 +222,10 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     const T* fc1b_ptr = has_fc1_bias ? inputs[3].ptr<T>() : nullptr;
     const T* fc2b_ptr = has_fc2_bias ? inputs[5].ptr<T>() : nullptr;
     const T* fc3b_ptr = has_fc3_bias ? inputs[7].ptr<T>() : nullptr;
+    // A bias row may be pitched like its weight; the expert's row starts there.
+    const int64_t fc1b_ld = has_fc1_bias ? inputs[3].row_stride_elems() : 0;
+    const int64_t fc2b_ld = has_fc2_bias ? inputs[5].row_stride_elems() : 0;
+    const int64_t fc3b_ld = has_fc3_bias ? inputs[7].row_stride_elems() : 0;
     const T* rw_ptr = has_rweights ? inputs[8].ptr<T>() : nullptr;
 
     const int64_t in_row_stride = input.row_stride_elems();
@@ -457,8 +463,8 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
         if (swi_interleaved) {
             // fc1 holds [Gate_0, Value_0, Gate_1, Value_1, ...], so a span of
             // pairs is one contiguous run of 2w output channels.
-            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + 2 * n0) * fc1_row_bytes, 2 * w, fc1_dt,
-                           fc1b_ptr ? fc1b_ptr + eoff + 2 * n0 : nullptr, Epilogue{},
+            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + 2 * n0) * fc1_row_bytes, fc1_row_bytes, 2 * w, fc1_dt,
+                           fc1b_ptr ? fc1b_ptr + e * fc1b_ld + 2 * n0 : nullptr, Epilogue{},
                            gv + begin * 2 * I + 2 * n0, 2 * I, dt, serial_ctx);
             gate_combine_pairs_dispatch<T>(
                 gate_act, gv + begin * 2 * I + 2 * n0, gates + begin * I + n0, rows, w, 2 * I, I,
@@ -467,11 +473,11 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
             // fc1 holds [Gate_0..Gate_{I-1} | Value_0..Value_{I-1}]: two
             // column slices of one expert matrix, combined in place into the
             // gate half, which is what FC2 reads through an ld of 2I.
-            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + n0) * fc1_row_bytes, w, fc1_dt,
-                           fc1b_ptr ? fc1b_ptr + eoff + n0 : nullptr, Epilogue{},
+            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + n0) * fc1_row_bytes, fc1_row_bytes, w, fc1_dt,
+                           fc1b_ptr ? fc1b_ptr + e * fc1b_ld + n0 : nullptr, Epilogue{},
                            gv + begin * 2 * I + n0, 2 * I, dt, serial_ctx);
-            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + I + n0) * fc1_row_bytes, w, fc1_dt,
-                           fc1b_ptr ? fc1b_ptr + eoff + I + n0 : nullptr, Epilogue{},
+            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + I + n0) * fc1_row_bytes, fc1_row_bytes, w, fc1_dt,
+                           fc1b_ptr ? fc1b_ptr + e * fc1b_ld + I + n0 : nullptr, Epilogue{},
                            gv + begin * 2 * I + I + n0, 2 * I, dt, serial_ctx);
             T* gvb = gv + begin * 2 * I + n0;
             gate_combine_tile_dispatch<T>(gate_act, gvb, gvb + I, gvb, rows, w, 2 * I, 2 * I, 2 * I,
@@ -480,15 +486,15 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
         } else {
             T* gate = gates + begin * I + n0;
             // FC1: [rows, H] x [w, H]^T -> [rows, w] (the gate half).
-            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + n0) * fc1_row_bytes, w, fc1_dt,
-                           fc1b_ptr ? fc1b_ptr + eoff + n0 : nullptr, act_ep, gate, I, dt,
+            expert_gemm<T>(a, H, rows, H, fc1_base + (eoff + n0) * fc1_row_bytes, fc1_row_bytes, w, fc1_dt,
+                           fc1b_ptr ? fc1b_ptr + e * fc1b_ld + n0 : nullptr, act_ep, gate, I, dt,
                            serial_ctx);
 
             if (swi_separate) {
                 T* value = values + begin * I + n0;
                 // FC3: the value half, same shape.
-                expert_gemm<T>(a, H, rows, H, fc3_base + (e * I + n0) * fc3_row_bytes, w, fc3_dt,
-                               fc3b_ptr ? fc3b_ptr + e * I + n0 : nullptr, Epilogue{}, value, I, dt,
+                expert_gemm<T>(a, H, rows, H, fc3_base + (e * I + n0) * fc3_row_bytes, fc3_row_bytes, w, fc3_dt,
+                               fc3b_ptr ? fc3b_ptr + e * fc3b_ld + n0 : nullptr, Epilogue{}, value, I, dt,
                                serial_ctx);
                 gate_combine_tile_dispatch<T>(gate_act, gate, value, gate, rows, w, I, I, I,
                                               attrs.activation_alpha, attrs.activation_beta,
@@ -519,8 +525,8 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
         T* out_slice = eout + begin * H;
         // [rows, I] x [w, I]^T -> [rows, w].
         expert_gemm<T>(fc2_a + begin * fc2_ld, fc2_ld, rows, I,
-                       fc2_base + (e * H + n0) * fc2_row_bytes, w, fc2_dt,
-                       fc2b_ptr ? fc2b_ptr + e * H + n0 : nullptr, Epilogue{}, out_slice + n0, H,
+                       fc2_base + (e * H + n0) * fc2_row_bytes, fc2_row_bytes, w, fc2_dt,
+                       fc2b_ptr ? fc2b_ptr + e * fc2b_ld + n0 : nullptr, Epilogue{}, out_slice + n0, H,
                        dt, serial_ctx);
     });
 
