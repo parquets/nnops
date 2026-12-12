@@ -218,16 +218,17 @@ template <class T, int DQK, int DV>
 inline bool launch_tc_shape(const AttnParams<T, false>& p, const dim3& grid, cudaStream_t stream)
 {
     const size_t bytes = static_cast<size_t>(f16::smem_bytes(DQK, DV));
+    constexpr int kB = f16::blocks_per_sm(DQK, DV);
     if (!p.has_gate) {
-        if (!set_dyn_smem_packed(&f16::attention_kernel<T, DQK, DV, false>, bytes)) {
+        if (!set_dyn_smem_packed(&f16::attention_kernel<T, DQK, DV, false, kB>, bytes)) {
             return false;
         }
-        f16::attention_kernel<T, DQK, DV, false><<<grid, f16::kThreads, bytes, stream>>>(p);
+        f16::attention_kernel<T, DQK, DV, false, kB><<<grid, f16::kThreads, bytes, stream>>>(p);
     } else {
-        if (!set_dyn_smem_packed(&f16::attention_kernel<T, DQK, DV, true>, bytes)) {
+        if (!set_dyn_smem_packed(&f16::attention_kernel<T, DQK, DV, true, kB>, bytes)) {
             return false;
         }
-        f16::attention_kernel<T, DQK, DV, true><<<grid, f16::kThreads, bytes, stream>>>(p);
+        f16::attention_kernel<T, DQK, DV, true, kB><<<grid, f16::kThreads, bytes, stream>>>(p);
     }
     return cudaGetLastError() == cudaSuccess;
 }

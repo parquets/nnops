@@ -43,9 +43,14 @@
 /// chain could drift, so it is two-level the way the f16 GEMM's is: P.V
 /// accumulates one chunk (32 keys, two mma steps) in f16 and is folded into a
 /// float sum at every chunk boundary, so the float sum carries the run and the
-/// f16 rounding is bounded by a chunk. The alternative — one f16 accumulator
-/// for the whole run — is 43 chunks on a 1369-key sequence, and measured 81%
+/// f16 rounding is bounded by a chunk. The alternative -- one f16 accumulator
+/// for the whole run -- is 43 chunks on a 1369-key sequence, and measured 81%
 /// more error on DepthAnything-vits. The per-row denominator is float too.
+/// A 512-key segment (the GEMM's own `kAcc16FoldK`) was built on top of this:
+/// it folds the f16 sum into the float carry once per 16 chunks, but the
+/// persistent pair array it needs costs more registers than the 120 fold
+/// instructions it saves (ncu: 498,709 -> 519,775 cycles at 1024, and 4e-3
+/// precision either way), so the per-chunk fold is what ships.
 ///
 /// Pipeline. K and V are on opposite schedules, which is what lets one of them
 /// be single buffered: V is read after the softmax, so its next chunk is issued
@@ -87,12 +92,33 @@ static_assert(kBlockN % 4 == 0, "four threads stage a row");
 /// Row stride of a 16-bit panel. Eight halfs of skew put the eight rows one
 /// ldmatrix reads at 16 B offsets of 16 mod 128 bytes, so they land on disjoint
 /// bank quads; without it a 128-wide head has every row on the same banks.
-__host__ __device__ inline int panel_stride(int64_t d) { return static_cast<int>(d) + 8; }
+__host__ __device__ constexpr int panel_stride(int64_t d) { return static_cast<int>(d) + 8; }
 
-inline int64_t smem_bytes(int64_t dqk, int64_t dv)
+/// The layout is a union: the query panel is staged in the K/V region's head and
+/// must fit inside it, so the request is the larger of the two.
+constexpr int64_t smem_bytes(int64_t dqk, int64_t dv)
 {
-    return static_cast<int64_t>(sizeof(half)) * kBlockN *
-           (kKStages * panel_stride(dqk) + kVStages * panel_stride(dv));
+    const int64_t kv = static_cast<int64_t>(sizeof(half)) * kBlockN *
+                       (kKStages * panel_stride(dqk) + kVStages * panel_stride(dv));
+    const int64_t q = static_cast<int64_t>(sizeof(half)) * kBlockM * panel_stride(dqk);
+    return kv > q ? kv : q;
+}
+
+/// Blocks a multiprocessor can hold. The 100 KiB carveout is shared between the
+/// resident CTAs and the driver's per-block slab; a narrow head (32/64 wide)
+/// leaves room for a fourth, and the register cap is set to match. A 128-wide
+/// pair is 26.1 KB a block, which stops at three.
+constexpr int blocks_per_sm(int64_t dqk, int64_t dv)
+{
+    constexpr int64_t kSmemPerSm = 100 * 1024;
+    constexpr int64_t kDriverPerBlock = 1024;
+    int b = 1;
+    for (int n = 2; n <= 4; ++n) {
+        if (static_cast<int64_t>(n) * (smem_bytes(dqk, dv) + kDriverPerBlock) <= kSmemPerSm) {
+            b = n;
+        }
+    }
+    return b;
 }
 
 /// Stage one panel of a chunk: kBlockN rows of K (or of V), D columns each.
@@ -134,8 +160,8 @@ __device__ __forceinline__ void stage_panel(const P& p, int64_t b, int64_t hkv, 
 /// argument: without it the store pass carries no activation at all, which is
 /// what keeps the common kernel small enough to stay out of the I-cache's way
 /// (five activations x 32 elements x 2 values was three quarters of its code).
-template <class T, int DQK, int DV, bool kGate>
-__global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, false> p)
+template <class T, int DQK, int DV, bool kGate, int kBlocks = blocks_per_sm(DQK, DV)>
+__global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams<T, false> p)
 {
     using P = AttnParams<T, false>;
     using KVT = typename P::KVT;
@@ -230,20 +256,19 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
     }
     __syncthreads(); ///< the panel has been read; the K stages take the region
 
-    // The running output. On the f16-accumulate path `o16` is the mma's own
-    // packed accumulator for *one chunk* -- {lo, hi} the lane's first row, the
-    // next pair its second -- folded into the float `o` at the chunk boundary,
-    // the two-level scheme the f16 GEMM uses (`kAcc16FoldK`), with a 32-key
-    // segment instead of 512. A 1369-key run is 43 chunks: carried in f16 the
-    // whole way, its rounding cost DepthAnything-vits 81% more error.
+    // The running output. On the f16-accumulate path a 16-column pair of the
+    // mma's own packed accumulator is opened, used for the chunk's 32 keys and
+    // folded into the float `o` at once -- the two-level scheme the f16 GEMM
+    // uses (`kAcc16FoldK`), with a 32-key segment instead of 512. Carried in
+    // f16 the whole way, its rounding cost DepthAnything-vits 81% more error.
+    // One pair at a time, not kNt of them: see the P.V nest. A 512-key segment
+    // (the GEMM's own) was built and measured slower than this -- the persistent
+    // pair array cost the register bank more than the fold saved instructions.
     constexpr bool kAcc16 = std::is_same_v<T, __half>;
-    uint32_t o16[kNt][2];
     const uint32_t z2[2] = {0u, 0u}; ///< the mma's empty C operand
     float o[kNt][4];
 #pragma unroll
     for (int t = 0; t < kNt; ++t) {
-        o16[t][0] = 0u;
-        o16[t][1] = 0u;
         o[t][0] = 0.0f;
         o[t][1] = 0.0f;
         o[t][2] = 0.0f;
@@ -551,45 +576,59 @@ __global__ void __launch_bounds__(kThreads, 3) attention_kernel(AttnParams<T, fa
             pa[kk][3] = pack2<T>(s[2 * kk + 1][2], s[2 * kk + 1][3]);
         }
 
-        // ---- P.V: value columns in 16-wide pairs, 16 keys a step ----
+        // ---- P.V: one 16-column pair at a time, folded as it lands ----
+        // Group-major. A value group's two key steps are the only mma in flight,
+        // so the chunk's f16 accumulator is two packed pairs rather than kNt and
+        // the V fragments are one group (16 columns) rather than kNt/2 groups --
+        // at the register peak (Q fragments + the float output + P + V) that is
+        // what used to spill `o`. The fold rides on the pair's result instead of
+        // running as a separate pass over all of kNt. Both ldmatrix of a group
+        // are issued together and one group ahead, so the shared read has the
+        // previous group's four mma to land under.
+        uint32_t vf[2][2][4];
+        ldmatrix_x4_trans_at(&vf[0][0][0], &vf[0][0][1], &vf[0][0][2], &vf[0][0][3],
+                             vb + v_loff);
+        ldmatrix_x4_trans_at(&vf[0][1][0], &vf[0][1][1], &vf[0][1][2], &vf[0][1][3],
+                             vb + v_loff + static_cast<uint32_t>(16 * kvs) * 2u);
 #pragma unroll
-        for (int kk = 0; kk < kKeySteps; ++kk) {
-            uint32_t vf[kNt / 2][4];
-#pragma unroll
-            for (int g = 0; g < kNt / 2; ++g) {
-                ldmatrix_x4_trans_at(&vf[g][0], &vf[g][1], &vf[g][2], &vf[g][3],
+        for (int g = 0; g < kNt / 2; ++g) {
+            const int cur = g & 1;
+            const int nxt = cur ^ 1;
+            if (g + 1 < kNt / 2) {
+                ldmatrix_x4_trans_at(&vf[nxt][0][0], &vf[nxt][0][1], &vf[nxt][0][2],
+                                     &vf[nxt][0][3],
+                                     vb + v_loff + static_cast<uint32_t>(16 * (g + 1)) * 2u);
+                ldmatrix_x4_trans_at(&vf[nxt][1][0], &vf[nxt][1][1], &vf[nxt][1][2],
+                                     &vf[nxt][1][3],
                                      vb + v_loff +
-                                         static_cast<uint32_t>(16 * kk * kvs + 16 * g) * 2u);
+                                         static_cast<uint32_t>(16 * kvs + 16 * (g + 1)) * 2u);
             }
-#pragma unroll
-            for (int g = 0; g < kNt / 2; ++g) {
-                if constexpr (kAcc16) {
-                    // The first key step opens the chunk's accumulator: its C
-                    // is the zero pair, so no register clear runs first.
-                    if (kk == 0) {
-                        hmma_acc16_open<T>(o16[2 * g], pa[kk], vf[g][0], vf[g][1], z2);
-                        hmma_acc16_open<T>(o16[2 * g + 1], pa[kk], vf[g][2], vf[g][3], z2);
-                    } else {
-                        hmma_acc16<T>(o16[2 * g], pa[kk], vf[g][0], vf[g][1]);
-                        hmma_acc16<T>(o16[2 * g + 1], pa[kk], vf[g][2], vf[g][3]);
-                    }
-                } else {
-                    hmma<T>(o[2 * g], pa[kk], vf[g][0], vf[g][1]);
-                    hmma<T>(o[2 * g + 1], pa[kk], vf[g][2], vf[g][3]);
-                }
-            }
-        }
-
-        // ---- the chunk fold: o = o * rescale + this chunk's f16 sum ----
-        if constexpr (kAcc16) {
-#pragma unroll
-            for (int t = 0; t < kNt; ++t) {
-                const __half2 h0 = *reinterpret_cast<const __half2*>(&o16[t][0]);
-                const __half2 h1 = *reinterpret_cast<const __half2*>(&o16[t][1]);
-                o[t][0] = fmaf(o[t][0], rs0, __low2float(h0));
-                o[t][1] = fmaf(o[t][1], rs0, __high2float(h0));
-                o[t][2] = fmaf(o[t][2], rs1, __low2float(h1));
-                o[t][3] = fmaf(o[t][3], rs1, __high2float(h1));
+            if constexpr (kAcc16) {
+                // The first key step opens the pair's accumulator with its C set
+                // to zero; the second lands on it; the pair is folded into the
+                // float sum at once, so no f16 partial outlives the group.
+                uint32_t o16a[2], o16b[2];
+                hmma_acc16_open<T>(o16a, pa[0], vf[cur][0][0], vf[cur][0][1], z2);
+                hmma_acc16_open<T>(o16b, pa[0], vf[cur][0][2], vf[cur][0][3], z2);
+                hmma_acc16<T>(o16a, pa[1], vf[cur][1][0], vf[cur][1][1]);
+                hmma_acc16<T>(o16b, pa[1], vf[cur][1][2], vf[cur][1][3]);
+                const __half2 h0 = *reinterpret_cast<const __half2*>(&o16a[0]);
+                const __half2 h1 = *reinterpret_cast<const __half2*>(&o16a[1]);
+                const __half2 h2 = *reinterpret_cast<const __half2*>(&o16b[0]);
+                const __half2 h3 = *reinterpret_cast<const __half2*>(&o16b[1]);
+                o[2 * g][0] = fmaf(o[2 * g][0], rs0, __low2float(h0));
+                o[2 * g][1] = fmaf(o[2 * g][1], rs0, __high2float(h0));
+                o[2 * g][2] = fmaf(o[2 * g][2], rs1, __low2float(h1));
+                o[2 * g][3] = fmaf(o[2 * g][3], rs1, __high2float(h1));
+                o[2 * g + 1][0] = fmaf(o[2 * g + 1][0], rs0, __low2float(h2));
+                o[2 * g + 1][1] = fmaf(o[2 * g + 1][1], rs0, __high2float(h2));
+                o[2 * g + 1][2] = fmaf(o[2 * g + 1][2], rs1, __low2float(h3));
+                o[2 * g + 1][3] = fmaf(o[2 * g + 1][3], rs1, __high2float(h3));
+            } else {
+                hmma<T>(o[2 * g], pa[0], vf[cur][0][0], vf[cur][0][1]);
+                hmma<T>(o[2 * g + 1], pa[0], vf[cur][0][2], vf[cur][0][3]);
+                hmma<T>(o[2 * g], pa[1], vf[cur][1][0], vf[cur][1][1]);
+                hmma<T>(o[2 * g + 1], pa[1], vf[cur][1][2], vf[cur][1][3]);
             }
         }
 
