@@ -1791,25 +1791,25 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     p.lda = ic;
     p.ldb = fws.ptr != nullptr ? ic : oc;
     p.ldc = oc;
-    p.alpha = 1.0f;
-    p.beta = 0.0f;
-    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-    p.bias_row = false;
-    p.epilogue = attrs.epilogue.type;
-    p.ep_alpha = attrs.epilogue.alpha;
-    p.ep_beta = attrs.epilogue.beta;
-    p.min_clip = attrs.epilogue.min_clip;
-    p.max_clip = attrs.epilogue.max_clip;
-    p.qdq = make_qdq_stage(attrs.epilogue);
+    p.epi.alpha = 1.0f;
+    p.epi.beta = 0.0f;
+    p.epi.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+    p.epi.bias_row = false;
+    p.epi.type = attrs.epilogue.type;
+    p.epi.ep_alpha = attrs.epilogue.alpha;
+    p.epi.ep_beta = attrs.epilogue.beta;
+    p.epi.min_clip = attrs.epilogue.min_clip;
+    p.epi.max_clip = attrs.epilogue.max_clip;
+    p.epi.qdq = make_qdq_stage(attrs.epilogue);
     // add_to reads the destination back after the activation, which is exactly
     // what the dense epilogue's residual pointer does. The pre-activation form
     // is the epilogue's beta slot instead: it adds `beta * C` before the clamp
     // and the activation, which is the ResNet block's relu(conv + identity).
     if (attrs.add_to && attrs.residual_pre_activation) {
-        p.beta = 1.0f;
+        p.epi.beta = 1.0f;
     } else if (attrs.add_to) {
-        p.residual = output.ptr<void>();
-        p.ldr = oc;
+        p.epi.residual = output.ptr<void>();
+        p.epi.ldr = oc;
     }
 
     const Status st = dense_gemm_status(p, act.data_type(), /*transpose_a=*/false,

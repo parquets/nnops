@@ -1,21 +1,51 @@
-/// @file matmul_i8_ptx.cu
-/// @brief The host front of the hand-written int8 tile: the tile menu, the
-///        automatic pick, and the launch.
+/// @file matmul_i8_kernel.cuh
+/// @brief The integer dense GEMM's kernels behind MatMul and Linear —
+///        MatMulInteger semantics over the SM80 16x8x32 s8 tensor-core atom.
 ///
-/// Split out of the kernel header on purpose. The kernel is a template with
-/// three tiles x four poses x two element types x two destination families, and
-/// while the dispatch lived inline every translation unit that included
-/// matmul_i8.cuh -- matmul.cu, linear.cu and conv2d.cu -- instantiated all
-/// forty-eight of them, which tripled a full rebuild. One definition, one set of
-/// instantiations, and only this file pays for them.
+/// A is s8 or u8 and B is s8, matching the operator's `is_int8_matmul` pair; a
+/// u8 A takes `SM80_16x8x32_S32U8S8S32_TN`, an s8 A its signed twin, so the raw
+/// accumulate is the true integer dot product in A's own storage domain. No pack
+/// shift is left in the accumulator, which is what keeps this route bit-for-bit
+/// with the CPU's formula (`simd_epilogue.hpp`'s `matmul_int8_compensate` with
+/// u8_offset 0):
 ///
-/// See matmul_i8_ptx.cuh for the kernel and the fragment mapping.
+///     v = raw − zp_a·R_b[n] − (R_a[m] − K·zp_a)·zp_b[n]
+///
+/// R_a[m] = Σ_k qa[m,k] and R_b[n] = Σ_k qb[k,n] are swept per batch element by
+/// the prepass kernels below. The bias — int32 on an integer destination, the
+/// output's fp dtype on a dequantizing one — is added after the compensation;
+/// an integer destination then applies Relu (the only stage that applies there)
+/// and either stores the int32 value or requantizes with the CPU's exact f32
+/// round-away-from-zero. An fp destination dequantizes with s_a·s_b, clips and
+/// activates, like every other fp route.
+///
+/// Batch broadcasting and the workspace pool are the shared front end's
+/// (matmul_op.cuh / matmul_splitk.cuh); this engine never splits k.
+///
+/// The shared-memory panels are k-major for both operands — the byte-level
+/// transpose `ldmatrix.trans` cannot do — padded 16 B per row so the LDSM reads
+/// spread across banks. The 16 B cp.async fast path therefore needs the operand
+/// to be k-contiguous: A `[.., M, K]` and a transposed B `[N, K]` qualify, while
+/// `transpose_a` and a plain `[K, N]` B take the scalar gather.
 
-#include "matmul_i8_ptx_host.hpp"
-#include "matmul_pack_cuda.h"
+#pragma once
 
-#include "matmul_i8_ptx.cuh"
-#include "detail/bench_knobs.hpp"
+#include "matmul_i8.cuh" // the tile geometry and the device fill helpers
+#include "matmul_i8_common.cuh"
+#include "matmul_i8_host.hpp"
+
+#include "matmul_op.cuh" // the batch layout, the unit-M fold, the epilogue fill
+#include "matmul_splitk.cuh" // the pooled workspace, plus the shared front end
+#include "nnops/core/data_type.hpp"
+#include "nnops/core/quant_params.hpp"
+#include "nnops/core/status.hpp"
+#include "nnops/core/tensor_view.hpp"
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <algorithm>
+#include <cstdint>
+#include <type_traits>
 
 namespace nnops::backend::cuda {
 
@@ -56,9 +86,9 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
     const int batch = detail::gemm_block_batch(gp);
 
     const AElem* const A =
-        static_cast<const AElem*>(gp.a) + detail::gemm_batch_offset(gp, gp.a_batch, batch);
+        static_cast<const AElem*>(gp.a) + detail::gemm_batch_offset(gp, gp.a_bstr, batch);
     const int8_t* const B =
-        static_cast<const int8_t*>(gp.b) + detail::gemm_batch_offset(gp, gp.b_batch, batch);
+        static_cast<const int8_t*>(gp.b) + detail::gemm_batch_offset(gp, gp.b_bstr, batch);
 
     /// One 16 B segment of a k-major panel per thread per pass.
     const int vrow = tid / S::kVecPerRow;
@@ -148,7 +178,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
     // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row,
     // so the two adjacent columns of an atom row leave as one store whenever the
     // pitch keeps that pair's alignment.
-    const int64_t c_off = detail::gemm_batch_offset(gp, gp.c_batch, batch);
+    const int64_t c_off = detail::gemm_batch_offset(gp, gp.c_bstr, batch);
     const int32_t* const r_a_b = q.r_a + int64_t(batch) * int64_t(gp.m);
     // A prepacked B blob's sums are shared by every batch element.
     const int32_t* const r_b_b =
@@ -608,155 +638,524 @@ bool i8_run_tile(GemmI8Params q, bool trans_a, bool trans_b, int batch, cudaStre
 
 } // namespace detail
 
-/// Which menu row the automatic path takes. Both choices are the fill's: the two
-/// poses differ in which operand arrives along the wrong axis, and a transposed
-/// operand can only be staged synchronously, so its cost per MAC is 1/tile rows.
-/// A k-contiguous B (NT) leaves only A's vector copy, so the widest tile wins as
-/// soon as it has a wave to fill (4096^3: 1.79 ms against 2.33 for the 128x64
-/// tile, and 2.31 for the tiled engine it replaces). An n-major B (NN) pays the
-/// byte transpose on every tile, and the 128-row tile is what halves it -- but
-/// only once the grid is deep enough to keep the machine busy without the extra
-/// rows (2.30 against 3.29 there, while at 512^3 the smaller tile is ahead).
-int i8_auto_tile(const GemmParams& g, bool trans_b)
+namespace detail {
+
+
+// ---------------------------------------------------------------------------
+// narrow m (decode shapes)
+// ---------------------------------------------------------------------------
+
+/// A product of at most sixteen rows is a bandwidth problem: B is streamed once
+/// and the tensor-core tile computes four times the rows it needs. One thread
+/// per output column walks k four bytes at a time (`__dp4a`) with the packed A
+/// row group broadcast out of shared memory -- the fp engine's narrow-m shape,
+/// with the int8 pair dot in place of the FMA sweep.
+constexpr int kI8NarrowRows = 16;
+constexpr int kI8NarrowThreads = 128;
+constexpr int kI8NarrowCols = kI8NarrowThreads; ///< one output column per thread
+constexpr int kI8NarrowKC = 32;                 ///< k staged per chunk
+constexpr int kI8NarrowPad = 4;                 ///< 36 B rows: 4-byte reads, 32 banks
+constexpr int kI8NarrowStages = 2;
+
+/// Split-K: the column axis alone gives N/128 blocks (32 at N=4096), a third of
+/// a wave. Mirrors the fp narrow heuristic: a half split per 512 k, capped at
+/// sixteen, then capped so the f32 planes stay inside the cache.
+inline int i8_narrow_splits(const GemmParams& p)
 {
-    const int sm = detail::device_sm_count();
-    if (trans_b) {
-        const int64_t blocks = int64_t((g.m + 127) / 128) * ((g.n + 127) / 128);
-        // The 128x128 tile holds two CTAs an SM, so a grid of a wave or two
-        // leaves half the pipe idle and its long epilogue exposed. Measured on
-        // the model shapes (ViT-B/DepthAnything MLP and QKV, K = 384..768):
-        // 64x64 wins there, while from ~3K blocks (4096^3) the two are equal.
-        // Demand several waves before widening.
-        return (sm <= 0 || blocks >= int64_t(sm) * 8) ? 2 : 0;
+    const int forced = splitk_env();
+    if (forced == 0) {
+        return 1;
     }
-    const int64_t blocks = int64_t((g.m + 127) / 128) * ((g.n + 63) / 64);
-    return (sm <= 0 || blocks >= int64_t(sm) * 4) ? 1 : 0;
+    const int k_tiles = (p.k + kI8NarrowKC - 1) / kI8NarrowKC;
+    if (forced > 1) {
+        return std::max(1, std::min({forced, k_tiles, 16}));
+    }
+    const int64_t plane = int64_t(p.m) * p.n * int64_t(sizeof(int32_t));
+    int splits = int(std::min<int64_t>(std::max<int64_t>(p.k / 512, 1), 16));
+    const int64_t l2 = device_l2_bytes();
+    if (l2 > 0) {
+        splits = int(std::min<int64_t>(splits, std::max<int64_t>(l2 * 9 / 8 / plane, 1)));
+    }
+    splits = std::min(splits, k_tiles);
+    while (splits > 1 && int64_t(splits) * plane > kSplitKMaxBytes) {
+        splits /= 2;
+    }
+    return splits;
 }
 
-/// The hand-written int8 tile. `tile` picks a candidate explicitly (-1 takes the
-/// default row); false means the caller keeps its own engine, which is the
-/// contract for a pose this kernel does not cover.
-bool i8_dense_tile(GemmI8Params q, DataType a_dt, bool trans_a, bool trans_b,
-                          cudaStream_t stream, int tile)
+template <class AElem, bool TransB>
+static __global__
+__launch_bounds__(kI8NarrowThreads) void dense_gemm_i8_narrow_kernel(GemmI8Params q)
 {
-    if (a_dt != DataType::s8 && a_dt != DataType::u8) {
-        return false;
-    }
-    const GemmParams& g = q.g;
-    if (g.m <= 0 || g.n <= 0 || g.k <= 0) {
-        return false;
-    }
-    if (q.r_a == nullptr || q.r_b == nullptr) {
-        return false;
-    }
-    // The transposed fills read 4-byte words where they can and fall back to
-    // a byte scatter where they cannot, so no pose is refused on alignment.
-    const int batch = detail::gemm_batch_count(g);
-    if (batch <= 0) {
-        return false;
-    }
-    if (tile < 0) {
-        tile = i8_auto_tile(g, trans_b);
-    }
-    if (tile >= detail::kI8TileCount) {
-        tile = detail::kI8DefaultTile;
-    }
-    const bool dequant = q.out == I8OutKind::F32 || q.out == I8OutKind::F16 ||
-                         q.out == I8OutKind::BF16;
-    if (a_dt == DataType::u8) {
-        return dequant ?
-                   detail::i8_run_tile<uint8_t, true>(q, trans_a, trans_b, batch, stream, tile) :
-                   detail::i8_run_tile<uint8_t, false>(q, trans_a, trans_b, batch, stream, tile);
-    }
-    return dequant ? detail::i8_run_tile<int8_t, true>(q, trans_a, trans_b, batch, stream, tile) :
-                     detail::i8_run_tile<int8_t, false>(q, trans_a, trans_b, batch, stream, tile);
-}
+    const GemmParams& p = q.g;
+    const int M = p.m;
+    const int N = p.n;
+    const int K = p.k;
+    const int tid = int(threadIdx.x);
+    const int n0 = int(blockIdx.x) * kI8NarrowCols;
+    const int ncol = n0 + tid;
+    const int split = gemm_block_split(p);
+    const int batch = gemm_block_batch(p);
 
-// ============================================================
-// PackedBQuant — the constant-B blob
-// ============================================================
+    int kt_begin = 0;
+    int kt_count = 0;
+    gemm_split_range(p, kI8NarrowKC, split, kt_begin, kt_count);
+    if (kt_count <= 0) {
+        return;
+    }
+    const int k_begin = kt_begin * kI8NarrowKC;
+    const int k_end = min(K, (kt_begin + kt_count) * kI8NarrowKC);
 
-namespace {
+    constexpr int kCols = kI8NarrowCols;
+    constexpr int kKC = kI8NarrowKC;
+    constexpr int kNG = kKC / 4; // four-byte k groups per chunk
+    constexpr int kRow = kKC + kI8NarrowPad;
+    constexpr int kStages = kI8NarrowStages;
 
-/// One block a row: the k-contiguous copy and that row's sum in one read. `TB`
-/// is the source orientation (a `[N, K]` B is copied as is, a `[K, N]` one is
-/// transposed).
-template <bool TB>
-__global__ void matmul_pack_b_quant_kernel(const int8_t* __restrict__ src,
-                                           int8_t* __restrict__ dst,
-                                           int32_t* __restrict__ r_b, int k, int64_t ldb)
-{
-    const int row = int(blockIdx.x);
-    int32_t s = 0;
-    for (int i = int(threadIdx.x); i < k; i += int(blockDim.x)) {
-        const int8_t v = TB ? src[int64_t(row) * ldb + i] : src[int64_t(i) * ldb + row];
-        dst[int64_t(row) * k + i] = v;
-        s += int32_t(v);
-    }
-    detail::i8_block_sum_store(s, r_b + row);
-}
+    __shared__ __align__(16) int8_t smem_b[kStages * kCols * kRow];
+    __shared__ __align__(16) uint32_t smem_a[kStages * kI8NarrowRows * kNG];
 
-} // namespace
+    const AElem* A = static_cast<const AElem*>(p.a) + gemm_batch_offset(p, p.a_bstr, batch);
+    const int8_t* B = static_cast<const int8_t*>(p.b) + gemm_batch_offset(p, p.b_bstr, batch);
+    // The u8 form cannot use an unsigned dp4a (there is none for a mixed pair),
+    // so the A bytes are shifted by -128 and the epilogue moves the whole
+    // compensation into that domain.
+    const uint32_t a_xor = q.a_shift != 0 ? 0x80808080u : 0u;
+    const int mlim = min(M, kI8NarrowRows);
 
-TensorDesc matmul_packed_b_quant_desc(const MatMulAttributes& attrs, const TensorDesc& weight)
-{
-    TensorDesc d{};
-    if (weight.rank != 2 || weight.dtype != DataType::s8) {
-        return d;
-    }
-    const int64_t n = attrs.transpose_b ? weight.dims[0] : weight.dims[1];
-    const int64_t k = attrs.transpose_b ? weight.dims[1] : weight.dims[0];
-    if (n <= 0 || k <= 0 || n > (int64_t(1) << 24) || k > (int64_t(1) << 24)) {
-        return d;
-    }
-    const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(n, k);
-    d.rank = 2;
-    d.dtype = DataType::s8;
-    d.layout = TensorLayout::PackedBCudaQuant;
-    d.dims[0] = n;
-    d.dims[1] = (g.total + n - 1) / n;
-    d.row_stride_elems = d.dims[1];
-    return d;
-}
-
-Status matmul_packed_b_quant_pack(const MatMulAttributes& attrs, const TensorView& weight,
-                                  TensorView& out, const ComputeContext& ctx)
-{
-    const TensorDesc pose = matmul_packed_b_quant_desc(attrs, weight.desc());
-    if (pose.rank == 0 || out.layout() != pose.layout || out.rank() != 2 ||
-        out.shape(0) != pose.dims[0] || out.shape(1) != pose.dims[1]) {
-        return Status::invalid_argument;
-    }
-    const int64_t n = pose.dims[0];
-    const int64_t k = attrs.transpose_b ? weight.shape(1) : weight.shape(0);
-    const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(n, k);
-    if (out.numel() * int64_t(data_type_size(out.data_type())) < g.total) {
-        return Status::invalid_argument;
-    }
-    char* const base = out.ptr<char>();
-    const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    const int8_t* src = weight.ptr<int8_t>();
-    const int64_t ldb = weight.row_stride_elems();
-    constexpr int kThreads = 128;
-    if (attrs.transpose_b) {
-        matmul_pack_b_quant_kernel<true><<<unsigned(n), kThreads, 0, stream>>>(
-            src, reinterpret_cast<int8_t*>(base + g.data),
-            reinterpret_cast<int32_t*>(base + g.r_b), int(k), ldb);
-    } else {
-        matmul_pack_b_quant_kernel<false><<<unsigned(n), kThreads, 0, stream>>>(
-            src, reinterpret_cast<int8_t*>(base + g.data),
-            reinterpret_cast<int32_t*>(base + g.r_b), int(k), ldb);
-    }
-    const QuantParams& qp = weight.quant_params();
-    const auto copy_array = [&](const void* p, int64_t off) {
-        return p == nullptr || cudaMemcpyAsync(base + off, p, size_t(n * 4),
-                                               cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    auto load_a = [&](int k0, int stage) {
+        uint32_t* sa = smem_a + stage * kI8NarrowRows * kNG;
+        const int m = tid / kNG;
+        const int j = tid - m * kNG;
+        uint32_t v = 0;
+        if (m < mlim) {
+            const AElem* src = A + int64_t(m) * p.lda + k0 + 4 * j;
+            if (k0 + 4 * j + 3 < K) {
+                v = *reinterpret_cast<const uint32_t*>(src);
+            } else {
+                uint8_t bb[4] = {0, 0, 0, 0};
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (k0 + 4 * j + t < K) {
+                        bb[t] = reinterpret_cast<const uint8_t*>(src)[t];
+                    }
+                }
+                v = *reinterpret_cast<uint32_t*>(bb);
+            }
+        }
+        sa[m * kNG + j] = v ^ a_xor;
     };
-    if (!copy_array(qp.zero_point_data, g.zp) || !copy_array(qp.scale_data, g.sc)) {
+
+    // B is staged k-major: [column][k] with a 4 B pad, so a thread's column is
+    // four-byte aligned and the warp's reads walk the banks.
+    uint32_t rb[kNG];
+    auto fetch_b = [&](int k0) {
+        if constexpr (TransB) { // B [N, K]: the column's k run is contiguous
+            const int8_t* src = B + int64_t(ncol) * p.ldb + k0;
+            if (ncol < N && k0 + kKC <= K) {
+                #pragma unroll
+                for (int g = 0; g < kNG; ++g) {
+                    rb[g] = *reinterpret_cast<const uint32_t*>(src + 4 * g);
+                }
+            } else {
+                #pragma unroll
+                for (int g = 0; g < kNG; ++g) {
+                    uint8_t bb[4] = {0, 0, 0, 0};
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (ncol < N && k0 + 4 * g + t < K) {
+                            bb[t] = uint8_t(src[4 * g + t]);
+                        }
+                    }
+                    rb[g] = *reinterpret_cast<uint32_t*>(bb);
+                }
+            }
+        }
+    };
+    auto store_b = [&](int stage) {
+        int8_t* dst = smem_b + stage * kCols * kRow + tid * kRow;
+        #pragma unroll
+        for (int g = 0; g < kNG; ++g) {
+            *reinterpret_cast<uint32_t*>(dst + 4 * g) = rb[g];
+        }
+    };
+    auto load_b_transposed = [&](int k0, int stage) {
+        // B [K, N]: the coalesced run is along n, so the 4x4 byte transpose
+        // fills the k-major rows (one word store per four k of one column).
+        i8_transpose_fill<kCols, kKC>(smem_b + stage * kCols * kRow, kRow, B, n0, k0, N, K,
+                                      int(p.ldb),
+                                      (reinterpret_cast<uintptr_t>(B) % 4 == 0) &&
+                                          (p.ldb % 4 == 0),
+                                      tid, kI8NarrowThreads);
+    };
+
+    int32_t acc[kI8NarrowRows];
+    #pragma unroll
+    for (int m = 0; m < kI8NarrowRows; ++m) {
+        acc[m] = 0;
+    }
+
+    int stage = 0;
+    if constexpr (TransB) {
+        fetch_b(k_begin);
+    }
+    for (int k0 = k_begin; k0 < k_end; k0 += kKC) {
+        __syncthreads();
+        load_a(k0, stage);
+        if constexpr (TransB) {
+            store_b(stage);
+            if (k0 + kKC < k_end) {
+                fetch_b(k0 + kKC);
+            }
+        } else {
+            load_b_transposed(k0, stage);
+        }
+        __syncthreads();
+
+        const int8_t* sb = smem_b + stage * kCols * kRow + tid * kRow;
+        const uint32_t* sa = smem_a + stage * kI8NarrowRows * kNG;
+        #pragma unroll
+        for (int g = 0; g < kNG; ++g) {
+            const uint32_t b = *reinterpret_cast<const uint32_t*>(sb + 4 * g);
+            for (int m = 0; m < mlim; ++m) {
+                acc[m] = __dp4a(int(sa[m * kNG + g]), int(b), acc[m]);
+            }
+        }
+        stage ^= 1;
+    }
+
+    if (ncol >= N) {
+        return;
+    }
+    if (p.k_splits > 1) {
+        int32_t* part = reinterpret_cast<int32_t*>(p.partial) +
+                        (int64_t(batch) * p.k_splits + split) * int64_t(M) * N;
+        #pragma unroll
+        for (int m = 0; m < mlim; ++m) {
+            part[int64_t(m) * N + ncol] = acc[m];
+        }
+        return;
+    }
+    const int64_t c_off = gemm_batch_offset(p, p.c_bstr, batch);
+    const int32_t* r_a_b = q.r_a + int64_t(batch) * int64_t(p.m);
+    const int32_t* r_b_b =
+        q.r_b + (q.r_b_device ? 0 : int64_t(batch) * int64_t(p.n));
+    #pragma unroll
+    for (int m = 0; m < mlim; ++m) {
+        i8_epilogue_element(q, c_off, r_a_b, r_b_b, acc[m], m, ncol);
+    }
+}
+
+/// Sum the k-split planes and run the integer epilogue once, exactly as the
+/// single-pass kernel would have.
+static __global__ void dense_gemm_i8_reduce_kernel(GemmI8Params q)
+{
+    const GemmParams& p = q.g;
+    const int64_t plane = int64_t(p.m) * p.n;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= plane) {
+        return;
+    }
+    const int m = int(idx / p.n);
+    const int n = int(idx - int64_t(m) * p.n);
+    const int batch = int(blockIdx.y);
+
+    const int32_t* src =
+        reinterpret_cast<const int32_t*>(p.partial) + (int64_t(batch) * p.k_splits) * plane + idx;
+    int32_t sum = 0;
+    for (int s = 0; s < p.k_splits; ++s) {
+        sum += src[int64_t(s) * plane];
+    }
+    i8_epilogue_element(q, gemm_batch_offset(p, p.c_bstr, batch),
+                        q.r_a + int64_t(batch) * int64_t(p.m),
+                        q.r_b + (q.r_b_device ? 0 : int64_t(batch) * int64_t(p.n)), sum, m, n);
+}
+
+} // namespace detail
+
+/// The int8 twin of `dense_gemm_status`: stage the per-token/per-channel
+/// parameters, sweep the two reductions, run the tile, and return a Status.
+inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, bool trans_b,
+                                   cudaStream_t stream)
+{
+    const GemmParams& p = q.g;
+    if (a_dt != DataType::s8 && a_dt != DataType::u8) {
+        return Status::unsupported;
+    }
+    // The fp write-back requantizes into a storage grid. A raw int32
+    // destination has none, so an fp bias or an activation on it has no
+    // implementation — refused rather than silently dropped.
+    if (q.epi_fp && q.out == I8OutKind::S32) {
+        return Status::unsupported;
+    }
+    if (p.m <= 0 || p.n <= 0 || p.k <= 0) {
+        return Status::unsupported;
+    }
+
+    // A tile grid past a billion blocks is not a product anyone means to run;
+    // the guard keeps the workspace arithmetic below inside int64 without a
+    // second thought about the block count.
+    const int64_t num_m = (p.m + 63) / 64;
+    const int64_t num_n = (p.n + 63) / 64;
+    if (num_m * num_n > (int64_t(1) << 30)) {
+        return Status::unsupported;
+    }
+
+    q.a_row_major = !trans_a;
+    q.b_row_major = trans_b;
+    q.a_vec = !trans_a && i8_operand_vectorizable(p.a, p.lda);
+    q.b_vec = trans_b && i8_operand_vectorizable(p.b, p.ldb);
+
+    const int64_t batch = detail::gemm_batch_count(p);
+    const bool need_scale = q.out != I8OutKind::S32;
+
+    // A decode-shaped product (at most sixteen rows) takes the column-parallel
+    // narrow kernel: the tile would compute four times the rows it needs, and
+    // B is the only operand that matters.
+    const bool narrow = !trans_a && p.m >= 1 && p.m <= detail::kI8NarrowRows && p.n >= 4 &&
+                        p.k >= 256 && batch == 1 && (reinterpret_cast<uintptr_t>(p.a) % 4 == 0) &&
+                        (p.lda % 4 == 0) && (reinterpret_cast<uintptr_t>(p.b) % 4 == 0) &&
+                        (p.ldb % 4 == 0);
+    const int splits = narrow ? detail::i8_narrow_splits(p) : 1;
+    const int64_t partial_bytes =
+        (splits > 1) ? int64_t(splits) * batch * int64_t(p.m) * p.n * int64_t(sizeof(int32_t)) : 0;
+
+    // ---- workspace -------------------------------------------------------
+    // The two reduction planes, then the staged parameter arrays. Each staged
+    // array is a host pointer by contract (the same one the CPU route reads),
+    // so the launcher owns its device copy.
+    // A prepacked B blob carries its own column sums, so the plane is skipped.
+    const bool r_b_given = q.r_b != nullptr && q.r_b_device;
+    const int64_t r_a_off = 0;
+    const int64_t r_b_off =
+        r_b_given ? -1 : r_a_off + batch * int64_t(p.m) * int64_t(sizeof(int32_t));
+    int64_t cursor = r_a_off + batch * int64_t(p.m) * int64_t(sizeof(int32_t)) +
+                     (r_b_given ? 0 : batch * int64_t(p.n) * int64_t(sizeof(int32_t)));
+
+    const auto stage = [&](const void* src, int64_t bytes, int64_t& off) {
+        if (src == nullptr) {
+            off = -1;
+            return;
+        }
+        off = cursor;
+        cursor += (bytes + 15) & ~int64_t(15);
+    };
+    int64_t off_zpa = -1, off_zpb = -1, off_sca = -1, off_scb = -1;
+    // A per-row table the caller already staged (or a dynamic one the
+    // quantization kernel wrote) is device memory: neither staged nor replaced.
+    // The same holds for a prepacked B's per-channel arrays.
+    const bool sc_a_dev = q.sc_a != nullptr && q.sc_a_device;
+    const bool zp_a_dev = q.zp_a != nullptr && q.zp_a_device;
+    const bool sc_b_dev = q.sc_b != nullptr && q.sc_b_device;
+    const bool zp_b_dev = q.zp_b != nullptr && q.zp_b_device;
+    if (!zp_a_dev) {
+        stage(q.zp_a, int64_t(p.m) * 4, off_zpa);
+    }
+    if (!zp_b_dev) {
+        stage(q.zp_b, int64_t(p.n) * 4, off_zpb);
+    }
+    if (need_scale) {
+        if (!sc_a_dev) {
+            stage(q.sc_a, int64_t(p.m) * 4, off_sca);
+        }
+        if (!sc_b_dev) {
+            stage(q.sc_b, int64_t(p.n) * 4, off_scb);
+        }
+    }
+    const int64_t off_partial = cursor;
+    cursor += partial_bytes;
+
+    const detail::GemmWorkspace ws = detail::gemm_workspace_alloc(cursor, stream);
+    if (ws.ptr == nullptr) {
+        return Status::internal;
+    }
+    char* base = static_cast<char*>(ws.ptr);
+
+    q.r_a = reinterpret_cast<int32_t*>(base + r_a_off);
+    if (!r_b_given) {
+        q.r_b = reinterpret_cast<int32_t*>(base + r_b_off);
+    }
+    const auto copy_in = [&](const void* src, int64_t off, int64_t bytes) {
+        if (off < 0) {
+            return true;
+        }
+        return cudaMemcpyAsync(base + off, src, size_t(bytes), cudaMemcpyHostToDevice, stream) ==
+               cudaSuccess;
+    };
+    const bool staged = copy_in(q.zp_a, off_zpa, int64_t(p.m) * 4) &&
+                        copy_in(q.zp_b, off_zpb, int64_t(p.n) * 4) &&
+                        (!need_scale || (copy_in(q.sc_a, off_sca, int64_t(p.m) * 4) &&
+                                         copy_in(q.sc_b, off_scb, int64_t(p.n) * 4)));
+    if (!staged) {
+        detail::gemm_workspace_free(ws, stream);
         cudaGetLastError();
         return Status::internal;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    q.zp_a = zp_a_dev ? q.zp_a :
+             (off_zpa >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpa) : nullptr);
+    if (!zp_b_dev) {
+        q.zp_b = off_zpb >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpb) : nullptr;
+    }
+    q.sc_a = sc_a_dev ? q.sc_a :
+             (off_sca >= 0 ? reinterpret_cast<const float*>(base + off_sca) : nullptr);
+    if (!sc_b_dev) {
+        q.sc_b = off_scb >= 0 ? reinterpret_cast<const float*>(base + off_scb) : nullptr;
+    }
+
+    // ---- reductions ------------------------------------------------------
+    constexpr int kSumThreads = 128;
+    const dim3 ra_grid(unsigned(p.m), unsigned(batch), 1);
+    const dim3 rb_grid(unsigned(p.n), unsigned(batch), 1);
+    if (a_dt == DataType::u8) {
+        detail::i8_row_sums_kernel<uint8_t><<<ra_grid, kSumThreads, 0, stream>>>(q, q.r_a);
+    } else {
+        detail::i8_row_sums_kernel<int8_t><<<ra_grid, kSumThreads, 0, stream>>>(q, q.r_a);
+    }
+    if (!r_b_given) {
+        if (q.b_row_major) {
+            detail::i8_col_sums_kernel<<<rb_grid, kSumThreads, 0, stream>>>(q, q.r_b);
+        } else {
+            // The transposed walk accumulates with atomics; the plane is per call.
+            cudaMemsetAsync(q.r_b, 0, size_t(batch) * size_t(p.n) * sizeof(int32_t), stream);
+            const int64_t cols_per_block = int64_t(kSumThreads) * 4;
+            const dim3 rb_grid2(unsigned((p.n + cols_per_block - 1) / cols_per_block),
+                                unsigned(batch), 8);
+            detail::i8_col_sums_kernel<<<rb_grid2, kSumThreads, 0, stream>>>(q, q.r_b);
+        }
+    }
+
+    // ---- narrow m --------------------------------------------------------
+    if (narrow) {
+        q.a_shift = (a_dt == DataType::u8) ? -128 : 0;
+        q.g.k_splits = splits;
+        q.g.partial = splits > 1 ? reinterpret_cast<float*>(base + off_partial) : nullptr;
+        const dim3 ngrid(unsigned((p.n + detail::kI8NarrowCols - 1) / detail::kI8NarrowCols), 1,
+                         unsigned(splits));
+        constexpr unsigned kNThreads = detail::kI8NarrowThreads;
+        if (a_dt == DataType::u8) {
+            if (trans_b) {
+                detail::dense_gemm_i8_narrow_kernel<uint8_t, true>
+                    <<<ngrid, kNThreads, 0, stream>>>(q);
+            } else {
+                detail::dense_gemm_i8_narrow_kernel<uint8_t, false>
+                    <<<ngrid, kNThreads, 0, stream>>>(q);
+            }
+        } else {
+            if (trans_b) {
+                detail::dense_gemm_i8_narrow_kernel<int8_t, true>
+                    <<<ngrid, kNThreads, 0, stream>>>(q);
+            } else {
+                detail::dense_gemm_i8_narrow_kernel<int8_t, false>
+                    <<<ngrid, kNThreads, 0, stream>>>(q);
+            }
+        }
+        if (splits > 1) {
+            constexpr int kReduceThreads = 256;
+            const int64_t plane = int64_t(p.m) * p.n;
+            const dim3 rgrid(unsigned((plane + kReduceThreads - 1) / kReduceThreads),
+                             unsigned(batch), 1);
+            detail::dense_gemm_i8_reduce_kernel<<<rgrid, kReduceThreads, 0, stream>>>(q);
+        }
+        detail::gemm_workspace_free(ws, stream);
+        return cuda_launch_status();
+    }
+
+    // ---- the tile --------------------------------------------------------
+    // The hand-written PTX tile owns every pose: its gate is the destination
+    // kind, the transposed-side word addressing and a non-empty reduction
+    // scratch, all of which the launcher above has already established. A
+    // refusal here means an operand whose row stride is not word-addressable,
+    // which no engine below covers any more.
+    const bool ran = i8_dense_tile(q, a_dt, trans_a, trans_b, stream, -1);
+    detail::gemm_workspace_free(ws, stream);
+    if (!ran) {
+        return Status::unsupported;
+    }
+    return cuda_launch_status();
+}
+
+/// Bind one product's operands, quantization parameters and destination kind,
+/// then run the integer engine. MatMul and Linear resolve the extents and the
+/// packed-B pose in their own front ends; everything below is the same call.
+inline Status i8_gemm_route(const TensorView& a, const TensorView& b, TensorView& output,
+                            const TensorView* bias, int64_t M, int64_t N, int64_t K,
+                            bool trans_a, bool trans_b, bool packed_b, I8OutKind kind,
+                            const Epilogue& epi, cudaStream_t stream)
+{
+    GemmI8Params q;
+    q.g.a = a.ptr<void>();
+    q.g.b = b.ptr<void>();
+    q.g.c = output.ptr<void>();
+    q.g.m = static_cast<int>(M);
+    q.g.n = static_cast<int>(N);
+    q.g.k = static_cast<int>(K);
+    q.g.lda = a.row_stride_elems();
+    q.g.ldb = packed_b ? K : b.row_stride_elems();
+    q.g.ldc = output.row_stride_elems();
+    q.g.epi = gemm_epilogue(epi);
+
+    if (!gemm_batch_layout(a, b, output, nullptr, q.g)) {
+        return Status::unsupported;
+    }
+    // The ViT QKV pose: `[S, 1, K] x [K, N]` is one `[S, K]` product. Without
+    // this the integer engine runs S M=1 tiles, each streaming the weight.
+    gemm_coalesce_unit_m(q.g, trans_a);
+
+    const QuantParams& qa = a.quant_params();
+    const QuantParams& qb = b.quant_params();
+    q.zp_a = qa.zero_point_data;
+    q.zp_a_scalar = qa.zero_point;
+    q.sc_a = qa.scale_data;
+    q.sc_a_scalar = qa.scale;
+    q.zp_b_scalar = qb.zero_point;
+    q.sc_b_scalar = qb.scale;
+    if (packed_b) {
+        // The blob's sections: B rows, then the column sums and the per-channel
+        // arrays the pack pass wrote once. They are device memory, so the
+        // launcher stages nothing and skips the column-sum sweep.
+        const bool has_zp = qb.zero_point_data != nullptr;
+        const bool has_sc = qb.scale_data != nullptr;
+        const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(N, K);
+        const char* const base = static_cast<const char*>(b.ptr<void>());
+        q.g.b = base + g.data;
+        if (has_zp) {
+            q.zp_b = reinterpret_cast<const int32_t*>(base + g.zp);
+            q.zp_b_device = true;
+        }
+        if (has_sc) {
+            q.sc_b = reinterpret_cast<const float*>(base + g.sc);
+            q.sc_b_device = true;
+        }
+        q.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(base) + g.r_b);
+        q.r_b_device = true;
+    } else {
+        q.zp_b = qb.zero_point_data;
+        q.sc_b = qb.scale_data;
+    }
+
+    q.out = kind;
+    const bool int_out = kind == I8OutKind::S32 || kind == I8OutKind::S8 || kind == I8OutKind::U8;
+    if (int_out) {
+        const QuantParams& qc = output.quant_params();
+        q.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;
+        q.out_zp = qc.zero_point_data != nullptr ? qc.zero_point_data[0] : qc.zero_point;
+    }
+    // An integer destination whose epilogue needs the value as a float (a
+    // folded activation, a clip bound, or a real-valued bias) takes the
+    // dequantize → epilogue → requantize write-back, the conv route's epi_fp.
+    q.epi_fp = int_out && (epilogue_needs_fp(epi) ||
+                           (bias != nullptr && (bias->data_type() == DataType::f32 ||
+                                                bias->data_type() == DataType::f16)));
+    if (bias != nullptr) {
+        q.bias_half = q.epi_fp && bias->data_type() == DataType::f16;
+        q.bias_int = q.epi_fp && bias->data_type() == DataType::s32;
+        q.bias = q.epi_fp ? bias->ptr<void>() : bias->ptr<int32_t>();
+    }
+    q.relu = int_out && !q.epi_fp && epi.type == EpilogueActivateType::Relu;
+
+    // A packed blob is the k-contiguous [N, K] pose whatever the operator's own
+    // transpose flag says.
+    return dense_gemm_i8_status(q, a.data_type(), trans_a, packed_b ? true : trans_b, stream);
 }
 
 } // namespace nnops::backend::cuda

@@ -953,8 +953,8 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue) {
                 call.ldb = s.n;
                 call.ldc = s.n;
                 call.trans_b = false;
-                call.epilogue = arms[ai].act;
-                call.beta = arms[ai].beta;
+                call.epi.type = EpilogueActivateType(arms[ai].act);
+                call.epi.beta = arms[ai].beta;
                 const double ms = cuda_median_ms(
                     [&] { nnops::backend::cuda::f16_dense_call(call, nullptr); }, 2, 7);
                 best[ai] = best[ai] == 0.0 ? ms : std::min(best[ai], ms);
@@ -1014,8 +1014,8 @@ NNOPS_BENCH(cuda_matmul_onnx_epilogue_f32) {
             call.ldb = s.n;
             call.ldc = s.n;
             call.trans_b = false;
-            call.epilogue = a.act;
-            call.beta = a.beta;
+            call.epi.type = EpilogueActivateType(a.act);
+            call.epi.beta = a.beta;
             // Forced: the auto ladder hands a sub-wave grid (197x768x3072 is 12
             // blocks) to the narrow-m engine, and this section prices the
             // epilogue on this engine, not the gate.

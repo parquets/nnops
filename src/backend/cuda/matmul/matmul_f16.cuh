@@ -50,7 +50,7 @@
 
 #pragma once
 
-#include "matmul_dense.cuh"
+#include "matmul_dense_host.hpp"
 #include "matmul_epilogue.cuh"
 #include "ptx.h"
 
@@ -130,7 +130,7 @@ struct F16TileShape {
 
 /// The dense block plus the 16-bit engine's two extras: the split-plane count
 /// and the chunked f16 accumulator.
-struct F16Params : DenseGemmParams {
+struct F16Params : GemmParams {
     /// How many planes `partial` holds. The reduce pass used to read it off
     /// `gridDim.y`, which is why that launch duplicated the whole sum once per
     /// split -- an 18.4 us pass on 197x768x3072 against a 6 us one.

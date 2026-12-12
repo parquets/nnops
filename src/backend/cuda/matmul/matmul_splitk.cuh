@@ -55,24 +55,24 @@ template <class Elem> __global__ void dense_gemm_splitk_reduce_kernel(GemmParams
         sum += src[static_cast<int64_t>(s) * plane];
     }
 
-    Elem* C = static_cast<Elem*>(p.c) + detail::gemm_batch_offset(p, p.c_batch, batch);
+    Elem* C = static_cast<Elem*>(p.c) + detail::gemm_batch_offset(p, p.c_bstr, batch);
     const int64_t off = static_cast<int64_t>(m) * p.ldc + n;
 
-    float v = p.alpha * sum;
-    if (p.bias != nullptr) {
-        const Elem* bias = static_cast<const Elem*>(p.bias);
-        v += gemm_to_float(bias[p.bias_row ? m : n]);
+    float v = p.epi.alpha * sum;
+    if (p.epi.bias != nullptr) {
+        const Elem* bias = static_cast<const Elem*>(p.epi.bias);
+        v += gemm_to_float(bias[p.epi.bias_row ? m : n]);
     }
-    if (p.beta != 0.0f) {
-        v += p.beta * gemm_to_float(C[off]);
+    if (p.epi.beta != 0.0f) {
+        v += p.epi.beta * gemm_to_float(C[off]);
     }
-    v = gemm_apply_qdq(p.qdq, v);
-    v = fminf(fmaxf(v, p.min_clip), p.max_clip);
-    v = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
-    if (p.residual != nullptr) {
-        const Elem* residual =
-            static_cast<const Elem*>(p.residual) + detail::gemm_batch_offset(p, p.r_batch, batch);
-        v += gemm_to_float(residual[static_cast<int64_t>(m) * p.ldr + n]);
+    v = gemm_apply_qdq(p.epi.qdq, v);
+    v = fminf(fmaxf(v, p.epi.min_clip), p.epi.max_clip);
+    v = gemm_apply_epilogue(p.epi.type, p.epi.ep_alpha, p.epi.ep_beta, v);
+    if (p.epi.residual != nullptr) {
+        const Elem* residual = static_cast<const Elem*>(p.epi.residual) +
+                               detail::gemm_batch_offset(p, p.r_bstr, batch);
+        v += gemm_to_float(residual[static_cast<int64_t>(m) * p.epi.ldr + n]);
     }
     C[off] = Elem(v);
 }

@@ -23,7 +23,7 @@
 /// The fused epilogue is the engine's (clip + activation); a residual
 /// (`Linear`'s add_to) has no fold in the integer engine and is refused here.
 
-#include "matmul_i8.cuh"
+#include "matmul_i8_kernel.cuh"
 #include "matmul_op.cuh"
 #include "quant_rows.cuh"
 #include "nnops/core/quant_params.hpp"
@@ -35,7 +35,8 @@ namespace nnops::backend::cuda {
 namespace detail {
 
 /// One batched product's operands and epilogue. Pointers are the operator's;
-/// `act_dt` is the integer storage A is quantized into.
+/// `act_dt` is the integer storage A is quantized into, and `epi` is the same
+/// block every dense route finishes through.
 struct DqCall {
     const TensorView* a = nullptr;
     const TensorView* b = nullptr;
@@ -44,24 +45,8 @@ struct DqCall {
     bool trans_a = false;
     bool trans_b = false;
     DataType act_dt = DataType::s8;
-    EpilogueActivateType epilogue = EpilogueActivateType::None;
-    float ep_alpha = 0.0f;
-    float ep_beta = 1.0f;
-    float min_clip = -std::numeric_limits<float>::infinity();
-    float max_clip = std::numeric_limits<float>::infinity();
-    QdqStage qdq;
+    GemmEpilogue epi;
 };
-
-/// The same walk `gemm_batch_offset` does, on the host.
-inline int64_t dq_batch_offset(const GemmParams& p, const int64_t* strides, int64_t idx) noexcept
-{
-    int64_t off = 0;
-    for (int d = 0; d < p.batch_rank; ++d) {
-        off += (idx % p.batch_size[d]) * strides[d];
-        idx /= p.batch_size[d];
-    }
-    return off;
-}
 
 inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
 {
@@ -93,6 +78,13 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
     }
 
     const QuantParams& qa = a.quant_params();
+    // A's parameters must define the quantization this route performs: an
+    // inactive set has no meaning for a float A, and a per-channel table is not
+    // a per-token one. Both are refused before any device work, the CPU's answer.
+    if (!qa.is_active() || (qa.granularity != QuantGranularity::PerTensor &&
+                            qa.granularity != QuantGranularity::PerToken)) {
+        return Status::invalid_argument;
+    }
     const int64_t rows = a.total_rows();
     if (rows <= 0) {
         return Status::ok;
@@ -170,14 +162,14 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
     const int64_t c_esz = static_cast<int64_t>(data_type_size(odt));
 
     for (int64_t bi = 0; bi < batch && is_ok(st); ++bi) {
-        const int64_t a_off = dq_batch_offset(layout.g, layout.g.a_batch, bi);
+        const int64_t a_off = gemm_batch_offset(layout.g, layout.g.a_bstr, bi);
 
         GemmI8Params q;
         q.g.a = aq + a_off;
         q.g.b = static_cast<const int8_t*>(b.ptr<void>()) +
-                dq_batch_offset(layout.g, layout.g.b_batch, bi);
+                gemm_batch_offset(layout.g, layout.g.b_bstr, bi);
         q.g.c = static_cast<char*>(c.ptr<void>()) +
-                dq_batch_offset(layout.g, layout.g.c_batch, bi) * c_esz;
+                gemm_batch_offset(layout.g, layout.g.c_bstr, bi) * c_esz;
         q.bias = call.bias != nullptr ? call.bias->ptr<void>() : nullptr;
         // layout.g.m carries a coalesced unit-M batch as rows.
         q.g.m = layout.g.m;
@@ -186,12 +178,7 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
         q.g.lda = K;
         q.g.ldb = packed_b ? K : b.row_stride_elems();
         q.g.ldc = c.row_stride_elems();
-        q.g.epilogue = call.epilogue;
-        q.g.ep_alpha = call.ep_alpha;
-        q.g.ep_beta = call.ep_beta;
-        q.g.min_clip = call.min_clip;
-        q.g.max_clip = call.max_clip;
-        q.g.qdq = call.qdq;
+        q.g.epi = call.epi;
 
         const int64_t row_base = a_off / K;
         q.sc_a = row_scale ? sc_dev + row_base : nullptr;
@@ -232,6 +219,24 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
 
     gemm_workspace_free(ws, stream);
     return st;
+}
+
+/// One route for both operators: the operands and poses in, the quantize →
+/// integer engine → dequantize path out.
+inline Status dq_gemm_route(const TensorView& a, const TensorView& b, TensorView& c,
+                            const TensorView* bias, bool trans_a, bool trans_b,
+                            DataType act_dt, const Epilogue& epi, cudaStream_t stream)
+{
+    DqCall call;
+    call.a = &a;
+    call.b = &b;
+    call.c = &c;
+    call.bias = bias;
+    call.trans_a = trans_a;
+    call.trans_b = trans_b;
+    call.act_dt = act_dt;
+    call.epi = gemm_epilogue(epi);
+    return dense_gemm_dq_status(call, stream);
 }
 
 } // namespace detail

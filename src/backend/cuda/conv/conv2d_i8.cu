@@ -32,7 +32,7 @@
 #include "conv2d_pack.h"
 #include "conv2d_i8.cuh"
 #include "../matmul/matmul_i8_common.cuh"
-#include "../matmul/matmul_i8_ptx.cuh" // I8TileShape + the PTX helpers
+#include "../matmul/matmul_i8.cuh" // I8TileShape + the PTX helpers
 #include "../quant_activation.cuh"
 
 namespace nnops::backend::cuda {

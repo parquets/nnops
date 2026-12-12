@@ -19,7 +19,7 @@ namespace nnops::backend::cuda {
 /// loads go through ldmatrix.trans), B k-major `[N, K]` (Linear's weight,
 /// MatMul's transposed B) or n-major `[K, N]`, f16 or bf16 in and out, the
 /// batch axis and the operator epilogue.
-struct F16Call : DenseGemmCall {
+struct F16Call : GemmParams {
     bool trans_a = false;
     bool trans_b = true;
     /// The element type of all three operands: f16 when false, bf16 when true.

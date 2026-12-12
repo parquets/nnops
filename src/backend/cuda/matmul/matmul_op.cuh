@@ -52,24 +52,25 @@ inline bool gemm_batch_layout(const TensorView& a, const TensorView& b, const Te
         }
 
         const int64_t slot = rank - 1 - d;
-        p.batch_size[slot] = std::max(ad, bd);
-        p.a_batch[slot] = (ad == 1) ? 0 : a.stride_elems(ai);
-        p.b_batch[slot] = (bd == 1) ? 0 : b.stride_elems(bi);
+        p.bsize[slot] = std::max(ad, bd);
+        p.a_bstr[slot] = (ad == 1) ? 0 : a.stride_elems(ai);
+        p.b_bstr[slot] = (bd == 1) ? 0 : b.stride_elems(bi);
 
         const int64_t ci = c.rank() - 3 - d;
-        p.c_batch[slot] = ci >= 0 ? c.stride_elems(ci) : 0;
-        p.r_batch[slot] = (r != nullptr && ci >= 0) ? r->stride_elems(ci) : 0;
+        p.c_bstr[slot] = ci >= 0 ? c.stride_elems(ci) : 0;
+        p.r_bstr[slot] = (r != nullptr && ci >= 0) ? r->stride_elems(ci) : 0;
 
         // Capping each axis first keeps the running product inside int64 and
         // makes the two checks below the same bound.
-        if (p.batch_size[slot] > kGemmMaxGridAxis) {
+        if (p.bsize[slot] > kGemmMaxGridAxis) {
             return false;
         }
-        count *= p.batch_size[slot];
+        count *= p.bsize[slot];
         if (count > kGemmMaxGridAxis) {
             return false;
         }
     }
+    p.batch = count;
     return true;
 }
 
@@ -91,25 +92,26 @@ inline void gemm_coalesce_unit_m(GemmParams& p, bool transpose_a)
     }
     int64_t rows = 1;
     for (int d = p.batch_rank - 1; d >= 0; --d) {
-        if (p.batch_size[d] > 1) {
-            if (p.a_batch[d] != rows * p.lda || p.c_batch[d] != rows * p.ldc ||
-                p.b_batch[d] != 0) {
+        if (p.bsize[d] > 1) {
+            if (p.a_bstr[d] != rows * p.lda || p.c_bstr[d] != rows * p.ldc ||
+                p.b_bstr[d] != 0) {
                 return;
             }
         }
-        rows *= p.batch_size[d];
+        rows *= p.bsize[d];
     }
     if (rows <= 1 || rows > (int64_t{1} << 31) - 1) {
         return;
     }
     p.m = static_cast<int>(rows);
+    p.batch = 1;
     p.batch_rank = 0;
     for (int d = 0; d < 4; ++d) {
-        p.batch_size[d] = 1;
-        p.a_batch[d] = 0;
-        p.b_batch[d] = 0;
-        p.c_batch[d] = 0;
-        p.r_batch[d] = 0;
+        p.bsize[d] = 1;
+        p.a_bstr[d] = 0;
+        p.b_bstr[d] = 0;
+        p.c_bstr[d] = 0;
+        p.r_bstr[d] = 0;
     }
 }
 
@@ -123,51 +125,14 @@ inline bool gemm_vectorizable(const GemmParams& p, int64_t elem_size)
            (reinterpret_cast<uintptr_t>(p.b) % 16 == 0) && (p.lda % vec == 0) && (p.ldb % vec == 0);
 }
 
-/// The fields both hand-written engines read, into either engine's call type.
-/// What the two carry on top (the f16/bf16 flag, the poses) is set by their own
-/// wrappers below.
-template <class Call> inline Call make_dense_call(const GemmParams& p, bool trans_a, bool trans_b)
-{
-    Call call;
-    call.a = p.a;
-    call.b = p.b;
-    call.c = p.c;
-    call.m = p.m;
-    call.n = p.n;
-    call.k = p.k;
-    call.lda = p.lda;
-    call.ldb = p.ldb;
-    call.ldc = p.ldc;
-    call.alpha = p.alpha;
-    call.trans_a = trans_a;
-    call.trans_b = trans_b;
-    call.bias = p.bias;
-    call.bias_row = p.bias_row;
-    call.beta = p.beta;
-    call.residual = p.residual;
-    call.ldr = p.ldr;
-    call.epilogue = int(p.epilogue);
-    call.ep_alpha = p.ep_alpha;
-    call.ep_beta = p.ep_beta;
-    call.min_clip = p.min_clip;
-    call.max_clip = p.max_clip;
-    call.qdq = p.qdq;
-    call.batch_rank = p.batch_rank;
-    call.batch = detail::gemm_batch_count(p);
-    for (int d = 0; d < 4; ++d) {
-        call.bsize[d] = p.batch_size[d];
-        call.a_bstr[d] = p.a_batch[d];
-        call.b_bstr[d] = p.b_batch[d];
-        call.c_bstr[d] = p.c_batch[d];
-        call.r_bstr[d] = p.r_batch[d];
-    }
-    return call;
-}
-
-/// The hand-written 16-bit engine's view of a configured product.
+/// The hand-written 16-bit engine's view of a configured product: the shared
+/// block plus the two pose flags it owns.
 inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bool bf16)
 {
-    F16Call call = make_dense_call<F16Call>(p, trans_a, trans_b);
+    F16Call call;
+    static_cast<GemmParams&>(call) = p;
+    call.trans_a = trans_a;
+    call.trans_b = trans_b;
     call.bf16 = bf16;
     return call;
 }
@@ -175,7 +140,11 @@ inline F16Call make_f16_call(const GemmParams& p, bool trans_a, bool trans_b, bo
 /// The hand-written f32 engine's view of the same product.
 inline F32Call make_f32_call(const GemmParams& p, bool trans_a, bool trans_b)
 {
-    return make_dense_call<F32Call>(p, trans_a, trans_b);
+    F32Call call;
+    static_cast<GemmParams&>(call) = p;
+    call.trans_a = trans_a;
+    call.trans_b = trans_b;
+    return call;
 }
 
 /// A block-packed weight's view of the same product: the dense 16-bit call
@@ -206,7 +175,7 @@ inline Status q4_gemm_status(const Q4Call& call, DataType dtype, cudaStream_t st
     if (!q4_dense_call(call, stream)) {
         return Status::unsupported;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 /// Launch a fully configured dense GEMM; f32, f16 and bf16 only.
@@ -250,7 +219,7 @@ inline Status dense_gemm_status(const GemmParams& p, DataType dtype, bool transp
             const bool ran = half ? detail::launch_small_nt<__half>(p, stream)
                                   : detail::launch_small_nt<float>(p, stream);
             if (ran) {
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
     }
@@ -266,12 +235,12 @@ inline Status dense_gemm_status(const GemmParams& p, DataType dtype, bool transp
         if (detail::small_m_applies(p, elem, transpose_a, transpose_b, vectorized) &&
             (force || f16_auto_tile_blocks(p.m, p.n) < f16_auto_tile_slots())) {
             if (detail::launch_small_m<__half>(p, stream)) {
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
         if (force && detail::small_nt_applies(p, elem, transpose_a, transpose_b, vectorized)) {
             if (detail::launch_small_nt<__half>(p, stream)) {
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
     }
@@ -279,11 +248,11 @@ inline Status dense_gemm_status(const GemmParams& p, DataType dtype, bool transp
     // The tiled kernel, while its grid fills the machine.
     if (dtype == DataType::f32) {
         if (f32_dense_call(make_f32_call(p, transpose_a, transpose_b), stream)) {
-            return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+            return cuda_launch_status();
         }
     } else if (f16_dense_call(
                    make_f16_call(p, transpose_a, transpose_b, dtype == DataType::bf16), stream)) {
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
 
     // A product of at most sixteen rows is a bandwidth problem; the narrow-m
@@ -307,14 +276,87 @@ inline Status dense_gemm_status(const GemmParams& p, DataType dtype, bool transp
     // The tiled kernel again, with the fill gate bypassed.
     if (dtype == DataType::f32) {
         if (f32_dense_call(make_f32_call(p, transpose_a, transpose_b), stream, true)) {
-            return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+            return cuda_launch_status();
         }
     } else if (f16_dense_call(
                    make_f16_call(p, transpose_a, transpose_b, dtype == DataType::bf16), stream,
                    true)) {
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
     return Status::unsupported;
+}
+
+// ============================================================
+// Operator routes
+// ============================================================
+
+/// The operator epilogue as the dense engines read it: the attributes'
+/// activation and clip, the caller's bias and residual, the operator's alpha
+/// and beta.
+inline GemmEpilogue gemm_epilogue(const Epilogue& epi, const TensorView* bias, float alpha,
+                                  float beta, const TensorView* residual = nullptr,
+                                  int64_t ldr = 0)
+{
+    GemmEpilogue e = gemm_epilogue(epi);
+    e.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+    e.alpha = alpha;
+    e.beta = beta;
+    e.residual = residual != nullptr ? residual->ptr<void>() : nullptr;
+    e.ldr = residual != nullptr ? ldr : 0;
+    return e;
+}
+
+/// One configured dense product, from the extents down. MatMul and Linear
+/// resolve M, N and K (and the residual) in their own front ends; the fill, the
+/// batch fold and the engine ladder are the same call for both.
+inline Status dense_gemm_route(const TensorView& a, const TensorView& b, TensorView& c,
+                               const TensorView* bias, int64_t M, int64_t N, int64_t K,
+                               float alpha, float beta, bool trans_a, bool trans_b,
+                               const Epilogue& epi, const TensorView* residual,
+                               cudaStream_t stream)
+{
+    GemmParams p;
+    p.a = a.ptr<void>();
+    p.b = b.ptr<void>();
+    p.c = c.ptr<void>();
+    p.m = static_cast<int>(M);
+    p.n = static_cast<int>(N);
+    p.k = static_cast<int>(K);
+    p.lda = a.row_stride_elems();
+    p.ldb = b.row_stride_elems();
+    p.ldc = c.row_stride_elems();
+    p.epi = gemm_epilogue(epi, bias, alpha, beta, residual, p.ldc);
+    if (!gemm_batch_layout(a, b, c, residual, p)) {
+        return Status::unsupported;
+    }
+    gemm_coalesce_unit_m(p, trans_a);
+    return dense_gemm_status(p, a.data_type(), trans_a, trans_b, stream);
+}
+
+/// The w4a16 twin of `dense_gemm_route`: the same block over a block-packed B.
+/// The weight's row stride is already in blocks, which is what the kernel walks.
+inline Status q4_gemm_route(const TensorView& a, const TensorView& b, TensorView& c,
+                            const TensorView* bias, int64_t M, int64_t N, int64_t K, float alpha,
+                            float beta, bool trans_a, bool trans_b, const Epilogue& epi,
+                            const TensorView* residual, cudaStream_t stream)
+{
+    GemmParams p;
+    p.a = a.ptr<void>();
+    p.b = b.ptr<void>();
+    p.c = c.ptr<void>();
+    p.m = static_cast<int>(M);
+    p.n = static_cast<int>(N);
+    p.k = static_cast<int>(K);
+    p.lda = a.row_stride_elems();
+    p.ldb = b.row_stride_elems();
+    p.ldc = c.row_stride_elems();
+    p.epi = gemm_epilogue(epi, bias, alpha, beta, residual, p.ldc);
+    if (!gemm_batch_layout(a, b, c, residual, p)) {
+        return Status::unsupported;
+    }
+    return q4_gemm_status(
+        make_q4_call(p, trans_a, trans_b, a.data_type() == DataType::bf16, b.data_type()),
+        a.data_type(), stream);
 }
 
 } // namespace nnops::backend::cuda

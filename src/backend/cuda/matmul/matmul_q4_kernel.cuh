@@ -547,10 +547,10 @@ void q4_small_nt_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block
     const int k_begin = kt_begin * KC;
     const int k_end = min(K, (kt_begin + kt_count) * KC);
 
-    A += detail::gemm_batch_offset(p, p.a_batch, batch);
+    A += detail::gemm_batch_offset(p, p.a_bstr, batch);
     // The weight's batch stride counts blocks, so the slice is scaled to bytes
     // before it is an address.
-    B += detail::gemm_batch_offset(p, p.b_batch, batch) * block_bytes;
+    B += detail::gemm_batch_offset(p, p.b_bstr, batch) * block_bytes;
 
     __shared__ __align__(16) uint8_t sB[COLS][BW];
     __shared__ __align__(16) float sAt[KC][APAD];
@@ -684,8 +684,8 @@ void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, in
     const int k_begin = kt_begin * KC;
     const int k_end = min(K, (kt_begin + kt_count) * KC);
 
-    A += detail::gemm_batch_offset(p, p.a_batch, batch);
-    B += detail::gemm_batch_offset(p, p.b_batch, batch) * block_bytes;
+    A += detail::gemm_batch_offset(p, p.a_bstr, batch);
+    B += detail::gemm_batch_offset(p, p.b_bstr, batch) * block_bytes;
 
     __shared__ __align__(16) float sAt[KC][APAD];
 

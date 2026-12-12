@@ -21,44 +21,6 @@ template <class Elem> bool q4_dispatch(const Q4Call& call, cudaStream_t stream)
     return q4_run<Q4Tile, Elem>(call, stream);
 }
 
-/// The dense struct the split-K reduce and the narrow-m gate read. The seven
-/// epilogue fields, the batch axes and the strides are the same in both.
-GemmParams q4_gemm_params(const Q4Call& call)
-{
-    const F16Call& c = call.gemm;
-    GemmParams p;
-    p.a = c.a;
-    p.b = c.b;
-    p.c = c.c;
-    p.m = c.m;
-    p.n = c.n;
-    p.k = c.k;
-    p.lda = c.lda;
-    p.ldb = c.ldb;
-    p.ldc = c.ldc;
-    p.alpha = c.alpha;
-    p.bias = c.bias;
-    p.bias_row = c.bias_row;
-    p.beta = c.beta;
-    p.residual = c.residual;
-    p.ldr = c.ldr;
-    p.epilogue = static_cast<EpilogueActivateType>(c.epilogue);
-    p.ep_alpha = c.ep_alpha;
-    p.ep_beta = c.ep_beta;
-    p.min_clip = c.min_clip;
-    p.max_clip = c.max_clip;
-    p.qdq = c.qdq;
-    p.batch_rank = c.batch_rank;
-    for (int d = 0; d < 4; ++d) {
-        p.batch_size[d] = c.bsize[d];
-        p.a_batch[d] = c.a_bstr[d];
-        p.b_batch[d] = c.b_bstr[d];
-        p.c_batch[d] = c.c_bstr[d];
-        p.r_batch[d] = c.r_bstr[d];
-    }
-    return p;
-}
-
 /// One row block of the narrow loop on either read: the staged block stream or
 /// the per-column global read.
 template <class Elem, int BM>
@@ -78,7 +40,7 @@ void q4_narrow_launch(const GemmParams& q, const Q4Call& call, int block_bytes, 
 /// split and the dense reduce (which carries the whole epilogue).
 template <class Elem> bool q4_launch_small_nt(const Q4Call& call, cudaStream_t stream)
 {
-    GemmParams p = q4_gemm_params(call);
+    const GemmParams p = call.gemm;
     const int splits = detail::small_nt_splits(p);
     const int64_t bytes = int64_t(splits) * p.m * p.n * int64_t(sizeof(float));
     const detail::GemmWorkspace ws = detail::gemm_workspace_alloc(bytes, stream);

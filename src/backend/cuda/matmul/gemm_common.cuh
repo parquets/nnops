@@ -9,7 +9,10 @@
 
 #pragma once
 
+#include "matmul_dense_host.hpp"
+
 #include <nnops/core/epilogue.hpp>
+#include <nnops/core/status.hpp>
 #include <detail/bench_knobs.hpp>
 #include "../qdq_stage.hpp"
 
@@ -45,59 +48,6 @@ enum class GemmElem {
     F32,
     F16,
     BF16
-};
-
-/// Everything a dense GEMM needs besides the element type and the two
-/// transpose flags (which are template parameters, since they pick the copy
-/// atoms). Strides are in elements; batch strides are 0 for a broadcast axis.
-struct GemmParams {
-    const void* a = nullptr;
-    const void* b = nullptr;
-    void* c = nullptr;
-    const void* bias = nullptr;
-    const void* residual = nullptr;
-
-    int m = 0, n = 0, k = 0;
-    int64_t lda = 0, ldb = 0, ldc = 0, ldr = 0;
-
-    float alpha = 1.0f;
-    float beta = 0.0f;
-
-    EpilogueActivateType epilogue = EpilogueActivateType::None;
-    float ep_alpha = 0.0f;
-    float ep_beta = 1.0f;
-    float min_clip = -std::numeric_limits<float>::infinity();
-    float max_clip = std::numeric_limits<float>::infinity();
-    /// The folded Q→DQ round trip, applied before the clip (identity when the
-    /// scale is not positive), exactly as the CPU epilogue does.
-    QdqStage qdq;
-
-    bool bias_row = false;
-
-    // ---- split-K ----------------------------------------------------------
-    // `k_splits` cuts the reduction into that many ranges, one per blockIdx.z
-    // slice (z = batch · k_splits + split); each block writes its f32
-    // accumulator tile to `partial` instead of running the epilogue, and a
-    // second kernel sums the planes and applies the epilogue once. 1 means the
-    // plain single-pass kernel and `partial` unused.
-    int k_splits = 1;
-    float* partial = nullptr; ///< [batch][split][m][n], row-major
-
-    /// A caller's split count for the narrow-m loop, 0 for the automatic
-    /// choice. The loop's own rule sizes the split by K and the L2 planes and
-    /// never looks at N, so a short gate row (a recurrent step's N = gates·H)
-    /// leaves the machine half empty; a caller that knows its shape family can
-    /// say so. It only opens the loop for a pose the automatic rule keeps on
-    /// the tile (f16 with more than one row), so every existing caller is
-    /// unchanged. Clamped by the k tiles and the plane budget like the auto.
-    int splits_hint = 0;
-
-    int batch_rank = 0;
-    int64_t batch_size[4] = {1, 1, 1, 1};
-    int64_t a_batch[4] = {0, 0, 0, 0};
-    int64_t b_batch[4] = {0, 0, 0, 0};
-    int64_t c_batch[4] = {0, 0, 0, 0};
-    int64_t r_batch[4] = {0, 0, 0, 0};
 };
 
 // ============================================================
@@ -156,6 +106,13 @@ template <> __device__ inline float gemm_to_float<float>(float x) { return x; }
 // Geometry
 // ============================================================
 
+/// The status of the launches issued since the last check: every engine's
+/// entry point ends on it.
+inline Status cuda_launch_status()
+{
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+}
+
 namespace detail {
 
 constexpr int kGemmThreads = 128;
@@ -178,13 +135,13 @@ __device__ inline int gemm_block_split(const GemmParams& p)
     return p.k_splits > 1 ? int(blockIdx.z) % p.k_splits : 0;
 }
 
-__device__ inline int64_t gemm_batch_offset(const GemmParams& p, const int64_t* strides,
-                                            int64_t idx)
+__host__ __device__ inline int64_t gemm_batch_offset(const GemmParams& p, const int64_t* strides,
+                                                     int64_t idx)
 {
     int64_t off = 0;
     for (int d = 0; d < p.batch_rank; ++d) {
-        const int64_t i = idx % p.batch_size[d];
-        idx /= p.batch_size[d];
+        const int64_t i = idx % p.bsize[d];
+        idx /= p.bsize[d];
         off += i * strides[d];
     }
     return off;
@@ -211,7 +168,7 @@ inline int gemm_batch_count(const GemmParams& p)
 {
     int count = 1;
     for (int d = 0; d < p.batch_rank; ++d) {
-        count *= int(p.batch_size[d]);
+        count *= int(p.bsize[d]);
     }
     return count;
 }

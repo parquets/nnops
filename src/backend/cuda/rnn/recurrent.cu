@@ -22,7 +22,7 @@
 /// stream, so the phase order is the stream's.
 ///
 /// f32, f16 and bf16 on the fp engine, and the CPU's W8A8 form: an s8 W and R
-/// put both products on the int8 MMA (matmul_i8.cuh), with the activation
+/// put both products on the int8 MMA (matmul_i8_kernel.cuh), with the activation
 /// quantized per row from its own max — or read from its QuantParams when X
 /// arrives as s8 — and the int32 accumulate dequantized back into the compute
 /// dtype before the same gate pass. The weight scales are per gate row, so a
@@ -35,7 +35,7 @@
 #include "backend/common/row_scales.hpp"
 #include "backend/cuda/cuda_common.cuh"
 #include "backend/cuda/matmul/gemm_common.cuh"
-#include "backend/cuda/matmul/matmul_i8.cuh"
+#include "backend/cuda/matmul/matmul_i8_kernel.cuh"
 #include "backend/cuda/matmul/matmul_op.cuh"
 #include "backend/cuda/matmul/quant_rows.cuh"
 
@@ -518,8 +518,8 @@ Status run_phase(const RecurrentParams& p, StepKind kind, int64_t gates, int64_t
         g.lda = hidden;
         g.ldb = r_ld;
         g.ldc = gate_row;
-        g.alpha = 1.0f;
-        g.beta = 0.0f;
+        g.epi.alpha = 1.0f;
+        g.epi.beta = 0.0f;
         g.splits_hint = narrow_split_hint(batch, hidden, gates * hidden, p.dtype);
         st = dense_gemm_status(g, p.dtype, /*transpose_a=*/false, /*transpose_b=*/true, stream);
     }
@@ -811,8 +811,8 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                 g.lda = x_ld;
                 g.ldb = w_ld;
                 g.ldc = gate_row;
-                g.alpha = 1.0f;
-                g.beta = 0.0f;
+                g.epi.alpha = 1.0f;
+                g.epi.beta = 0.0f;
                 // At T = 1 the projection is a short-M product too, and the same
                 // block-fill rule applies (a decode step's projection is half of
                 // the call).

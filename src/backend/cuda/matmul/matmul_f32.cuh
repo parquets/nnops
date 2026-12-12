@@ -24,7 +24,7 @@
 
 #pragma once
 
-#include "matmul_dense.cuh"
+#include "matmul_dense_host.hpp"
 #include "matmul_epilogue.cuh"
 #include "ptx.h"
 
@@ -97,7 +97,7 @@ struct F32TileShape {
 
 /// The dense block, unchanged: unlike the 16-bit engine this one carries no
 /// accumulator or split-count extra, so the shared block is the whole of it.
-using F32Params = DenseGemmParams;
+using F32Params = GemmParams;
 
 /// One staged pair of panels through the register-blocked FFMA nest. The panels
 /// are addressed in `S`'s own layouts, so a kernel that fills them by any means

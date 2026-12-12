@@ -15,7 +15,7 @@
 /// the step's noise beside the two products.
 ///
 /// f32, f16 and bf16 on the fp engine, and the CPU's W8A8 form: an s8 W and R
-/// put both products on the int8 MMA (matmul_i8.cuh), with the activation
+/// put both products on the int8 MMA (matmul_i8_kernel.cuh), with the activation
 /// quantized per row from its own max — or read from QuantParams when X arrives
 /// as s8 — and the int32 accumulate dequantized into the compute dtype before
 /// the same gate pass. A prepacked (PackedRecurrent) W is refused: it is a

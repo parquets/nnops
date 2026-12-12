@@ -8,8 +8,7 @@
 
 #pragma once
 
-#include <nnops/core/epilogue.hpp>
-#include "../qdq_stage.hpp"
+#include "matmul_dense_host.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -33,34 +32,6 @@ __device__ inline int64_t dense_batch_offset(const int64_t* size, const int64_t*
     }
     return off;
 }
-
-struct GemmEpilogue {
-    const void* bias = nullptr;
-    bool bias_row = false; ///< the bias is indexed by row, else by column
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    const void* residual = nullptr;
-    int64_t ldr = 0;
-    EpilogueActivateType type = EpilogueActivateType::None;
-    float ep_alpha = 0.0f;
-    float ep_beta = 1.0f;
-    float min_clip = -INFINITY;
-    float max_clip = INFINITY;
-    QdqStage qdq;
-    /// The 16-bit drains' accuracy budget is the f16 they write (one ulp at 1 is
-    /// 1e-3), so they take `tanh.approx`: one MUFU instead of the exponential and
-    /// reciprocal sigmoid needs. The epilogue's cost is a special-pipe op a
-    /// element -- measured 27 us on 4.2M outputs, for a table gather or for
-    /// `__expf` alike -- so halving the ops is the only thing that moves it. A
-    /// f32 output keeps the accurate forms (1e-4 relative is its budget).
-    bool fast_math = false;
-    /// When set, GeluExact reads this table of Phi(x) = 0.5(1+erf(x/√2))
-    /// (1024 nodes over [-6, 6], linear interpolation) instead of libdevice's
-    /// `erff`. Both GEMM engines set it, including their split-K reduce passes.
-    /// One entry costs a gather plus an fma; `erff` in this epilogue costs a
-    /// third of a 1370x3072x768 product.
-    const float2* act_lut = nullptr;
-};
 
 /// Phi(x) from a 1024-node table over [-6, 6] with linear interpolation.
 ///

@@ -235,12 +235,12 @@ __device__ inline int32_t i8_requant_value(const GemmI8Params& q, int32_t v, int
 /// element.
 __device__ inline float i8_finish_value(const GemmParams& p, float f)
 {
-    f = gemm_apply_qdq(p.qdq, f);
-    f = fminf(fmaxf(f, p.min_clip), p.max_clip);
+    f = gemm_apply_qdq(p.epi.qdq, f);
+    f = fminf(fmaxf(f, p.epi.min_clip), p.epi.max_clip);
     // The three shapes the quantized graphs actually carry are named here: the
     // generic switch is a jump table the compiler cannot hoist out of the
     // per-element call.
-    switch (p.epilogue) {
+    switch (p.epi.type) {
     case EpilogueActivateType::None:
         return f;
     case EpilogueActivateType::Relu:
@@ -248,7 +248,7 @@ __device__ inline float i8_finish_value(const GemmParams& p, float f)
     case EpilogueActivateType::GeluExact:
         return f * gelu_phi_at(kGeluPhiLut, f);
     default:
-        return gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, f);
+        return gemm_apply_epilogue(p.epi.type, p.epi.ep_alpha, p.epi.ep_beta, f);
     }
 }
 
@@ -390,7 +390,7 @@ template <class AT> static __global__ void i8_row_sums_kernel(GemmI8Params q, in
     const GemmParams& p = q.g;
     const int batch = int(blockIdx.y);
     const int m = int(blockIdx.x);
-    const AT* a = static_cast<const AT*>(p.a) + gemm_batch_offset(p, p.a_batch, batch);
+    const AT* a = static_cast<const AT*>(p.a) + gemm_batch_offset(p, p.a_bstr, batch);
 
     int32_t s = 0;
     if (q.a_row_major) {
@@ -415,7 +415,7 @@ static __global__ void i8_col_sums_kernel(GemmI8Params q, int32_t* out)
 {
     const GemmParams& p = q.g;
     const int batch = int(blockIdx.y);
-    const int8_t* b = static_cast<const int8_t*>(p.b) + gemm_batch_offset(p, p.b_batch, batch);
+    const int8_t* b = static_cast<const int8_t*>(p.b) + gemm_batch_offset(p, p.b_bstr, batch);
 
     if (q.b_row_major) {
         const int n = int(blockIdx.x);

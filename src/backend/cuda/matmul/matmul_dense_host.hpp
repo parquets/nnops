@@ -1,71 +1,128 @@
 /// @file matmul_dense_host.hpp
-/// @brief The call struct the two hand-written dense engines share, minus the
-///        pose flags each engine owns.
+/// @brief The one parameter block a dense GEMM carries, and the batch helpers
+///        built on it.
 ///
-/// The f16 (and bf16) and the f32 engine ask a call the same questions -- the
-/// operands and their pitches, the operator epilogue, up to four batch axes, the
-/// fill widths -- and differ only in the element type and in which transposes
-/// the tile supports, so those flags stay on the derived structs
-/// (`matmul_f16_host.hpp`, `matmul_f32_host.hpp`) and everything else lives
-/// here. Plain C++ on purpose: a host translation unit such as a benchmark
-/// includes it without the kernel headers.
-///
-/// For the epilogue the element type is understood: `bias` and `residual` point
-/// at arrays of the operand's type (f16/bf16 or f32), and `epilogue` is
-/// EpilogueActivateType as an int, which keeps this header free of the
-/// operator's includes.
+/// Every dense route reads this block -- the hand-written f16/bf16 and f32
+/// tiles, the w4a16 twin, the narrow-m loops, the split-K reduce, and the
+/// integer engines behind their own `GemmI8Params` -- so an operator fills it
+/// once and each engine adds only the pose flags it owns. Plain C++ on purpose:
+/// a host translation unit such as a benchmark includes it without the kernel
+/// headers. `float2` (the exact-GELU table the epilogue may point at) is the one
+/// CUDA type, and it comes from the POD vector header rather than a runtime one.
 
 #pragma once
 
 #include "../qdq_stage.hpp"
+#include "nnops/core/epilogue.hpp"
 
 #include <cstdint>
+#include <limits>
+#include <vector_types.h>
 
 namespace nnops::backend::cuda {
 
-struct DenseGemmCall {
-    const void* a = nullptr;
-    const void* b = nullptr;
-    void* c = nullptr;
-    int m = 0, n = 0, k = 0;
-    int64_t lda = 0, ldb = 0, ldc = 0;
-    float alpha = 1.0f;
-
-    /// The operator epilogue: bias and residual arrays, beta times the old
-    /// destination, the clip, the activation, the Q→DQ round trip.
+/// The operator-level GEMM epilogue, one element at a time: scale the product,
+/// add the bias, add beta times the old destination, clamp, activate, then add
+/// the residual after the activation (Linear's add_to and Conv2D's residual
+/// both ask for that order).
+struct GemmEpilogue {
     const void* bias = nullptr;
-    bool bias_row = false;
+    bool bias_row = false; ///< the bias is indexed by row, else by column
+    float alpha = 1.0f;
     float beta = 0.0f;
     const void* residual = nullptr;
     int64_t ldr = 0;
-    int epilogue = 0;
+    EpilogueActivateType type = EpilogueActivateType::None;
     float ep_alpha = 0.0f;
     float ep_beta = 1.0f;
-    float min_clip = -3.402823466e+38f;
-    float max_clip = 3.402823466e+38f;
+    float min_clip = -std::numeric_limits<float>::infinity();
+    float max_clip = std::numeric_limits<float>::infinity();
     QdqStage qdq;
+    /// The 16-bit drains' accuracy budget is the f16 they write (one ulp at 1 is
+    /// 1e-3), so they take `tanh.approx`: one MUFU instead of the exponential and
+    /// reciprocal sigmoid needs. The epilogue's cost is a special-pipe op a
+    /// element -- measured 27 us on 4.2M outputs, for a table gather or for
+    /// `__expf` alike -- so halving the ops is the only thing that moves it. A
+    /// f32 output keeps the accurate forms (1e-4 relative is its budget).
+    bool fast_math = false;
+    /// When set, GeluExact reads this table of Phi(x) = 0.5(1+erf(x/√2))
+    /// (1024 nodes over [-6, 6], linear interpolation) instead of libdevice's
+    /// `erff`. Both GEMM engines set it, including their split-K reduce passes.
+    /// One entry costs a gather plus an fma; `erff` in this epilogue costs a
+    /// third of a 1370x3072x768 product.
+    const float2* act_lut = nullptr;
+};
+
+/// Everything a dense GEMM needs besides the element type and the two
+/// transpose flags (which are template parameters, since they pick the copy
+/// atoms). Strides are in elements; batch strides are 0 for a broadcast axis.
+struct GemmParams {
+    const void* a = nullptr;
+    const void* b = nullptr;
+    void* c = nullptr;
+
+    int m = 0, n = 0, k = 0;
+    int64_t lda = 0, ldb = 0, ldc = 0;
+
+    /// The operator epilogue: alpha, bias, beta, clamp, activation, residual,
+    /// the Q→DQ round trip.
+    GemmEpilogue epi;
+
+    // ---- split-K ----------------------------------------------------------
+    // `k_splits` cuts the reduction into that many ranges, one per blockIdx.z
+    // slice (z = batch · k_splits + split); each block writes its f32
+    // accumulator tile to `partial` instead of running the epilogue, and a
+    // second kernel sums the planes and applies the epilogue once. 1 means the
+    // plain single-pass kernel and `partial` unused.
+    int k_splits = 1;
+    float* partial = nullptr; ///< [batch][split][m][n], row-major
+
+    /// A caller's split count for the narrow-m loop, 0 for the automatic
+    /// choice. The loop's own rule sizes the split by K and the L2 planes and
+    /// never looks at N, so a short gate row (a recurrent step's N = gates·H)
+    /// leaves the machine half empty; a caller that knows its shape family can
+    /// say so. It only opens the loop for a pose the automatic rule keeps on
+    /// the tile (f16 with more than one row), so every existing caller is
+    /// unchanged. Clamped by the k tiles and the plane budget like the auto.
+    int splits_hint = 0;
 
     /// Up to four leading batch axes as (size, stride) pairs; a broadcast axis
     /// carries stride 0.
     int batch_rank = 0;
+    /// The product of the axis sizes (the grid's z extent), never zero.
     int64_t batch = 1;
     int64_t bsize[4] = {1, 1, 1, 1};
     int64_t a_bstr[4] = {0, 0, 0, 0};
     int64_t b_bstr[4] = {0, 0, 0, 0};
     int64_t c_bstr[4] = {0, 0, 0, 0};
-    /// The residual's batch strides, when `residual` is set.
+    /// The residual's batch strides, when `epi.residual` is set.
     int64_t r_bstr[4] = {0, 0, 0, 0};
 
     /// Tile index into the compiled candidate list (-1 = the automatic pick).
     /// A bench sweeps it; every production caller leaves it alone.
     int tile = -1;
-    /// 1 when both operands take the 16 B fill. Kept for the q4 twin; the
-    /// dense fill uses the per-operand widths below.
+    /// 1 when both operands take the 16 B fill. The q4 twin still reads it;
+    /// the dense fill switches on `avec`/`bvec` below.
     int vec = 1;
-    /// Bytes per panel copy, resolved per operand by the entry point (16/8/4).
+    /// Bytes per cp.async panel copy, resolved per operand: 16, 8 or 4.
     int avec = 16;
     int bvec = 16;
 };
+
+/// The attributes' activation and clip, with the folded Q→DQ round trip. A
+/// route that carries its operands as raw pointers starts here and fills the
+/// bias, scale and residual slots itself.
+inline GemmEpilogue gemm_epilogue(const Epilogue& epi)
+{
+    GemmEpilogue e;
+    e.type = epi.type;
+    e.ep_alpha = epi.alpha;
+    e.ep_beta = epi.beta;
+    e.min_clip = epi.min_clip;
+    e.max_clip = epi.max_clip;
+    e.qdq = make_qdq_stage(epi);
+    return e;
+}
 
 /// Whether the batch axes describe one dense `[batch*m, k]` slice: axis d's
 /// stride is (the sizes below it) times one slice. A size-1 axis advances
@@ -105,32 +162,32 @@ inline bool dense_batch_strides(const int64_t* size, const int64_t* stride, int 
 /// matrix. A row bias would have to be re-indexed by the local row, so it
 /// declines the fold; a broadcast (stride-zero) residual or activation would
 /// too.
-inline bool fold_broadcast_batch(DenseGemmCall& call)
+inline bool fold_broadcast_batch(GemmParams& p)
 {
-    if (call.batch <= 1 || call.batch_rank <= 0 || call.bias_row || call.m <= 0) {
+    if (p.batch <= 1 || p.batch_rank <= 0 || p.epi.bias_row || p.m <= 0) {
         return false;
     }
-    for (int d = 0; d < call.batch_rank; ++d) {
-        if (call.b_bstr[d] != 0) {
+    for (int d = 0; d < p.batch_rank; ++d) {
+        if (p.b_bstr[d] != 0) {
             return false;
         }
     }
-    const int64_t m = call.m;
-    if (!dense_batch_strides(call.bsize, call.a_bstr, call.batch_rank, m, call.lda) ||
-        !dense_batch_strides(call.bsize, call.c_bstr, call.batch_rank, m, call.ldc)) {
+    const int64_t m = p.m;
+    if (!dense_batch_strides(p.bsize, p.a_bstr, p.batch_rank, m, p.lda) ||
+        !dense_batch_strides(p.bsize, p.c_bstr, p.batch_rank, m, p.ldc)) {
         return false;
     }
-    if (call.residual != nullptr &&
-        !dense_batch_strides(call.bsize, call.r_bstr, call.batch_rank, m, call.ldr)) {
+    if (p.epi.residual != nullptr &&
+        !dense_batch_strides(p.bsize, p.r_bstr, p.batch_rank, m, p.epi.ldr)) {
         return false;
     }
-    const int64_t total = m * call.batch;
+    const int64_t total = m * p.batch;
     if (total > (int64_t{1} << 30)) {
         return false;
     }
-    call.m = int(total);
-    call.batch = 1;
-    call.batch_rank = 0;
+    p.m = int(total);
+    p.batch = 1;
+    p.batch_rank = 0;
     return true;
 }
 

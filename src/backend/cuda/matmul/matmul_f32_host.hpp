@@ -15,7 +15,7 @@ namespace nnops::backend::cuda {
 
 /// The pose the f32 kernel covers: an f32 destination and a batch axis whose
 /// strides may be zero for a broadcast operand.
-struct F32Call : DenseGemmCall {
+struct F32Call : GemmParams {
     /// A arrives `[M, K]` row-major unless this is set, in which case it is
     /// `[K, M]` and `lda` is that storage's row stride.
     bool trans_a = false;

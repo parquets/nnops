@@ -592,7 +592,7 @@ template <class S> bool f32_prepare()
 }
 
 /// The device block the kernels read, from the host call.
-inline F32Params f32_params_from(const F32Call& call) { return dense_params_from(call); }
+inline F32Params f32_params_from(const F32Call& call) { return call; }
 
 template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
 {

@@ -221,7 +221,7 @@ if(NNOPS_BUILD_CUDA)
         # llama.cpp Q4_0/Q4_1/Q8_0 block stream.
         backend/cuda/matmul/matmul_q4.cu
         backend/cuda/matmul/matmul_f32.cu
-        backend/cuda/matmul/matmul_i8_ptx.cu
+        backend/cuda/matmul/matmul_i8.cu
         backend/cuda/conv/conv2d.cu
         backend/cuda/conv/conv2d_i8.cu
         backend/cuda/conv/transpose_conv2d.cu
@@ -330,7 +330,7 @@ if(NNOPS_BUILD_CUDA)
         ${CMAKE_SOURCE_DIR}/include)
     target_compile_options(nnops_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda>)
-    # A fat translation unit -- matmul_i8_ptx.cu carries three tiles x four poses
+    # A fat translation unit -- matmul_i8.cu carries three tiles x four poses
     # x two element types x two destination families -- spends nearly all of its
     # wall clock in cicc's optimizer, which split compilation spreads over the
     # machine. Four threads, not 0 (all CPUs): the build runs several TUs at once

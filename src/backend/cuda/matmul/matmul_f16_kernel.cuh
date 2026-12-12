@@ -1881,7 +1881,7 @@ template <class S, class Elem, bool Pipe = false> bool f16_prepare()
 inline F16Params f16_params_from(const F16Call& call)
 {
     F16Params q;
-    static_cast<DenseGemmParams&>(q) = dense_params_from(call);
+    static_cast<GemmParams&>(q) = call;
     return q;
 }
 
