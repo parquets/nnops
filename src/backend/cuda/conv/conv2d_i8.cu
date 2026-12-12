@@ -925,47 +925,38 @@ inline void conv_i8_reduce(ConvParams& p, detail::GemmWorkspace ws, cudaStream_t
     detail::gemm_workspace_free(ws, stream);
 }
 
-template <class AElem> void launch_conv_i8(ConvParams& p, cudaStream_t stream)
+/// One tile's split workspace, grid and reduce pass. Eight k tiles a split: the
+/// two-tile pipeline prologue is then at most a quarter of it. At four the cut
+/// measured 0.88x on 28x28x128 k3.
+template <class S, class AElem>
+inline void conv_i8_tile(ConvParams& p, cudaStream_t stream)
 {
-    // A group narrower than the wide tile would waste half its MMA work, so the
-    // 64-channel shape keeps the layers that have exactly that.
-    if (p.ocg >= ConvShapeI8Wide::BN) {
-        using S = ConvShapeI8Wide;
-        constexpr int smem = S::kSmemBytes;
-        auto kernel = conv_gemm_i8_kernel<S, AElem>;
-        static const cudaError_t cfg =
-            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        (void)cfg;
-        // Eight k tiles a split: the two-tile pipeline prologue is then at
-        // most a quarter of it. At four the cut measured 0.88x on 28x28x128 k3.
-        const detail::GemmWorkspace ws = conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4,
-                                                              stream, 8);
-        p.partial_i32 = reinterpret_cast<int32_t*>(p.partial);
-        dim3 grid(unsigned((p.oh * p.ow + S::BM - 1) / S::BM),
-                  unsigned((p.ocg + S::BN - 1) / S::BN),
-                  unsigned(p.batch * p.groups * p.k_splits));
-        kernel<<<grid, S::threads, smem, stream>>>(p);
-        if (p.k_splits > 1) {
-            conv_i8_reduce(p, ws, stream);
-        }
-        return;
-    }
-    using S = ConvShapeI8;
     constexpr int smem = S::kSmemBytes;
     auto kernel = conv_gemm_i8_kernel<S, AElem>;
     static const cudaError_t cfg =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
 
-    const detail::GemmWorkspace ws = conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4,
-                                                          stream, 8);
+    const detail::GemmWorkspace ws =
+        conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4, stream, 8);
     p.partial_i32 = reinterpret_cast<int32_t*>(p.partial);
-    dim3 grid(unsigned((p.oh * p.ow + S::BM - 1) / S::BM),
-              unsigned((p.ocg + S::BN - 1) / S::BN),
-              unsigned(p.batch * p.groups * p.k_splits));
+    const dim3 grid(unsigned((p.oh * p.ow + S::BM - 1) / S::BM),
+                    unsigned((p.ocg + S::BN - 1) / S::BN),
+                    unsigned(p.batch * p.groups * p.k_splits));
     kernel<<<grid, S::threads, smem, stream>>>(p);
     if (p.k_splits > 1) {
         conv_i8_reduce(p, ws, stream);
+    }
+}
+
+template <class AElem> void launch_conv_i8(ConvParams& p, cudaStream_t stream)
+{
+    // A group narrower than the wide tile would waste half its MMA work, so the
+    // 64-channel shape keeps the layers that have exactly that.
+    if (p.ocg >= ConvShapeI8Wide::BN) {
+        conv_i8_tile<ConvShapeI8Wide, AElem>(p, stream);
+    } else {
+        conv_i8_tile<ConvShapeI8, AElem>(p, stream);
     }
 }
 
@@ -1035,62 +1026,12 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
 
     ConvParams p;
-    p.batch = static_cast<int>(act.shape(0));
-    p.ic = static_cast<int>(act.shape(3));
-    p.ih = static_cast<int>(act.shape(1));
-    p.iw = static_cast<int>(act.shape(2));
-    p.oc = static_cast<int>(output.shape(3));
-    p.oh = static_cast<int>(output.shape(1));
-    p.ow = static_cast<int>(output.shape(2));
-    p.groups = static_cast<int>(attrs.groups);
     // A blob's descriptor leads with OC, so the reduction's channel count comes
-    // from the activation; a raw weight carries it on its third axis.
-    p.icg = w_packed ? p.ic / p.groups : static_cast<int>(wgt.shape(2));
-    p.ocg = p.oc / p.groups;
-    p.kh = static_cast<int>(attrs.kernel_size[0]);
-    p.kw = static_cast<int>(attrs.kernel_size[1]);
-    p.sh = static_cast<int>(attrs.stride[0]);
-    p.sw = static_cast<int>(attrs.stride[1]);
-    p.dh = static_cast<int>(attrs.dilation[0]);
-    p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(pad_begin(attrs, 0));
-    p.pw = static_cast<int>(pad_begin(attrs, 1));
-
-    p.in_batch = act.stride_elems(0);
-    p.in_c = act.stride_elems(3);
-    p.in_h = act.stride_elems(1);
-    p.in_w = act.stride_elems(2);
-    const int64_t esz = static_cast<int64_t>(data_type_size(output.data_type()));
-    (void)esz;
-    p.out_batch = output.stride_elems(0);
-    p.out_c = output.stride_elems(3);
-    p.out_h = output.stride_elems(1);
-    p.out_w = output.stride_elems(2);
-
-    p.input = act.ptr<void>();
-    p.weight = wgt.ptr<void>();
-    p.output = output.ptr<void>();
-    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-
-    p.epilogue = attrs.epilogue.type;
-    p.ep_alpha = attrs.epilogue.alpha;
-    p.ep_beta = attrs.epilogue.beta;
-    p.min_clip = attrs.epilogue.min_clip;
-    p.max_clip = attrs.epilogue.max_clip;
-    p.qdq = make_qdq_stage(attrs.epilogue);
-    p.add_to = false;
-
-    // HWIO [KH][KW][IC/G][OC]: n is innermost, k is not contiguous. A blob has
-    // no such axes -- its descriptor is [OC, ...] -- so the gather's strides are
-    // only meaningful on the raw arm.
-    if (!w_packed) {
-        p.w_kh = wgt.stride_elems(0);
-        p.w_kw = wgt.stride_elems(1);
-        p.w_ic = wgt.stride_elems(2);
-        p.w_n = wgt.stride_elems(3);
-        p.w_k_dense = p.w_n == 1 && p.w_ic == p.oc && p.w_kw == int64_t(p.icg) * p.oc &&
-                      p.w_kh == int64_t(p.kw) * p.icg * p.oc;
-    }
+    // from the activation; a raw weight carries it on its third axis. A blob
+    // also has no HWIO axes, so the gather strides stay untouched.
+    const int icg = w_packed ? static_cast<int>(act.shape(3)) / static_cast<int>(attrs.groups)
+                             : static_cast<int>(wgt.shape(2));
+    conv_fill_geometry(p, attrs, act, wgt, output, bias, icg, /*hwio_weight=*/!w_packed);
     p.weight_vec = false;
 
     ConvI8PackGeom pack_geom;
@@ -1116,8 +1057,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     p.fill_vec = p.in_c == 1 && p.icg % kGroup == 0 && (p.in_w % 16 == 0) &&
                  (reinterpret_cast<uintptr_t>(p.input) % 16 == 0);
 
-    if (conv_offset_span(p) >= (int64_t(1) << 30) || p.batch * p.groups > 65535 ||
-        (p.ocg + 63) / 64 > 65535 || p.ocg <= 0) {
+    if (!conv_grid_ok(p) || (p.ocg + 63) / 64 > 65535) {
         return unsupported("offset span");
     }
 

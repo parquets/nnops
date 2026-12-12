@@ -53,43 +53,7 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     }
 
     C3Params p;
-    p.id = static_cast<int>(act.shape(1));
-    p.ih = static_cast<int>(act.shape(2));
-    p.iw = static_cast<int>(act.shape(3));
-    p.ic = static_cast<int>(act.shape(4));
-    p.od = static_cast<int>(output.shape(1));
-    p.oh = static_cast<int>(output.shape(2));
-    p.ow = static_cast<int>(output.shape(3));
-    p.oc = static_cast<int>(output.shape(4));
-
-    p.kd = static_cast<int>(attrs.kernel_size[0]);
-    p.kh = static_cast<int>(attrs.kernel_size[1]);
-    p.kw = static_cast<int>(attrs.kernel_size[2]);
-    p.sd = static_cast<int>(attrs.stride[0]);
-    p.sh = static_cast<int>(attrs.stride[1]);
-    p.sw = static_cast<int>(attrs.stride[2]);
-    p.dd = static_cast<int>(attrs.dilation[0]);
-    p.dh = static_cast<int>(attrs.dilation[1]);
-    p.dw = static_cast<int>(attrs.dilation[2]);
-    p.pd = static_cast<int>(pad_begin(attrs, 0));
-    p.ph = static_cast<int>(pad_begin(attrs, 1));
-    p.pw = static_cast<int>(pad_begin(attrs, 2));
-
-    p.groups = static_cast<int>(attrs.groups);
-    p.icg = static_cast<int>(wgt.shape(3));
-    p.ocg = p.oc / p.groups;
-    p.m = int64_t(p.od) * p.oh * p.ow;
-
-    p.in_batch = act.stride_elems(0);
-    p.in_d = act.stride_elems(1);
-    p.in_h = act.stride_elems(2);
-    p.in_w = act.stride_elems(3);
-    p.in_c = act.stride_elems(4);
-    p.out_batch = output.stride_elems(0);
-    p.out_d = output.stride_elems(1);
-    p.out_h = output.stride_elems(2);
-    p.out_w = output.stride_elems(3);
-    p.out_c = output.stride_elems(4);
+    c3_fill_geometry(p, attrs, act, wgt, output, bias, static_cast<int>(wgt.shape(3)), 0);
 
     // DHWIO [KD][KH][KW][IC/G][OC].
     p.w_kd = wgt.stride_elems(0);
@@ -109,36 +73,10 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     p.w_vec = p.w_oc == 1 && p.ocg % ch == 0 && p.w_ic % ch == 0 && p.w_kd % ch == 0 &&
               reinterpret_cast<uintptr_t>(p.w) % 16 == 0;
 
-    p.in = act.ptr<void>();
-    p.w = wgt.ptr<void>();
-    p.out = output.ptr<void>();
-    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-
-    p.ep = attrs.epilogue.type;
-    p.ep_alpha = attrs.epilogue.alpha;
-    p.ep_beta = attrs.epilogue.beta;
-    p.min_clip = attrs.epilogue.min_clip;
-    p.max_clip = attrs.epilogue.max_clip;
-    p.qdq = make_qdq_stage(attrs.epilogue);
-    p.add_to = attrs.add_to ? 1 : 0;
     p.pre_act = 0; // Conv3D has one add_to order: the residual after the epilogue
 
-    const int64_t k = int64_t(p.icg) * p.kd * p.kh * p.kw;
-    if (p.icg <= 0 || p.ocg <= 0 || p.m <= 0 || k <= 0 || k > INT_MAX || p.groups <= 0 ||
-        p.kd <= 0 || p.kh <= 0 || p.kw <= 0 || p.sd <= 0 || p.sh <= 0 || p.sw <= 0 ||
-        p.dd <= 0 || p.dh <= 0 || p.dw <= 0) {
-        return Status::unsupported;
-    }
-    if (int64_t(act.shape(0)) * p.groups > 65535) {
-        return Status::unsupported;
-    }
-    // The gather's offsets are 32-bit: a slice whose span leaves the int range
-    // would wrap, so it is refused rather than run.
-    if (int64_t(p.id) * p.in_d > (int64_t(1) << 30) ||
-        int64_t(p.ih) * p.in_h > (int64_t(1) << 30) ||
-        int64_t(p.ic) * p.in_c > (int64_t(1) << 30) ||
-        int64_t(p.od) * p.out_d > (int64_t(1) << 30) ||
-        int64_t(p.oc) * p.out_c > (int64_t(1) << 30)) {
+    // The gather's offsets are 32-bit, and the grid's z axis is 16-bit.
+    if (!c3_geometry_ok(p, act.shape(0))) {
         return Status::unsupported;
     }
 

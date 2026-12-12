@@ -25,8 +25,11 @@
 #include <limits>
 
 namespace nnops::backend::cuda {
-namespace {
 
+/// The parameter block every 2-D convolution route reads: Conv2D's float and
+/// quantized families, and the transposed routes' residue classes (which add
+/// only `classes` to it). Pointer fields are the operator's; strides are in
+/// elements, and the batch/group index rides blockIdx.z.
 struct ConvParams {
     const void* input = nullptr;
     const void* weight = nullptr;
@@ -102,7 +105,13 @@ struct ConvParams {
     /// the fp epilogue reads through `bias_half`.
     bool bias_int = false;
     bool bias_half = false;
+
+    /// SH·SW residue classes, the transposed routes' blockIdx.z axis.
+    int classes = 1;
 };
+
+namespace {
+
 
 /// The largest element offset the fills form inside one group slice of the
 /// activation: a tap reaches KH rows and KW columns past the output's own
@@ -117,6 +126,84 @@ struct ConvParams {
 inline int64_t conv_offset_span(const ConvParams& p)
 {
     return (int64_t(p.ih) + p.kh * p.dh) * (int64_t(p.iw) + p.kw * p.dw) * p.ic;
+}
+
+/// The geometry, the epilogue and the addressing every 2-D route fills from its
+/// operator attributes. `icg` is the group's reduction channel count (the packed
+/// blob carries it on its descriptor, a raw weight on its third axis; 0 derives
+/// it from the geometry). `hwio_weight` fills the HWIO strides and the k-dense
+/// test -- a blob or TransposeConv2D's [IC][OC/G][KH][KW] order sets its own.
+/// The fill-width and vector tests stay with the callers: their element width
+/// and k-group differ.
+template <class Attrs>
+inline void conv_fill_geometry(ConvParams& p, const Attrs& attrs, const TensorView& act,
+                               const TensorView& wgt, TensorView& output, const TensorView* bias,
+                               int icg, bool hwio_weight = true)
+{
+    p.batch = static_cast<int>(act.shape(0));
+    p.ic = static_cast<int>(act.shape(3));
+    p.ih = static_cast<int>(act.shape(1));
+    p.iw = static_cast<int>(act.shape(2));
+    p.oc = static_cast<int>(output.shape(3));
+    p.oh = static_cast<int>(output.shape(1));
+    p.ow = static_cast<int>(output.shape(2));
+    p.groups = static_cast<int>(attrs.groups);
+    p.icg = icg > 0 ? icg : (p.groups > 0 ? p.ic / p.groups : 0);
+    p.ocg = p.groups > 0 ? p.oc / p.groups : 0;
+
+    p.kh = static_cast<int>(attrs.kernel_size[0]);
+    p.kw = static_cast<int>(attrs.kernel_size[1]);
+    p.sh = static_cast<int>(attrs.stride[0]);
+    p.sw = static_cast<int>(attrs.stride[1]);
+    p.dh = static_cast<int>(attrs.dilation[0]);
+    p.dw = static_cast<int>(attrs.dilation[1]);
+    p.ph = static_cast<int>(pad_begin(attrs, 0));
+    p.pw = static_cast<int>(pad_begin(attrs, 1));
+
+    p.in_batch = act.stride_elems(0);
+    p.in_c = act.stride_elems(3);
+    p.in_h = act.stride_elems(1);
+    p.in_w = act.stride_elems(2);
+    p.out_batch = output.stride_elems(0);
+    p.out_c = output.stride_elems(3);
+    p.out_h = output.stride_elems(1);
+    p.out_w = output.stride_elems(2);
+
+    p.input = act.ptr<void>();
+    p.weight = wgt.ptr<void>();
+    p.output = output.ptr<void>();
+    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+
+    p.epilogue = attrs.epilogue.type;
+    p.ep_alpha = attrs.epilogue.alpha;
+    p.ep_beta = attrs.epilogue.beta;
+    p.min_clip = attrs.epilogue.min_clip;
+    p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
+    p.add_to = attrs.add_to;
+    p.pre_act = false;
+    if constexpr (requires { attrs.residual_pre_activation; }) {
+        p.pre_act = attrs.add_to && attrs.residual_pre_activation;
+    }
+
+    // HWIO [KH][KW][IC/G][OC]. A padded weight is not k-contiguous, so the
+    // k-flattened (N, K) view only exists when w_k_dense holds.
+    if (hwio_weight) {
+        p.w_kh = wgt.stride_elems(0);
+        p.w_kw = wgt.stride_elems(1);
+        p.w_ic = wgt.stride_elems(2);
+        p.w_n = wgt.stride_elems(3);
+        p.w_k_dense = p.w_n == 1 && p.w_ic == p.oc && p.w_kw == int64_t(p.icg) * p.oc &&
+                      p.w_kh == int64_t(p.kw) * p.icg * p.oc;
+    }
+}
+
+/// The bounds the 32-bit fill addressing and the grid share. Each family adds
+/// its own axis limit on top.
+inline bool conv_grid_ok(const ConvParams& p)
+{
+    return conv_offset_span(p) < (int64_t(1) << 30) && p.batch * p.groups <= 65535 && p.ocg > 0 &&
+           p.icg > 0;
 }
 
 /// The rows of an A tile one thread feeds on the channel-vector walk, and
@@ -162,7 +249,7 @@ constexpr int conv_rows_per_thread()
     return bM / (Threads / (bK / kGroup));
 }
 
-template <class Elem, int Threads, int bM, int bK>
+template <class Elem, int Threads, int bM, int bK, bool Permute = true>
 __device__ inline ConvRows conv_rows(const ConvParams& p, int pixel0)
 {
     constexpr int kGroup = 16 / int(sizeof(Elem)); // one 16 B vector of k
@@ -180,7 +267,8 @@ __device__ inline ConvRows conv_rows(const ConvParams& p, int pixel0)
         if (i >= r.count) {
             break;
         }
-        const int row = conv_fill_row<groups>(base + i * step);
+        const int lane = base + i * step;
+        const int row = Permute ? conv_fill_row<groups>(lane) : lane;
         const int pixel = pixel0 + row;
         const int oh = pixel / p.ow;
         const int ow = pixel - oh * p.ow;

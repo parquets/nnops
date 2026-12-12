@@ -65,52 +65,6 @@ __device__ inline Elem tconv_weight(const ConvParams& p, const Elem* base, int n
                 int64_t(kw) * p.w_kw];
 }
 
-/// The rows of an A tile one thread feeds on the channel-vector walk, and
-/// the two pixel coordinates each of them starts from. The thread-to-(row,
-/// k-group) mapping is fixed for the whole kernel, so the division that turns a
-/// pixel into (oh, ow) is paid once, and `oh0`/`ow0` already carry the class's
-/// input origin: a tap is then one add.
-struct ConvRows {
-    static constexpr int kMax = 4;
-    int count = 0;
-    int row[kMax] = {};
-    int off[kMax] = {}; // (oh·sh − ph)·in_h + (ow·sw − pw)·in_w
-    int oh0[kMax] = {};
-    int ow0[kMax] = {};
-    int ok[kMax] = {};
-};
-
-template <class Elem, int Threads, int bM, int bK>
-__device__ inline ConvRows conv_rows(const ConvParams& p, int pixel0)
-{
-    constexpr int kGroup = 16 / int(sizeof(Elem)); // one 16 B vector of k
-    constexpr int groups = bK / kGroup;
-    constexpr int step = Threads / groups;
-    static_assert(bM % step == 0 && bM / step <= ConvRows::kMax,
-                  "the row walk has to fit ConvRows");
-    const int M = p.oh * p.ow;
-    const int row0 = int(threadIdx.x) / groups;
-
-    ConvRows r;
-    r.count = bM / step;
-#pragma unroll
-    for (int i = 0; i < ConvRows::kMax; ++i) {
-        if (i >= r.count) {
-            break;
-        }
-        const int row = row0 + i * step;
-        const int pixel = pixel0 + row;
-        const int oh = pixel / p.ow;
-        const int ow = pixel - oh * p.ow;
-        r.row[i] = row;
-        r.oh0[i] = oh * p.sh - p.ph;
-        r.ow0[i] = ow * p.sw - p.pw;
-        r.off[i] = r.oh0[i] * int(p.in_h) + r.ow0[i] * int(p.in_w);
-        r.ok[i] = pixel < M;
-    }
-    return r;
-}
-
 /// The vector fill, one 16 B vector per (row, k-group): k is the innermost
 /// axis, so a group of `kGroup` consecutive k is a run of whole channels
 /// inside a single tap -- contiguous in the activation and in the shared tile,
@@ -262,7 +216,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
     // keeps every offset it forms inside int).
     Elem const* in = static_cast<Elem const*>(p.input) + in_base;
-    const ConvRows rows = conv_rows<Elem, S::threads, BM, BK>(p, m0);
+    const ConvRows rows = conv_rows<Elem, S::threads, BM, BK, false>(p, m0);
 
     const int tid = int(threadIdx.x);
     const int warp = tid / 32;
@@ -439,7 +393,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
     // keeps every offset it forms inside int).
     Elem const* in = static_cast<Elem const*>(p.input) + in_base;
-    const ConvRows rows = conv_rows<Elem, S::threads, BM, BK>(p, m0);
+    const ConvRows rows = conv_rows<Elem, S::threads, BM, BK, false>(p, m0);
 
     const int tid = int(threadIdx.x);
     const int warp = tid / 32;
@@ -665,48 +619,7 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
         return Status::unsupported;
     }
     ConvParams p;
-    p.batch = static_cast<int>(act.shape(0));
-    p.ic = static_cast<int>(act.shape(3));
-    p.ih = static_cast<int>(act.shape(1));
-    p.iw = static_cast<int>(act.shape(2));
-    p.oc = static_cast<int>(output.shape(3));
-    p.oh = static_cast<int>(output.shape(1));
-    p.ow = static_cast<int>(output.shape(2));
-    p.groups = static_cast<int>(attrs.groups);
-    p.icg = p.ic / p.groups;
-    p.ocg = p.oc / p.groups;
-
-    p.kh = static_cast<int>(attrs.kernel_size[0]);
-    p.kw = static_cast<int>(attrs.kernel_size[1]);
-    p.sh = static_cast<int>(attrs.stride[0]);
-    p.sw = static_cast<int>(attrs.stride[1]);
-    p.dh = static_cast<int>(attrs.dilation[0]);
-    p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(pad_begin(attrs, 0));
-    p.pw = static_cast<int>(pad_begin(attrs, 1));
-
-    p.in_batch = act.stride_elems(0);
-    p.in_c = act.stride_elems(3);
-    p.in_h = act.stride_elems(1);
-    p.in_w = act.stride_elems(2);
-    p.out_batch = output.stride_elems(0);
-    p.out_c = output.stride_elems(3);
-    p.out_h = output.stride_elems(1);
-    p.out_w = output.stride_elems(2);
-
-    p.input = act.ptr<void>();
-    p.weight = wgt.ptr<void>();
-    p.output = output.ptr<void>();
-    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-
-    p.epilogue = attrs.epilogue.type;
-    p.ep_alpha = attrs.epilogue.alpha;
-    p.ep_beta = attrs.epilogue.beta;
-    p.min_clip = attrs.epilogue.min_clip;
-    p.max_clip = attrs.epilogue.max_clip;
-    p.qdq = make_qdq_stage(attrs.epilogue);
-    p.add_to = attrs.add_to;
-    p.pre_act = attrs.add_to && attrs.residual_pre_activation;
+    conv_fill_geometry(p, attrs, act, wgt, output, bias, 0, /*hwio_weight=*/false);
 
     // The weight is [IC][OC/G][KH][KW].
     p.w_ic = wgt.stride_elems(0);

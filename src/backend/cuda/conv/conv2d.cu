@@ -1299,6 +1299,23 @@ inline void conv_reduce(ConvParams& p, detail::GemmWorkspace ws, cudaStream_t st
     detail::gemm_workspace_free(ws, stream);
 }
 
+/// The split workspace, the grid, the launch and the reduce pass every tile
+/// shares. The caller keeps its own shared-memory opt-in, which is cached per
+/// kernel instantiation.
+template <class S, class Elem, class Kernel>
+inline void conv_launch_tile(Kernel kernel, ConvParams& p, cudaStream_t stream, int smem,
+                             int wave_div, int min_tiles = 4, int min_k = 0)
+{
+    const detail::GemmWorkspace ws =
+        conv_split_workspace(p, S::BM, S::BN, S::BK, smem, wave_div, stream, min_tiles, min_k);
+    const dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
+                    p.batch * p.groups * p.k_splits);
+    kernel<<<grid, S::threads, smem, stream>>>(p);
+    if (p.k_splits > 1) {
+        conv_reduce<Elem>(p, ws, stream);
+    }
+}
+
 template <class Elem, class S, int Epi>
 inline void launch_conv_h_as(ConvParams& p, cudaStream_t stream)
 {
@@ -1314,14 +1331,30 @@ inline void launch_conv_h_as(ConvParams& p, cudaStream_t stream)
     // 11.8 -> 19.3 TFLOPS, 28x28x256 k3 s2 10.0 -> 14.2 -- while a shallow one
     // loses by it (56x56x64 k3, 9 k tiles, 13.5 -> 9.7 at two splits) because the
     // two-tile prologue and the f32 plane are what a split buys.
-    const detail::GemmWorkspace ws =
-        conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 2, stream, 4, 24);
-    dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
-              p.batch * p.groups * p.k_splits);
-    kernel<<<grid, S::threads, smem, stream>>>(p);
-    if (p.k_splits > 1) {
-        conv_reduce<Elem>(p, ws, stream);
+    conv_launch_tile<S, Elem>(kernel, p, stream, smem, 2, 4, 24);
+}
+
+/// Run `f(tag)` for the epilogue tag the params select. Every launch site runs
+/// the same switch; only the instantiation it names differs.
+template <class F>
+inline void conv_epi_switch(const ConvParams& p, F&& f)
+{
+    switch (conv_epi_tag(p)) {
+    case kConvEpiNone: f(std::integral_constant<int, kConvEpiNone>{}); break;
+    case kConvEpiRelu: f(std::integral_constant<int, kConvEpiRelu>{}); break;
+    case kConvEpiRelu6: f(std::integral_constant<int, kConvEpiRelu6>{}); break;
+    case kConvEpiHardSwish: f(std::integral_constant<int, kConvEpiHardSwish>{}); break;
+    default: f(std::integral_constant<int, kConvEpiGeneral>{}); break;
     }
+}
+
+/// Launch the f16/bf16 tile `S` with the epilogue the params select.
+template <class Elem, class S>
+inline void conv_run_h(ConvParams& p, cudaStream_t stream)
+{
+    conv_epi_switch(p, [&](auto tag) {
+        launch_conv_h_as<Elem, S, decltype(tag)::value>(p, stream);
+    });
 }
 
 /// The reduction depth past which the other arm wins its turn.
@@ -1379,34 +1412,14 @@ inline void launch_conv_h_direct_as(ConvParams& p, cudaStream_t stream)
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
 
-    const detail::GemmWorkspace ws = conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4, stream);
-    dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
-              p.batch * p.groups * p.k_splits);
-    kernel<<<grid, S::threads, smem, stream>>>(p);
-    if (p.k_splits > 1) {
-        conv_reduce<Elem>(p, ws, stream);
-    }
+    conv_launch_tile<S, Elem>(kernel, p, stream, smem, 4);
 }
 
 template <class Elem> inline void launch_conv_h_direct(ConvParams& p, cudaStream_t stream)
 {
-    switch (conv_epi_tag(p)) {
-    case kConvEpiNone:
-        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiNone>(p, stream);
-        break;
-    case kConvEpiRelu:
-        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiRelu>(p, stream);
-        break;
-    case kConvEpiRelu6:
-        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiRelu6>(p, stream);
-        break;
-    case kConvEpiHardSwish:
-        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiHardSwish>(p, stream);
-        break;
-    default:
-        launch_conv_h_direct_as<Elem, ConvShapeHDirect, kConvEpiGeneral>(p, stream);
-        break;
-    }
+    conv_epi_switch(p, [&](auto tag) {
+        launch_conv_h_direct_as<Elem, ConvShapeHDirect, decltype(tag)::value>(p, stream);
+    });
 }
 
 template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
@@ -1436,104 +1449,28 @@ template <class Elem> void launch_conv_h(ConvParams& p, cudaStream_t stream)
     // carry the extra blocks: the shallow row (see its note).
     if (conv_k_depth(p) <= kConvShallowK && int64_t(p.oh) * p.ow >= 4096 &&
         (p.sh > 1 || p.sw > 1) && p.ocg > 0 && p.ocg <= 64) {
-        switch (conv_epi_tag(p)) {
-        case kConvEpiNone:
-            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiNone>(p, stream);
-            return;
-        case kConvEpiRelu:
-            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiRelu>(p, stream);
-            return;
-        case kConvEpiRelu6:
-            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiRelu6>(p, stream);
-            return;
-        case kConvEpiHardSwish:
-            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiHardSwish>(p, stream);
-            return;
-        default:
-            launch_conv_h_as<Elem, ConvShapeHShallow, kConvEpiGeneral>(p, stream);
-            return;
-        }
+        conv_run_h<Elem, ConvShapeHShallow>(p, stream);
+        return;
     }
     // An output-channel count under the 64-wide tile: a 32-wide n tile leaves
     // no dead n half (the mma and the filter panel both halve), and four warps
     // a block still fill the plane.
     if (p.ocg > 0 && p.ocg <= ConvShapeHNarrow::BN) {
-        switch (conv_epi_tag(p)) {
-        case kConvEpiNone:
-            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiNone>(p, stream);
-            return;
-        case kConvEpiRelu:
-            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiRelu>(p, stream);
-            return;
-        case kConvEpiRelu6:
-            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiRelu6>(p, stream);
-            return;
-        case kConvEpiHardSwish:
-            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiHardSwish>(p, stream);
-            return;
-        default:
-            launch_conv_h_as<Elem, ConvShapeHNarrow, kConvEpiGeneral>(p, stream);
-            return;
-        }
+        conv_run_h<Elem, ConvShapeHNarrow>(p, stream);
+        return;
     }
     // A plane that still fills the machine at 128 pixels a block, over a
     // reduction long enough to carry the tile's prologue.
     const bool wide = int64_t(p.oh) * p.ow >= kConvWidePixels && conv_k_depth(p) >= kConvWideK;
     if (wide) {
-        switch (conv_epi_tag(p)) {
-        case kConvEpiNone:
-            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiNone>(p, stream);
-            return;
-        case kConvEpiRelu:
-            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiRelu>(p, stream);
-            return;
-        case kConvEpiRelu6:
-            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiRelu6>(p, stream);
-            return;
-        case kConvEpiHardSwish:
-            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiHardSwish>(p, stream);
-            return;
-        default:
-            launch_conv_h_as<Elem, ConvShapeHWide, kConvEpiGeneral>(p, stream);
-            return;
-        }
+        conv_run_h<Elem, ConvShapeHWide>(p, stream);
+        return;
     }
     if (conv_wants_deep(p)) {
-        switch (conv_epi_tag(p)) {
-        case kConvEpiNone:
-            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiNone>(p, stream);
-            return;
-        case kConvEpiRelu:
-            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiRelu>(p, stream);
-            return;
-        case kConvEpiRelu6:
-            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiRelu6>(p, stream);
-            return;
-        case kConvEpiHardSwish:
-            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiHardSwish>(p, stream);
-            return;
-        default:
-            launch_conv_h_as<Elem, ConvShapeHDeep, kConvEpiGeneral>(p, stream);
-            return;
-        }
+        conv_run_h<Elem, ConvShapeHDeep>(p, stream);
+        return;
     }
-    switch (conv_epi_tag(p)) {
-    case kConvEpiNone:
-        launch_conv_h_as<Elem, ConvShapeH, kConvEpiNone>(p, stream);
-        break;
-    case kConvEpiRelu:
-        launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu>(p, stream);
-        break;
-    case kConvEpiRelu6:
-        launch_conv_h_as<Elem, ConvShapeH, kConvEpiRelu6>(p, stream);
-        break;
-    case kConvEpiHardSwish:
-        launch_conv_h_as<Elem, ConvShapeH, kConvEpiHardSwish>(p, stream);
-        break;
-    default:
-        launch_conv_h_as<Elem, ConvShapeH, kConvEpiGeneral>(p, stream);
-        break;
-    }
+    conv_run_h<Elem, ConvShapeH>(p, stream);
 }
 
 template <class S, int Epi> inline void launch_conv_f_as(ConvParams& p, cudaStream_t stream)
@@ -1544,13 +1481,7 @@ template <class S, int Epi> inline void launch_conv_f_as(ConvParams& p, cudaStre
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
 
-    const detail::GemmWorkspace ws = conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 2, stream);
-    dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
-              p.batch * p.groups * p.k_splits);
-    kernel<<<grid, S::threads, smem, stream>>>(p);
-    if (p.k_splits > 1) {
-        conv_reduce<float>(p, ws, stream);
-    }
+    conv_launch_tile<S, float>(kernel, p, stream, smem, 2);
 }
 
 inline void launch_conv_f(ConvParams& p, cudaStream_t stream)
@@ -1559,13 +1490,9 @@ inline void launch_conv_f(ConvParams& p, cudaStream_t stream)
         launch_conv_f_as<ConvShapeFDeep, kConvEpiGeneral>(p, stream);
         return;
     }
-    switch (conv_epi_tag(p)) {
-    case kConvEpiNone: launch_conv_f_as<ConvShapeF, kConvEpiNone>(p, stream); break;
-    case kConvEpiRelu: launch_conv_f_as<ConvShapeF, kConvEpiRelu>(p, stream); break;
-    case kConvEpiRelu6: launch_conv_f_as<ConvShapeF, kConvEpiRelu6>(p, stream); break;
-    case kConvEpiHardSwish: launch_conv_f_as<ConvShapeF, kConvEpiHardSwish>(p, stream); break;
-    default: launch_conv_f_as<ConvShapeF, kConvEpiGeneral>(p, stream); break;
-    }
+    conv_epi_switch(p, [&](auto tag) {
+        launch_conv_f_as<ConvShapeF, decltype(tag)::value>(p, stream);
+    });
 }
 
 /// Where the two engines cross, measured on the pointwise shapes in both
@@ -1791,16 +1718,10 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
     p.lda = ic;
     p.ldb = fws.ptr != nullptr ? ic : oc;
     p.ldc = oc;
+    p.epi = gemm_epilogue(attrs.epilogue);
     p.epi.alpha = 1.0f;
     p.epi.beta = 0.0f;
     p.epi.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-    p.epi.bias_row = false;
-    p.epi.type = attrs.epilogue.type;
-    p.epi.ep_alpha = attrs.epilogue.alpha;
-    p.epi.ep_beta = attrs.epilogue.beta;
-    p.epi.min_clip = attrs.epilogue.min_clip;
-    p.epi.max_clip = attrs.epilogue.max_clip;
-    p.epi.qdq = make_qdq_stage(attrs.epilogue);
     // add_to reads the destination back after the activation, which is exactly
     // what the dense epilogue's residual pointer does. The pre-activation form
     // is the epilogue's beta slot instead: it adds `beta * C` before the clamp
@@ -1869,62 +1790,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
 
     ConvParams p;
-    p.batch = static_cast<int>(act.shape(0));
-    p.ic = static_cast<int>(act.shape(3));
-    p.ih = static_cast<int>(act.shape(1));
-    p.iw = static_cast<int>(act.shape(2));
-    p.oc = static_cast<int>(output.shape(3));
-    p.oh = static_cast<int>(output.shape(1));
-    p.ow = static_cast<int>(output.shape(2));
-    p.icg = static_cast<int>(wgt.shape(2));
-    p.groups = static_cast<int>(attrs.groups);
-    p.ocg = p.oc / p.groups;
-
-    p.kh = static_cast<int>(attrs.kernel_size[0]);
-    p.kw = static_cast<int>(attrs.kernel_size[1]);
-    p.sh = static_cast<int>(attrs.stride[0]);
-    p.sw = static_cast<int>(attrs.stride[1]);
-    p.dh = static_cast<int>(attrs.dilation[0]);
-    p.dw = static_cast<int>(attrs.dilation[1]);
-    p.ph = static_cast<int>(pad_begin(attrs, 0));
-    p.pw = static_cast<int>(pad_begin(attrs, 1));
-
-    p.in_batch = act.stride_elems(0);
-    p.in_c = act.stride_elems(3);
-    p.in_h = act.stride_elems(1);
-    p.in_w = act.stride_elems(2);
-    p.out_batch = output.stride_elems(0);
-    p.out_c = output.stride_elems(3);
-    p.out_h = output.stride_elems(1);
-    p.out_w = output.stride_elems(2);
-
-    p.input = act.ptr<void>();
-    p.weight = wgt.ptr<void>();
-    p.output = output.ptr<void>();
-    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
-
-    p.epilogue = attrs.epilogue.type;
-    p.ep_alpha = attrs.epilogue.alpha;
-    p.ep_beta = attrs.epilogue.beta;
-    // The epilogue contract is activate(clamp(x, min_clip, max_clip)) on every
-    // backend; the descriptor's bounds go through as-is.
-    p.min_clip = attrs.epilogue.min_clip;
-    p.max_clip = attrs.epilogue.max_clip;
-    p.qdq = make_qdq_stage(attrs.epilogue);
-    p.add_to = attrs.add_to;
-    p.pre_act = attrs.add_to && attrs.residual_pre_activation;
-
-    // The weight's own strides. `w_k_dense` says the k axis (IC/G·KH·KW) is
-    // contiguous, which is what lets the kernel pose the weight as a plain
-    // [OC/G][K] matrix; a padded weight row is not, and then B is gathered
-    // element by element instead.
-    // HWIO [KH][KW][IC/G][OC]
-    p.w_kh = wgt.stride_elems(0);
-    p.w_kw = wgt.stride_elems(1);
-    p.w_ic = wgt.stride_elems(2);
-    p.w_n = wgt.stride_elems(3);
-    p.w_k_dense = p.w_n == 1 && p.w_ic == p.oc && p.w_kw == int64_t(p.icg) * p.oc &&
-                  p.w_kh == int64_t(p.kw) * p.icg * p.oc;
+    conv_fill_geometry(p, attrs, act, wgt, output, bias, static_cast<int>(wgt.shape(2)));
 
     // A 16 B cp.async down the weight's contiguous axis: HWIO rows are OC long,
     // and a group's base moves by a whole number of rows.
@@ -1944,8 +1810,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     // The fill addresses the activation with 32-bit offsets from its block's
     // slice, so it is the slice's span -- not the pixel count -- that has to fit
     // the int range. `conv_offset_span` is that span.
-    if (conv_offset_span(p) >= (int64_t(1) << 30) || p.batch * p.groups > 65535 ||
-        p.ocg <= 0 || p.icg <= 0 || act.numel() > (int64_t(1) << 30)) {
+    if (!conv_grid_ok(p) || act.numel() > (int64_t(1) << 30)) {
         // A reduction of nothing is not a product: the CPU route declines an
         // input-channel count of zero, and this one used to launch with an
         // empty k loop and write bias (or the identity) to every output.

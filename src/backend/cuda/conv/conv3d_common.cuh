@@ -52,7 +52,10 @@
 #include "backend/cuda/matmul/matmul_f32.cuh"
 #include "backend/cuda/matmul/ptx.h"
 #include "nnops/core/status.hpp"
+#include "nnops/core/tensor_view.hpp"
+#include "nnops/detail/padding.hpp"
 
+#include <climits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -158,6 +161,87 @@ struct C3Params {
     /// channel run are each contiguous and aligned.
     int fill_vec = 0, w_vec = 0;
 };
+
+/// The geometry, the epilogue and the addressing both 3-D poses fill from their
+/// operator attributes. The weight orders carry the group's channel counts on
+/// different axes, so `icg`/`ocg` are the caller's; 0 derives it from the
+/// geometry (and a zero group count then falls through to the validation).
+template <class Attrs>
+inline void c3_fill_geometry(C3Params& p, const Attrs& attrs, const TensorView& act,
+                             const TensorView& wgt, TensorView& output, const TensorView* bias,
+                             int icg, int ocg)
+{
+    p.id = static_cast<int>(act.shape(1));
+    p.ih = static_cast<int>(act.shape(2));
+    p.iw = static_cast<int>(act.shape(3));
+    p.ic = static_cast<int>(act.shape(4));
+    p.od = static_cast<int>(output.shape(1));
+    p.oh = static_cast<int>(output.shape(2));
+    p.ow = static_cast<int>(output.shape(3));
+    p.oc = static_cast<int>(output.shape(4));
+
+    p.kd = static_cast<int>(attrs.kernel_size[0]);
+    p.kh = static_cast<int>(attrs.kernel_size[1]);
+    p.kw = static_cast<int>(attrs.kernel_size[2]);
+    p.sd = static_cast<int>(attrs.stride[0]);
+    p.sh = static_cast<int>(attrs.stride[1]);
+    p.sw = static_cast<int>(attrs.stride[2]);
+    p.dd = static_cast<int>(attrs.dilation[0]);
+    p.dh = static_cast<int>(attrs.dilation[1]);
+    p.dw = static_cast<int>(attrs.dilation[2]);
+    p.pd = static_cast<int>(pad_begin(attrs, 0));
+    p.ph = static_cast<int>(pad_begin(attrs, 1));
+    p.pw = static_cast<int>(pad_begin(attrs, 2));
+
+    p.groups = static_cast<int>(attrs.groups);
+    p.icg = icg > 0 ? icg : (p.groups > 0 ? p.ic / p.groups : 0);
+    p.ocg = ocg > 0 ? ocg : (p.groups > 0 ? p.oc / p.groups : 0);
+    p.m = int64_t(p.od) * p.oh * p.ow;
+
+    p.in_batch = act.stride_elems(0);
+    p.in_d = act.stride_elems(1);
+    p.in_h = act.stride_elems(2);
+    p.in_w = act.stride_elems(3);
+    p.in_c = act.stride_elems(4);
+    p.out_batch = output.stride_elems(0);
+    p.out_d = output.stride_elems(1);
+    p.out_h = output.stride_elems(2);
+    p.out_w = output.stride_elems(3);
+    p.out_c = output.stride_elems(4);
+
+    p.in = act.ptr<void>();
+    p.w = wgt.ptr<void>();
+    p.out = output.ptr<void>();
+    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+
+    p.ep = attrs.epilogue.type;
+    p.ep_alpha = attrs.epilogue.alpha;
+    p.ep_beta = attrs.epilogue.beta;
+    p.min_clip = attrs.epilogue.min_clip;
+    p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
+    p.add_to = attrs.add_to ? 1 : 0;
+    // Only TransposeConv3D exposes the pre-activation order; Conv3D has one.
+    if constexpr (requires { attrs.residual_pre_activation; }) {
+        p.pre_act = (attrs.add_to && attrs.residual_pre_activation) ? 1 : 0;
+    }
+}
+
+/// The bounds the gather's 32-bit offsets and the grid share: a non-empty
+/// reduction, every slice span inside the int range, and the batch·group z axis
+/// inside 16 bits.
+inline bool c3_geometry_ok(const C3Params& p, int64_t batch) noexcept
+{
+    const int64_t k = int64_t(p.icg) * p.kd * p.kh * p.kw;
+    return p.icg > 0 && p.ocg > 0 && p.m > 0 && k > 0 && k <= INT_MAX && p.groups > 0 &&
+           p.kd > 0 && p.kh > 0 && p.kw > 0 && p.sd > 0 && p.sh > 0 && p.sw > 0 && p.dd > 0 &&
+           p.dh > 0 && p.dw > 0 && batch * p.groups <= 65535 &&
+           int64_t(p.id) * p.in_d <= (int64_t(1) << 30) &&
+           int64_t(p.ih) * p.in_h <= (int64_t(1) << 30) &&
+           int64_t(p.ic) * p.in_c <= (int64_t(1) << 30) &&
+           int64_t(p.od) * p.out_d <= (int64_t(1) << 30) &&
+           int64_t(p.oc) * p.out_c <= (int64_t(1) << 30);
+}
 
 /// The row table's numbers are 16-bit, so a geometry whose pose head or tap
 /// displacement leaves that range is refused rather than truncated. The head is

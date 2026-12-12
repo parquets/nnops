@@ -24,6 +24,7 @@
 
 #include "../cuda_common.cuh"
 #include "../matmul/gemm_common.cuh"
+#include "conv2d_common.cuh"
 #include "nnops/core/data_type.hpp"
 
 #include <cuda_bf16.h>
@@ -33,39 +34,10 @@
 
 namespace nnops::backend::cuda::tconv {
 
-struct ConvParams {
-    const void* input = nullptr;
-    const void* weight = nullptr;
-    const void* bias = nullptr;
-    void* output = nullptr;
-
-    int batch = 0;
-    int ic = 0, ih = 0, iw = 0;
-    int oc = 0, oh = 0, ow = 0;
-    int kh = 0, kw = 0;
-    int groups = 0, icg = 0, ocg = 0;
-    int sh = 0, sw = 0, dh = 0, dw = 0, ph = 0, pw = 0;
-
-    int64_t in_batch = 0, in_c = 0, in_h = 0, in_w = 0;
-    int64_t out_batch = 0, out_c = 0, out_h = 0, out_w = 0;
-    // Weight strides in elements for [IC][OC/G][KH][KW]: the output channel, the
-    // input channel within the group, and the two taps. A class re-points the
-    // tap strides and adds a base offset; neither makes k contiguous.
-    int64_t w_n = 0, w_ic = 0, w_kh = 0, w_kw = 0;
-
-    EpilogueActivateType epilogue = EpilogueActivateType::None;
-    float ep_alpha = 0.0f;
-    float ep_beta = 1.0f;
-    float min_clip = -std::numeric_limits<float>::infinity();
-    float max_clip = std::numeric_limits<float>::infinity();
-    QdqStage qdq;
-    bool add_to = false;
-    bool pre_act = false;
-    bool fill_vec = false;
-
-    /// SH·SW residue classes, the class axis blockIdx.z walks fastest.
-    int classes = 1;
-};
+/// The 2-D parameter block Conv2D's routes use, plus the class axis the class
+/// view walks. A class re-points the tap strides and adds a base offset; neither
+/// makes k contiguous, which is why the k-dense flag is never read here.
+using ConvParams = ::nnops::backend::cuda::ConvParams;
 
 __device__ inline int tdiv_floor(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 __device__ inline int tdiv_ceil(int a, int b) { return -tdiv_floor(-a, b); }
