@@ -42,13 +42,20 @@ Status matmul_i8_cuda(const MatMulAttributes& attrs, TensorView& output,
     const TensorView& b = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
+    // A prepacked B is a constant-geometry blob: it carries N but no K (the
+    // reduction comes from A), and it is always the k-contiguous [N, K] pose.
+    const bool packed_b = is_cuda_matmul_b(b.layout());
     const int64_t M = attrs.transpose_a ? a.shape(a.rank() - 1) : a.shape(a.rank() - 2);
     const int64_t Ka = attrs.transpose_a ? a.shape(a.rank() - 2) : a.shape(a.rank() - 1);
-    const int64_t Kb = attrs.transpose_b ? b.shape(b.rank() - 1) : b.shape(b.rank() - 2);
-    const int64_t N = attrs.transpose_b ? b.shape(b.rank() - 2) : b.shape(b.rank() - 1);
+    const int64_t Kb =
+        packed_b ? Ka : (attrs.transpose_b ? b.shape(b.rank() - 1) : b.shape(b.rank() - 2));
+    const int64_t N = packed_b ? b.shape(0)
+                               : (attrs.transpose_b ? b.shape(b.rank() - 2)
+                                                    : b.shape(b.rank() - 1));
     if (Ka != Kb) {
         return Status::invalid_argument;
     }
+    const bool trans_b = packed_b ? true : attrs.transpose_b;
 
     GemmI8Params q;
     q.g.a = a.ptr<void>();
@@ -58,7 +65,7 @@ Status matmul_i8_cuda(const MatMulAttributes& attrs, TensorView& output,
     q.g.n = static_cast<int>(N);
     q.g.k = static_cast<int>(Ka);
     q.g.lda = a.row_stride_elems();
-    q.g.ldb = b.row_stride_elems();
+    q.g.ldb = packed_b ? Ka : b.row_stride_elems();
     q.g.ldc = output.row_stride_elems();
     q.g.epilogue = attrs.epilogue.type;
     q.g.ep_alpha = attrs.epilogue.alpha;
@@ -70,6 +77,9 @@ Status matmul_i8_cuda(const MatMulAttributes& attrs, TensorView& output,
     if (!gemm_batch_layout(a, b, output, nullptr, q.g)) {
         return Status::unsupported;
     }
+    // The ViT QKV pose: `[S, 1, K] x [K, N]` is one `[S, K]` product. Without
+    // this the integer engine runs S M=1 tiles, each streaming the weight.
+    gemm_coalesce_unit_m(q.g, attrs.transpose_a);
 
     const QuantParams& qa = a.quant_params();
     const QuantParams& qb = b.quant_params();
@@ -77,24 +87,53 @@ Status matmul_i8_cuda(const MatMulAttributes& attrs, TensorView& output,
     q.zp_a_scalar = qa.zero_point;
     q.sc_a = qa.scale_data;
     q.sc_a_scalar = qa.scale;
-    q.zp_b = qb.zero_point_data;
     q.zp_b_scalar = qb.zero_point;
-    q.sc_b = qb.scale_data;
     q.sc_b_scalar = qb.scale;
+    if (packed_b) {
+        // The blob's sections: B rows, then the column sums and the per-channel
+        // arrays the pack pass wrote once. They are device memory, so the
+        // launcher stages nothing and skips the column-sum sweep.
+        const bool has_zp = qb.zero_point_data != nullptr;
+        const bool has_sc = qb.scale_data != nullptr;
+        const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(N, Ka);
+        const char* const base = static_cast<const char*>(b.ptr<void>());
+        q.g.b = base + g.data;
+        if (has_zp) {
+            q.zp_b = reinterpret_cast<const int32_t*>(base + g.zp);
+            q.zp_b_device = true;
+        }
+        if (has_sc) {
+            q.sc_b = reinterpret_cast<const float*>(base + g.sc);
+            q.sc_b_device = true;
+        }
+        q.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(base) + g.r_b);
+        q.r_b_device = true;
+    } else {
+        q.zp_b = qb.zero_point_data;
+        q.sc_b = qb.scale_data;
+    }
 
     q.out = kind;
     const bool int_out = kind == I8OutKind::S32 || kind == I8OutKind::S8 || kind == I8OutKind::U8;
-    q.relu = int_out && attrs.epilogue.type == EpilogueActivateType::Relu;
     if (int_out) {
         const QuantParams& qc = output.quant_params();
         q.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;
         q.out_zp = qc.zero_point_data != nullptr ? qc.zero_point_data[0] : qc.zero_point;
     }
+    // An integer destination whose epilogue needs the value as a float (a
+    // folded activation, a clip bound, or a real-valued bias) takes the
+    // dequantize → epilogue → requantize write-back, the conv route's epi_fp.
+    q.epi_fp = int_out && (epilogue_needs_fp(attrs.epilogue) ||
+                           (bias != nullptr && (bias->data_type() == DataType::f32 ||
+                                                bias->data_type() == DataType::f16)));
     if (bias != nullptr) {
-        q.bias = int_out ? bias->ptr<int32_t>() : bias->ptr<void>();
+        q.bias_half = q.epi_fp && bias->data_type() == DataType::f16;
+        q.bias_int = q.epi_fp && bias->data_type() == DataType::s32;
+        q.bias = q.epi_fp ? bias->ptr<void>() : bias->ptr<int32_t>();
     }
+    q.relu = int_out && !q.epi_fp && attrs.epilogue.type == EpilogueActivateType::Relu;
 
-    return dense_gemm_i8_status(q, a.data_type(), attrs.transpose_a, attrs.transpose_b,
+    return dense_gemm_i8_status(q, a.data_type(), attrs.transpose_a, trans_b,
                                 static_cast<cudaStream_t>(ctx.cuda_stream));
 }
 

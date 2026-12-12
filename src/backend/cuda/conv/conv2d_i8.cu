@@ -380,6 +380,8 @@ __device__ inline int32_t conv_i8_out_code(const ConvParams& p, int gi, int n, i
             // The accumulate-domain bias, scaled into the value the epilogue
             // sees — the CPU's col_bias_i32 rule.
             f += float(static_cast<const int32_t*>(bias_all)[gi + n]) * scale;
+        } else if (p.bias_half) {
+            f += __half2float(static_cast<const __half*>(bias_all)[gi + n]);
         } else {
             const float b = static_cast<const float*>(bias_all)[gi + n];
             if (b != 0.0f) {
@@ -624,12 +626,16 @@ void conv_gemm_i8_kernel(ConvParams p)
     const int32_t* bias32 = int_out && !p.epi_fp && p.bias != nullptr ?
                                 static_cast<const int32_t*>(p.bias) + gi :
                                 nullptr;
-    const float* biasf32 = kind == I8OutKind::F32 && p.bias != nullptr ?
-                               static_cast<const float*>(p.bias) + gi :
-                               nullptr;
-    const __half* biasf16 = kind == I8OutKind::F16 && p.bias != nullptr ?
-                                static_cast<const __half*>(p.bias) + gi :
-                                nullptr;
+    // The fp destination's bias is read in its own storage type (f32 on a QDQ
+    // export, f16 after an fp16 load), not the destination's.
+    const float* biasf32 = (kind == I8OutKind::F32 || kind == I8OutKind::F16) &&
+                                   p.bias != nullptr && !p.bias_half
+                               ? static_cast<const float*>(p.bias) + gi
+                               : nullptr;
+    const __half* biasf16 = (kind == I8OutKind::F32 || kind == I8OutKind::F16) &&
+                                    p.bias != nullptr && p.bias_half
+                                ? static_cast<const __half*>(p.bias) + gi
+                                : nullptr;
 
     // A lane's fragment carries the cc pair of one pixel's channel run, so a
     // direct store moves four useful bytes per sector it touches -- eight rows
@@ -893,12 +899,10 @@ __global__ void conv_i8_splitk_reduce_kernel(ConvParams p)
     }
     case I8OutKind::F32:
     case I8OutKind::F16: {
-        const float* biasf32 = kind == I8OutKind::F32 && p.bias != nullptr ?
-                                   static_cast<const float*>(p.bias) + gi :
-                                   nullptr;
-        const __half* biasf16 = kind == I8OutKind::F16 && p.bias != nullptr ?
-                                    static_cast<const __half*>(p.bias) + gi :
-                                    nullptr;
+        const float* biasf32 =
+            p.bias != nullptr && !p.bias_half ? static_cast<const float*>(p.bias) + gi : nullptr;
+        const __half* biasf16 =
+            p.bias != nullptr && p.bias_half ? static_cast<const __half*>(p.bias) + gi : nullptr;
         const float f = conv_i8_out_f32(p, gi, n, v, biasf32, biasf16);
         if (kind == I8OutKind::F32) {
             *conv_out_addr<float>(p, out_base, pixel, n) = f;
@@ -1129,8 +1133,10 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     // float takes the dequantize → epilogue → requantize write-back, and its
     // bias is then f32 rather than the int32 accumulate domain.
     p.epi_fp = int_out && (epilogue_needs_fp(attrs.epilogue) ||
-                           (bias != nullptr && bias->data_type() == DataType::f32));
+                           (bias != nullptr && (bias->data_type() == DataType::f32 ||
+                                                bias->data_type() == DataType::f16)));
     p.bias_int = p.epi_fp && bias != nullptr && bias->data_type() == DataType::s32;
+    p.bias_half = bias != nullptr && bias->data_type() == DataType::f16;
     p.relu = int_out && !p.epi_fp && attrs.epilogue.type == EpilogueActivateType::Relu;
     if (int_out) {
         const QuantParams& qc = output.quant_params();

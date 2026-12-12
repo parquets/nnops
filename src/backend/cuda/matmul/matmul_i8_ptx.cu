@@ -12,6 +12,7 @@
 /// See matmul_i8_ptx.cuh for the kernel and the fragment mapping.
 
 #include "matmul_i8_ptx_host.hpp"
+#include "matmul_pack_cuda.h"
 
 #include "matmul_i8_ptx.cuh"
 #include "detail/bench_knobs.hpp"
@@ -149,12 +150,108 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
     // pitch keeps that pair's alignment.
     const int64_t c_off = detail::gemm_batch_offset(gp, gp.c_batch, batch);
     const int32_t* const r_a_b = q.r_a + int64_t(batch) * int64_t(gp.m);
-    const int32_t* const r_b_b = q.r_b + int64_t(batch) * int64_t(gp.n);
+    // A prepacked B blob's sums are shared by every batch element.
+    const int32_t* const r_b_b =
+        q.r_b + (q.r_b_device ? 0 : int64_t(batch) * int64_t(gp.n));
     const bool even_pitch = (gp.ldc % 2) == 0;
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
 
     if constexpr (!Dequant) {
+        if (q.epi_fp && q.out != I8OutKind::S32) {
+            // A destination whose epilogue needs the value as a float (a folded
+            // activation, a clip, a real-valued bias): dequantize, run the
+            // epilogue, then requantize on the store — the conv route's epi_fp.
+            int8_t* const ce = static_cast<int8_t*>(gp.c) + c_off;
+            const float inv_out = 1.0f / q.out_scale;
+            const int32_t out_zp = q.out_zp;
+            const bool as_u8 = q.out == I8OutKind::U8;
+            const auto requant = [&](float f) {
+                int32_t qi = int32_t(nearbyintf(f * inv_out)) + out_zp;
+                if (as_u8) {
+                    qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
+                } else {
+                    qi = qi < -128 ? -128 : (qi > 127 ? 127 : qi);
+                }
+                return int8_t(uint8_t(qi));
+            };
+            // The same row/column factoring the int write-back uses; the bias
+            // is read once a column in its own storage type.
+            const auto bias_at = [&](int n) -> float {
+                if (q.bias == nullptr) {
+                    return 0.0f;
+                }
+                if (q.bias_int) {
+                    return 0.0f;  // added in the accumulate domain below
+                }
+                return q.bias_half
+                           ? __half2float(static_cast<const __half*>(q.bias)[n])
+                           : static_cast<const float*>(q.bias)[n];
+            };
+#pragma unroll
+            for (int i = 0; i < MA; ++i) {
+                const int gm = m_tile + warp_m * WM + i * 16 + cm;
+                if (gm >= M) {
+                    continue;
+                }
+                int8_t* const rowp = ce + int64_t(gm) * gp.ldc;
+                int8_t* const row8p = rowp + 8 * gp.ldc;
+                const bool lo8 = gm + 8 < M;
+                const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
+                const int32_t P0 = zp0;
+                const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
+                const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
+                const int32_t zp8 =
+                    lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
+                const int32_t P8 = zp8;
+                const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
+                const float sa8 =
+                    lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
+                const auto code = [&](int32_t raw, int32_t P, int32_t Q, int32_t R, int32_t S,
+                                      float sa, float sb, float b, int32_t bi) {
+                    const int32_t v = raw - P * R - Q * S;
+                    float f = float(v) * (sa * sb);
+                    if (q.bias_int) {
+                        f += float(bi) * (sa * sb);
+                    } else if (b != 0.0f) {
+                        f += b;
+                    }
+                    return requant(detail::i8_finish_value(gp, f));
+                };
+#pragma unroll
+                for (int j = 0; j < NA; ++j) {
+                    const int gn = n_tile + warp_n * WN + j * 8 + cn;
+                    if (gn >= N) {
+                        continue;
+                    }
+                    const bool hi = gn + 1 < N;
+                    const int32_t R0 = r_b_b[gn];
+                    const int32_t S0 = q.zp_b != nullptr ? q.zp_b[gn] : q.zp_b_scalar;
+                    const float sb0 = q.sc_b != nullptr ? q.sc_b[gn] : q.sc_b_scalar;
+                    const int32_t R1 = hi ? r_b_b[gn + 1] : 0;
+                    const int32_t S1 = hi ? (q.zp_b != nullptr ? q.zp_b[gn + 1] : q.zp_b_scalar) : 0;
+                    const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
+                    const float b0 = bias_at(gn);
+                    const float b1 = hi ? bias_at(gn + 1) : 0.0f;
+                    const int32_t bi0 =
+                        q.bias_int ? static_cast<const int32_t*>(q.bias)[gn] : 0;
+                    const int32_t bi1 =
+                        (q.bias_int && hi) ? static_cast<const int32_t*>(q.bias)[gn + 1] : 0;
+                    rowp[gn] = code(acc[i][j][0], P0, Q0, R0, S0, sa0, sb0, b0, bi0);
+                    if (hi) {
+                        rowp[gn + 1] = code(acc[i][j][1], P0, Q0, R1, S1, sa0, sb1, b1, bi1);
+                    }
+                    if (lo8) {
+                        row8p[gn] = code(acc[i][j][2], P8, Q8, R0, S0, sa8, sb0, b0, bi0);
+                        if (hi) {
+                            row8p[gn + 1] =
+                                code(acc[i][j][3], P8, Q8, R1, S1, sa8, sb1, b1, bi1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // s32 keeps the raw integer; s8/u8 requantize with the CPU's exact
         // round-away-from-zero. One branch for the kind, then one loop nest.
         const bool wide = q.out == I8OutKind::S32;
@@ -326,6 +423,41 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
         float* const rf = wide ? cf + int64_t(gm) * gp.ldc : nullptr;
         __half* const rh = wide ? nullptr : ch + int64_t(gm) * gp.ldc;
         const bool lo8 = gm + 8 < M;
+        // The compensation factored into per-row and per-column scalars, the
+        // form the integer write-back below already uses: `v = raw - P*R - Q*S`
+        // is two IMADs, where the per-element form reloads r_a/r_b and redoes
+        // the whole expression for every output.
+        const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
+        const int32_t P0 = zp0;
+        const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
+        const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
+        const int32_t zp8 =
+            lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
+        const int32_t P8 = zp8;
+        const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
+        const float sa8 = lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
+        // The bias rides the output's own element type; read it once a column.
+        const auto bias_at = [&](int n) -> float {
+            if (q.bias == nullptr) {
+                return 0.0f;
+            }
+            if (q.out == I8OutKind::F32) {
+                return static_cast<const float*>(q.bias)[n];
+            }
+            if (q.out == I8OutKind::BF16) {
+                return __bfloat162float(static_cast<const __nv_bfloat16*>(q.bias)[n]);
+            }
+            return __half2float(static_cast<const __half*>(q.bias)[n]);
+        };
+        const auto fval = [&](int32_t raw, int32_t P, int32_t Q, int32_t R, int32_t S, float sa,
+                              float sb, float b) {
+            const int32_t v = raw - P * R - Q * S;
+            float f = float(v) * (sa * sb);
+            if (b != 0.0f) {
+                f += b;
+            }
+            return detail::i8_finish_value(gp, f);
+        };
 #pragma unroll
         for (int j = 0; j < NA; ++j) {
             const int gn = n_tile + warp_n * WN + j * 8 + cn;
@@ -333,14 +465,19 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 continue;
             }
             const bool hi = gn + 1 < N;
-            const float f0 = detail::i8_fp_value(q, acc[i][j][0], gm, gn, r_a_b, r_b_b);
-            const float f1 =
-                hi ? detail::i8_fp_value(q, acc[i][j][1], gm, gn + 1, r_a_b, r_b_b) : 0.0f;
-            const float f2 =
-                lo8 ? detail::i8_fp_value(q, acc[i][j][2], gm + 8, gn, r_a_b, r_b_b) : 0.0f;
+            const int32_t R0 = r_b_b[gn];
+            const int32_t S0 = q.zp_b != nullptr ? q.zp_b[gn] : q.zp_b_scalar;
+            const float sb0 = q.sc_b != nullptr ? q.sc_b[gn] : q.sc_b_scalar;
+            const int32_t R1 = hi ? r_b_b[gn + 1] : 0;
+            const int32_t S1 = hi ? (q.zp_b != nullptr ? q.zp_b[gn + 1] : q.zp_b_scalar) : 0;
+            const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
+            const float b0 = bias_at(gn);
+            const float b1 = hi ? bias_at(gn + 1) : 0.0f;
+            const float f0 = fval(acc[i][j][0], P0, Q0, R0, S0, sa0, sb0, b0);
+            const float f1 = hi ? fval(acc[i][j][1], P0, Q0, R1, S1, sa0, sb1, b1) : 0.0f;
+            const float f2 = lo8 ? fval(acc[i][j][2], P8, Q8, R0, S0, sa8, sb0, b0) : 0.0f;
             const float f3 =
-                (lo8 && hi) ? detail::i8_fp_value(q, acc[i][j][3], gm + 8, gn + 1, r_a_b, r_b_b) :
-                              0.0f;
+                (lo8 && hi) ? fval(acc[i][j][3], P8, Q8, R1, S1, sa8, sb1, b1) : 0.0f;
             if (wide) {
                 float* const row8 = rf + 8 * gp.ldc;
                 if (pair32 && hi) {
@@ -485,7 +622,12 @@ int i8_auto_tile(const GemmParams& g, bool trans_b)
     const int sm = detail::device_sm_count();
     if (trans_b) {
         const int64_t blocks = int64_t((g.m + 127) / 128) * ((g.n + 127) / 128);
-        return (sm <= 0 || blocks >= int64_t(sm)) ? 2 : 0;
+        // The 128x128 tile holds two CTAs an SM, so a grid of a wave or two
+        // leaves half the pipe idle and its long epilogue exposed. Measured on
+        // the model shapes (ViT-B/DepthAnything MLP and QKV, K = 384..768):
+        // 64x64 wins there, while from ~3K blocks (4096^3) the two are equal.
+        // Demand several waves before widening.
+        return (sm <= 0 || blocks >= int64_t(sm) * 8) ? 2 : 0;
     }
     const int64_t blocks = int64_t((g.m + 127) / 128) * ((g.n + 63) / 64);
     return (sm <= 0 || blocks >= int64_t(sm) * 4) ? 1 : 0;
@@ -529,4 +671,92 @@ bool i8_dense_tile(GemmI8Params q, DataType a_dt, bool trans_a, bool trans_b,
     return dequant ? detail::i8_run_tile<int8_t, true>(q, trans_a, trans_b, batch, stream, tile) :
                      detail::i8_run_tile<int8_t, false>(q, trans_a, trans_b, batch, stream, tile);
 }
+
+// ============================================================
+// PackedBQuant — the constant-B blob
+// ============================================================
+
+namespace {
+
+/// One block a row: the k-contiguous copy and that row's sum in one read. `TB`
+/// is the source orientation (a `[N, K]` B is copied as is, a `[K, N]` one is
+/// transposed).
+template <bool TB>
+__global__ void matmul_pack_b_quant_kernel(const int8_t* __restrict__ src,
+                                           int8_t* __restrict__ dst,
+                                           int32_t* __restrict__ r_b, int k, int64_t ldb)
+{
+    const int row = int(blockIdx.x);
+    int32_t s = 0;
+    for (int i = int(threadIdx.x); i < k; i += int(blockDim.x)) {
+        const int8_t v = TB ? src[int64_t(row) * ldb + i] : src[int64_t(i) * ldb + row];
+        dst[int64_t(row) * k + i] = v;
+        s += int32_t(v);
+    }
+    detail::i8_block_sum_store(s, r_b + row);
+}
+
+} // namespace
+
+TensorDesc matmul_packed_b_quant_desc(const MatMulAttributes& attrs, const TensorDesc& weight)
+{
+    TensorDesc d{};
+    if (weight.rank != 2 || weight.dtype != DataType::s8) {
+        return d;
+    }
+    const int64_t n = attrs.transpose_b ? weight.dims[0] : weight.dims[1];
+    const int64_t k = attrs.transpose_b ? weight.dims[1] : weight.dims[0];
+    if (n <= 0 || k <= 0 || n > (int64_t(1) << 24) || k > (int64_t(1) << 24)) {
+        return d;
+    }
+    const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(n, k);
+    d.rank = 2;
+    d.dtype = DataType::s8;
+    d.layout = TensorLayout::PackedBCudaQuant;
+    d.dims[0] = n;
+    d.dims[1] = (g.total + n - 1) / n;
+    d.row_stride_elems = d.dims[1];
+    return d;
+}
+
+Status matmul_packed_b_quant_pack(const MatMulAttributes& attrs, const TensorView& weight,
+                                  TensorView& out, const ComputeContext& ctx)
+{
+    const TensorDesc pose = matmul_packed_b_quant_desc(attrs, weight.desc());
+    if (pose.rank == 0 || out.layout() != pose.layout || out.rank() != 2 ||
+        out.shape(0) != pose.dims[0] || out.shape(1) != pose.dims[1]) {
+        return Status::invalid_argument;
+    }
+    const int64_t n = pose.dims[0];
+    const int64_t k = attrs.transpose_b ? weight.shape(1) : weight.shape(0);
+    const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(n, k);
+    if (out.numel() * int64_t(data_type_size(out.data_type())) < g.total) {
+        return Status::invalid_argument;
+    }
+    char* const base = out.ptr<char>();
+    const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    const int8_t* src = weight.ptr<int8_t>();
+    const int64_t ldb = weight.row_stride_elems();
+    constexpr int kThreads = 128;
+    if (attrs.transpose_b) {
+        matmul_pack_b_quant_kernel<true><<<unsigned(n), kThreads, 0, stream>>>(
+            src, reinterpret_cast<int8_t*>(base + g.data),
+            reinterpret_cast<int32_t*>(base + g.r_b), int(k), ldb);
+    } else {
+        matmul_pack_b_quant_kernel<false><<<unsigned(n), kThreads, 0, stream>>>(
+            src, reinterpret_cast<int8_t*>(base + g.data),
+            reinterpret_cast<int32_t*>(base + g.r_b), int(k), ldb);
+    }
+    const QuantParams& qp = weight.quant_params();
+    const auto copy_array = [&](const void* p, int64_t off) {
+        return p == nullptr || cudaMemcpyAsync(base + off, p, size_t(n * 4),
+                                               cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    };
+    if (!copy_array(qp.zero_point_data, g.zp) || !copy_array(qp.scale_data, g.sc)) {
+        cudaGetLastError();
+        return Status::internal;
+    }
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+}
+
 } // namespace nnops::backend::cuda

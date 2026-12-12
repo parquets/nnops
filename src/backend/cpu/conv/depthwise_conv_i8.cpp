@@ -63,14 +63,17 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     const auto& weight = inputs[1];
     const bool has_bias = inputs.size() > 2;
     // An fp destination takes the bias in its own fp type (the Conv2D bias
-    // contract); the integer one keeps the standalone op's f32 bias.
+    // contract); the integer one keeps the standalone op's f32 bias. The
+    // operator's validation accepts a wider set (an f16 bias for an fp16 load,
+    // an fp bias on an integer destination), so a pose this route has no
+    // reader for declines as unsupported rather than as a caller error.
     constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
     using BiasT = std::conditional_t<kFpOut, OutT, float>;
     constexpr DataType kBiasDt = kFpOut ? (std::is_same_v<OutT, float> ? DataType::f32
                                                                      : DataType::f16)
                                         : DataType::f32;
     if (has_bias && inputs[2].data_type() != kBiasDt) {
-        return Status::invalid_argument;
+        return Status::unsupported;
     }
     // At most one of the two: the pre-activation order folds the destination
     // into the accumulator, so nothing is left for the post-epilogue add.

@@ -3683,4 +3683,44 @@ NNOPS_BENCH(cuda_matmul_backbone_epi) {
     }
 }
 
+/// The shapes the ViT/DA graphs actually call, f16 against int8. The square
+/// sweeps above say where the integer tile wins; this says whether the model's
+/// K (384-768) and M (197-1370) are past that point.
+NNOPS_BENCH(cuda_matmul_model_shapes) {
+    print_cuda_header("CUDA MatMul at model shapes: f16 vs int8 (B = [N,K])");
+    const int64_t shapes[][3] = {
+        {197, 2304, 768},  {197, 3072, 768},  {197, 768, 768},
+        {1370, 1536, 384}, {1370, 384, 1536}, {197, 197, 64},
+    };
+    for (const auto& s : shapes) {
+        const double f16 = run_dense(s[0], s[1], s[2], DataType::f16, false, true,
+                                     Epilogue{}, false, "f16");
+        const double i8 = run_i8(s[0], s[1], s[2], "i8 tb", true);
+        std::printf("  %-8s %-34s i8/f16 %.2fx\n", "ratio",
+                    matmul_geometry(s[0], s[1], s[2], false, true).c_str(), i8 / f16);
+    }
+}
+
+/// The 1x1 convolutions of MobileNetV2/ResNet as dense products (M = pixels).
+/// A pointwise conv is exactly this GEMM, so these rows price the alternative
+/// to the conv kernel's gather fill. Measured, the integer product is 0.6-0.9x
+/// the f16 one at these shapes — the gather the conv kernel pays is cheaper
+/// than the GEMM's per-call reduction and fill at this K, which is why the
+/// pointwise conv stays on its own kernel.
+NNOPS_BENCH(cuda_matmul_pointwise_shapes) {
+    print_cuda_header("CUDA MatMul at pointwise-conv shapes: f16 vs int8 (B = [N,K])");
+    const int64_t shapes[][3] = {
+        {12544, 96, 16},  {6272, 144, 24},  {1568, 576, 96},
+        {392, 960, 160},  {49, 1280, 320},  {3136, 128, 64},
+        {784, 512, 128},  {196, 512, 512},
+    };
+    for (const auto& s : shapes) {
+        const double f16 = run_dense(s[0], s[1], s[2], DataType::f16, false, true,
+                                     Epilogue{}, false, "f16");
+        const double i8 = run_i8(s[0], s[1], s[2], "i8 tb", true);
+        std::printf("  %-8s %-34s i8/f16 %.2fx\n", "ratio",
+                    matmul_geometry(s[0], s[1], s[2], false, true).c_str(), i8 / f16);
+    }
+}
+
 #endif  // NNOPS_HAS_CUDA

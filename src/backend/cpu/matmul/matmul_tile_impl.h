@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace nnops::backend::cpu {
@@ -391,8 +392,26 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
                 // still holds the residual when the pass writes it.
                 ip.residual = attrs.residual_pre_activation;
                 // The dequantize pass is this route's accumulator; the bias
-                // enters there, between product and clip.
-                if (inputs.size() > 2) {
+                // enters there, between product and clip. An integer destination
+                // requantizes on the way out, so the pass also needs its grid.
+                if constexpr (std::is_integral_v<typename R::OutElem>) {
+                    const QuantParams& qc = output.quant_params();
+                    ip.out_scale = quant_scale_at(qc, 0);
+                    ip.out_zp = quant_zp_at(qc, 0);
+                    if (attrs.epilogue.quant == EpilogueQuantType::Requantize &&
+                        attrs.epilogue.quant_param_count > 0) {
+                        ip.out_scale = epilogue_quant_scale(attrs.epilogue, 0);
+                        ip.out_zp = epilogue_quant_zero(attrs.epilogue, 0);
+                    }
+                    if (inputs.size() > 2) {
+                        const DataType bdt = inputs[2].data_type();
+                        if (bdt == DataType::f32) {
+                            ip.col_bias = inputs[2].ptr<float>();
+                        } else if (bdt == DataType::s32) {
+                            ip.col_bias_i32 = inputs[2].ptr<int32_t>();
+                        }
+                    }
+                } else if (inputs.size() > 2) {
                     ip.col_bias = inputs[2].ptr<typename R::OutElem>();
                 }
             } else {

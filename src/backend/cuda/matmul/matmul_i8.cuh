@@ -245,7 +245,8 @@ __launch_bounds__(kI8NarrowThreads) void dense_gemm_i8_narrow_kernel(GemmI8Param
     }
     const int64_t c_off = gemm_batch_offset(p, p.c_batch, batch);
     const int32_t* r_a_b = q.r_a + int64_t(batch) * int64_t(p.m);
-    const int32_t* r_b_b = q.r_b + int64_t(batch) * int64_t(p.n);
+    const int32_t* r_b_b =
+        q.r_b + (q.r_b_device ? 0 : int64_t(batch) * int64_t(p.n));
     #pragma unroll
     for (int m = 0; m < mlim; ++m) {
         i8_epilogue_element(q, c_off, r_a_b, r_b_b, acc[m], m, ncol);
@@ -274,7 +275,7 @@ static __global__ void dense_gemm_i8_reduce_kernel(GemmI8Params q)
     }
     i8_epilogue_element(q, gemm_batch_offset(p, p.c_batch, batch),
                         q.r_a + int64_t(batch) * int64_t(p.m),
-                        q.r_b + int64_t(batch) * int64_t(p.n), sum, m, n);
+                        q.r_b + (q.r_b_device ? 0 : int64_t(batch) * int64_t(p.n)), sum, m, n);
 }
 
 } // namespace detail
@@ -286,6 +287,12 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
 {
     const GemmParams& p = q.g;
     if (a_dt != DataType::s8 && a_dt != DataType::u8) {
+        return Status::unsupported;
+    }
+    // The fp write-back requantizes into a storage grid. A raw int32
+    // destination has none, so an fp bias or an activation on it has no
+    // implementation — refused rather than silently dropped.
+    if (q.epi_fp && q.out == I8OutKind::S32) {
         return Status::unsupported;
     }
     if (p.m <= 0 || p.n <= 0 || p.k <= 0) {
@@ -324,9 +331,13 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
     // The two reduction planes, then the staged parameter arrays. Each staged
     // array is a host pointer by contract (the same one the CPU route reads),
     // so the launcher owns its device copy.
+    // A prepacked B blob carries its own column sums, so the plane is skipped.
+    const bool r_b_given = q.r_b != nullptr && q.r_b_device;
     const int64_t r_a_off = 0;
-    const int64_t r_b_off = r_a_off + batch * int64_t(p.m) * int64_t(sizeof(int32_t));
-    int64_t cursor = r_b_off + batch * int64_t(p.n) * int64_t(sizeof(int32_t));
+    const int64_t r_b_off =
+        r_b_given ? -1 : r_a_off + batch * int64_t(p.m) * int64_t(sizeof(int32_t));
+    int64_t cursor = r_a_off + batch * int64_t(p.m) * int64_t(sizeof(int32_t)) +
+                     (r_b_given ? 0 : batch * int64_t(p.n) * int64_t(sizeof(int32_t)));
 
     const auto stage = [&](const void* src, int64_t bytes, int64_t& off) {
         if (src == nullptr) {
@@ -339,17 +350,24 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
     int64_t off_zpa = -1, off_zpb = -1, off_sca = -1, off_scb = -1;
     // A per-row table the caller already staged (or a dynamic one the
     // quantization kernel wrote) is device memory: neither staged nor replaced.
+    // The same holds for a prepacked B's per-channel arrays.
     const bool sc_a_dev = q.sc_a != nullptr && q.sc_a_device;
     const bool zp_a_dev = q.zp_a != nullptr && q.zp_a_device;
+    const bool sc_b_dev = q.sc_b != nullptr && q.sc_b_device;
+    const bool zp_b_dev = q.zp_b != nullptr && q.zp_b_device;
     if (!zp_a_dev) {
         stage(q.zp_a, int64_t(p.m) * 4, off_zpa);
     }
-    stage(q.zp_b, int64_t(p.n) * 4, off_zpb);
+    if (!zp_b_dev) {
+        stage(q.zp_b, int64_t(p.n) * 4, off_zpb);
+    }
     if (need_scale) {
         if (!sc_a_dev) {
             stage(q.sc_a, int64_t(p.m) * 4, off_sca);
         }
-        stage(q.sc_b, int64_t(p.n) * 4, off_scb);
+        if (!sc_b_dev) {
+            stage(q.sc_b, int64_t(p.n) * 4, off_scb);
+        }
     }
     const int64_t off_partial = cursor;
     cursor += partial_bytes;
@@ -361,7 +379,9 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
     char* base = static_cast<char*>(ws.ptr);
 
     q.r_a = reinterpret_cast<int32_t*>(base + r_a_off);
-    q.r_b = reinterpret_cast<int32_t*>(base + r_b_off);
+    if (!r_b_given) {
+        q.r_b = reinterpret_cast<int32_t*>(base + r_b_off);
+    }
     const auto copy_in = [&](const void* src, int64_t off, int64_t bytes) {
         if (off < 0) {
             return true;
@@ -380,10 +400,14 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
     }
     q.zp_a = zp_a_dev ? q.zp_a :
              (off_zpa >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpa) : nullptr);
-    q.zp_b = off_zpb >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpb) : nullptr;
+    if (!zp_b_dev) {
+        q.zp_b = off_zpb >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpb) : nullptr;
+    }
     q.sc_a = sc_a_dev ? q.sc_a :
              (off_sca >= 0 ? reinterpret_cast<const float*>(base + off_sca) : nullptr);
-    q.sc_b = off_scb >= 0 ? reinterpret_cast<const float*>(base + off_scb) : nullptr;
+    if (!sc_b_dev) {
+        q.sc_b = off_scb >= 0 ? reinterpret_cast<const float*>(base + off_scb) : nullptr;
+    }
 
     // ---- reductions ------------------------------------------------------
     constexpr int kSumThreads = 128;
@@ -394,15 +418,17 @@ inline Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, 
     } else {
         detail::i8_row_sums_kernel<int8_t><<<ra_grid, kSumThreads, 0, stream>>>(q, q.r_a);
     }
-    if (q.b_row_major) {
-        detail::i8_col_sums_kernel<<<rb_grid, kSumThreads, 0, stream>>>(q, q.r_b);
-    } else {
-        // The transposed walk accumulates with atomics; the plane is per call.
-        cudaMemsetAsync(q.r_b, 0, size_t(batch) * size_t(p.n) * sizeof(int32_t), stream);
-        const int64_t cols_per_block = int64_t(kSumThreads) * 4;
-        const dim3 rb_grid2(unsigned((p.n + cols_per_block - 1) / cols_per_block), unsigned(batch),
-                            8);
-        detail::i8_col_sums_kernel<<<rb_grid2, kSumThreads, 0, stream>>>(q, q.r_b);
+    if (!r_b_given) {
+        if (q.b_row_major) {
+            detail::i8_col_sums_kernel<<<rb_grid, kSumThreads, 0, stream>>>(q, q.r_b);
+        } else {
+            // The transposed walk accumulates with atomics; the plane is per call.
+            cudaMemsetAsync(q.r_b, 0, size_t(batch) * size_t(p.n) * sizeof(int32_t), stream);
+            const int64_t cols_per_block = int64_t(kSumThreads) * 4;
+            const dim3 rb_grid2(unsigned((p.n + cols_per_block - 1) / cols_per_block),
+                                unsigned(batch), 8);
+            detail::i8_col_sums_kernel<<<rb_grid2, kSumThreads, 0, stream>>>(q, q.r_b);
+        }
     }
 
     // ---- narrow m --------------------------------------------------------

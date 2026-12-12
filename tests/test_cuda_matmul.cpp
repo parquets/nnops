@@ -1063,6 +1063,155 @@ NNOPS_TEST(cuda_matmul_i8_all_combos) {
     }
 }
 
+// ---- the constant-B blob (PackedBCudaQuant) --------------------------------
+
+namespace {
+
+/// The two-step prepack on a device weight: the descriptor query sizes the
+/// blob, the pack pass fills it, and the view carries the weight's own
+/// QuantParams so the engine can find the per-channel sections.
+struct PackedBBlob {
+    CudaBuffer buf;
+    TensorView view;
+};
+
+PackedBBlob make_packed_b(const MatMulAttributes& attrs, const TensorView& w_dev)
+{
+    TensorDesc pd{};
+    NNOPS_EXPECT_EQ(matmul_prepack_weight_desc(attrs, w_dev, cuda_context(), pd), Status::ok);
+    NNOPS_EXPECT_EQ(int(pd.layout), int(TensorLayout::PackedBCudaQuant));
+    NNOPS_EXPECT_EQ(pd.dims[0], w_dev.shape(0));
+    PackedBBlob out;
+    out.buf = CudaBuffer(static_cast<size_t>(pd.dims[0] * pd.dims[1]));
+    out.view = TensorView(
+        std::span<const int64_t>(pd.dims.data(), static_cast<size_t>(pd.rank)), pd.dtype,
+        out.buf.data(), pd.layout, w_dev.quant_params());
+    NNOPS_EXPECT_EQ(matmul_prepack_weight(attrs, w_dev, out.view, cuda_context()), Status::ok);
+    CudaBuffer::sync();
+    return out;
+}
+
+} // namespace
+
+NNOPS_TEST(cuda_matmul_i8_packed_b) {
+    // The int8 engine reads B, its column sums and the per-channel arrays out
+    // of the blob in place; a dense CPU run over the same weight is the oracle
+    // (the accumulate is integer, so the comparison is byte exact). The blob
+    // carries no K: the shape inference must take it from A.
+    const int64_t M = 37, N = 41, K = 44;
+    test::XorShift128 rng(211);
+    std::vector<uint8_t> a(static_cast<size_t>(M * K));
+    for (auto& e : a) { e = static_cast<uint8_t>(rng.next_u64() & 0xFFu); }
+    std::vector<int8_t> w(static_cast<size_t>(N * K));
+    for (auto& e : w) { e = static_cast<int8_t>(int32_t(rng.next_u64() % 255) - 127); }
+    std::vector<float> w_s(static_cast<size_t>(N));
+    std::vector<int32_t> w_zp(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) {
+        w_s[static_cast<size_t>(i)] = 0.004f + 0.001f * float(i % 5);
+        w_zp[static_cast<size_t>(i)] = int32_t(i % 7) - 3;
+    }
+    std::vector<int32_t> bias32(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) {
+        bias32[static_cast<size_t>(i)] = int32_t(rng.next_u64() % 3001) - 1500;
+    }
+
+    QuantParams qa;
+    qa.scale = 0.01f;
+    qa.zero_point = 128;
+    QuantParams qb;
+    qb.scale = 0.004f;
+    qb.zero_point = 3;
+    qb.granularity = QuantGranularity::PerChannel;
+    qb.scale_data = w_s.data();
+    qb.zero_point_data = w_zp.data();
+    qb.num_scales = N;
+    QuantParams qc;
+    qc.scale = 0.02f;
+    qc.zero_point = 0;
+
+    const std::vector<int64_t> ashape = {M, K};
+    const std::vector<int64_t> bshape = {N, K}; // the Linear pose
+    const std::vector<int64_t> oshape = {M, N};
+
+    TensorView av = view_of(ashape, DataType::u8, a.data(), qa);
+    TensorView bv = view_of(bshape, DataType::s8, w.data(), qb);
+    TensorView biasv = view_of({N}, DataType::s32, bias32.data());
+
+    MatMulAttributes attrs;
+    attrs.transpose_b = true;
+    attrs.output_dtype = DataType::s32;
+
+    // The dense reference.
+    const TensorView cpu_ins[] = {av, bv, biasv};
+    std::vector<int32_t> out_cpu(static_cast<size_t>(M * N), 0);
+    TensorView cv = view_of(oshape, DataType::s32, out_cpu.data(), qc);
+    NNOPS_EXPECT_EQ(matmul_compute(attrs, {&cv, 1}, cpu_ins, cpu_context()), Status::ok);
+
+    // The device side: A and the raw weight on the device, the blob packed
+    // from it once, then the same call.
+    CudaBuffer da(static_cast<size_t>(a.size()));
+    da.upload(a.data(), a.size());
+    CudaBuffer dw(static_cast<size_t>(w.size()));
+    dw.upload(w.data(), w.size());
+    CudaBuffer dbias(static_cast<size_t>(N) * sizeof(int32_t));
+    dbias.upload(bias32.data(), static_cast<size_t>(N) * sizeof(int32_t));
+    TensorView dav = view_of(ashape, DataType::u8, da.data(), qa);
+    TensorView dbv = view_of(bshape, DataType::s8, dw.data(), qb);
+    TensorView dbiasv = view_of({N}, DataType::s32, dbias.data());
+    const PackedBBlob blob = make_packed_b(attrs, dbv);
+
+    // Shape inference treats the blob as N-carrying / K-from-A.
+    TensorDesc od{};
+    NNOPS_EXPECT_EQ(
+        matmul_output_desc(attrs, dav.desc(), blob.view.desc(), dbiasv.desc(), od),
+        Status::ok);
+    NNOPS_EXPECT_EQ(od.dims[0], M);
+    NNOPS_EXPECT_EQ(od.dims[1], N);
+
+    const TensorView dev_ins[] = {dav, blob.view, dbiasv};
+    CudaBuffer dout(static_cast<size_t>(M * N) * sizeof(int32_t));
+    dout.zero();
+    TensorView dcv = view_of(oshape, DataType::s32, dout.data(), qc);
+    NNOPS_EXPECT_EQ(matmul_compute(attrs, {&dcv, 1}, dev_ins, cuda_context()), Status::ok);
+
+    std::vector<int32_t> out_dev(static_cast<size_t>(M * N), 0);
+    dout.download(out_dev.data(), out_dev.size() * sizeof(int32_t));
+    NNOPS_EXPECT_TRUE(std::memcmp(out_cpu.data(), out_dev.data(),
+                                  out_dev.size() * sizeof(int32_t)) == 0);
+
+    // A real-valued bias on an integer destination — the folded-QDQ pose. The
+    // store takes the dequantize → Relu → requantize write-back, whose
+    // rounding the CPU pass matches exactly.
+    MatMulAttributes fq = attrs;
+    fq.output_dtype = DataType::s8;
+    fq.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> bias_f(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) {
+        bias_f[static_cast<size_t>(i)] = rng.next_float(-0.2f, 0.2f);
+    }
+    QuantParams qs;
+    qs.scale = 0.02f;
+    qs.zero_point = -4;
+
+    TensorView fbias = view_of({N}, DataType::f32, bias_f.data());
+    const TensorView fcpu_ins[] = {av, bv, fbias};
+    std::vector<int8_t> fout_cpu(static_cast<size_t>(M * N), 0);
+    TensorView fcv = view_of(oshape, DataType::s8, fout_cpu.data(), qs);
+    NNOPS_EXPECT_EQ(matmul_compute(fq, {&fcv, 1}, fcpu_ins, cpu_context()), Status::ok);
+
+    CudaBuffer fdbias(static_cast<size_t>(N) * sizeof(float));
+    fdbias.upload(bias_f.data(), bias_f.size() * sizeof(float));
+    const TensorView fdev_ins[] = {dav, blob.view, view_of({N}, DataType::f32, fdbias.data())};
+    CudaBuffer fdout(static_cast<size_t>(M * N));
+    fdout.zero();
+    TensorView fdcv = view_of(oshape, DataType::s8, fdout.data(), qs);
+    NNOPS_EXPECT_EQ(matmul_compute(fq, {&fdcv, 1}, fdev_ins, cuda_context()), Status::ok);
+
+    std::vector<int8_t> fout_dev(static_cast<size_t>(M * N), 0);
+    fdout.download(fout_dev.data(), fout_dev.size());
+    NNOPS_EXPECT_TRUE(std::memcmp(fout_cpu.data(), fout_dev.data(), fout_dev.size()) == 0);
+}
+
 NNOPS_TEST(cuda_matmul_i8_dequant) {
     // fp destinations dequantize with s_a·s_b, then clip and activate.
     { I8Case c; c.ashape = {21, 19}; c.bshape = {19, 33};
@@ -1250,6 +1399,9 @@ struct DqCase {
     bool per_token = false;
     bool per_channel_b = false;
     bool relu = false;
+    /// Run CUDA on the packed constant-B blob (the CPU oracle keeps the dense
+    /// weight; it has no reader for the CUDA layout).
+    bool packed_b = false;
     uint64_t seed = 21;
 };
 
@@ -1352,6 +1504,13 @@ void run_dq_case(const DqCase& c, const char* what)
     db.upload(b.data(), b.size());
     TensorView dav = view_of(c.ashape, c.adt, da.data(), qa);
     TensorView dbv = view_of(c.bshape, DataType::s8, db.data(), qb);
+    PackedBBlob blob;
+    if (c.packed_b) {
+        // The engine reads the blob instead of the raw weight; the oracle above
+        // ran the dense CPU route on the same bytes.
+        blob = make_packed_b(attrs, dbv);
+        dbv = blob.view;
+    }
     CudaBuffer dbias;
     std::vector<TensorView> dins = {dav, dbv};
     if (c.bias) {
@@ -1421,6 +1580,32 @@ NNOPS_TEST(cuda_matmul_dq_per_token_f16) {
     c.bias = true;
     c.seed = 25;
     run_dq_case(c, "cuda_matmul_dq_per_token_f16");
+}
+
+NNOPS_TEST(cuda_matmul_dq_packed_b) {
+    // The dequantizing route on the packed blob: its A is quantized per call,
+    // then the same integer engine reads B, the column sums and the
+    // per-channel arrays in place. The CPU oracle runs the dense weight.
+    DqCase c;
+    c.ashape = {8, 64};
+    c.bshape = {16, 64}; // [N, K]
+    c.tb = true;
+    c.per_token = true;
+    c.per_channel_b = true;
+    c.packed_b = true;
+    run_dq_case(c, "cuda_matmul_dq_packed_b");
+
+    DqCase f = c;
+    f.adt = DataType::f16;
+    f.bias = true;
+    f.seed = 29;
+    run_dq_case(f, "cuda_matmul_dq_packed_b_f16");
+
+    // The engine's epilogue runs off the blob too.
+    DqCase t = c;
+    t.relu = true;
+    t.seed = 31;
+    run_dq_case(t, "cuda_matmul_dq_packed_b_relu");
 }
 
 NNOPS_TEST(cuda_matmul_dq_batched) {

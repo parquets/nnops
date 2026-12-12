@@ -24,9 +24,10 @@
 /// preserved. Bias, epilogue and add_to ride the output write-back; the
 /// residual is added after the epilogue unless `residual_pre_activation` folds
 /// it into the sum the epilogue sees. The optional [N] bias follows the output
-/// dtype — int32 on an integer destination. With `gated`, the weight carries
-/// the gate and value halves ([2N, K]) and the output is the SwiGLU combine of
-/// the two.
+/// dtype — int32 (the accumulate domain) or f32 (a real value, which the
+/// dequantizing write-back adds) on an integer destination. With `gated`, the
+/// weight carries the gate and value halves ([2N, K]) and the output is the
+/// SwiGLU combine of the two.
 ///
 /// prepack is the same caller-driven pair as MatMul's, with the weight's
 /// transpose fixed: linear_prepack_weight_desc() answers the blob, linear_prepack_weight()
@@ -71,7 +72,7 @@ struct LinearAttributes {
     /// (s8/u8 requantize with the output's QuantParams). Anything else selects
     /// f32. Ignored for fp operands, whose output follows the input dtype.
     ///
-    /// An integer output takes its bias as int32; see MatMulAttributes.
+    /// An integer output takes its bias as int32 or f32; see MatMulAttributes.
     DataType output_dtype = DataType::f32;
 
     // ---- gated (SwiGLU / GeGLU) form -------------------------------------

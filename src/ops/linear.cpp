@@ -10,6 +10,9 @@
 /// helper already set.
 
 #include "nnops/ops/linear.hpp"
+#if defined(NNOPS_HAS_CUDA)
+#include "backend/cuda/matmul/matmul_pack_cuda.h"
+#endif
 #include "nnops/ops/matmul.hpp"
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
@@ -152,8 +155,21 @@ Status linear_prepack_weight_desc(const LinearAttributes& attrs, const TensorVie
     if (weight.rank() != 2) {
         return Status::invalid_argument;
     }
-    // CUDA reads the raw [N, K] weight in place.
     if (ctx.backend != Backend::CPU) {
+#if defined(NNOPS_HAS_CUDA)
+        // The CUDA integer engine's constant B: Linear is MatMul with
+        // transpose_b, so it takes the same packed blob.
+        if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8) {
+            MatMulAttributes ma;
+            ma.transpose_b = true;
+            const TensorDesc d =
+                backend::cuda::matmul_packed_b_quant_desc(ma, weight.desc());
+            if (d.rank != 0) {
+                out = d;
+                return Status::ok;
+            }
+        }
+#endif
         return Status::unsupported;
     }
 
@@ -178,6 +194,21 @@ Status linear_prepack_weight(const LinearAttributes& attrs, const TensorView& we
         return Status::invalid_argument;
     }
     if (ctx.backend != Backend::CPU) {
+#if defined(NNOPS_HAS_CUDA)
+        if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8) {
+            MatMulAttributes ma;
+            ma.transpose_b = true;
+            const TensorDesc d =
+                backend::cuda::matmul_packed_b_quant_desc(ma, weight.desc());
+            if (d.rank != 0) {
+                if (dst.layout() != d.layout || dst.rank() != d.rank ||
+                    dst.shape(0) != d.dims[0] || dst.shape(1) != d.dims[1]) {
+                    return Status::invalid_argument;
+                }
+                return backend::cuda::matmul_packed_b_quant_pack(ma, weight, dst, ctx);
+            }
+        }
+#endif
         return Status::unsupported;
     }
 

@@ -86,6 +86,17 @@ enum class TensorLayout : uint8_t {
     // ZA plan. Opaque, like PackedDHWIO.
     PackedDHWIOSme = 18,
 
+    // PackedBCudaQuant — the CUDA int8 GEMM's constant B, packed once at plan
+    // time: `[N·K s8][int32 r_b[N]][int32 zp[N]][float scale[N]]`, each section
+    // 16 B aligned. The last two are always reserved (so a blob's size is a
+    // function of N and K alone) and written only for a per-channel weight. The
+    // B matrix is stored k-contiguous `[N][K]` whatever orientation the source
+    // had, so the engine's fill is the 16 B cp.async path. Carrying the column
+    // sums and the per-channel arrays removes the per-call reduction and
+    // staging the raw arm pays. Shape is [N, ⌈total / N⌉]; opaque outside that
+    // route.
+    PackedBCudaQuant = 20,
+
     // ---- Prepacked matmul RHS (matmul / linear prepack) ----
     //
     // The GEMM's B operand, packed over its *whole* K once at load time instead of
@@ -153,6 +164,7 @@ constexpr TensorLayout kAllTensorLayouts[] = {
     TensorLayout::PackedDHWIOSme,
     TensorLayout::PackedB,
     TensorLayout::PackedBSme,
+    TensorLayout::PackedBCudaQuant,
     TensorLayout::PackedRecurrent,
     TensorLayout::Dense,
 };
@@ -230,6 +242,13 @@ constexpr bool is_sme_conv3d_weight(TensorLayout layout) noexcept {
 /// True for the prepacked matmul RHS; opaque, addressed by matmul_packed_b_geom.
 constexpr bool is_packed_matmul_b(TensorLayout layout) noexcept {
     return layout == TensorLayout::PackedB || layout == TensorLayout::PackedBSme;
+}
+
+/// True for the CUDA int8 GEMM's constant-B blob. Like the CPU blobs it
+/// carries N but no K (the reduction comes from A); unlike them its geometry
+/// is (N, ⌈total / N⌉) and only the CUDA integer engine reads it.
+constexpr bool is_cuda_matmul_b(TensorLayout layout) noexcept {
+    return layout == TensorLayout::PackedBCudaQuant;
 }
 
 /// True for the recurrent family's prepacked weights; opaque, self-describing.

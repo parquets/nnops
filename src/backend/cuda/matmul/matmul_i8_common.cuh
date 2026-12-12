@@ -20,6 +20,7 @@
 #pragma once
 
 #include "gemm_common.cuh"
+#include "matmul_epilogue.cuh" // the GeluExact Phi table the fp engines share
 #include "nnops/core/data_type.hpp"
 
 #include <cuda_bf16.h>
@@ -105,6 +106,12 @@ struct GemmI8Params {
     /// stage them from the host.
     bool sc_a_device = false;
     bool zp_a_device = false;
+    /// The same for B: a prepacked B blob carries its per-channel arrays and
+    /// column sums on the device (PackedBCudaQuant), so the launcher stages
+    /// nothing and skips the column-sum sweep.
+    bool sc_b_device = false;
+    bool zp_b_device = false;
+    bool r_b_device = false;
 
     /// The requant destination's per-tensor parameters (s8/u8 output only).
     float out_scale = 1.0f;
@@ -113,6 +120,14 @@ struct GemmI8Params {
     I8OutKind out = I8OutKind::S32;
     const void* bias = nullptr; ///< [N]; int32 for an integer destination
     bool relu = false;          ///< integer destinations: Relu before the store
+    /// An integer destination whose bias is a real value (f32/f16) takes the
+    /// dequantize → epilogue → requantize write-back, the conv route's epi_fp.
+    /// Bias below is then in the value domain, not the accumulate domain.
+    bool epi_fp = false;
+    bool bias_half = false;
+    /// Under `epi_fp`, the bias is the accumulate-domain int32 (scaled by
+    /// s_a·s_b into the value the epilogue sees).
+    bool bias_int = false;
 
     /// The A domain the accumulate lives in: 0 when the MMA sees the stored
     /// values (the tensor-core path, whose u8 atom is unsigned), -128 when the
@@ -122,6 +137,33 @@ struct GemmI8Params {
 };
 
 namespace detail {
+
+/// The sections of a PackedBCudaQuant blob, derived from the geometry both the
+/// pack pass and the engine know (N, K and which per-channel arrays exist), so
+/// the two cannot disagree. Each section is 16 B aligned for the vector fills.
+struct PackedBQuantGeom {
+    int64_t data = 0;  ///< [N*K] s8, k-contiguous
+    int64_t r_b = 0;   ///< [N] int32, Σ_k B[n, k]
+    int64_t zp = -1;   ///< [N] int32, when the weight carries per-channel zero points
+    int64_t sc = -1;   ///< [N] float, when it carries per-channel scales
+    int64_t total = 0; ///< bytes the blob needs
+};
+
+inline PackedBQuantGeom packed_b_quant_geom(int64_t n, int64_t k) noexcept
+{
+    const auto align16 = [](int64_t v) { return (v + 15) & ~int64_t(15); };
+    PackedBQuantGeom g;
+    g.data = 0;
+    g.r_b = align16(n * k);
+    // The two per-channel sections are always reserved, so a blob's size is a
+    // function of (N, K) alone — the descriptor query sees no QuantParams. A
+    // per-tensor weight leaves them unwritten; the engine only reads them when
+    // the weight carries the arrays.
+    g.zp = g.r_b + align16(n * 4);
+    g.sc = g.zp + align16(n * 4);
+    g.total = g.sc + align16(n * 4);
+    return g;
+}
 
 template <class Elem> __device__ inline float i8_to_float(Elem x) { return float(x); }
 template <> __device__ inline float i8_to_float<float>(float x) { return x; }
@@ -186,6 +228,61 @@ __device__ inline int32_t i8_requant_value(const GemmI8Params& q, int32_t v, int
                                     int32_t(i8_requant<uint8_t>(v, mult, float(q.out_zp)));
 }
 
+/// The epilogue chain in its contract order, with GeluExact on the same Phi
+/// table the f16/f32 engines use. libdevice's `erff` here was 17x the f16
+/// epilogue's cost on DepthAnything's MLP (0.176 ms against 0.010 on 2.1M
+/// outputs), because this route had no table and paid the polynomial per
+/// element.
+__device__ inline float i8_finish_value(const GemmParams& p, float f)
+{
+    f = gemm_apply_qdq(p.qdq, f);
+    f = fminf(fmaxf(f, p.min_clip), p.max_clip);
+    // The three shapes the quantized graphs actually carry are named here: the
+    // generic switch is a jump table the compiler cannot hoist out of the
+    // per-element call.
+    switch (p.epilogue) {
+    case EpilogueActivateType::None:
+        return f;
+    case EpilogueActivateType::Relu:
+        return fmaxf(f, 0.0f);
+    case EpilogueActivateType::GeluExact:
+        return f * gelu_phi_at(kGeluPhiLut, f);
+    default:
+        return gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, f);
+    }
+}
+
+/// An integer destination with a real-valued bias: dequantize, add the bias,
+/// run the epilogue chain, then requantize with the destination's own grid.
+/// The order and the rounding match the conv route's `conv_i8_out_code`.
+__device__ inline int32_t i8_fp_requant_value(const GemmI8Params& q, int32_t raw, int m, int n,
+                                              const int32_t* r_a_b, const int32_t* r_b_b)
+{
+    const int32_t v = i8_compensate(q, raw, m, n, r_a_b, r_b_b);
+    const float s_am = q.sc_a != nullptr ? q.sc_a[m] : q.sc_a_scalar;
+    const float s_bn = q.sc_b != nullptr ? q.sc_b[n] : q.sc_b_scalar;
+    float f = i8_to_float(v) * (s_am * s_bn);
+    if (q.bias != nullptr) {
+        if (q.bias_int) {
+            f += float(static_cast<const int32_t*>(q.bias)[n]) * (s_am * s_bn);
+        } else {
+            const float b = q.bias_half ? __half2float(static_cast<const __half*>(q.bias)[n])
+                                        : static_cast<const float*>(q.bias)[n];
+            if (b != 0.0f) {
+                f += b;
+            }
+        }
+    }
+    f = i8_finish_value(q.g, f);
+    int32_t qi = int32_t(nearbyintf(f * (1.0f / q.out_scale))) + q.out_zp;
+    if (q.out == I8OutKind::U8) {
+        qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
+    } else {
+        qi = qi < -128 ? -128 : (qi > 127 ? 127 : qi);
+    }
+    return qi;
+}
+
 /// The dequantizing destination's value: the compensated accumulate scaled by
 /// s_a*s_b, the bias in the output's own format, the clamp and the activation.
 /// The bias lands *after* the dequantization here, unlike an integer
@@ -220,8 +317,7 @@ __device__ inline float i8_fp_value(const GemmI8Params& q, int32_t raw, int m, i
     if (b != 0.0f) {
         f += b;
     }
-    return gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
-                                p.max_clip, f);
+    return i8_finish_value(p, f);
 }
 
 /// One output element from its compensated accumulate: the value path its
@@ -238,11 +334,15 @@ __device__ inline void i8_epilogue_element(GemmI8Params q, int64_t c_off, const 
         return;
     case I8OutKind::S8:
         static_cast<int8_t*>(p.c)[c_off + idx] =
-            int8_t(uint8_t(i8_requant_value(q, i8_int_value(q, raw, m, n, r_a_b, r_b_b), m, n)));
+            int8_t(uint8_t(q.epi_fp ? i8_fp_requant_value(q, raw, m, n, r_a_b, r_b_b)
+                                    : i8_requant_value(q, i8_int_value(q, raw, m, n, r_a_b,
+                                                                       r_b_b), m, n)));
         return;
     case I8OutKind::U8:
         static_cast<uint8_t*>(p.c)[c_off + idx] =
-            uint8_t(i8_requant_value(q, i8_int_value(q, raw, m, n, r_a_b, r_b_b), m, n));
+            uint8_t(q.epi_fp ? i8_fp_requant_value(q, raw, m, n, r_a_b, r_b_b)
+                             : i8_requant_value(q, i8_int_value(q, raw, m, n, r_a_b, r_b_b),
+                                                m, n));
         return;
     case I8OutKind::F32:
         static_cast<float*>(p.c)[c_off + idx] = i8_fp_value(q, raw, m, n, r_a_b, r_b_b);

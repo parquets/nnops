@@ -514,6 +514,12 @@ Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
     NNOPS_ASSERT(b.rank() >= 2);
     NNOPS_ASSERT(inputs.size() >= 2 && inputs.size() <= 3);
 
+    // The CUDA integer engine's blob: this route would read its descriptor as
+    // a dense B (its dims[1] is a byte count, not K).
+    if (is_cuda_matmul_b(b.layout())) {
+        return Status::unsupported;
+    }
+
     if (is_packed_matmul_b(b.layout())) {
         const Status st = check_packed_b(attrs, a, b);
         if (!is_ok(st)) {
@@ -599,14 +605,16 @@ Status matmul_cpu(const MatMulAttributes& attrs, TensorView& output,
     // carries an fp bias, consumed where the accumulator is seeded — before the
     // first k-block on the fp kernels, between dequantize and clip on the
     // dequantizing one. An integer output (s32/s8/u8) takes an int32 bias, added
-    // by the int8 output pass after the compensation and before Relu. Neither is
-    // scaled by alpha, which only rides the RHS pack.
+    // by the int8 output pass after the compensation and before Relu — or an
+    // f32 one, which routes the s8/u8 store through the dequantizing write-back
+    // (a quantized graph's folded activation and its real-valued bias). Neither
+    // is scaled by alpha, which only rides the RHS pack.
     const TensorView& bias = inputs[2];
     const DataType odt = output.data_type();
     const bool int_out = odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;
     if (int_out) {
-        NNOPS_ASSERT_MSG(bias.data_type() == DataType::s32,
-                         "MatMul: an integer output (s32/s8/u8) takes an int32 bias");
+        NNOPS_ASSERT_MSG(bias.data_type() == DataType::s32 || bias.data_type() == DataType::f32,
+                         "MatMul: an integer output takes an int32 or f32 bias");
     } else {
         NNOPS_ASSERT_MSG(odt == DataType::f32 || odt == DataType::f16 || odt == DataType::bf16,
                          "MatMul: the bias needs an fp or integer output");

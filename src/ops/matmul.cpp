@@ -26,6 +26,9 @@
 
 #include "backend/cpu/matmul/matmul.h"
 #include "backend/cpu/matmul/matmul_helper.h"
+#if defined(NNOPS_HAS_CUDA)
+#include "backend/cuda/matmul/matmul_pack_cuda.h"
+#endif
 
 #include <vector>
 
@@ -80,7 +83,7 @@ Status matmul_validate(const MatMulAttributes& attrs, const TensorDesc& a_desc,
     const int64_t k_a = attrs.transpose_a ? a.dims[static_cast<size_t>(a.rank - 2)] :
                                             a.dims[static_cast<size_t>(a.rank - 1)];
     // A packed B carries no K: its coherence is the backend's check.
-    if (is_packed_matmul_b(b.layout)) {
+    if (is_packed_matmul_b(b.layout) || is_cuda_matmul_b(b.layout)) {
         return Status::ok;
     }
 
@@ -131,6 +134,19 @@ Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorVie
     }
     // CUDA reads B raw (no panel format of its own).
     if (ctx.backend != Backend::CPU) {
+#if defined(NNOPS_HAS_CUDA)
+        // The CUDA integer engine's constant B: the k-contiguous copy, its
+        // column sums and the per-channel arrays, written once at plan time.
+        if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8 &&
+            weight.rank() == 2) {
+            const TensorDesc d =
+                backend::cuda::matmul_packed_b_quant_desc(attrs, weight.desc());
+            if (d.rank != 0) {
+                out = d;
+                return Status::ok;
+            }
+        }
+#endif
         return Status::unsupported;
     }
 
@@ -155,6 +171,20 @@ Status matmul_prepack_weight(const MatMulAttributes& attrs, const TensorView& we
         return Status::invalid_argument;
     }
     if (ctx.backend != Backend::CPU) {
+#if defined(NNOPS_HAS_CUDA)
+        if (ctx.backend == Backend::CUDA && weight.data_type() == DataType::s8 &&
+            weight.rank() == 2) {
+            const TensorDesc d =
+                backend::cuda::matmul_packed_b_quant_desc(attrs, weight.desc());
+            if (d.rank != 0) {
+                if (dst.layout() != d.layout || dst.rank() != d.rank ||
+                    dst.shape(0) != d.dims[0] || dst.shape(1) != d.dims[1]) {
+                    return Status::invalid_argument;
+                }
+                return backend::cuda::matmul_packed_b_quant_pack(attrs, weight, dst, ctx);
+            }
+        }
+#endif
         return Status::unsupported;
     }
 

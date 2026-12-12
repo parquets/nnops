@@ -40,8 +40,11 @@ Status linear_i8_cuda(const LinearAttributes& attrs, TensorView& output,
 
     const int64_t M = x.shape(x.rank() - 2);
     const int64_t K = x.shape(x.rank() - 1);
+    // A prepacked B carries N but no K (the reduction comes from x), and it is
+    // always the k-contiguous [N, K] pose.
+    const bool packed_b = is_cuda_matmul_b(w.layout());
     const int64_t N = w.shape(0);
-    if (w.shape(1) != K) {
+    if (!packed_b && w.shape(1) != K) {
         return Status::invalid_argument;
     }
 
@@ -53,7 +56,7 @@ Status linear_i8_cuda(const LinearAttributes& attrs, TensorView& output,
     q.g.n = static_cast<int>(N);
     q.g.k = static_cast<int>(K);
     q.g.lda = x.row_stride_elems();
-    q.g.ldb = w.row_stride_elems();
+    q.g.ldb = packed_b ? K : w.row_stride_elems();
     q.g.ldc = output.row_stride_elems();
     q.g.epilogue = attrs.epilogue.type;
     q.g.ep_alpha = attrs.epilogue.alpha;
@@ -65,6 +68,8 @@ Status linear_i8_cuda(const LinearAttributes& attrs, TensorView& output,
     if (!gemm_batch_layout(x, w, output, nullptr, q.g)) {
         return Status::unsupported;
     }
+    // The ViT QKV pose: `[S, 1, K] x [N, K]ᵀ` is one `[S, K]` product.
+    gemm_coalesce_unit_m(q.g, /*transpose_a=*/false);
 
     const QuantParams& qx = x.quant_params();
     const QuantParams& qw = w.quant_params();
@@ -72,22 +77,47 @@ Status linear_i8_cuda(const LinearAttributes& attrs, TensorView& output,
     q.zp_a_scalar = qx.zero_point;
     q.sc_a = qx.scale_data;
     q.sc_a_scalar = qx.scale;
-    q.zp_b = qw.zero_point_data;
     q.zp_b_scalar = qw.zero_point;
-    q.sc_b = qw.scale_data;
     q.sc_b_scalar = qw.scale;
+    if (packed_b) {
+        // The blob's sections: B rows, then the column sums and the per-channel
+        // arrays the pack pass wrote once (device memory: no staging, no sweep).
+        const bool has_zp = qw.zero_point_data != nullptr;
+        const bool has_sc = qw.scale_data != nullptr;
+        const detail::PackedBQuantGeom g = detail::packed_b_quant_geom(N, K);
+        const char* const base = static_cast<const char*>(w.ptr<void>());
+        q.g.b = base + g.data;
+        if (has_zp) {
+            q.zp_b = reinterpret_cast<const int32_t*>(base + g.zp);
+            q.zp_b_device = true;
+        }
+        if (has_sc) {
+            q.sc_b = reinterpret_cast<const float*>(base + g.sc);
+            q.sc_b_device = true;
+        }
+        q.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(base) + g.r_b);
+        q.r_b_device = true;
+    } else {
+        q.zp_b = qw.zero_point_data;
+        q.sc_b = qw.scale_data;
+    }
 
     q.out = kind;
     const bool int_out = kind == I8OutKind::S32 || kind == I8OutKind::S8 || kind == I8OutKind::U8;
-    q.relu = int_out && attrs.epilogue.type == EpilogueActivateType::Relu;
     if (int_out) {
         const QuantParams& qc = output.quant_params();
         q.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;
         q.out_zp = qc.zero_point_data != nullptr ? qc.zero_point_data[0] : qc.zero_point;
     }
+    q.epi_fp = int_out && (epilogue_needs_fp(attrs.epilogue) ||
+                           (bias != nullptr && (bias->data_type() == DataType::f32 ||
+                                                bias->data_type() == DataType::f16)));
     if (bias != nullptr) {
-        q.bias = int_out ? bias->ptr<int32_t>() : bias->ptr<void>();
+        q.bias_half = q.epi_fp && bias->data_type() == DataType::f16;
+        q.bias_int = q.epi_fp && bias->data_type() == DataType::s32;
+        q.bias = q.epi_fp ? bias->ptr<void>() : bias->ptr<int32_t>();
     }
+    q.relu = int_out && !q.epi_fp && attrs.epilogue.type == EpilogueActivateType::Relu;
 
     return dense_gemm_i8_status(q, x.data_type(), /*transpose_a=*/false, /*transpose_b=*/true,
                                 static_cast<cudaStream_t>(ctx.cuda_stream));

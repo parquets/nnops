@@ -377,11 +377,16 @@ Status conv2d_validate(const Conv2DAttributes& attrs, const TensorDesc& input,
             depthwise_dtypes_ok(inputs[0].dtype, inputs[1].dtype, outputs[0].dtype),
             Status::unsupported));
         if (inputs.size() > 2) {
-            // The bias lives in the destination's domain: its own fp type on an
-            // fp destination, f32 on an integer one (the standalone op's).
+            // The bias is a real value the dequantizing epilogue adds: f32 (the
+            // QDQ export's) or f16 (an fp16 load's), whatever the destination's
+            // fp type is; an int32 bias is the accumulate-domain form an
+            // integer destination alone reads.
             const DataType odt = outputs[0].dtype;
-            const DataType bdt = (odt == DataType::s8 || odt == DataType::u8) ? DataType::f32 : odt;
-            NNOPS_TRY(detail::require(inputs[2].dtype == bdt, Status::unsupported));
+            const bool int_out = odt == DataType::s8 || odt == DataType::u8;
+            const bool fp_bias = inputs[2].dtype == DataType::f32 ||
+                                 inputs[2].dtype == DataType::f16;
+            const bool ok = fp_bias || (int_out && inputs[2].dtype == DataType::s32);
+            NNOPS_TRY(detail::require(ok, Status::unsupported));
         }
         break;
     case ConvAlgorithm::ImplicitGemm:

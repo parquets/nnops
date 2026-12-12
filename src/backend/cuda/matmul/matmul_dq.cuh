@@ -83,7 +83,11 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
 
     const int64_t M = a.shape(a.rank() - 2);
     const int64_t K = a.shape(a.rank() - 1);
-    const int64_t N = call.trans_b ? b.shape(b.rank() - 2) : b.shape(b.rank() - 1);
+    // A prepacked B blob carries N but no K, and is always the k-contiguous
+    // [N, K] pose the engine takes as the transposed operand.
+    const bool packed_b = is_cuda_matmul_b(b.layout());
+    const int64_t N =
+        packed_b ? b.shape(0) : (call.trans_b ? b.shape(b.rank() - 2) : b.shape(b.rank() - 1));
     if (M <= 0 || N <= 0 || K <= 0) {
         return Status::ok;
     }
@@ -149,10 +153,19 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
     // batch offsets below dense too.
     const TensorView aq_view(a.shape_span(), call.act_dt, aq, TensorLayout::Dense, qa);
     GemmI8Params layout;
+    layout.g.m = static_cast<int>(M);
+    layout.g.n = static_cast<int>(N);
+    layout.g.k = static_cast<int>(K);
+    layout.g.lda = K;  // the quantized copy is dense
+    layout.g.ldb = packed_b ? K : b.row_stride_elems();
+    layout.g.ldc = c.row_stride_elems();
     if (!gemm_batch_layout(aq_view, b, c, nullptr, layout.g)) {
         gemm_workspace_free(ws, stream);
         return Status::unsupported;
     }
+    // The ViT QKV pose (`[S, 1, K] x [K, N]`) is one `[S, K]` product: without
+    // this the loop below runs S M=1 products and streams the weight S times.
+    gemm_coalesce_unit_m(layout.g, /*transpose_a=*/false);
     const int64_t batch = gemm_batch_count(layout.g);
     const int64_t c_esz = static_cast<int64_t>(data_type_size(odt));
 
@@ -166,11 +179,12 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
         q.g.c = static_cast<char*>(c.ptr<void>()) +
                 dq_batch_offset(layout.g, layout.g.c_batch, bi) * c_esz;
         q.bias = call.bias != nullptr ? call.bias->ptr<void>() : nullptr;
-        q.g.m = static_cast<int>(M);
+        // layout.g.m carries a coalesced unit-M batch as rows.
+        q.g.m = layout.g.m;
         q.g.n = static_cast<int>(N);
         q.g.k = static_cast<int>(K);
         q.g.lda = K;
-        q.g.ldb = b.row_stride_elems();
+        q.g.ldb = packed_b ? K : b.row_stride_elems();
         q.g.ldc = c.row_stride_elems();
         q.g.epilogue = call.epilogue;
         q.g.ep_alpha = call.ep_alpha;
@@ -188,13 +202,32 @@ inline Status dense_gemm_dq_status(const DqCall& call, cudaStream_t stream)
         q.zp_a_device = row_zp;
 
         const QuantParams& qb = b.quant_params();
-        q.zp_b = qb.zero_point_data;
         q.zp_b_scalar = qb.zero_point;
-        q.sc_b = qb.scale_data;
         q.sc_b_scalar = qb.scale;
+        if (packed_b) {
+            // The blob's column sums and per-channel arrays are device memory
+            // the pack pass wrote once: shared by every batch element, never
+            // staged and never swept.
+            const PackedBQuantGeom g = packed_b_quant_geom(N, K);
+            const char* const blob = static_cast<const char*>(b.ptr<void>());
+            if (qb.zero_point_data != nullptr) {
+                q.zp_b = reinterpret_cast<const int32_t*>(blob + g.zp);
+                q.zp_b_device = true;
+            }
+            if (qb.scale_data != nullptr) {
+                q.sc_b = reinterpret_cast<const float*>(blob + g.sc);
+                q.sc_b_device = true;
+            }
+            q.r_b = reinterpret_cast<int32_t*>(const_cast<char*>(blob) + g.r_b);
+            q.r_b_device = true;
+        } else {
+            q.zp_b = qb.zero_point_data;
+            q.sc_b = qb.scale_data;
+        }
 
         q.out = odt == DataType::f32 ? I8OutKind::F32 : I8OutKind::F16;
-        st = dense_gemm_i8_status(q, call.act_dt, /*trans_a=*/false, call.trans_b, stream);
+        st = dense_gemm_i8_status(q, call.act_dt, /*trans_a=*/false,
+                                  packed_b ? true : call.trans_b, stream);
     }
 
     gemm_workspace_free(ws, stream);

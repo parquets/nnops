@@ -160,6 +160,13 @@ struct I8Route {
     }
 };
 
+/// The bias type a dequantizing write-back reads. An fp destination's bias is
+/// its own element type; an integer destination's is the real value the QDQ
+/// graph carries (f32), or the accumulate-domain int32.
+template <class TOut>
+using DqBiasElem =
+    std::conditional_t<std::is_same_v<TOut, float> || std::is_same_v<TOut, half>, TOut, float>;
+
 /// The int8 GEMM with a dequantizing fp output pass.
 template <class TOut, class AIn = int8_t> struct DqRoute : I8Route {
     static constexpr bool is_dq = true;
@@ -169,7 +176,7 @@ template <class TOut, class AIn = int8_t> struct DqRoute : I8Route {
 
     using OutElem = TOut;
     using AElem = AIn;
-    using EpilogueParams = DqEpilogueParams<TOut>;
+    using EpilogueParams = DqEpilogueParams<TOut, DqBiasElem<TOut>>;
 
     static DataType a_eff_type(const MatMulAttributes& attrs, const TensorView& a)
     {
@@ -466,6 +473,23 @@ Status matmul_dq_from_fp(const MatMulAttributes& attrs, TensorView& output,
 }
 
 
+/// True when the integer route can apply the epilogue on the accumulate itself:
+/// an identity, or a Relu — which `matmul_dispatch_impl` has already normalized
+/// into `min_clip >= 0` — with no upper clip and no round trip. Relu6 keeps its
+/// own type (its bounds ride min/max), and a real clip, a round trip or another
+/// activation needs the fp write-back.
+bool int_domain_epilogue(const Epilogue& ep) noexcept
+{
+    const float inf = std::numeric_limits<float>::infinity();
+    if (ep.qdq_scale > 0.0f || ep.max_clip < inf) {
+        return false;
+    }
+    if (ep.type == EpilogueActivateType::None) {
+        return ep.min_clip == -inf;
+    }
+    return ep.type == EpilogueActivateType::Relu && ep.min_clip <= 0.0f;
+}
+
 /// s8/u8 activations × s8 weights. The destination alone picks the variant: raw
 /// int32 through the requantizing pass (every destination but s32 takes the
 /// compact accumulator after the scratch), or the same accumulate dequantized
@@ -488,9 +512,24 @@ Status matmul_int8_tiled(const MatMulAttributes& attrs, TensorView& output,
     case DataType::f16:
         return run_route<DqRoute<half>>(attrs, output, inputs, ctx, plan);
     case DataType::s32:
-    case DataType::s8:
-    case DataType::u8:
+        if (!int_domain_epilogue(attrs.epilogue)) {
+            return Status::unsupported;
+        }
         return run_route<I8Route>(attrs, output, inputs, ctx, plan);
+    case DataType::s8:
+    case DataType::u8: {
+        // An integer destination whose epilogue needs the value as a float (a
+        // folded activation, a clip, a real-valued bias) takes the dequantizing
+        // write-back and requantizes on the store — the conv route's fp_stage.
+        const bool fp_bias =
+            inputs.size() > 2 && inputs[2].data_type() == DataType::f32;
+        if (!int_domain_epilogue(attrs.epilogue) || fp_bias) {
+            return odt == DataType::s8
+                       ? run_route<DqRoute<int8_t>>(attrs, output, inputs, ctx, plan)
+                       : run_route<DqRoute<uint8_t>>(attrs, output, inputs, ctx, plan);
+        }
+        return run_route<I8Route>(attrs, output, inputs, ctx, plan);
+    }
     default:
         return Status::unsupported;
     }
@@ -506,6 +545,23 @@ Status matmul_dispatch_quant(const MatMulAttributes& attrs, TensorView& output,
     const auto& a = inputs[0];
     const auto& b = inputs[1];
     const DataType dt_a = a.data_type();
+    // The fp write-back exists for the 8-bit destinations (below). An int32
+    // destination has no grid to requantize into, and its output pass reads only
+    // the accumulate-domain int32 bias.
+    const DataType odt_gate = output.data_type();
+    const bool int8_dst = odt_gate == DataType::s8 || odt_gate == DataType::u8;
+    if (odt_gate == DataType::s32 && !int_domain_epilogue(attrs.epilogue)) {
+        return Status::unsupported;
+    }
+    if (inputs.size() > 2) {
+        const DataType bdt = inputs[2].data_type();
+        // No reader for an f16 bias on an integer destination, nor for an fp
+        // bias on a raw int32 one.
+        if ((int8_dst && bdt == DataType::f16) ||
+            (odt_gate == DataType::s32 && bdt != DataType::s32)) {
+            return Status::unsupported;
+        }
+    }
 #if defined(NNOPS_ARCH_SME)
     // The integer pair on the ZA tiles, integral destinations only. A raw B
     // keeps the small-shape gate; a prepacked blob has no other reader. The
@@ -513,9 +569,14 @@ Status matmul_dispatch_quant(const MatMulAttributes& attrs, TensorView& output,
     // blob decoded first.
     const DataType odt = output.data_type();
     const bool sme_blob = b.layout() == TensorLayout::PackedBSme;
+    // The ZA route requantizes straight from the accumulate; an epilogue that
+    // needs the value as a float takes the planned engine's fp write-back.
+    const bool sme_epi_ok =
+        int_domain_epilogue(attrs.epilogue) &&
+        !(int8_dst && inputs.size() > 2 && inputs[2].data_type() == DataType::f32);
     if ((dt_a == DataType::s8 || dt_a == DataType::u8) && b.data_type() == DataType::s8 &&
         (odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8) &&
-        !attrs.residual_pre_activation && aarch64::available_sme() &&
+        !attrs.residual_pre_activation && aarch64::available_sme() && sme_epi_ok &&
         (!is_packed_matmul_b(b.layout()) || sme_blob)) {
         const auto [M, N, K] = matmul_dims(attrs, a, b);
         // A raw B needs four full 64-column ZA blocks and enough K to repay the

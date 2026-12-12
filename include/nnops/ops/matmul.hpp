@@ -73,8 +73,10 @@ struct MatMulAttributes {
     /// Integer-path output type: s32 (default) is the raw int32 accumulate
     /// (MatMulInteger semantics); s8/u8 requantize it with the output's
     /// QuantParams (round half away from zero, clamped, f32 product) and take
-    /// an int32 bias; f32/f16 dequantize it. Ignored for fp × fp, whose output
-    /// follows the input dtype.
+    /// an int32 bias, or an f32 one — a real value the dequantizing write-back
+    /// adds, which is how a quantized graph's folded activation and bias land;
+    /// f32/f16 dequantize it. Ignored for fp × fp, whose output follows the
+    /// input dtype.
     DataType output_dtype = DataType::s32;
 
     /// Integer storage for the activation quantization on the fp-activation ×

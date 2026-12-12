@@ -609,7 +609,8 @@ inline std::vector<TensorDesc> matmul_output_shape(
     const int64_t K_a = a.dims[static_cast<size_t>(ra - 1)];  // K (or M if transpose_a)
     const int64_t M   = transpose_a ? K_a : a.dims[static_cast<size_t>(ra - 2)];
 
-    const bool packed_b = is_packed_matmul_b(b.layout);
+    // Both blob families carry N in dims[0] and take K from A.
+    const bool packed_b = is_packed_matmul_b(b.layout) || is_cuda_matmul_b(b.layout);
     const int64_t K_b = packed_b ? K_a
         : transpose_b ? b.dims[static_cast<size_t>(rb - 1)] : b.dims[static_cast<size_t>(rb - 2)];
     const int64_t N   = packed_b ? b.dims[0]

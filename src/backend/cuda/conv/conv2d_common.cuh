@@ -97,8 +97,11 @@ struct ConvParams {
     /// epilogue, then requantize. The CPU's `fp_stage`.
     bool epi_fp = false;
     /// Under `epi_fp`, the bias is still int32 (the accumulate domain); it is
-    /// scaled by (s_x·s_w) into the float value. Otherwise it is f32.
+    /// scaled by (s_x·s_w) into the float value. Otherwise it is f32. A graph
+    /// loaded with fp16 conversion carries its real-valued bias as f16, which
+    /// the fp epilogue reads through `bias_half`.
     bool bias_int = false;
+    bool bias_half = false;
 };
 
 /// The largest element offset the fills form inside one group slice of the

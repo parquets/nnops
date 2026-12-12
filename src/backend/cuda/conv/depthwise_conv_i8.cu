@@ -69,6 +69,7 @@ struct DwI8Geom {
     float out_scale;
     int32_t out_zp;
     bool bias_int;
+    bool bias_half;
     bool epi_fp;
     bool relu;
 };
@@ -106,6 +107,8 @@ __device__ __forceinline__ OutT dw_i8_finish(const DwI8Geom& g, int64_t gc, int3
             if (bias != nullptr) {
                 if (g.bias_int) {
                     f += float(static_cast<const int32_t*>(bias)[gc]) * scale;
+                } else if (g.bias_half) {
+                    f += __half2float(static_cast<const __half*>(bias)[gc]);
                 } else {
                     f += static_cast<const float*>(bias)[gc];
                 }
@@ -132,10 +135,12 @@ __device__ __forceinline__ OutT dw_i8_finish(const DwI8Geom& g, int64_t gc, int3
     } else {
         float f = float(v) * (s_w * g.sc_x);
         if (bias != nullptr) {
-            if constexpr (std::is_same_v<OutT, float>) {
-                f += static_cast<const float*>(bias)[gc];
-            } else {
+            // The fp destination adds the bias in the value domain; its storage
+            // is the bias's own (f32 on a QDQ export, f16 after an fp16 load).
+            if (g.bias_half) {
                 f += __half2float(static_cast<const __half*>(bias)[gc]);
+            } else {
+                f += static_cast<const float*>(bias)[gc];
             }
         }
         f = gemm_finish_epilogue(g.qdq, g.ep_type, g.ep_alpha, g.ep_beta, g.ep_min, g.ep_max,
@@ -345,8 +350,10 @@ Status dw_i8_run(const DepthwiseConvAttributes& attrs, TensorView& output,
     }
     const bool int_out = kind == I8OutKind::S8 || kind == I8OutKind::U8;
     g.epi_fp = int_out && (epilogue_needs_fp(attrs.epilogue) ||
-                           (has_bias && inputs[2].data_type() == DataType::f32));
+                           (has_bias && (inputs[2].data_type() == DataType::f32 ||
+                                         inputs[2].data_type() == DataType::f16)));
     g.bias_int = g.epi_fp && has_bias && inputs[2].data_type() == DataType::s32;
+    g.bias_half = has_bias && inputs[2].data_type() == DataType::f16;
     g.relu = int_out && !g.epi_fp && attrs.epilogue.type == EpilogueActivateType::Relu;
     if (int_out) {
         const QuantParams& qc = output.quant_params();
@@ -439,8 +446,8 @@ Status depthwise_conv_i8_cuda(const DepthwiseConvAttributes& attrs, TensorView& 
         const DataType bdt = bias->data_type();
         const DataType odt = output.data_type();
         const bool odt_int = odt == DataType::s8 || odt == DataType::u8;
-        const bool ok = odt_int ? (bdt == DataType::s32 || bdt == DataType::f32)
-                                : bdt == odt;
+        const bool ok = (bdt == DataType::f32 || bdt == DataType::f16) ||
+                        (odt_int && bdt == DataType::s32);
         if (!ok) {
             return Status::unsupported;
         }
