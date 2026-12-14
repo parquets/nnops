@@ -17,6 +17,19 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 namespace cpu = nnops::backend::cpu;
@@ -252,3 +265,74 @@ NNOPS_TEST(cast_rejects_wrong_output_dtype) {
                                  std::span<const TensorDesc>(&bad, 1)),
                     Status::invalid_argument);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_cast_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Cast
+// =========================================================================
+
+NNOPS_TEST(cuda_cast_numeric_pairs) {
+    // f32 -> f16 / f32 -> s32 (saturation and NaN) / s32 -> s8 / f32 -> u8.
+    const std::vector<int64_t> shape = {3, 5};
+    HostTensor x = make_host_random(shape, DataType::f32, false, 11, -40000.0f, 40000.0f);
+    {
+        auto* p = reinterpret_cast<float*>(x.bytes.data());
+        p[0] = std::nanf("");
+        p[1] = 3.9e9f;
+        p[2] = -3.9e9f;
+    }
+    CastAttributes to_s32;
+    to_s32.to = DataType::s32;
+    cg_check(free_op(to_s32, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->s32");
+
+    CastAttributes to_u8;
+    to_u8.to = DataType::u8;
+    cg_check(free_op(to_u8, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&x}, 0.0, "cast f32->u8");
+
+    CastAttributes to_f16;
+    to_f16.to = DataType::f16;
+    HostTensor small = make_host_random(shape, DataType::f32, false, 13, -1000.0f, 1000.0f);
+    cg_check(free_op(to_f16, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&small}, 0.0, "cast f32->f16");
+
+    CastAttributes to_f32;
+    to_f32.to = DataType::f32;
+    HostTensor h16 = make_host_random(shape, DataType::f16, false, 17, -1000.0f, 1000.0f);
+    cg_check(free_op(to_f32, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&h16}, 0.0, "cast f16->f32");
+
+    HostTensor i32 = cg_make_host_int(shape, DataType::s32, 19, -100000, 100000);
+    CastAttributes to_s8;
+    to_s8.to = DataType::s8;
+    cg_check(free_op(to_s8, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->s8");
+
+    CastAttributes to_f32b;
+    to_f32b.to = DataType::f32;
+    cg_check(free_op(to_f32b, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i32}, 0.0, "cast s32->f32");
+
+    HostTensor i64 = cg_make_host_int(shape, DataType::s64, 23, -(int64_t{1} << 40),
+                                   int64_t{1} << 40);
+    CastAttributes to_s32b;
+    to_s32b.to = DataType::s32;
+    cg_check(free_op(to_s32b, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i64}, 0.0, "cast s64->s32");
+
+    CastAttributes to_s64;
+    to_s64.to = DataType::s64;
+    HostTensor i8 = cg_make_host_int(shape, DataType::s8, 29, -128, 127);
+    cg_check(free_op(to_s64, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cast_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cast(a, o[0], i[0], c); }), {&i8}, 0.0, "cast s8->s64");
+}
+
+}  // namespace cuda_merged_general_test_cast_cpp
+#endif  // NNOPS_HAS_CUDA

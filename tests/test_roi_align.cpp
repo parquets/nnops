@@ -18,6 +18,19 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -456,3 +469,54 @@ NNOPS_TEST(roi_align_validation) {
                           Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_roi_align_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  RoiAlign
+// =========================================================================
+
+NNOPS_TEST(cuda_roi_align) {
+    HostTensor x = cg_as_nhwc(cg_rand_t({1, 6, 7, 4}, DataType::f32, false, 331, -1.0f, 1.0f));
+    HostTensor rois = cg_rand_t({3, 4}, DataType::f32, false, 337, 0.0f, 5.0f);
+    HostTensor batch = cg_int_t({3}, DataType::s32, 347, 0, 0);
+
+    RoiAlignAttributes a;
+    a.output_height = 2;
+    a.output_width = 3;
+    a.sampling_ratio = 0;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&x, &rois, &batch}, 1e-6,
+          "roi_align avg adaptive");
+
+    a.sampling_ratio = 2;
+    a.mode = RoiAlignMode::Max;
+    a.coordinate_mode = RoiAlignCoordinateMode::OutputHalfPixel;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&x, &rois}, 1e-6,
+          "roi_align max");
+
+    HostTensor hx = cg_as_nhwc(cg_rand_t({1, 6, 7, 4}, DataType::f16, false, 349, -1.0f, 1.0f));
+    RoiAlignAttributes h;
+    h.output_height = 3;
+    h.output_width = 2;
+    h.sampling_ratio = 1;
+    h.add_to = true;
+    cg_check(free_op(h, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return roi_align_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return roi_align(a, o[0], i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, c);
+                      }), {&hx, &rois}, 0.0,
+          "roi_align f16 add_to");
+}
+
+}  // namespace cuda_merged_general_test_roi_align_cpp
+#endif  // NNOPS_HAS_CUDA

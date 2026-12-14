@@ -18,6 +18,20 @@
 
 #include <vector>
 #include <span>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -233,3 +247,32 @@ NNOPS_TEST(flatten_simd_vs_ref) {
 
     NNOPS_EXPECT_TRUE(test::allclose(simd_out, ref_out, 1e-5f, 1e-5f));
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_flatten_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Flatten / pixel shuffle
+// =========================================================================
+
+NNOPS_TEST(cuda_flatten_pitched_and_dtypes) {
+    HostTensor a = cg_rand_t({2, 3, 5, 4}, DataType::f32, true, 101);
+    cg_check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&a}, 0.0,
+          "flatten f32 pitched");
+    HostTensor h = cg_rand_t({4, 9}, DataType::f16, false, 103);
+    cg_check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&h}, 0.0,
+          "flatten f16");
+    HostTensor i = cg_int_t({3, 7}, DataType::s32, 107, -100, 100);
+    cg_check(free_op(FlattenAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return flatten_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return flatten(a, o[0], i[0], c); }), {&i}, 0.0,
+          "flatten s32");
+}
+
+}  // namespace cuda_merged_general_test_flatten_cpp
+#endif  // NNOPS_HAS_CUDA

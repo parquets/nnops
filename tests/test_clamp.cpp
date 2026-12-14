@@ -18,6 +18,19 @@
 #include <algorithm>
 #include <limits>
 #include <cstring>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -255,3 +268,37 @@ NNOPS_TEST(clamp_repeat_agrees) {
         NNOPS_EXPECT_NEAR(out_buf_a[i], out_buf_b[i], 1e-5f);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_clamp_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Clamp
+// =========================================================================
+
+NNOPS_TEST(cuda_clamp_and_residual) {
+    const std::vector<int64_t> shape = {4, 7};
+    HostTensor x = make_host_random(shape, DataType::f32, false, 31, -2.0f, 2.0f);
+    ClampAttributes a;
+    a.min_val = -0.5f;
+    a.max_val = 0.75f;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 0.0, "clamp f32");
+
+    // add_to reads the destination; the test starts both sides from zero, so
+    // the cg_check is the clamped sum against the CPU's same order.
+    a.add_to = true;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&x}, 1e-7, "clamp f32 add_to");
+
+    HostTensor h = make_host_random(shape, DataType::f16, false, 37, -2.0f, 2.0f);
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }), {&h}, 0.0, "clamp f16 add_to");
+}
+
+}  // namespace cuda_merged_general_test_clamp_cpp
+#endif  // NNOPS_HAS_CUDA

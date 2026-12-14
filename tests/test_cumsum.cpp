@@ -8,6 +8,20 @@
 #include "common/test_helpers.hpp"
 
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -205,3 +219,47 @@ NNOPS_TEST(cumsum_3d_axis_1) {
         }
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_cumsum_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+NNOPS_TEST(cuda_cumsum_modes) {
+    for (int64_t axis : {0, 1}) {
+        for (bool reverse : {false, true}) {
+            for (bool exclusive : {false, true}) {
+                HostTensor a = make_host_random(std::vector<int64_t>{17, 13}, DataType::f32, false, 331,
+                                                -1.0f, 1.0f);
+                CumSumAttributes attrs;
+                attrs.axis = axis;
+                attrs.reverse = reverse;
+                attrs.exclusive = exclusive;
+                cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, 4e-5,
+                      "cumsum");
+            }
+        }
+    }
+    // A row wider than one block chunk, so the chunk prefix and its boundary
+    // are what the scan has to get right; the block scan reorders the addition,
+    // so the budget is the reassociation error, not bit identity.
+    HostTensor big = make_host_random(std::vector<int64_t>{3, 600}, DataType::f32, false, 333,
+                                      -1.0f, 1.0f);
+    for (bool reverse : {false, true}) {
+        for (bool exclusive : {false, true}) {
+            CumSumAttributes attrs;
+            attrs.axis = 1;
+            attrs.reverse = reverse;
+            attrs.exclusive = exclusive;
+            cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
+                [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&big}, 1e-3,
+                  "cumsum long row");
+        }
+    }
+}
+
+}  // namespace cuda_merged_general_test_cumsum_cpp
+#endif  // NNOPS_HAS_CUDA

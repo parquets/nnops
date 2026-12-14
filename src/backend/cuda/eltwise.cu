@@ -3,7 +3,12 @@
 ///
 /// Element-wise operations — flat grid-stride loop for rank < 2,
 /// row-by-row pitch-aware kernel for rank >= 2 (supports packed layouts).
-/// All 4 operations: Add, Sub, Mul, Div.
+///
+/// The row and flat kernels are one templated body per operator: the operator
+/// is a compile-time template parameter, so the vector loop is straight-line
+/// code for each of Add/Sub/Mul/Div/Min/Max/Pow. The broadcast form (operand
+/// shape differs from the output's) uses the shared broadcast walk in
+/// bcast.cuh with a runtime operator switch.
 ///
 /// f32, f16 and bf16 run the kernels above. The quantized route takes s8/u8
 /// inputs and output and fuses both dequantizations and the requantization into
@@ -11,8 +16,6 @@
 /// does. It requires the two inputs to have the output's shape — a broadcast
 /// would need the index arithmetic re-derived per scale row — and refuses
 /// add_to, both matching the CPU.
-///
-/// Workspace: not used.
 
 #include "bcast.cuh"
 #include "cuda_common.cuh"
@@ -23,406 +26,164 @@
 namespace nnops::backend::cuda {
 
 // ============================================================
+// Operator helpers
+// ============================================================
+
+/// Vector-path operator: min/max use the NaN-aware device intrinsics.
+template <EltwiseType Op>
+__device__ __forceinline__ float eltwise_vec_op(float a, float b) noexcept
+{
+    if constexpr (Op == EltwiseType::Add) {
+        return a + b;
+    } else if constexpr (Op == EltwiseType::Sub) {
+        return a - b;
+    } else if constexpr (Op == EltwiseType::Mul) {
+        return a * b;
+    } else if constexpr (Op == EltwiseType::Div) {
+        return a / b;
+    } else if constexpr (Op == EltwiseType::Min) {
+        return fminf(a, b);
+    } else if constexpr (Op == EltwiseType::Max) {
+        return fmaxf(a, b);
+    } else {
+        return powf(a, b);
+    }
+}
+
+/// Scalar-tail operator: min/max keep the comparison form the old scalar
+/// loops used, which also defines their NaN result.
+template <EltwiseType Op>
+__device__ __forceinline__ float eltwise_scalar_op(float a, float b) noexcept
+{
+    if constexpr (Op == EltwiseType::Min) {
+        return a < b ? a : b;
+    } else if constexpr (Op == EltwiseType::Max) {
+        return a > b ? a : b;
+    } else {
+        return eltwise_vec_op<Op>(a, b);
+    }
+}
+
+/// One element of the operator, in float, selected at run time (broadcast and
+/// quantized paths).
+__device__ __forceinline__ float eltwise_apply_f(EltwiseType t, float a, float b) noexcept
+{
+    switch (t) {
+    case EltwiseType::Add: return a + b;
+    case EltwiseType::Sub: return a - b;
+    case EltwiseType::Mul: return a * b;
+    case EltwiseType::Div: return a / b;
+    case EltwiseType::Min: return a < b ? a : b;
+    case EltwiseType::Max: return a > b ? a : b;
+    case EltwiseType::Pow: return powf(a, b);
+    }
+    return a;
+}
+
+// ============================================================
+// The shared vector + scalar body
+// ============================================================
+
+/// `n` elements from `a` and `b` to `out`, vectorized over the aligned 128-bit
+/// prefix and scalar over the tail. Row and flat kernels differ only in their
+/// thread index and stride.
+template <class T, EltwiseType Op>
+__device__ inline void eltwise_run(const T* __restrict__ a, const T* __restrict__ b,
+                                   T* __restrict__ out, int64_t n, int64_t vec_end, int64_t tid,
+                                   int64_t nth, bool add_to)
+{
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    if constexpr (sizeof(T) == 4) {
+        for (int64_t i = tid * VEC; i < vec_end; i += nth * VEC) {
+            const float4 va = v4_load(&a[i]);
+            const float4 vb = v4_load(&b[i]);
+            float r0 = eltwise_vec_op<Op>(va.x, vb.x);
+            float r1 = eltwise_vec_op<Op>(va.y, vb.y);
+            float r2 = eltwise_vec_op<Op>(va.z, vb.z);
+            float r3 = eltwise_vec_op<Op>(va.w, vb.w);
+            if (add_to) {
+                const float4 vo = v4_load(&out[i]);
+                v4_store(&out[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
+            } else {
+                v4_store(&out[i], make_float4(r0, r1, r2, r3));
+            }
+        }
+    } else {
+        for (int64_t i = tid * VEC; i < vec_end; i += nth * VEC) {
+            const pack8<T> va = v4_load(&a[i]);
+            const pack8<T> vb = v4_load(&b[i]);
+            float r0 = eltwise_vec_op<Op>(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
+            float r1 = eltwise_vec_op<Op>(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
+            float r2 = eltwise_vec_op<Op>(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
+            float r3 = eltwise_vec_op<Op>(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
+            float r4 = eltwise_vec_op<Op>(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
+            float r5 = eltwise_vec_op<Op>(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
+            float r6 = eltwise_vec_op<Op>(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
+            float r7 = eltwise_vec_op<Op>(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
+            if (add_to) {
+                v4_store(&out[i],
+                         pack8_add<T>(v4_load(&out[i]), r0, r1, r2, r3, r4, r5, r6, r7));
+            } else {
+                v4_store(&out[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
+            }
+        }
+    }
+    for (int64_t i = vec_end + tid; i < n; i += nth) {
+        float rv = eltwise_scalar_op<Op>(s_load(&a[i]), s_load(&b[i]));
+        if (add_to) {
+            s_store(&out[i], s_load(&out[i]) + rv);
+        } else {
+            s_store(&out[i], rv);
+        }
+    }
+}
+
+// ============================================================
 // Row-by-row CUDA kernel — pitch-aware (rank >= 2)
 // ============================================================
 
-template <typename T>
+template <typename T, EltwiseType Op>
 __global__ void eltwise_kernel(const T* __restrict__ a, const T* __restrict__ b,
                                T* __restrict__ output, int64_t num_rows, int64_t last_dim,
                                int64_t a_row_stride, int64_t b_row_stride, int64_t o_row_stride,
-                               EltwiseType op_type, bool add_to)
+                               bool add_to)
 {
-    constexpr int VEC = sizeof(T) == 2 ? 8 : 4; // 128-bit / sizeof(T)
-
-    const int tid = threadIdx.x;
-    const int row = blockIdx.x;
-
-    if (row >= num_rows)
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const int64_t row = blockIdx.x;
+    if (row >= num_rows) {
         return;
-
+    }
     const T* a_row = a + row * a_row_stride;
     const T* b_row = b + row * b_row_stride;
     T* o_row = output + row * o_row_stride;
-
     // An unaligned row walks the scalar loops instead of the 16 B ones.
     const int64_t vec_end = aligned16(a_row, b_row, o_row) ? (last_dim / VEC) * VEC : 0;
+    eltwise_run<T, Op>(a_row, b_row, o_row, last_dim, vec_end, threadIdx.x, blockDim.x, add_to);
+}
 
-    switch (op_type) {
-    // ================================================================
-    // Add
-    // ================================================================
-    case EltwiseType::Add: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + va.x + vb.x, vo.y + va.y + vb.y,
-                                                    vo.z + va.z + vb.z, vo.w + va.w + vb.w));
-                } else {
-                    v4_store(&o_row[i],
-                             make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = elem_to_float(va.data[0]) + elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) + elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) + elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) + elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) + elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) + elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) + elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) + elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float rv = s_load(&a_row[i]) + s_load(&b_row[i]);
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Sub
-    // ================================================================
-    case EltwiseType::Sub: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + va.x - vb.x, vo.y + va.y - vb.y,
-                                                    vo.z + va.z - vb.z, vo.w + va.w - vb.w));
-                } else {
-                    v4_store(&o_row[i],
-                             make_float4(va.x - vb.x, va.y - vb.y, va.z - vb.z, va.w - vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = elem_to_float(va.data[0]) - elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) - elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) - elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) - elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) - elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) - elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) - elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) - elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float rv = s_load(&a_row[i]) - s_load(&b_row[i]);
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Mul
-    // ================================================================
-    case EltwiseType::Mul: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + va.x * vb.x, vo.y + va.y * vb.y,
-                                                    vo.z + va.z * vb.z, vo.w + va.w * vb.w));
-                } else {
-                    v4_store(&o_row[i],
-                             make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = elem_to_float(va.data[0]) * elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) * elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) * elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) * elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) * elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) * elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) * elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) * elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float rv = s_load(&a_row[i]) * s_load(&b_row[i]);
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Div
-    // ================================================================
-    case EltwiseType::Div: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + va.x / vb.x, vo.y + va.y / vb.y,
-                                                    vo.z + va.z / vb.z, vo.w + va.w / vb.w));
-                } else {
-                    v4_store(&o_row[i],
-                             make_float4(va.x / vb.x, va.y / vb.y, va.z / vb.z, va.w / vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = elem_to_float(va.data[0]) / elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) / elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) / elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) / elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) / elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) / elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) / elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) / elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float rv = s_load(&a_row[i]) / s_load(&b_row[i]);
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Min
-    // ================================================================
-    case EltwiseType::Min: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                float r0 = fminf(va.x, vb.x);
-                float r1 = fminf(va.y, vb.y);
-                float r2 = fminf(va.z, vb.z);
-                float r3 = fminf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&o_row[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = fminf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = fminf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = fminf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = fminf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = fminf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = fminf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = fminf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = fminf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float av = s_load(&a_row[i]);
-            float bv = s_load(&b_row[i]);
-            float rv = av < bv ? av : bv;
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Max
-    // ================================================================
-    case EltwiseType::Max: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                float r0 = fmaxf(va.x, vb.x);
-                float r1 = fmaxf(va.y, vb.y);
-                float r2 = fmaxf(va.z, vb.z);
-                float r3 = fmaxf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&o_row[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = fmaxf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = fmaxf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = fmaxf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = fmaxf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = fmaxf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = fmaxf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = fmaxf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = fmaxf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float av = s_load(&a_row[i]);
-            float bv = s_load(&b_row[i]);
-            float rv = av > bv ? av : bv;
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Pow
-    // ================================================================
-    case EltwiseType::Pow: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                float4 va = v4_load(&a_row[i]);
-                float4 vb = v4_load(&b_row[i]);
-                float r0 = powf(va.x, vb.x);
-                float r1 = powf(va.y, vb.y);
-                float r2 = powf(va.z, vb.z);
-                float r3 = powf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&o_row[i]);
-                    v4_store(&o_row[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&o_row[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-                pack8<T> va = v4_load(&a_row[i]);
-                pack8<T> vb = v4_load(&b_row[i]);
-                float r0 = powf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = powf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = powf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = powf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = powf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = powf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = powf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = powf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&o_row[i],
-                             pack8_add<T>(v4_load(&o_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&o_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-            float rv = powf(s_load(&a_row[i]), s_load(&b_row[i]));
-            if (add_to) {
-                s_store(&o_row[i], s_load(&o_row[i]) + rv);
-            } else {
-                s_store(&o_row[i], rv);
-            }
-        }
-        break;
-    }
-    }
+// ============================================================
+// Flat kernel for 1D / scalar tensors
+// ============================================================
+
+template <typename T, EltwiseType Op>
+__global__ void eltwise_flat_kernel(const T* __restrict__ a, const T* __restrict__ b,
+                                    T* __restrict__ output, int64_t total, bool add_to)
+{
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const int64_t vec_end = aligned16(a, b, output) ? (total / VEC) * VEC : 0;
+    eltwise_run<T, Op>(a, b, output, total, vec_end,
+                       int64_t(blockIdx.x) * blockDim.x + threadIdx.x,
+                       int64_t(gridDim.x) * blockDim.x, add_to);
 }
 
 // ============================================================
 // Broadcast kernel — operands of different shapes
 // ============================================================
 
-/// One element of the operator, in float. Every path here works in float for a
-/// 16-bit element type, the same as the pair of kernels above.
-__device__ __forceinline__ float eltwise_apply_f(EltwiseType t, float av, float bv)
-{
-    switch (t) {
-    case EltwiseType::Add:
-        return av + bv;
-    case EltwiseType::Sub:
-        return av - bv;
-    case EltwiseType::Mul:
-        return av * bv;
-    case EltwiseType::Div:
-        return av / bv;
-    case EltwiseType::Min:
-        return av < bv ? av : bv;
-    case EltwiseType::Max:
-        return av > bv ? av : bv;
-    case EltwiseType::Pow:
-        return powf(av, bv);
-    }
-    return av;
-}
-
 /// The broadcast walk `bcast.cuh` shares with Compare, Logical and Where: the
 /// output is flat, each operand's offset for an output row comes from one
 /// mixed-radix decode on thread 0, and inside the row the operand advances by
-/// its last-axis step -- 0 when that axis was broadcast. Before this the pair
-/// of kernels above assumed both operands had the output's shape, so a bias add
-/// of [N,C] against [C] read past the operand.
+/// its last-axis step -- 0 when that axis was broadcast.
 template <class T>
 __global__ void eltwise_bcast_kernel(const T* __restrict__ a, const T* __restrict__ b,
                                      T* __restrict__ out, int64_t rows, int64_t cols,
@@ -447,370 +208,13 @@ __global__ void eltwise_bcast_kernel(const T* __restrict__ a, const T* __restric
         // alignment is padded, and the flat index is not the address there.
         T* const orow = out + r * o_row_stride;
         for (int64_t i = tid; i < cols; i += stride) {
-            float rv = eltwise_apply_f(op_type, s_load(arow + i * pa.step), s_load(brow + i * pb.step));
+            float rv =
+                eltwise_apply_f(op_type, s_load(arow + i * pa.step), s_load(brow + i * pb.step));
             if (add_to) {
                 rv += s_load(orow + i);
             }
             s_store(orow + i, rv);
         }
-    }
-}
-
-// ============================================================
-// Flat kernel for 1D / scalar tensors
-// ============================================================
-
-template <typename T>
-__global__ void eltwise_flat_kernel(const T* __restrict__ a, const T* __restrict__ b,
-                                    T* __restrict__ output, int64_t total, EltwiseType op_type,
-                                    bool add_to)
-{
-    constexpr int VEC = sizeof(T) == 2 ? 8 : 4; // 128-bit / sizeof(T)
-
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = gridDim.x * blockDim.x;
-    const int64_t vec_end = (total / VEC) * VEC;
-
-    switch (op_type) {
-    // ================================================================
-    // Add
-    // ================================================================
-    case EltwiseType::Add: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + va.x + vb.x, vo.y + va.y + vb.y,
-                                                     vo.z + va.z + vb.z, vo.w + va.w + vb.w));
-                } else {
-                    v4_store(&output[i],
-                             make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = elem_to_float(va.data[0]) + elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) + elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) + elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) + elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) + elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) + elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) + elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) + elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float rv = s_load(&a[i]) + s_load(&b[i]);
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Sub
-    // ================================================================
-    case EltwiseType::Sub: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + va.x - vb.x, vo.y + va.y - vb.y,
-                                                     vo.z + va.z - vb.z, vo.w + va.w - vb.w));
-                } else {
-                    v4_store(&output[i],
-                             make_float4(va.x - vb.x, va.y - vb.y, va.z - vb.z, va.w - vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = elem_to_float(va.data[0]) - elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) - elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) - elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) - elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) - elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) - elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) - elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) - elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float rv = s_load(&a[i]) - s_load(&b[i]);
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Mul
-    // ================================================================
-    case EltwiseType::Mul: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + va.x * vb.x, vo.y + va.y * vb.y,
-                                                     vo.z + va.z * vb.z, vo.w + va.w * vb.w));
-                } else {
-                    v4_store(&output[i],
-                             make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = elem_to_float(va.data[0]) * elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) * elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) * elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) * elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) * elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) * elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) * elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) * elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float rv = s_load(&a[i]) * s_load(&b[i]);
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Div
-    // ================================================================
-    case EltwiseType::Div: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + va.x / vb.x, vo.y + va.y / vb.y,
-                                                     vo.z + va.z / vb.z, vo.w + va.w / vb.w));
-                } else {
-                    v4_store(&output[i],
-                             make_float4(va.x / vb.x, va.y / vb.y, va.z / vb.z, va.w / vb.w));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = elem_to_float(va.data[0]) / elem_to_float(vb.data[0]);
-                float r1 = elem_to_float(va.data[1]) / elem_to_float(vb.data[1]);
-                float r2 = elem_to_float(va.data[2]) / elem_to_float(vb.data[2]);
-                float r3 = elem_to_float(va.data[3]) / elem_to_float(vb.data[3]);
-                float r4 = elem_to_float(va.data[4]) / elem_to_float(vb.data[4]);
-                float r5 = elem_to_float(va.data[5]) / elem_to_float(vb.data[5]);
-                float r6 = elem_to_float(va.data[6]) / elem_to_float(vb.data[6]);
-                float r7 = elem_to_float(va.data[7]) / elem_to_float(vb.data[7]);
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float rv = s_load(&a[i]) / s_load(&b[i]);
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Min
-    // ================================================================
-    case EltwiseType::Min: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                float r0 = fminf(va.x, vb.x);
-                float r1 = fminf(va.y, vb.y);
-                float r2 = fminf(va.z, vb.z);
-                float r3 = fminf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&output[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = fminf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = fminf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = fminf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = fminf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = fminf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = fminf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = fminf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = fminf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float av = s_load(&a[i]);
-            float bv = s_load(&b[i]);
-            float rv = av < bv ? av : bv;
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Max
-    // ================================================================
-    case EltwiseType::Max: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                float r0 = fmaxf(va.x, vb.x);
-                float r1 = fmaxf(va.y, vb.y);
-                float r2 = fmaxf(va.z, vb.z);
-                float r3 = fmaxf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&output[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = fmaxf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = fmaxf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = fmaxf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = fmaxf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = fmaxf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = fmaxf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = fmaxf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = fmaxf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float av = s_load(&a[i]);
-            float bv = s_load(&b[i]);
-            float rv = av > bv ? av : bv;
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
-    // ================================================================
-    // Pow
-    // ================================================================
-    case EltwiseType::Pow: {
-        if constexpr (sizeof(T) == 4) {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                float4 va = v4_load(&a[i]);
-                float4 vb = v4_load(&b[i]);
-                float r0 = powf(va.x, vb.x);
-                float r1 = powf(va.y, vb.y);
-                float r2 = powf(va.z, vb.z);
-                float r3 = powf(va.w, vb.w);
-                if (add_to) {
-                    float4 vo = v4_load(&output[i]);
-                    v4_store(&output[i], make_float4(vo.x + r0, vo.y + r1, vo.z + r2, vo.w + r3));
-                } else {
-                    v4_store(&output[i], make_float4(r0, r1, r2, r3));
-                }
-            }
-        } else {
-            for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-                pack8<T> va = v4_load(&a[i]);
-                pack8<T> vb = v4_load(&b[i]);
-                float r0 = powf(elem_to_float(va.data[0]), elem_to_float(vb.data[0]));
-                float r1 = powf(elem_to_float(va.data[1]), elem_to_float(vb.data[1]));
-                float r2 = powf(elem_to_float(va.data[2]), elem_to_float(vb.data[2]));
-                float r3 = powf(elem_to_float(va.data[3]), elem_to_float(vb.data[3]));
-                float r4 = powf(elem_to_float(va.data[4]), elem_to_float(vb.data[4]));
-                float r5 = powf(elem_to_float(va.data[5]), elem_to_float(vb.data[5]));
-                float r6 = powf(elem_to_float(va.data[6]), elem_to_float(vb.data[6]));
-                float r7 = powf(elem_to_float(va.data[7]), elem_to_float(vb.data[7]));
-                if (add_to) {
-                    v4_store(&output[i],
-                             pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-                } else {
-                    v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-                }
-            }
-        }
-        for (int64_t i = vec_end + tid; i < total; i += stride) {
-            float rv = powf(s_load(&a[i]), s_load(&b[i]));
-            if (add_to) {
-                s_store(&output[i], s_load(&output[i]) + rv);
-            } else {
-                s_store(&output[i], rv);
-            }
-        }
-        break;
-    }
     }
 }
 
@@ -824,14 +228,14 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
 {
     const auto& A = inputs[0];
     const auto& B = inputs[1];
-    if (output.numel() == 0)
+    if (output.numel() == 0) {
         return;
+    }
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 
     // The broadcast form first: an operand whose shape is not the output's
-    // takes the row walk below. Two dense operands of the output's own shape
-    // resolve to `linear` and keep the pair of kernels this file has always
-    // used, which are vectorized and unrolled per operator.
+    // takes the broadcast row walk. Two dense operands of the output's own
+    // shape keep the templated vectorized pair of kernels.
     int64_t dims[8];
     bcast_out_dims(output, dims);
     const int64_t orank = output.rank();
@@ -840,119 +244,69 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
     if (!(pa.linear && pb.linear)) {
         const int64_t cols = dims[orank - 1];
         const int64_t rows = cols > 0 ? output.numel() / cols : 0;
-        if (rows <= 0 || cols <= 0)
+        if (rows <= 0 || cols <= 0) {
             return;
-        // The rows here are the output's last axis repeated, so the step between
-        // them is the stride of the axis above it -- which is the pitch for a
-        // Dense view and the channel count for a channel-last one. The pitch
-        // row itself is a W*C line there, four times the row this kernel walks,
-        // and using it wrote past the tensor on the SE scale multiply.
+        }
         const int64_t o_row_stride =
             orank >= 2 ? output.stride_elems(orank - 2) : int64_t{1};
         const dim3 grid = bcast_grid(cols, rows, 1);
         eltwise_bcast_kernel<T><<<grid, kBcastThreads, 0, stream>>>(
-            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, o_row_stride, pa,
-            pb, attrs.type, attrs.add_to);
+            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, o_row_stride, pa, pb,
+            attrs.type, attrs.add_to);
         return;
     }
 
     const int64_t total = A.numel();
     const int64_t rank = A.rank();
+    const int64_t last_dim =
+        rank >= 2
+            ? ((rank >= 3 && is_channel_last(A.layout()))
+                   ? A.shape(rank - 2) * A.shape(rank - 1)
+                   : A.shape(rank - 1))
+            : total;
+    const int64_t num_rows = A.total_rows();
+    const int64_t a_row_stride = A.row_stride_elems();
+    const int64_t b_row_stride = B.row_stride_elems();
+    const int64_t o_row_stride = output.row_stride_elems();
+    const int row_block = std::max(1, std::min(static_cast<int>(last_dim), kCudaBlockSize));
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const int flat_grid = std::min(
+        static_cast<int>(ceil_div(total, static_cast<int64_t>(kCudaBlockSize) * VEC)), 65535);
 
-    if (rank <= 1) {
-        // Flat tensor — use flat kernel with grid-stride loop
-        const int block_size = kCudaBlockSize;
-        const int grid_size =
-            std::min(static_cast<int>(ceil_div(total, static_cast<int64_t>(block_size))), 65535);
-        eltwise_flat_kernel<<<grid_size, block_size, 0, stream>>>(
-            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), total, attrs.type, attrs.add_to);
-    } else {
-        // Row-by-row processing, respecting pitch. An NHWC row is one
-        // spatial line — W pixels × C channels.
-        const int64_t last_dim = (rank >= 3 && is_channel_last(A.layout())) ?
-                                     A.shape(rank - 2) * A.shape(rank - 1) :
-                                     A.shape(rank - 1);
-        const int64_t num_rows = A.total_rows();
-        const int64_t a_row_stride = A.row_stride_elems();
-        const int64_t b_row_stride = B.row_stride_elems();
-        const int64_t o_row_stride = output.row_stride_elems();
+#define NNOPS_ELTWISE_LAUNCH(Op)                                                         \
+    do {                                                                                 \
+        if (rank <= 1) {                                                                 \
+            eltwise_flat_kernel<T, Op><<<flat_grid, kCudaBlockSize, 0, stream>>>(        \
+                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), total, attrs.add_to);           \
+        } else {                                                                         \
+            eltwise_kernel<T, Op><<<num_rows, row_block, 0, stream>>>(                   \
+                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), num_rows, last_dim,             \
+                a_row_stride, b_row_stride, o_row_stride, attrs.add_to);                 \
+        }                                                                                \
+    } while (false)
 
-        const int block_size = std::min(static_cast<int>(last_dim), kCudaBlockSize);
-
-        eltwise_kernel<<<num_rows, block_size, 0, stream>>>(
-            A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), num_rows, last_dim, a_row_stride, b_row_stride,
-            o_row_stride, attrs.type, attrs.add_to);
+    switch (attrs.type) {
+    case EltwiseType::Add: NNOPS_ELTWISE_LAUNCH(EltwiseType::Add); break;
+    case EltwiseType::Sub: NNOPS_ELTWISE_LAUNCH(EltwiseType::Sub); break;
+    case EltwiseType::Mul: NNOPS_ELTWISE_LAUNCH(EltwiseType::Mul); break;
+    case EltwiseType::Div: NNOPS_ELTWISE_LAUNCH(EltwiseType::Div); break;
+    case EltwiseType::Min: NNOPS_ELTWISE_LAUNCH(EltwiseType::Min); break;
+    case EltwiseType::Max: NNOPS_ELTWISE_LAUNCH(EltwiseType::Max); break;
+    case EltwiseType::Pow: NNOPS_ELTWISE_LAUNCH(EltwiseType::Pow); break;
     }
+#undef NNOPS_ELTWISE_LAUNCH
 }
 
 // ============================================================
 // Quantized route — dequantize both, apply, requantize in one pass
 // ============================================================
 
-__device__ inline float eltwise_quant_op(EltwiseType type, float a, float b) noexcept
-{
-    switch (type) {
-    case EltwiseType::Add:
-        return a + b;
-    case EltwiseType::Sub:
-        return a - b;
-    case EltwiseType::Mul:
-        return a * b;
-    case EltwiseType::Div:
-        return a / b;
-    case EltwiseType::Min:
-        return fminf(a, b);
-    case EltwiseType::Max:
-        return fmaxf(a, b);
-    case EltwiseType::Pow:
-        return powf(a, b);
+struct EltwiseQuantOp {
+    EltwiseType type;
+    __device__ float operator()(float a, float b) const {
+        return eltwise_apply_f(type, a, b);
     }
-    return a;
-}
-
-template <class InT, class OutT>
-__global__ void eltwise_quant_kernel(const InT* __restrict__ a, const InT* __restrict__ b,
-                                     OutT* __restrict__ output, int64_t rows, int64_t cols,
-                                     qelem::ParamRef qa, qelem::ParamRef qb,
-                                     qelem::ParamRef qout, EltwiseType type)
-{
-    constexpr int VEC = 16;
-
-    for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
-        const qelem::RowParam pa = qelem::row_param(qa, row);
-        const qelem::RowParam pb = qelem::row_param(qb, row);
-        const qelem::RowParam po = qelem::row_param(qout, row);
-        const InT* a_row = a + row * cols;
-        const InT* b_row = b + row * cols;
-        OutT* o_row = output + row * cols;
-
-        const int64_t vec_end =
-            aligned16(a_row, b_row, o_row) ? (cols / VEC) * VEC : 0;
-        const int64_t vstep = int64_t(gridDim.x) * blockDim.x * VEC;
-        for (int64_t i = int64_t(blockIdx.x) * blockDim.x * VEC + threadIdx.x * VEC; i < vec_end;
-             i += vstep) {
-            const qelem::pack16<InT> va = *reinterpret_cast<const qelem::pack16<InT>*>(&a_row[i]);
-            const qelem::pack16<InT> vb = *reinterpret_cast<const qelem::pack16<InT>*>(&b_row[i]);
-            qelem::pack16<OutT> r;
-#pragma unroll
-            for (int k = 0; k < VEC; ++k) {
-                r.data[k] = qelem::requant<OutT>(
-                    eltwise_quant_op(type, qelem::dequant(va.data[k], pa),
-                                     qelem::dequant(vb.data[k], pb)),
-                    po);
-            }
-            *reinterpret_cast<qelem::pack16<OutT>*>(&o_row[i]) = r;
-        }
-
-        const int64_t sstep = int64_t(gridDim.x) * blockDim.x;
-        for (int64_t i = vec_end + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < cols;
-             i += sstep) {
-            o_row[i] = qelem::requant<OutT>(
-                eltwise_quant_op(type, qelem::dequant(a_row[i], pa), qelem::dequant(b_row[i], pb)),
-                po);
-        }
-    }
-}
+};
 
 template <class InT, class OutT>
 Status eltwise_quant_cuda(const EltwiseAttributes& attrs, TensorView& output,
@@ -966,42 +320,8 @@ Status eltwise_quant_cuda(const EltwiseAttributes& attrs, TensorView& output,
     if (a.numel() != b.numel() || a.numel() != output.numel()) {
         return Status::unsupported;
     }
-    const int64_t total = a.numel();
-    if (total == 0) {
-        return Status::ok;
-    }
-    const int64_t cols = a.shape(a.rank() - 1);
-    if (cols <= 0) {
-        return Status::invalid_argument;
-    }
-    const int64_t rows = total / cols;
-
-    qelem::Stage a_s, a_z, b_s, b_z, o_s, o_z;
-    qelem::ParamRef qa, qb, qo;
-    Status st = qelem::stage_qparams(a.quant_params(), rows, stream, a_s, a_z, qa);
-    if (is_ok(st)) {
-        st = qelem::stage_qparams(b.quant_params(), rows, stream, b_s, b_z, qb);
-    }
-    if (is_ok(st)) {
-        st = qelem::stage_qparams(output.quant_params(), rows, stream, o_s, o_z, qo);
-    }
-    if (is_ok(st)) {
-        constexpr int VEC = 16;
-        const int block_size = kCudaBlockSize;
-        const int64_t col_tiles = ceil_div(cols, int64_t(block_size) * VEC);
-        const dim3 grid(static_cast<unsigned>(std::min<int64_t>(col_tiles, 65535)),
-                        static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
-        eltwise_quant_kernel<InT, OutT><<<grid, block_size, 0, stream>>>(
-            a.ptr<InT>(), b.ptr<InT>(), output.ptr<OutT>(), rows, cols, qa, qb, qo, attrs.type);
-        st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
-    }
-    a_s.release(stream);
-    a_z.release(stream);
-    b_s.release(stream);
-    b_z.release(stream);
-    o_s.release(stream);
-    o_z.release(stream);
-    return st;
+    return qelem::launch_quant_binary<InT, OutT>(a, b, output, EltwiseQuantOp{attrs.type},
+                                                 stream);
 }
 
 template <class InT>
@@ -1049,7 +369,6 @@ Status eltwise_cuda(const EltwiseAttributes& attrs, TensorView& output,
     default:
         return Status::unsupported;
     }
-    return Status::ok;
 }
 
 } // namespace nnops::backend::cuda

@@ -10,6 +10,8 @@
 #pragma once
 
 #include "matmul_dense_host.hpp"
+#include "../common/device.hpp"
+#include "../common/workspace.hpp"
 
 #include <nnops/core/epilogue.hpp>
 #include <nnops/core/status.hpp>
@@ -173,39 +175,9 @@ inline int gemm_batch_count(const GemmParams& p)
     return count;
 }
 
-/// Queried once per process; 0 when unavailable, which keeps the narrow tile.
-inline int device_sm_count()
-{
-    static const int count = [] {
-        int dev = 0;
-        int n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return 0;
-        }
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
-            return 0;
-        }
-        return n;
-    }();
-    return count;
-}
-
-/// Queried once per process; 0 when unavailable, which drops the plane cap.
-inline int64_t device_l2_bytes()
-{
-    static const int64_t bytes = [] {
-        int dev = 0;
-        int n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return int64_t{0};
-        }
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
-            return int64_t{0};
-        }
-        return int64_t(n);
-    }();
-    return bytes;
-}
+/// Device queries shared with the rest of the backend (common/device.hpp).
+using nnops::backend::cuda::device_l2_bytes;
+using nnops::backend::cuda::device_sm_count;
 
 /// The widest cp.async a view's rows support: 16 B when the base and the row
 /// pitch are on the 16 B bound, then 8 B, then 4 B, and 0 for the scalar fill.
@@ -292,78 +264,18 @@ inline int pick_split_k(const GemmParams& p, int bM, int bN, int bK, int capacit
     return (starved || cheap) ? int(splits) : 1;
 }
 
-/// The reduce pass's scratch. cudaMallocAsync keeps the whole call stream
-/// ordered; the blocking cudaMalloc is the fallback when the async allocator is
-/// unavailable, and the flag says which one owns the pointer.
-struct GemmWorkspace {
-    void* ptr = nullptr;
-    bool async = false;
-};
-
-/// A private memory pool for the scratch, created once per process. The default
-/// pool's release threshold is 0, so on WDDM every free hands the pages back to
-/// the OS and the next alloc costs milliseconds — the pool measured at 1.45 ms
-/// per alloc/free pair with kernels interleaved, against 2 µs here. Keeping
-/// up to 128 MiB resident bounds the pool without touching the process-wide
-/// default pool.
-inline cudaMemPool_t gemm_workspace_pool()
-{
-    static const cudaMemPool_t pool = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return cudaMemPool_t{};
-        }
-        cudaMemPoolProps props{};
-        props.allocType = cudaMemAllocationTypePinned;
-        props.handleTypes = cudaMemHandleTypeNone;
-        props.location.type = cudaMemLocationTypeDevice;
-        props.location.id = dev;
-        cudaMemPool_t p = nullptr;
-        if (cudaMemPoolCreate(&p, &props) != cudaSuccess) {
-            cudaGetLastError();
-            return cudaMemPool_t{};
-        }
-        unsigned long long keep = 128ull << 20;
-        cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &keep);
-        return p;
-    }();
-    return pool;
-}
+/// The reduce pass's scratch: the shared private-pool allocator
+/// (common/workspace.hpp), under the names the GEMM family already uses.
+using GemmWorkspace = DeviceWorkspace;
 
 inline GemmWorkspace gemm_workspace_alloc(int64_t bytes, cudaStream_t stream)
 {
-    GemmWorkspace ws;
-    if (bytes <= 0) {
-        return ws;
-    }
-#if CUDART_VERSION >= 11070
-    const cudaMemPool_t pool = gemm_workspace_pool();
-    if (pool != nullptr &&
-        cudaMallocFromPoolAsync(&ws.ptr, static_cast<size_t>(bytes), pool, stream) == cudaSuccess) {
-        ws.async = true;
-        return ws;
-    }
-    cudaGetLastError();
-#endif
-    if (cudaMalloc(&ws.ptr, static_cast<size_t>(bytes)) != cudaSuccess) {
-        ws.ptr = nullptr;
-        cudaGetLastError();
-    }
-    return ws;
+    return workspace_alloc(bytes, stream);
 }
 
 inline void gemm_workspace_free(GemmWorkspace ws, cudaStream_t stream)
 {
-    if (ws.ptr == nullptr) {
-        return;
-    }
-#if CUDART_VERSION >= 11020
-    if (ws.async && cudaFreeAsync(ws.ptr, stream) == cudaSuccess) {
-        return;
-    }
-    cudaGetLastError();
-#endif
-    cudaFree(ws.ptr);
+    workspace_free(ws, stream);
 }
 
 } // namespace detail

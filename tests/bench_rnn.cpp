@@ -45,52 +45,10 @@ using cpu::half;
 
 namespace {
 
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
-
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
-
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::BenchPool;
 
 /// The element type a run_recurrent<T> instantiation runs in.
-template <typename T>
-constexpr DataType dt_of() noexcept {
-    if constexpr (std::is_same_v<T, float>) {
-        return DataType::f32;
-    } else if constexpr (std::is_same_v<T, bfloat16>) {
-        return DataType::bf16;
-    } else {
-        return DataType::f16;
-    }
-}
+using nnops::test::dt_of;
 
 template <typename T>
 constexpr const char* dt_name() noexcept {
@@ -103,16 +61,7 @@ constexpr const char* dt_name() noexcept {
     }
 }
 
-template <typename T>
-auto make_random(std::span<const int64_t> shape, uint64_t seed) {
-    if constexpr (std::is_same_v<T, float>) {
-        return test::make_random_tensor(shape, -1.0f, 1.0f, seed);
-    } else if constexpr (std::is_same_v<T, bfloat16>) {
-        return test::make_random_bf16_tensor(shape, -1.0f, 1.0f, seed);
-    } else {
-        return test::make_random_f16_tensor(shape, -1.0f, 1.0f, seed);
-    }
-}
+using nnops::test::make_random;
 
 /// The weights as a decode loop would hold them: prepackWeights() once, before
 /// the clock, and only the blob handed to compute(). The pack is a per-call cost

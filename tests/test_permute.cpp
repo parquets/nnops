@@ -17,6 +17,16 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include "nnops/ops/concat.hpp"
+#include "nnops/ops/pad.hpp"
+#include "nnops/ops/slice.hpp"
+#include "nnops/ops/split.hpp"
+#include "nnops/ops/tile.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -577,3 +587,125 @@ NNOPS_TEST(permute_repeat_agrees) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_permute_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+// ============================================================
+// Permute
+// ============================================================
+
+NNOPS_TEST(cuda_permute_last_two) {
+    // The one case with a kernel of its own (the tiled transpose), on a padded
+    // source so the row pitch is part of the address.
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        HostTensor a = mv_rnd({2, 3, 4, 5}, dt, true);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{0, 1, 3, 2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_last_two");
+    }
+}
+
+
+NNOPS_TEST(cuda_permute_channel_order) {
+    // NHWC <-> NCHW is [N][H*W][C] <-> [N][C][H*W] once the axes are grouped,
+    // so it takes the tile as well. Both directions, both float dtypes, and a
+    // batch above one so the slice index is exercised.
+    auto check = [](std::vector<int64_t> axes, DataType dt) {
+        HostTensor a = mv_rnd({2, 5, 6, 7}, dt);
+        const HostTensor in[] = {std::move(a)};
+        nnops::PermuteAttributes attrs;
+        for (const int64_t axis : axes) {
+            attrs.perm.push_back(axis);
+        }
+        run_op_both(
+            free_op(attrs,
+                    [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+            std::span<const HostTensor>(in), "cuda_permute_channel_order");
+    };
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        check({0, 3, 1, 2}, dt);
+        check({0, 2, 3, 1}, dt);
+    }
+}
+
+
+NNOPS_TEST(cuda_permute_general) {
+    {
+        HostTensor a = mv_rnd({2, 3, 4, 5});
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{2, 0, 3, 1}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_general");
+    }
+    {
+        HostTensor a = mv_rnd({3, 5, 7}, DataType::f16);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{2, 1, 0}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_general");
+    }
+    {
+        // A reversed permutation: every axis moves.
+        HostTensor a = mv_rnd({2, 3, 4, 5});
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{3, 2, 1, 0}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_general");
+    }
+}
+
+
+NNOPS_TEST(cuda_permute_int_dtypes) {
+    // A movement op stores no value, so the integer dtypes must move exactly as
+    // the floats do — the shape and index tensors of a quantized graph are s64
+    // and s32. The last-two swap takes the transpose tile, the general
+    // permutation the layout walk, and rank 1 the flat copy.
+    for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
+        HostTensor a = mv_raw({2, 3, 4, 5}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{0, 1, 3, 2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_last_two_int");
+    }
+    {
+        HostTensor a = mv_raw({3, 5, 7}, DataType::s32);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{2, 0, 1}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_general_s32");
+    }
+    {
+        HostTensor a = mv_raw({9}, DataType::u8);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{0}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_rank1_u8");
+    }
+}
+
+
+NNOPS_TEST(cuda_permute_rank2_and_1) {
+    {
+        HostTensor a = mv_rnd({3, 5}, DataType::f32, true);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{1, 0}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_rank2");
+    }
+    {
+        HostTensor a = mv_rnd({7}, DataType::f16);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(PermuteAttributes{{0}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return permute_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return permute(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_permute_rank1");
+    }
+}
+
+}  // namespace cuda_merged_move_test_permute_cpp
+#endif  // NNOPS_HAS_CUDA

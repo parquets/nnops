@@ -13,6 +13,24 @@
 #include "nnops/detail/simd/simd.hpp"
 
 #include <vector>
+#include "nnops/ops/scatter.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -380,3 +398,127 @@ NNOPS_TEST(gather_nd_rejects_out_of_range) {
     const TensorView ins[] = {d, indices};
     NNOPS_EXPECT_TRUE(gather_nd(attrs, ov, ins[0], ins[1]) == Status::invalid_argument);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_gs_test_gather_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+// ============================================================
+// Gather
+// ============================================================
+
+NNOPS_TEST(cuda_gather_axis0) {
+    HostTensor d = mv_rnd({5, 3}, DataType::f32, true);
+    HostTensor i = mv_idxs({2}, DataType::s64, {1, -1});   // -1 wraps to row 4
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
+                std::span<const HostTensor>(in), "cuda_gather_axis0");
+}
+
+
+NNOPS_TEST(cuda_gather_axis1_2d_indices) {
+    HostTensor d = mv_rnd({2, 3}, DataType::f32);
+    HostTensor i = mv_idxs({2, 2}, DataType::s32, {2, 0, -1, 1});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherAttributes{1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
+                std::span<const HostTensor>(in), "cuda_gather_axis1");
+}
+
+
+NNOPS_TEST(cuda_gather_3d_mid_axis) {
+    HostTensor d = mv_rnd({2, 4, 3}, DataType::f16);
+    HostTensor i = mv_idxs({2, 2, 2}, DataType::s64, {0, 3, 2, 1, 3, 0, 1, 2});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherAttributes{1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
+                std::span<const HostTensor>(in), "cuda_gather_3d_mid");
+}
+
+
+NNOPS_TEST(cuda_gather_rank1_data) {
+    // The gathered axis is the last one, so the whole output is elements rather
+    // than rows of them.
+    HostTensor d = mv_raw({6}, DataType::s32);
+    HostTensor i = mv_idxs({4}, DataType::s32, {5, 0, 3, 2});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
+                std::span<const HostTensor>(in), "cuda_gather_rank1");
+}
+
+
+NNOPS_TEST(cuda_gather_int_data) {
+    HostTensor d = mv_raw({3, 4}, DataType::s64);
+    HostTensor i = mv_idxs({2, 2}, DataType::s64, {0, 2, 1, 0});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherAttributes{1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); }),
+                std::span<const HostTensor>(in), "cuda_gather_s64");
+}
+
+
+// ============================================================
+// GatherElements
+// ============================================================
+
+NNOPS_TEST(cuda_gather_elements_axis0) {
+    HostTensor d = mv_rnd({3, 4}, DataType::f32);
+    HostTensor i = mv_idxs({3, 4}, DataType::s64,
+                        {0, 1, 2, 0, 2, 0, 1, 2, 1, 2, 0, -1});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherElementsAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_elements_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_elements_axis0");
+}
+
+
+NNOPS_TEST(cuda_gather_elements_axis1) {
+    HostTensor d = mv_rnd({2, 3, 4}, DataType::f16);
+    HostTensor i = mv_idxs({2, 3, 4}, DataType::s32,
+                        {0, 1, 2, 3, 3, 2, 1, 0, -1, 0, 1, 2,
+                         3, 0, 2, 1, 1, 1, 1, 1, 0, 3, 2, 1});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherElementsAttributes{2}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_elements_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_elements_axis2");
+}
+
+
+// ============================================================
+// GatherND
+// ============================================================
+
+NNOPS_TEST(cuda_gather_nd_slice) {
+    // K = 2 into a rank-3 tensor: each tuple picks a row, the output keeps the
+    // trailing axis whole.
+    HostTensor d = mv_rnd({2, 3, 4}, DataType::f32, true);
+    HostTensor i = mv_idxs({2, 2}, DataType::s64, {0, 1, 1, -1});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherNDAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_nd_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_slice");
+}
+
+
+NNOPS_TEST(cuda_gather_nd_scalar) {
+    // K = the data rank: one element per tuple, so the output is the index shape
+    // without its last axis.
+    HostTensor d = mv_raw({3, 2, 4}, DataType::s8);
+    HostTensor i = mv_idxs({2, 3}, DataType::s32, {2, 1, -1, 0, 0, 3});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherNDAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_nd_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_scalar");
+}
+
+
+NNOPS_TEST(cuda_gather_nd_batch) {
+    HostTensor d = mv_rnd({2, 3, 4}, DataType::f16);
+    HostTensor i = mv_idxs({2, 1, 2}, DataType::s64, {2, 3, 0, 1});
+    const HostTensor in[] = {std::move(d), std::move(i)};
+    run_op_both(free_op(GatherNDAttributes{1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_nd_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); }), std::span<const HostTensor>(in), "cuda_gather_nd_batch");
+}
+
+}  // namespace cuda_merged_gs_test_gather_cpp
+#endif  // NNOPS_HAS_CUDA

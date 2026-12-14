@@ -28,6 +28,19 @@
 #include <limits>
 #include <type_traits>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -359,3 +372,79 @@ NNOPS_TEST(pool1d_ceil_mode_average_exclude_pad) {
     const float want[3] = {3, 5, 2};
     for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_NEAR(out[i], want[i], 1e-6f); }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_pool1d_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Pool1D
+// =========================================================================
+
+NNOPS_TEST(cuda_pool1d_modes) {
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        HostTensor x = cg_as_nhwc(cg_rand_t({2, 9, 5}, dt, false, 353, -1.0f, 1.0f));
+        // f16 stores the pooled value once; the CPU's sum order rounds to an
+        // adjacent half now and then, so only f32 is held to the tight bound.
+        const double tol = dt == DataType::f16 ? 2e-3 : 1e-6;
+        for (bool max_mode : {true, false}) {
+            Pool1DAttributes a;
+            a.type = max_mode ? Pool1DType::Max : Pool1DType::Average;
+            a.kernel_shape = 3;
+            a.stride = 2;
+            a.padding = 1;
+            a.exclude_pad = !max_mode;
+            cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
+                  "pool1d window");
+
+            a.global = true;
+            cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
+                  "pool1d global");
+
+            a.global = false;
+            a.output_size = 4;
+            a.padding = 0;
+            cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
+                  "pool1d adaptive");
+
+            // 9 -> 5 is not K 3 / S 2's four windows, and its spans are uneven:
+            // the one size above happens to line up with the fixed window, so
+            // it did not exercise the adaptive walk at all.
+            a.kernel_shape = 0;
+            a.stride = 0;
+            a.output_size = 5;
+            cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
+                  "pool1d adaptive uneven");
+
+            Pool1DAttributes same;
+            same.type = a.type;
+            same.kernel_shape = 3;
+            same.stride = 2;
+            same.auto_pad = Pool1DAttributes::AutoPad::SAME_UPPER;
+            same.exclude_pad = !max_mode;
+            cg_check(free_op(same, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pool1d_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return pool1d(a, o[0], i[0], c);
+                              }), {&x}, tol,
+                  "pool1d same_upper");
+        }
+    }
+}
+
+}  // namespace cuda_merged_general_test_pool1d_cpp
+#endif  // NNOPS_HAS_CUDA

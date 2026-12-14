@@ -34,6 +34,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_test_helper.hpp"
 
 using namespace nnops;
 using nnops::backend::cpu::half;
@@ -282,40 +284,7 @@ NNOPS_TEST(dwtconv_vs_ref_f16) {
 // Threading
 // ============================================================
 
-struct SimplePool {
-    explicit SimplePool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
-
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
-
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::SimplePool;
 
 namespace {
 
@@ -597,3 +566,138 @@ NNOPS_TEST(tconv2d_group_eq_channels_depthwise_pre_act) {
     dw.residual_pre_activation = true;
     transpose_conv2d_depthwise_vs_ref({1, 17, 7, 6}, dw, false);
 }
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_merged_depthwise_transpose_conv {
+
+using namespace nnops;
+using namespace nnops::test;
+
+namespace {
+
+struct DwCase {
+    int64_t n = 1, c = 17, ih = 9, iw = 9;
+    int64_t kh = 3, kw = 3;
+    int64_t sh = 1, sw = 1;
+    int64_t dh = 1, dw = 1;
+    int64_t ph = 1, pw = 1;
+    int64_t oph = 0, opw = 0;
+    DataType dtype = DataType::f32;
+    bool use_bias = false;
+    bool add_to = false;
+    bool pre_act = false;
+    /// NHWC activation carrying the [C][1][KH][KW] filter, the form the
+    /// grouped TransposeConv2D passes through unconverted.
+    bool filter_channel_first = false;
+    Epilogue epilogue{};
+};
+
+/// Run one case on both backends over the same bytes and compare.
+void run_case(const DwCase& c, const char* what)
+{
+    DepthwiseTransposeConv2DAttributes attrs;
+    attrs.kernel_size = {c.kh, c.kw};
+    attrs.stride = {c.sh, c.sw};
+    attrs.dilation = {c.dh, c.dw};
+    attrs.padding = {c.ph, c.pw};
+    attrs.output_padding = {c.oph, c.opw};
+    attrs.add_to = c.add_to;
+    attrs.residual_pre_activation = c.pre_act;
+
+    const TensorLayout layout = TensorLayout::NHWC;
+
+    // NHWC dims are the storage order: [N, H, W, C].
+    HostTensor act = make_host_random(std::vector<int64_t>{c.n, c.ih, c.iw, c.c},
+                                      c.dtype, false, 23, -0.5f, 0.5f, layout);
+    const bool hwcm = !c.filter_channel_first;
+    HostTensor wgt = hwcm
+        ? make_host_random(std::vector<int64_t>{c.kh, c.kw, c.c}, c.dtype, false,
+                           29, -0.25f, 0.25f, TensorLayout::HWCM)
+        : make_host_random(std::vector<int64_t>{c.c, 1, c.kh, c.kw}, c.dtype,
+                           false, 29, -0.25f, 0.25f);
+    HostTensor bias;
+    if (c.use_bias) {
+        bias = make_host_random(std::vector<int64_t>{c.c}, c.dtype, false, 31,
+                                -0.25f, 0.25f);
+    }
+
+    std::vector<TensorDesc> descs = {act.view.desc(), wgt.view.desc()};
+    if (c.use_bias) { descs.push_back(bias.view.desc()); }
+
+    const std::vector<TensorDesc> outs = desc_one(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return depthwise_transpose_conv2d_output_desc(at, d, o); }, descs);
+    NNOPS_EXPECT_TRUE(!outs.empty());
+    const TensorDesc od = outs.front();
+
+    // The residual seed is the same on both sides; a plain case starts at zero.
+    const auto seed = [&](uint64_t s) {
+        return c.add_to ? make_host_random(od.dims, od.dtype, false, s, 0.0f, 0.5f,
+                                           layout)
+                        : make_host_zeroed(od.dims, od.dtype, false, layout);
+    };
+    HostTensor out_ref = seed(37);
+    HostTensor out_dev = seed(37);
+
+    std::vector<TensorView> cpu_ins = {act.view, wgt.view};
+    if (c.use_bias) { cpu_ins.push_back(bias.view); }
+    const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        const TensorView b = i.size() > 2 ? i[2] : TensorView{};
+        return depthwise_transpose_conv2d(attrs, o, i[0], i[1], b, cctx);
+    };
+    cpu_run_fn(call, out_ref.view, cpu_ins);
+
+
+    DeviceTensor dact = to_device(act);
+    DeviceTensor dwgt = to_device(wgt);
+    DeviceTensor dbias;
+    std::vector<TensorView> dev_ins = {dact.view, dwgt.view};
+    if (c.use_bias) {
+        dbias = to_device(bias);
+        dev_ins.push_back(dbias.view);
+    }
+    DeviceTensor dout = alloc_like(out_dev.view, out_dev);
+    cuda_run_fn(call, dout.view, dev_ins);
+    from_device(dout, out_dev);
+
+    const float tol_abs = c.dtype == DataType::f16 ? kF16AccumTol : 1e-3f;
+    const float tol_rel = c.dtype == DataType::f16 ? 2e-2f : 1e-4f;
+    expect_same(out_dev, out_ref, tol_abs, tol_rel, what);
+}
+
+}  // namespace
+
+// ============================================================
+// NHWC
+// ============================================================
+
+NNOPS_TEST(cuda_dwt_nhwc) {
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        DwCase c;
+        c.c = 16; c.dtype = dt; c.use_bias = true;
+        run_case(c, "cuda_dwt_last");
+        c.sh = c.sw = 2;
+        run_case(c, "cuda_dwt_last_stride2");
+    }
+}
+
+NNOPS_TEST(cuda_dwt_nhwc_narrow) {
+    // Channels that are not a whole 16 B vector and a row that is not aligned:
+    // the entry's scalar fallback, not the 16 B lane.
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        for (int64_t ch : {int64_t(5), int64_t(7)}) {
+            DwCase c;
+            c.c = ch; c.ih = c.iw = 5; c.dtype = dt;
+            run_case(c, "cuda_dwt_last_narrow");
+        }
+    }
+}
+
+NNOPS_TEST(cuda_dwt_nhwc_filter_form) {
+    // The grouped route hands an NHWC activation its [C][1][KH][KW]
+    // filter; the entry reads it in place rather than repacking.
+    DwCase c;
+    c.c = 12; c.ih = c.iw = 6; c.filter_channel_first = true;
+    run_case(c, "cuda_dwt_last_cf_filter");
+}
+}  // namespace cuda_merged_merged_depthwise_transpose_conv
+#endif  // NNOPS_HAS_CUDA

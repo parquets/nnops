@@ -22,6 +22,7 @@
 
 #include "cuda_common.cuh"
 #include "backend/common/rope_plan.hpp"
+#include "backend/cuda/common/workspace.hpp"
 #include "nnops/ops/rope.hpp"
 
 #include <algorithm>
@@ -225,40 +226,7 @@ __global__ void rope_warp_kernel(const T* __restrict__ x, T* __restrict__ y,
     }
 }
 
-/// A stream-ordered scratch block for the tables and the small plan arrays.
-struct Scratch {
-    void* ptr = nullptr;
-    bool async = false;
-    bool alloc(int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        if (cudaMallocAsync(&ptr, size_t(bytes), stream) == cudaSuccess) {
-            async = true;
-            return true;
-        }
-        cudaGetLastError();
-        if (cudaMalloc(&ptr, size_t(bytes)) == cudaSuccess) {
-            return true;
-        }
-        cudaGetLastError();
-        return false;
-    }
-    void release(cudaStream_t stream)
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (async && cudaFreeAsync(ptr, stream) == cudaSuccess) {
-            ptr = nullptr;
-            return;
-        }
-        cudaGetLastError();
-        cudaFree(ptr);
-        ptr = nullptr;
-    }
-};
+using Scratch = DeviceScratch;
 
 inline unsigned grid_for(int64_t work) noexcept
 {

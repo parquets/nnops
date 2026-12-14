@@ -14,6 +14,19 @@
 
 #include <cstring>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -359,3 +372,60 @@ NNOPS_TEST(pixel_shuffle_validation) {
                           Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_pixel_shuffle_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+NNOPS_TEST(cuda_pixel_shuffle_pair) {
+    SpaceToDepthAttributes sd;
+    sd.block_size = 2;
+    HostTensor a = cg_as_nhwc(cg_rand_t({2, 4, 6, 3}, DataType::f32, false, 109));
+    cg_check(free_op(sd, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a}, 0.0,
+          "space_to_depth f32 b2");
+
+    SpaceToDepthAttributes sd3;
+    sd3.block_size = 3;
+    HostTensor a3 = cg_as_nhwc(cg_rand_t({1, 6, 6, 5}, DataType::f16, false, 113));
+    cg_check(free_op(sd3, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&a3}, 0.0,
+          "space_to_depth f16 b3");
+
+    HostTensor ai = cg_as_nhwc(cg_int_t({1, 4, 4, 3}, DataType::s8, 127, -128, 127));
+    cg_check(free_op(sd, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return space_to_depth_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return space_to_depth(a, o[0], i[0], c); }), {&ai}, 0.0,
+          "space_to_depth s8 b2");
+
+    PixelShuffleAttributes ps;
+    ps.block_size = 2;
+    ps.mode = PixelShuffleMode::Dcr;
+    HostTensor c = cg_as_nhwc(cg_rand_t({2, 3, 4, 8}, DataType::f32, false, 131));
+    cg_check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
+          "pixel_shuffle dcr f32");
+
+    ps.mode = PixelShuffleMode::Crd;
+    cg_check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c}, 0.0,
+          "pixel_shuffle crd f32");
+
+    ps.block_size = 3;
+    ps.mode = PixelShuffleMode::Dcr;
+    HostTensor c3 = cg_as_nhwc(cg_rand_t({1, 2, 3, 18}, DataType::f16, false, 137));
+    cg_check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&c3}, 0.0,
+          "pixel_shuffle f16 b3");
+
+    ps.block_size = 2;
+    HostTensor ci = cg_as_nhwc(cg_int_t({1, 3, 3, 4}, DataType::s8, 139, -128, 127));
+    cg_check(free_op(ps, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pixel_shuffle_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return pixel_shuffle(a, o[0], i[0], c); }), {&ci}, 0.0,
+          "pixel_shuffle s8");
+}
+
+}  // namespace cuda_merged_general_test_pixel_shuffle_cpp
+#endif  // NNOPS_HAS_CUDA

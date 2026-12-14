@@ -22,6 +22,7 @@
 /// (batch, class, box), truncated at the caller's capacity.
 
 #include "cuda_common.cuh"
+#include "backend/cuda/common/workspace.hpp"
 #include "nnops/ops/non_max_suppression.hpp"
 
 #include <algorithm>
@@ -239,40 +240,7 @@ __global__ void nms_scatter_kernel(const int64_t* __restrict__ counts,
     }
 }
 
-/// A stream-ordered scratch block carved for the four regions.
-struct Scratch {
-    void* ptr = nullptr;
-    bool async = false;
-    bool alloc(int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        if (cudaMallocAsync(&ptr, size_t(bytes), stream) == cudaSuccess) {
-            async = true;
-            return true;
-        }
-        cudaGetLastError();
-        if (cudaMalloc(&ptr, size_t(bytes)) == cudaSuccess) {
-            return true;
-        }
-        cudaGetLastError();
-        return false;
-    }
-    void release(cudaStream_t stream)
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (async && cudaFreeAsync(ptr, stream) == cudaSuccess) {
-            ptr = nullptr;
-            return;
-        }
-        cudaGetLastError();
-        cudaFree(ptr);
-        ptr = nullptr;
-    }
-};
+using Scratch = DeviceScratch;
 
 template <class T>
 Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,

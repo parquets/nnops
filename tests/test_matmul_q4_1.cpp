@@ -25,6 +25,7 @@
 #include "detail/bench_knobs.hpp"              // disable_sme — the ZA / NEON A/B pin
 #endif
 #include "common/test_harness.hpp"
+#include "common/cpu_pool.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
@@ -69,42 +70,7 @@ namespace {
 #if defined(NNOPS_ARCH_SME)
 /// A fixed-size claim-per-item pool, so the N-split runs on more than one
 /// worker (the default context is sequential).
-struct SimplePool {
-    explicit SimplePool(int nthreads) : nthreads_(nthreads)
-    {
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this] { return nthreads_; };
-        cpu.thread_id = [] { return current_thread_id_; };
-    }
-
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body)
-    {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    const int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) {
-                        break;
-                    }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) {
-            w.join();
-        }
-    }
-
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::SimplePool;
 
 /// Pin the ZA route on or off for one test body, restoring the previous knob.
 struct SmePin {

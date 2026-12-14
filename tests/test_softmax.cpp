@@ -18,6 +18,22 @@
 #include <algorithm>
 #include <limits>
 #include <random>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
+#include "nnops/ops/activation.hpp"
+#include "nnops/ops/eltwise.hpp"
+#include "nnops/ops/unary.hpp"
+#include "common/cuda_elementwise_helpers.hpp"
 
 using namespace nnops;
 
@@ -669,3 +685,93 @@ NNOPS_TEST(softmax_dense_layout) {
         NNOPS_EXPECT_NEAR(y[i], want[i], 1e-6);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_softmax_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+NNOPS_TEST(cuda_softmax_axes) {
+    // A channel-last tensor whose softmax axis is neither the first nor the
+    // last: the group walk route, in both the resident and the non-resident
+    // row forms.
+    HostTensor a = make_host_random(std::vector<int64_t>{2, 5, 3, 4}, DataType::f32, false, 321,
+                                    -4.0f, 4.0f, TensorLayout::NHWC);
+    for (int64_t axis : {1, 2}) {
+        for (bool log_softmax : {false, true}) {
+            SoftmaxAttributes attrs;
+            attrs.axis = axis;
+            attrs.log_softmax = log_softmax;
+            cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
+                              [](auto& a, auto o, auto i, auto& c) {
+                                  return softmax(a, o[0], i[0], c);
+                              }), {&a}, 2e-6,
+                  "softmax mid-axis");
+        }
+    }
+    HostTensor h = make_host_random(std::vector<int64_t>{3, 7, 11}, DataType::f16, false, 323,
+                                    -4.0f, 4.0f, TensorLayout::NHWC);
+    SoftmaxAttributes attrs;
+    attrs.axis = 1;
+    cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return softmax(a, o[0], i[0], c);
+                      }), {&h}, 2e-3,
+          "softmax f16 mid-axis");
+}
+
+}  // namespace cuda_merged_general_test_softmax_cpp
+#endif  // NNOPS_HAS_CUDA
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_softmax_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+
+
+NNOPS_TEST(cuda_softmax_contiguous) {
+    // A float row of 4 KB is held in shared memory for the later passes.
+    run_softmax({128, 1024}, -1, DataType::f32, true, TensorLayout::NHWC, false,
+                "cuda_softmax_1024", kF32Abs, kF32Rel);
+    // 37 = 4·9 + 1: an unaligned row on half the pitches, a tail on all of them.
+    run_softmax({64, 37}, -1, DataType::f32, false, TensorLayout::NHWC, false,
+                "cuda_softmax_37_dense", kF32Abs, kF32Rel);
+    run_softmax({64, 37}, -1, DataType::f32, true, TensorLayout::NHWC, true,
+                "cuda_softmax_log_37_pitched", kF32Abs, kF32Rel);
+    run_softmax({8, 8192}, -1, DataType::f32, true, TensorLayout::NHWC, false,
+                "cuda_softmax_8192", kF32Abs, kF32Rel);
+    // 20000 floats is 80 KB: past the budget, so the row is read again instead
+    // of being kept.
+    run_softmax({4, 20000}, -1, DataType::f32, false, TensorLayout::NHWC, false,
+                "cuda_softmax_20000", kF32Abs, kF32Rel);
+    run_softmax({4, 20000}, -1, DataType::f32, false, TensorLayout::NHWC, true,
+                "cuda_softmax_log_20000", kF32Abs, kF32Rel);
+}
+
+
+NNOPS_TEST(cuda_softmax_and_f16) {
+    // NHWC with the axis on C (the innermost dim of [N, H, W, C]): the groups
+    // are the layout's own rows.
+    run_softmax({1, 16, 16, 8}, 3, DataType::f32, false, TensorLayout::NHWC,
+                false, "cuda_softmax", kF32Abs, kF32Rel);
+    run_softmax({128, 1024}, -1, DataType::f16, true, TensorLayout::NHWC, false,
+                "cuda_softmax_f16", kF16Abs, kF16Rel);
+    run_softmax({64, 37}, -1, DataType::f16, true, TensorLayout::NHWC, true,
+                "cuda_softmax_log_f16_37", kF16Abs, kF16Rel);
+}
+
+
+NNOPS_TEST(cuda_softmax_temperature) {
+    // The device route divides the shifted logits by T exactly where the CPU does;
+    // until this was pinned it ignored the attribute and returned T = 1 results.
+    run_softmax({64, 1000}, -1, DataType::f32, true, TensorLayout::NHWC, false,
+                "cuda_softmax_t_half", kF32Abs, kF32Rel, 0.5f);
+    run_softmax({64, 1000}, -1, DataType::f32, true, TensorLayout::NHWC, true,
+                "cuda_softmax_t_two_log", kF32Abs, kF32Rel, 2.0f);
+}
+
+}  // namespace cuda_merged_elem_test_softmax_cpp
+#endif  // NNOPS_HAS_CUDA

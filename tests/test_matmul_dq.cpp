@@ -910,41 +910,7 @@ NNOPS_TEST(matmul_dq_prequantized_fp_output) {
 namespace {
 
 // A fixed-size claim-per-item pool exposing a CpuBackend (as in test_matmul.cpp).
-struct SimplePool {
-    explicit SimplePool(int nthreads) : nthreads_(nthreads) {
-        // OpenMP when the build has it (common/cpu_pool.hpp).
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
-
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
-
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::SimplePool;
 
 void expect_dq_threaded_matches_ref(int64_t M, int64_t K, int64_t N, int nt, uint64_t seed) {
     Quad q = make_quad(M, K, N, seed);

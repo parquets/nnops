@@ -27,6 +27,19 @@
 #include <cmath>
 #include <random>
 #include <span>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -1154,3 +1167,102 @@ NNOPS_TEST(reduce_multi_invalid_axes) {
         NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_reduce_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+NNOPS_TEST(cuda_reduce_axes) {
+    const std::vector<std::vector<int64_t>> shapes = {{6, 5}, {3, 4, 5}, {2, 3, 4, 5}};
+    for (const auto& shape : shapes) {
+        for (int64_t axis = 0; axis < static_cast<int64_t>(shape.size()); ++axis) {
+            for (ReduceType type : {ReduceType::Sum, ReduceType::Mean, ReduceType::Max,
+                                    ReduceType::Min}) {
+                for (bool keepdims : {false, true}) {
+                    HostTensor a =
+                        make_host_random(shape, DataType::f32, false, 300 + axis, -1.0f, 1.0f);
+                    ReduceAttributes attrs;
+                    attrs.type = type;
+                    attrs.axes.push_back(axis);
+                    attrs.keepdims = keepdims;
+                    char what[96];
+                    std::snprintf(what, sizeof(what), "reduce r%lld ax%lld t%d kd%d",
+                                  static_cast<long long>(shape.size()),
+                                  static_cast<long long>(axis), static_cast<int>(type),
+                                  keepdims ? 1 : 0);
+                    cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                                      [](auto& a, auto o, auto i, auto& c) {
+                                          return reduce(a, o[0], i[0], c);
+                                      }), {&a}, 4e-6,
+                          what);
+                }
+            }
+        }
+    }
+
+    // More than one axis: a consecutive run that is contiguous in memory
+    // collapses into one reduction (a global spatial mean). The last case is
+    // the NHWC pool whose channel axis stays behind the run.
+    const struct {
+        std::vector<int64_t> shape;
+        std::vector<int64_t> axes;
+        TensorLayout layout;
+    } multi[] = {
+        {{2, 3, 4, 5}, {2, 3}, TensorLayout::Dense},
+        {{2, 3, 4, 5}, {1, 2}, TensorLayout::Dense},
+        {{2, 3, 4, 5}, {1, 2, 3}, TensorLayout::Dense},
+        {{4, 7, 7, 16}, {1, 2}, TensorLayout::NHWC},
+    };
+    for (const auto& mcase : multi) {
+        for (ReduceType type : {ReduceType::Sum, ReduceType::Mean}) {
+            for (bool keepdims : {false, true}) {
+                HostTensor a = make_host_random(mcase.shape, DataType::f32, false, 317, -1.0f,
+                                                1.0f, mcase.layout);
+                ReduceAttributes attrs;
+                attrs.type = type;
+                attrs.axes = mcase.axes;
+                attrs.keepdims = keepdims;
+                char what[96];
+                std::snprintf(what, sizeof(what), "reduce multi ax%lld r%lld kd%d",
+                              static_cast<long long>(mcase.axes.size()),
+                              static_cast<long long>(mcase.shape.size()), keepdims ? 1 : 0);
+                cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                                  [](auto& a, auto o, auto i, auto& c) {
+                                      return reduce(a, o[0], i[0], c);
+                                  }), {&a}, 4e-6,
+                      what);
+            }
+        }
+    }
+
+    // The empty axis list means every axis.
+    {
+        HostTensor a = make_host_random(std::vector<int64_t>{2, 3, 4}, DataType::f32, false, 319,
+                                        -1.0f, 1.0f);
+        ReduceAttributes attrs;
+        attrs.type = ReduceType::Mean;
+        attrs.keepdims = true;
+        cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return reduce(a, o[0], i[0], c);
+                          }), {&a}, 4e-6, "reduce all axes");
+    }
+
+    // A padded pitch and f16 exercise the row-stride and half paths.
+    HostTensor h = make_host_random(std::vector<int64_t>{4, 33}, DataType::f16, true, 311, -1.0f,
+                                    1.0f);
+    for (ReduceType type : {ReduceType::Sum, ReduceType::Max}) {
+        ReduceAttributes attrs;
+        attrs.type = type;
+        attrs.axes.push_back(-1);
+        cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return reduce(a, o[0], i[0], c);
+                          }), {&h}, 2e-3, "reduce f16");
+    }
+}
+
+}  // namespace cuda_merged_general_test_reduce_cpp
+#endif  // NNOPS_HAS_CUDA

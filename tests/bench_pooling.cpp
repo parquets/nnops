@@ -41,69 +41,11 @@ using half = nnops::backend::cpu::half;
 namespace {
 
 // Same two schedulers as the other benches — see common/cpu_pool.hpp.
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
+using nnops::test::bench_threads;
 
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
-
-std::vector<int> bench_threads() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1, 2, 4, 8};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
-        threads.push_back(hw);
-    }
-    return threads;
-}
-
-template <typename T>
-auto make_random(std::span<const int64_t> shape, uint64_t seed) {
-    if constexpr (std::is_same_v<T, float>) {
-        return test::make_random_tensor(shape, -1.0f, 1.0f, seed);
-    } else {
-        return test::make_random_f16_tensor(shape, -1.0f, 1.0f, seed);
-    }
-}
+using nnops::test::make_random;
 
 double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());

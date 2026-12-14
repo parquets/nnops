@@ -13,6 +13,16 @@
 #include "ops/validate_api.hpp"
 
 #include <vector>
+#include "nnops/ops/concat.hpp"
+#include "nnops/ops/pad.hpp"
+#include "nnops/ops/permute.hpp"
+#include "nnops/ops/slice.hpp"
+#include "nnops/ops/split.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -183,3 +193,94 @@ NNOPS_TEST(tile_expand_reject_bad_attrs) {
                           Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_tile_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+
+// ============================================================
+// Tile and Expand
+// ============================================================
+
+NNOPS_TEST(cuda_tile_basic) {
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        HostTensor a = mv_rnd({2, 3}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(TileAttributes{{2, 3}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_tile_basic");
+    }
+    {
+        HostTensor a = mv_rnd({1, 2, 3}, DataType::f32, true);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(TileAttributes{{2, 1, 2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_tile_basic");
+    }
+}
+
+
+NNOPS_TEST(cuda_tile_last_axis_only) {
+    HostTensor a = mv_rnd({3, 4}, DataType::f32);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both(free_op(TileAttributes{{1, 3}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
+             std::span<const HostTensor>(in), "cuda_tile_last");
+    {
+        HostTensor b = mv_rnd({5}, DataType::f16);
+        const HostTensor inb[] = {std::move(b)};
+        run_op_both(free_op(TileAttributes{{4}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(inb), "cuda_tile_rank1");
+    }
+}
+
+
+NNOPS_TEST(cuda_tile_int_dtypes) {
+    HostTensor a = mv_raw({2, 3, 4}, DataType::s32);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both(free_op(TileAttributes{{1, 2, 3}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return tile_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return tile(a, o[0], i[0], c); }),
+             std::span<const HostTensor>(in), "cuda_tile_s32");
+}
+
+
+NNOPS_TEST(cuda_expand_broadcast) {
+    HostTensor a = mv_rnd({1, 3, 1}, DataType::f32);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both(free_op(ExpandAttributes{{2, 3, 4}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return expand_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
+             std::span<const HostTensor>(in), "cuda_expand_broadcast");
+}
+
+
+NNOPS_TEST(cuda_expand_rank_increase) {
+    {
+        HostTensor a = mv_rnd({3}, DataType::f16);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(ExpandAttributes{{2, 2, 3}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return expand_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_expand_rank");
+    }
+    {
+        // -1 keeps the input's extent on that axis.
+        HostTensor a = mv_rnd({2, 4}, DataType::f32);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(ExpandAttributes{{3, 2, -1}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return expand_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_expand_minus_one");
+    }
+    {
+        HostTensor a = mv_rnd({4, 1, 5}, DataType::f32, true);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(ExpandAttributes{{4, 3, 5}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return expand_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return expand(a, o[0], i[0], c); }),
+                 std::span<const HostTensor>(in), "cuda_expand_mid_axis");
+    }
+}
+
+}  // namespace cuda_merged_move_test_tile_cpp
+#endif  // NNOPS_HAS_CUDA

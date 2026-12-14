@@ -22,6 +22,16 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include "nnops/ops/concat.hpp"
+#include "nnops/ops/pad.hpp"
+#include "nnops/ops/permute.hpp"
+#include "nnops/ops/split.hpp"
+#include "nnops/ops/tile.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -464,3 +474,60 @@ NNOPS_TEST(slice_repeat_agrees) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_slice_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+
+// ============================================================
+// Slice
+// ============================================================
+
+NNOPS_TEST(cuda_slice_basic) {
+    HostTensor a = mv_rnd({4, 6, 8});
+    const HostTensor in[] = {std::move(a)};
+    run_op_both(free_op(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_basic");
+}
+
+
+NNOPS_TEST(cuda_slice_step) {
+    HostTensor a = mv_rnd({3, 8, 10}, DataType::f16);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both(free_op(SliceAttributes{{0}, {10}, {2}, {2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_step");
+}
+
+
+NNOPS_TEST(cuda_slice_negative_and_clamp) {
+    HostTensor a = mv_rnd({2, 9}, DataType::f32, true);
+    const HostTensor in[] = {std::move(a)};
+    // -3 and -1 wrap; the end past the axis clamps.
+    run_op_both(free_op(SliceAttributes{{-3}, {-1}, {1}, {}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_negative");
+    run_op_both(free_op(SliceAttributes{{0, 1}, {50, 4}, {0, 1}, {}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_clamp");
+}
+
+
+NNOPS_TEST(cuda_slice_int_dtypes) {
+    for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
+        HostTensor a = mv_raw({4, 6, 8}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(SliceAttributes{{1, 2}, {3, 7}, {1, 2}, {}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_int");
+    }
+    {
+        // A strided slice leaves the source run non-unit: the scalar walk.
+        HostTensor a = mv_raw({3, 8, 10}, DataType::s64);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both(free_op(SliceAttributes{{0}, {10}, {2}, {2}}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return slice_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return slice(a, o[0], i[0], c); }), std::span<const HostTensor>(in), "cuda_slice_step_s64");
+    }
+}
+
+}  // namespace cuda_merged_move_test_slice_cpp
+#endif  // NNOPS_HAS_CUDA

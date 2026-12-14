@@ -16,6 +16,20 @@
 
 #include <vector>
 #include <limits>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -294,3 +308,92 @@ NNOPS_TEST(compare_rejects_mixed_dtypes) {
     NNOPS_EXPECT_TRUE(compare_validate(CompareAttributes{}, in_arr, out_desc) ==
                       Status::invalid_argument);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_where_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Compare / Logical
+// =========================================================================
+
+NNOPS_TEST(cuda_compare_broadcast) {
+    const std::vector<int64_t> a_shape = {2, 3, 4};
+    const std::vector<int64_t> b_shape = {2, 1, 4};
+    HostTensor a = make_host_random(a_shape, DataType::f32, false, 41, -1.0f, 1.0f);
+    HostTensor b = make_host_random(b_shape, DataType::f32, false, 43, -1.0f, 1.0f);
+    reinterpret_cast<float*>(a.bytes.data())[5] = std::nanf("");
+
+    for (CompareType t : {CompareType::Equal, CompareType::Greater, CompareType::Less,
+                          CompareType::GreaterOrEqual, CompareType::LessOrEqual}) {
+        CompareAttributes attrs;
+        attrs.type = t;
+        cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return compare_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
+              "compare f32");
+    }
+
+    HostTensor ia = cg_make_host_int(a_shape, DataType::s32, 47, -5, 5);
+    HostTensor ib = cg_make_host_int(b_shape, DataType::s32, 53, -5, 5);
+    CompareAttributes eq;
+    cg_check(free_op(eq, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return compare_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return compare(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
+          "compare s32");
+}
+
+
+NNOPS_TEST(cuda_logical_broadcast) {
+    const std::vector<int64_t> a_shape = {2, 3, 4};
+    const std::vector<int64_t> b_shape = {3, 1};
+    HostTensor a = cg_make_host_int(a_shape, DataType::u8, 59, 0, 3);
+    HostTensor b = cg_make_host_int(b_shape, DataType::u8, 61, 0, 1);
+    for (LogicalType t : {LogicalType::And, LogicalType::Or, LogicalType::Xor}) {
+        LogicalAttributes attrs;
+        attrs.type = t;
+        cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&a, &b}, 0.0,
+              "logical u8");
+    }
+    LogicalAttributes not_a;
+    not_a.type = LogicalType::Not;
+    cg_check(free_op(not_a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) {
+                        return logical(a, o[0], i[0],
+                                       i.size() > 1 ? i[1] : TensorView{}, c);
+                    }),
+          {&a}, 0.0, "logical not");
+
+    HostTensor ia = cg_make_host_int(a_shape, DataType::s32, 67, -2, 2);
+    HostTensor ib = cg_make_host_int(b_shape, DataType::s32, 71, -2, 2);
+    LogicalAttributes attrs;
+    cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return logical_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return logical(a, o[0], i[0], i[1], c); }), {&ia, &ib}, 0.0,
+          "logical s32");
+}
+
+
+// =========================================================================
+//  Where
+// =========================================================================
+
+NNOPS_TEST(cuda_where_broadcast) {
+    const std::vector<int64_t> out_shape = {2, 3, 4};
+    HostTensor cond = cg_int_t({2, 1, 4}, DataType::u8, 73, 0, 1);
+    HostTensor x = make_host_random(out_shape, DataType::f32, false, 79, -1.0f, 1.0f);
+    HostTensor y = cg_rand_t({3, 4}, DataType::f32, false, 83, -1.0f, 1.0f);
+    cg_check(free_op(WhereAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return where_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &x, &y}, 0.0,
+          "where f32 broadcast");
+
+    HostTensor ix = cg_make_host_int(out_shape, DataType::s32, 89, -9, 9);
+    HostTensor iy = cg_int_t({3, 4}, DataType::s32, 97, -9, 9);
+    cg_check(free_op(WhereAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return where_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return where(a, o[0], i[0], i[1], i[2], c); }), {&cond, &ix, &iy}, 0.0,
+          "where s32 broadcast");
+}
+
+}  // namespace cuda_merged_general_test_where_cpp
+#endif  // NNOPS_HAS_CUDA

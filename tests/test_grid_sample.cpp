@@ -19,6 +19,19 @@
 #include <cmath>
 #include <span>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -834,3 +847,72 @@ NNOPS_TEST(grid_sample_partial_channels) {
         }
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_grid_sample_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  GridSample
+// =========================================================================
+
+NNOPS_TEST(cuda_grid_sample_2d) {
+    const std::vector<int64_t> gshape = {1, 3, 4, 2};
+    HostTensor x = cg_as_nhwc(cg_rand_t({1, 4, 5, 3}, DataType::f32, false, 301, -1.0f, 1.0f));
+    HostTensor grid = cg_rand_t({1, 3, 4, 2}, DataType::f32, false, 307, -1.25f, 1.25f);
+    for (GridSampleMode mode : {GridSampleMode::Bilinear, GridSampleMode::Nearest}) {
+        for (GridSamplePaddingMode pad :
+             {GridSamplePaddingMode::Zeros, GridSamplePaddingMode::Border,
+              GridSamplePaddingMode::Reflection}) {
+            for (bool align : {false, true}) {
+                GridSampleAttributes a;
+                a.mode = mode;
+                a.padding_mode = pad;
+                a.align_corners = align;
+                cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
+                                  [](auto& a, auto o, auto i, auto& c) {
+                                      return grid_sample(a, o[0], i[0], i[1], c);
+                                  }), {&x, &grid}, 1e-6,
+                      "grid_sample 2d f32");
+            }
+        }
+    }
+    // f16 image and a residual add.
+    HostTensor hx = cg_as_nhwc(cg_rand_t({1, 4, 5, 3}, DataType::f16, false, 311, -1.0f, 1.0f));
+    GridSampleAttributes a;
+    a.add_to = true;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return grid_sample(a, o[0], i[0], i[1], c);
+                      }), {&hx, &grid}, 2e-3,
+          "grid_sample 2d f16 add_to");
+}
+
+
+NNOPS_TEST(cuda_grid_sample_3d) {
+    HostTensor x = cg_as_ndhwc(cg_rand_t({1, 3, 4, 5, 2}, DataType::f32, false, 313, -1.0f, 1.0f));
+    HostTensor grid = cg_rand_t({1, 2, 3, 2, 3}, DataType::f32, false, 317, -1.25f, 1.25f);
+    for (GridSampleMode mode : {GridSampleMode::Bilinear, GridSampleMode::Nearest}) {
+        GridSampleAttributes a;
+        a.mode = mode;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) {
+                              return grid_sample(a, o[0], i[0], i[1], c);
+                          }), {&x, &grid}, 1e-6,
+              "grid_sample 3d f32");
+    }
+    GridSampleAttributes a;
+    a.padding_mode = GridSamplePaddingMode::Reflection;
+    a.align_corners = true;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return grid_sample_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) {
+                          return grid_sample(a, o[0], i[0], i[1], c);
+                      }), {&x, &grid}, 1e-6,
+          "grid_sample 3d reflection");
+}
+
+}  // namespace cuda_merged_general_test_grid_sample_cpp
+#endif  // NNOPS_HAS_CUDA

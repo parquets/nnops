@@ -23,6 +23,7 @@
 #include "backend/cpu/matmul/matmul_helper.h"
 #include "backend/cpu/simd_kernel/simd_winograd.hpp"
 #include "common/test_harness.hpp"
+#include "common/cpu_pool.hpp"
 #include "common/random_tensor.hpp"
 
 #include <algorithm>
@@ -851,32 +852,7 @@ void dq_run_case(const DqCase& c, const ComputeContext& ctx, std::vector<TIn>* o
     NNOPS_EXPECT_TRUE(sum_abs_err / std::max(1e-9, sum_abs_want) <= c.tol);
 }
 
-/// A minimal fixed-size pool, so the serial-vs-threaded comparison installs a
-/// real grid hook (the default context is serial).
-struct DqPool {
-    explicit DqPool(int nthreads) : nthreads_(nthreads) {
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            std::atomic<int64_t> next{begin};
-            std::vector<std::thread> workers;
-            for (int t = 0; t < nthreads_; ++t) {
-                workers.emplace_back([&, t]() {
-                    current_thread_id_ = t;
-                    for (;;) {
-                        int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= end) { break; }
-                        body(i);
-                    }
-                });
-            }
-            for (auto& w : workers) { w.join(); }
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::SimplePool;
 
 } // namespace
 
@@ -1131,7 +1107,7 @@ NNOPS_TEST(wino_dynamic_quant_threaded_is_bit_identical) {
     std::vector<float> serial, threaded;
     dq_run_case<float>(c, {}, &serial);
 
-    DqPool pool(4);
+    SimplePool pool(4);
     ComputeContext ctx;
     ctx.cpu = pool.cpu;
     dq_run_case<float>(c, ctx, &threaded);
@@ -1205,7 +1181,7 @@ NNOPS_TEST(conv2d_recommend_resolves_the_dq_pair) {
         d.layout = lay;
         return d;
     };
-    DqPool pool(8);
+    SimplePool pool(8);
     ComputeContext ctx;
     ctx.cpu = pool.cpu;
 

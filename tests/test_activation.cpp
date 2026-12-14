@@ -12,6 +12,12 @@
 
 #include <vector>
 #include <cmath>
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/eltwise.hpp"
+#include "nnops/ops/unary.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_elementwise_helpers.hpp"
 
 using namespace nnops;
 
@@ -537,3 +543,126 @@ NNOPS_TEST(activation_prelu_rejects_bad_slope) {
     const TensorDesc outs[] = {out};
     NNOPS_EXPECT_TRUE(activation_validate(attrs, ins, outs) == Status::invalid_argument);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_activation_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+
+NNOPS_TEST(cuda_activation_lanes_and_tail) {
+    // f32 of 37: row bases 148 B apart, so odd rows are off the 16 B bound and
+    // fall back to the scalar loop.
+    run_activation(ActivationType::Relu, {64, 37}, DataType::f32, false, TensorLayout::NHWC,
+                   false, "cuda_activation_relu_37");
+    // The same width with the graph's 32 B pitch: every base is aligned and only
+    // the tail (37 = 4·9 + 1) takes the scalar loop.
+    run_activation(ActivationType::Silu, {64, 37}, DataType::f32, true, TensorLayout::NHWC,
+                   false, "cuda_activation_silu_37_pitched");
+    run_activation(ActivationType::Gelu, {8, 1024}, DataType::f32, true, TensorLayout::NHWC,
+                   false, "cuda_activation_gelu");
+    run_activation(ActivationType::Sigmoid, {8, 1024}, DataType::f32, true,
+                   TensorLayout::NHWC, false, "cuda_activation_sigmoid");
+    run_activation(ActivationType::HardSwish, {8, 1024}, DataType::f32, true,
+                   TensorLayout::NHWC, false, "cuda_activation_hardswish");
+    // A rank-1 tensor takes the flat kernel, whose grid is sized in lanes.
+    run_activation(ActivationType::Relu, {100003}, DataType::f32, false, TensorLayout::Dense,
+                   false, "cuda_activation_flat_odd");
+    run_activation(ActivationType::Silu, {100003}, DataType::f16, false, TensorLayout::Dense,
+                   false, "cuda_activation_flat_odd_f16");
+}
+
+
+NNOPS_TEST(cuda_activation_f16_and_add_to) {
+    // f16 lanes are 8 wide, so a 37-wide row leaves 5 elements on the tail.
+    run_activation(ActivationType::Elu, {64, 37}, DataType::f16, true, TensorLayout::NHWC,
+                   false, "cuda_activation_elu_37_pitched");
+    run_activation(ActivationType::LeakyRelu, {8, 1024}, DataType::f16, true,
+                   TensorLayout::NHWC, false, "cuda_activation_leaky_f16");
+    run_activation(ActivationType::Silu, {8, 1024}, DataType::f16, true, TensorLayout::NHWC,
+                   true, "cuda_activation_silu_add_to");
+    // NHWC rows are one spatial line of W·C, which is the last dim the
+    // kernel is handed.
+    run_activation(ActivationType::Relu, {2, 7, 5, 8}, DataType::f32, false,
+                   TensorLayout::NHWC, false, "cuda_activation");
+}
+
+NNOPS_TEST(cuda_activation_quant_per_tensor) {
+    const std::vector<int64_t> shape = {3, 7, 32};
+    HostTensor x = make_host_int(std::span<const int64_t>(shape), DataType::s8, 311, -128, 127);
+    const QuantParams xq = per_tensor(0.02f, -4);
+    const QuantParams yq = per_tensor(0.05f, 10);
+    const TensorView xv = with_quant_params(x.view, xq);
+    const TensorView ins[] = {xv};
+    const HostTensor* owners[] = {&x};
+
+    for (ActivationType t : {ActivationType::Relu, ActivationType::Sigmoid,
+                             ActivationType::LeakyRelu}) {
+        ActivationAttributes attrs;
+        attrs.type = t;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     std::span<const TensorView>(ins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "activation quant per-tensor");
+    }
+}
+
+
+NNOPS_TEST(cuda_activation_quant_pairs_and_tokens) {
+    // u8 both sides, a zero point in the middle of the range.
+    {
+        HostTensor x = make_host_int(std::vector<int64_t>{2, 5, 64}, DataType::u8, 313, 0, 255);
+        const QuantParams xq = per_tensor(0.01f, 128);
+        const QuantParams yq = per_tensor(0.02f, 120);
+        const TensorView xv = with_quant_params(x.view, xq);
+        const TensorView ins[] = {xv};
+        const HostTensor* owners[] = {&x};
+        ActivationAttributes attrs;
+        attrs.type = ActivationType::HardSwish;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     std::span<const TensorView>(ins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "activation quant u8");
+    }
+    // s8 in, u8 out — the pair the fused route carries.
+    {
+        HostTensor x = make_host_int(std::vector<int64_t>{16}, DataType::s8, 317, -128, 127);
+        const QuantParams xq = per_tensor(0.03f, 0);
+        const QuantParams yq = per_tensor(0.04f, 100);
+        const TensorView xv = with_quant_params(x.view, xq);
+        const TensorView ins[] = {xv};
+        const HostTensor* owners[] = {&x};
+        ActivationAttributes attrs;
+        attrs.type = ActivationType::Elu;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     std::span<const TensorView>(ins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "activation quant s8 to u8");
+    }
+    // Per-token: one scale pair per row, on a row that leaves a scalar tail.
+    {
+        const int64_t rows = 5, cols = 40;
+        HostTensor x = make_host_int(std::vector<int64_t>{rows, cols}, DataType::s8, 319, -128, 127);
+        std::vector<float> xs, ys;
+        std::vector<int32_t> xz, yz;
+        QuantParams xq, yq;
+        fill_per_token(rows, 321, xs, xz, xq);
+        fill_per_token(rows, 323, ys, yz, yq);
+        const TensorView xv = with_quant_params(x.view, xq);
+        const TensorView ins[] = {xv};
+        const HostTensor* owners[] = {&x};
+        ActivationAttributes attrs;
+        attrs.type = ActivationType::Gelu;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     std::span<const TensorView>(ins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "activation quant per-token");
+    }
+}
+
+}  // namespace cuda_merged_elem_test_activation_cpp
+#endif  // NNOPS_HAS_CUDA

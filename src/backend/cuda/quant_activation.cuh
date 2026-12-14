@@ -13,6 +13,7 @@
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "cuda_common.cuh"
+#include "backend/cuda/common/workspace.hpp"
 
 #include <type_traits>
 
@@ -55,43 +56,7 @@ inline void launch_quantize_activation(const TIn* src, void* dst, int64_t n, Dat
     }
 }
 
-/// A per-call device buffer; async-allocated when the pool allows it, so the
-/// free is ordered on the same stream as the kernels that read it.
-struct DevScratch {
-    void* ptr = nullptr;
-    bool async = false;
-    cudaStream_t stream = nullptr;
-
-    bool alloc(int64_t bytes, cudaStream_t s) {
-        if (bytes <= 0) {
-            return true;
-        }
-        stream = s;
-        if (cudaMallocAsync(&ptr, size_t(bytes), s) == cudaSuccess) {
-            async = true;
-            return true;
-        }
-        cudaGetLastError();
-        if (cudaMalloc(&ptr, size_t(bytes)) == cudaSuccess) {
-            return true;
-        }
-        cudaGetLastError();
-        return false;
-    }
-    ~DevScratch() {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (async && cudaFreeAsync(ptr, stream) == cudaSuccess) {
-            return;
-        }
-        cudaGetLastError();
-        cudaFree(ptr);
-    }
-    DevScratch() = default;
-    DevScratch(const DevScratch&) = delete;
-    DevScratch& operator=(const DevScratch&) = delete;
-};
+using DevScratch = DeviceScratch;
 
 /// Quantize @p act in place with its own per-tensor parameters into @p scratch,
 /// rebinding the view to the quantized codes. Returns unsupported when the

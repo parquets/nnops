@@ -45,70 +45,13 @@ using namespace nnops;
 
 namespace {
 
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
+using nnops::test::time_ms;
 
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::median_of;
 
-template <class Fn> double time_ms(Fn&& fn, int iters) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) { fn(); }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() / std::max(iters, 1);
-}
-
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
-
-std::vector<int> bench_threads() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 1) { threads.push_back(hw); }
-    return threads;
-}
+using nnops::test::bench_threads;
 
 /// Elements actually moved by the op: the throughput column.
 struct Row {
@@ -161,7 +104,7 @@ std::vector<float> random_f32(int64_t n, uint32_t seed) {
 
 NNOPS_BENCH(concat_split) {
     std::printf("--- concat / split (NHWC, block copy + pool) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // concat on C: [1,56,56,256] + [1,56,56,256] -> [1,56,56,512]
     {
@@ -207,7 +150,7 @@ NNOPS_BENCH(concat_split) {
 
 NNOPS_BENCH(tile_expand_pad) {
     std::printf("--- tile / expand / pad (block copy + pool) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // expand: the gqa repeat [1,8,1,128] -> [1,8,2048,128]
     {
@@ -261,7 +204,7 @@ NNOPS_BENCH(tile_expand_pad) {
 
 NNOPS_BENCH(gather_scatter_flatten) {
     std::printf("--- gather / scatter / flatten (block copy) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // gather: an embedding table [32000,4096] read at 128 token ids
     {
@@ -325,7 +268,7 @@ NNOPS_BENCH(gather_scatter_flatten) {
 
 NNOPS_BENCH(broadcast_eltwise) {
     std::printf("--- element-wise with a broadcast operand (8-lane run) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // bias add: [1,2048,4096] + [4096]
     {
@@ -388,7 +331,7 @@ NNOPS_BENCH(broadcast_eltwise) {
 
 NNOPS_BENCH(resize_norm_batchnorm) {
     std::printf("--- resize / spatial BatchNorm (row pool) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // bilinear upsample x2: [1,64,64,256] -> [1,128,128,256]
     {
@@ -438,7 +381,7 @@ NNOPS_BENCH(resize_norm_batchnorm) {
 
 NNOPS_BENCH(select_tail) {
     std::printf("--- topk / argmax / quantize (one long row) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
 
     // top-5 over a vocabulary row
     {
@@ -541,7 +484,7 @@ NNOPS_BENCH(select_tail) {
 
 NNOPS_BENCH(elementwise_math) {
     std::printf("--- element-wise math, [1M] f32 (memory-bound floor ~2 bytes flop) ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
     constexpr int64_t N = int64_t{1} << 20;
     std::vector<float> a = random_f32(N, 21);
     std::vector<float> o(static_cast<size_t>(N));
@@ -593,7 +536,7 @@ NNOPS_BENCH(elementwise_math) {
 
 NNOPS_BENCH(reduce_scan_softmax) {
     std::printf("--- row reductions / scan / softmax, [2048,4096] f32 ---\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
     constexpr int64_t M = 2048, Nn = 4096;
     std::vector<float> a = random_f32(M * Nn, 22);
     std::vector<float> o(static_cast<size_t>(M * Nn));

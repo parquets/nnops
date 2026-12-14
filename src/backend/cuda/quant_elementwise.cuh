@@ -25,7 +25,9 @@
 /// pitched view is read as if it were dense, exactly as the CPU reads it.
 
 #include "cuda_common.cuh"
+#include "backend/cuda/common/workspace.hpp"
 #include "nnops/core/quant_params.hpp"
+#include "nnops/core/tensor_view.hpp"
 #include "nnops/core/status.hpp"
 
 #include <cstdint>
@@ -120,54 +122,7 @@ template <class T> struct alignas(16) pack16 {
 // Host-side staging for a per-row parameter array
 // ============================================================
 
-/// A host-to-device staging block. Async allocation when the pool allows it,
-/// plain cudaMalloc otherwise — the same two arms Embed uses for its weight.
-struct Stage {
-    void* ptr = nullptr;
-    bool async = false;
-
-    bool alloc(int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        if (cudaMallocAsync(&ptr, size_t(bytes), stream) == cudaSuccess) {
-            async = true;
-            return true;
-        }
-        cudaGetLastError();
-        if (cudaMalloc(&ptr, size_t(bytes)) == cudaSuccess) {
-            return true;
-        }
-        cudaGetLastError();
-        return false;
-    }
-
-    bool upload(const void* src, int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        return cudaMemcpyAsync(ptr, src, size_t(bytes), cudaMemcpyHostToDevice, stream) ==
-               cudaSuccess;
-    }
-
-    void release(cudaStream_t stream)
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (async) {
-            if (cudaFreeAsync(ptr, stream) == cudaSuccess) {
-                ptr = nullptr;
-                return;
-            }
-            cudaGetLastError();
-        }
-        cudaFree(ptr);
-        ptr = nullptr;
-    }
-};
+using Stage = DeviceScratch;
 
 /// Resolve a view's QuantParams into a `ParamRef`, staging the per-row arrays
 /// when the granularity is PerToken. `rows` is the number of rows the kernel
@@ -197,6 +152,164 @@ inline Status stage_qparams(const QuantParams& qp, int64_t rows, cudaStream_t st
     out.scale_rows = static_cast<const float*>(scale_stage.ptr);
     out.zp_rows = static_cast<const int32_t*>(zp_stage.ptr);
     return Status::ok;
+}
+
+
+// ============================================================
+// The fused row routes — shared by Activation, Unary and Eltwise
+// ============================================================
+
+/// One 128-bit lane (16 elements) per thread step, with the row's parameters
+/// decoded once per row. The grid covers the rows on y and column lanes on x;
+/// a row longer than the grid's reach strides on.
+template <class InT, class OutT, class Op>
+__global__ void quant_unary_row_kernel(const InT* __restrict__ input, OutT* __restrict__ output,
+                                       int64_t rows, int64_t cols, ParamRef qin, ParamRef qout,
+                                       Op op)
+{
+    constexpr int VEC = 16;
+    for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+        const RowParam pin = row_param(qin, row);
+        const RowParam pout = row_param(qout, row);
+        const InT* in_row = input + row * cols;
+        OutT* out_row = output + row * cols;
+
+        const int64_t vec_end = aligned16(in_row, out_row) ? (cols / VEC) * VEC : 0;
+        const int64_t vstep = int64_t(gridDim.x) * blockDim.x * VEC;
+        for (int64_t i = int64_t(blockIdx.x) * blockDim.x * VEC + threadIdx.x * VEC; i < vec_end;
+             i += vstep) {
+            const pack16<InT> v = *reinterpret_cast<const pack16<InT>*>(&in_row[i]);
+            pack16<OutT> r;
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                r.data[k] = requant<OutT>(op(dequant(v.data[k], pin)), pout);
+            }
+            *reinterpret_cast<pack16<OutT>*>(&out_row[i]) = r;
+        }
+
+        const int64_t sstep = int64_t(gridDim.x) * blockDim.x;
+        for (int64_t i = vec_end + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < cols;
+             i += sstep) {
+            out_row[i] = requant<OutT>(op(dequant(in_row[i], pin)), pout);
+        }
+    }
+}
+
+template <class InT, class OutT, class Op>
+Status launch_quant_unary(const TensorView& input, TensorView& output, Op op,
+                          cudaStream_t stream)
+{
+    const int64_t total = input.numel();
+    if (total == 0) {
+        return Status::ok;
+    }
+    const int64_t cols = input.shape(input.rank() - 1);
+    if (cols <= 0) {
+        return Status::invalid_argument;
+    }
+    const int64_t rows = total / cols;
+
+    Stage in_scale_s, in_zp_s, out_scale_s, out_zp_s;
+    ParamRef qin, qout;
+    Status st = stage_qparams(input.quant_params(), rows, stream, in_scale_s, in_zp_s, qin);
+    if (is_ok(st)) {
+        st = stage_qparams(output.quant_params(), rows, stream, out_scale_s, out_zp_s, qout);
+    }
+    if (is_ok(st)) {
+        constexpr int VEC = 16;
+        const int block_size = kCudaBlockSize;
+        const int64_t col_tiles = ceil_div(cols, int64_t(block_size) * VEC);
+        const dim3 grid(static_cast<unsigned>(std::min<int64_t>(col_tiles, 65535)),
+                        static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
+        quant_unary_row_kernel<InT, OutT, Op><<<grid, block_size, 0, stream>>>(
+            input.ptr<InT>(), output.ptr<OutT>(), rows, cols, qin, qout, op);
+        st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    }
+    in_scale_s.release(stream);
+    in_zp_s.release(stream);
+    out_scale_s.release(stream);
+    out_zp_s.release(stream);
+    return st;
+}
+
+template <class InT, class OutT, class Op>
+__global__ void quant_binary_row_kernel(const InT* __restrict__ a, const InT* __restrict__ b,
+                                        OutT* __restrict__ output, int64_t rows, int64_t cols,
+                                        ParamRef qa, ParamRef qb, ParamRef qout, Op op)
+{
+    constexpr int VEC = 16;
+    for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+        const RowParam pa = row_param(qa, row);
+        const RowParam pb = row_param(qb, row);
+        const RowParam po = row_param(qout, row);
+        const InT* a_row = a + row * cols;
+        const InT* b_row = b + row * cols;
+        OutT* o_row = output + row * cols;
+
+        const int64_t vec_end = aligned16(a_row, b_row, o_row) ? (cols / VEC) * VEC : 0;
+        const int64_t vstep = int64_t(gridDim.x) * blockDim.x * VEC;
+        for (int64_t i = int64_t(blockIdx.x) * blockDim.x * VEC + threadIdx.x * VEC; i < vec_end;
+             i += vstep) {
+            const pack16<InT> va = *reinterpret_cast<const pack16<InT>*>(&a_row[i]);
+            const pack16<InT> vb = *reinterpret_cast<const pack16<InT>*>(&b_row[i]);
+            pack16<OutT> r;
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                r.data[k] = requant<OutT>(
+                    op(dequant(va.data[k], pa), dequant(vb.data[k], pb)), po);
+            }
+            *reinterpret_cast<pack16<OutT>*>(&o_row[i]) = r;
+        }
+
+        const int64_t sstep = int64_t(gridDim.x) * blockDim.x;
+        for (int64_t i = vec_end + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < cols;
+             i += sstep) {
+            o_row[i] = requant<OutT>(
+                op(dequant(a_row[i], pa), dequant(b_row[i], pb)), po);
+        }
+    }
+}
+
+template <class InT, class OutT, class Op>
+Status launch_quant_binary(const TensorView& a, const TensorView& b, TensorView& output, Op op,
+                           cudaStream_t stream)
+{
+    const int64_t total = a.numel();
+    if (total == 0) {
+        return Status::ok;
+    }
+    const int64_t cols = a.shape(a.rank() - 1);
+    if (cols <= 0) {
+        return Status::invalid_argument;
+    }
+    const int64_t rows = total / cols;
+
+    Stage a_s, a_z, b_s, b_z, o_s, o_z;
+    ParamRef qa, qb, qo;
+    Status st = stage_qparams(a.quant_params(), rows, stream, a_s, a_z, qa);
+    if (is_ok(st)) {
+        st = stage_qparams(b.quant_params(), rows, stream, b_s, b_z, qb);
+    }
+    if (is_ok(st)) {
+        st = stage_qparams(output.quant_params(), rows, stream, o_s, o_z, qo);
+    }
+    if (is_ok(st)) {
+        constexpr int VEC = 16;
+        const int block_size = kCudaBlockSize;
+        const int64_t col_tiles = ceil_div(cols, int64_t(block_size) * VEC);
+        const dim3 grid(static_cast<unsigned>(std::min<int64_t>(col_tiles, 65535)),
+                        static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
+        quant_binary_row_kernel<InT, OutT, Op><<<grid, block_size, 0, stream>>>(
+            a.ptr<InT>(), b.ptr<InT>(), output.ptr<OutT>(), rows, cols, qa, qb, qo, op);
+        st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    }
+    a_s.release(stream);
+    a_z.release(stream);
+    b_s.release(stream);
+    b_z.release(stream);
+    o_s.release(stream);
+    o_z.release(stream);
+    return st;
 }
 
 } // namespace qelem

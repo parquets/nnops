@@ -25,6 +25,19 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -594,3 +607,104 @@ NNOPS_TEST(quant_dequant_roundtrip_i8) {
     }
 }
 
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_quant_linear_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Quantize / Dequantize
+// =========================================================================
+
+NNOPS_TEST(cuda_quantize_linear_granularities) {
+    const std::vector<int64_t> x_shape = {4, 6};
+    HostTensor x = make_host_random(x_shape, DataType::f32, false, 181, -2.0f, 2.0f);
+
+    // Per-tensor (a scalar scale makes the granularity per-tensor whatever the
+    // axis says).
+    {
+        HostTensor scale = cg_rand_t({1}, DataType::f32, false, 191, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({1}, DataType::s8, 193, -5, 5);
+        QuantLinearAttributes a;
+        a.output_dtype = DataType::s8;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
+              "quantize per-tensor");
+    }
+    // Per-token: one scale per row, u8 zero point and output.
+    {
+        HostTensor scale = cg_rand_t({4}, DataType::f32, false, 197, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({4}, DataType::u8, 199, 100, 160);
+        QuantLinearAttributes a;
+        a.axis = -1;
+        a.output_dtype = DataType::u8;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
+              "quantize per-token");
+    }
+    // Per-channel along axis 1.
+    {
+        HostTensor scale = cg_rand_t({6}, DataType::f32, false, 211, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({6}, DataType::s8, 223, -5, 5);
+        QuantLinearAttributes a;
+        a.axis = 1;
+        a.output_dtype = DataType::s8;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x, &scale, &zp}, 0.0,
+              "quantize per-channel");
+    }
+    // f16 activation, per-token.
+    {
+        HostTensor hx = make_host_random(x_shape, DataType::f16, false, 227, -2.0f, 2.0f);
+        HostTensor scale = cg_rand_t({4}, DataType::f32, false, 229, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({4}, DataType::s8, 233, -5, 5);
+        QuantLinearAttributes a;
+        a.axis = -1;
+        a.output_dtype = DataType::s8;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return quantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return quantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&hx, &scale, &zp}, 0.0,
+              "quantize f16 per-token");
+    }
+}
+
+
+NNOPS_TEST(cuda_dequantize_linear_granularities) {
+    const std::vector<int64_t> x_shape = {4, 6};
+    HostTensor x8 = cg_make_host_int(x_shape, DataType::s8, 239, -128, 127);
+    {
+        HostTensor scale = cg_rand_t({4}, DataType::f32, false, 241, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({4}, DataType::s8, 251, -5, 5);
+        QuantLinearAttributes a;
+        a.axis = -1;
+        a.output_dtype = DataType::f32;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
+              1e-6, "dequantize per-token f32");
+    }
+    {
+        HostTensor xu = cg_make_host_int(x_shape, DataType::u8, 257, 0, 255);
+        HostTensor scale = cg_rand_t({6}, DataType::f32, false, 263, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({6}, DataType::u8, 269, 100, 160);
+        QuantLinearAttributes a;
+        a.axis = 1;
+        a.output_dtype = DataType::f16;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&xu, &scale, &zp},
+              0.0, "dequantize per-channel f16");
+    }
+    {
+        HostTensor scale = cg_rand_t({1}, DataType::f32, false, 271, 0.01f, 0.05f);
+        HostTensor zp = cg_int_t({1}, DataType::s8, 277, -5, 5);
+        QuantLinearAttributes a;
+        a.output_dtype = DataType::f32;
+        cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return dequantize_linear_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return dequantize_linear(a, o[0], i[0], i[1], i[2], c); }), {&x8, &scale, &zp},
+              1e-6, "dequantize per-tensor");
+    }
+}
+
+}  // namespace cuda_merged_general_test_quant_linear_cpp
+#endif  // NNOPS_HAS_CUDA

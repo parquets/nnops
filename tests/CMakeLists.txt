@@ -121,34 +121,6 @@ endfunction()
 
 if(NNOPS_BUILD_CUDA)
     find_package(CUDAToolkit REQUIRED)
-    # The CUDA operator tests run the CPU route as their oracle and upload the
-    # same bytes to the device, so they are ordinary demos that also link cudart.
-    list(APPEND TEST_SOURCES
-        test_cuda_matmul.cpp
-        test_cuda_linear.cpp
-        test_cuda_conv2d.cpp
-        test_cuda_conv1d.cpp
-        test_cuda_conv3d.cpp
-        test_cuda_transpose_conv2d.cpp
-        test_cuda_transpose_conv3d.cpp
-        test_cuda_depthwise_transpose_conv.cpp
-        test_cuda_depthwise_conv.cpp
-        test_cuda_pooling.cpp
-        test_cuda_resize.cpp
-        test_cuda_argminmax.cpp
-        test_cuda_norm.cpp
-        test_cuda_topk.cpp
-        test_cuda_move.cpp
-        test_cuda_channel_shuffle.cpp
-        test_cuda_gather_scatter.cpp
-        test_cuda_elementwise.cpp
-        test_cuda_bf16.cpp
-        test_cuda_rnn.cpp
-        test_cuda_general_ops.cpp
-        test_cuda_attention.cpp
-        test_cuda_linear_attention.cpp
-        test_cuda_moe.cpp
-    )
 endif()
 
 foreach(src ${TEST_SOURCES})

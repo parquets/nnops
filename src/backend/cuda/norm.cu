@@ -36,6 +36,7 @@
 /// Workspace: not used.
 
 #include "cuda_common.cuh"
+#include "backend/cuda/common/device.hpp"
 #include "quant_elementwise.cuh"
 #include "matmul/matmul_epilogue.cuh"
 #include "nnops/ops/norm.hpp"
@@ -167,19 +168,6 @@ __device__ inline void block_sums2(float& a, float& b, float* smem) noexcept
 // Row norms — LayerNorm / RMSNorm / L2Norm
 // ============================================================
 
-/// Multiprocessors on the current device, for the rows-a-block choice below.
-/// Read once: the attribute is fixed for the life of the process's device.
-inline int norm_sm_count()
-{
-    static const int sms = [] {
-        int device = 0;
-        int count = 1;
-        (void)cudaGetDevice(&device);
-        (void)cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
-        return count > 0 ? count : 1;
-    }();
-    return sms;
-}
 
 /// HasMean: subtract the row mean (LayerNorm). HasScale: scale, and RMS's
 /// epsilon placement. Without either it is L2Norm, whose epsilon sits under the
@@ -773,7 +761,7 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
         // that the grid stops filling the device -- a 197-row plane at eight
         // rows a block is 25 blocks on 38 multiprocessors.
         const int64_t fit = kCudaSmemBudget / (warp_row_bytes + 128);
-        const int64_t spread = w.rows / int64_t(norm_sm_count());
+        const int64_t spread = w.rows / int64_t(device_sm_count_or_one());
         const int64_t per_block = std::max<int64_t>(1, std::min({int64_t(8), fit, spread}));
         const unsigned wgrid = static_cast<unsigned>(
             std::min<int64_t>(ceil_div(w.rows, per_block), 65535));

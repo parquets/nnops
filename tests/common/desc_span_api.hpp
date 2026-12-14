@@ -111,364 +111,105 @@ inline NormInputsDesc norm_descs_from(std::span<const TensorDesc> in,
     return n;
 }
 
-}  // namespace nnops::test
-
-namespace nnops {
-
-// ---- shape queries: one descriptor in --------------------------------------
-inline Status activation_output_desc(const ActivationAttributes& a,
-                                     std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return activation_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status argminmax_output_desc(const ArgMinMaxAttributes& a,
-                                    std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return argminmax_output_desc(a, test::at(in, 0), out);
-}
-inline Status cast_output_desc(const CastAttributes& a, std::span<const TensorDesc> in,
-                               TensorDesc& out)
-{
-    return cast_output_desc(a, test::at(in, 0), out);
-}
-inline Status clamp_output_desc(const ClampAttributes& a, std::span<const TensorDesc> in,
-                                TensorDesc& out)
-{
-    return clamp_output_desc(a, test::at(in, 0), out);
-}
-inline Status cumsum_output_desc(const CumSumAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return cumsum_output_desc(a, test::at(in, 0), out);
-}
-inline Status flatten_output_desc(const FlattenAttributes& a, std::span<const TensorDesc> in,
-                                  TensorDesc& out)
-{
-    return flatten_output_desc(a, test::at(in, 0), out);
-}
-inline Status pad_output_desc(const PadAttributes& a, std::span<const TensorDesc> in,
-                              TensorDesc& out)
-{
-    return pad_output_desc(a, test::at(in, 0), out);
-}
-inline Status permute_output_desc(const PermuteAttributes& a, std::span<const TensorDesc> in,
-                                  TensorDesc& out)
-{
-    return permute_output_desc(a, test::at(in, 0), out);
-}
-inline Status space_to_depth_output_desc(const SpaceToDepthAttributes& a,
-                                         std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return space_to_depth_output_desc(a, test::at(in, 0), out);
-}
-inline Status pixel_shuffle_output_desc(const PixelShuffleAttributes& a,
-                                        std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return pixel_shuffle_output_desc(a, test::at(in, 0), out);
-}
-inline Status pool1d_output_desc(const Pool1DAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return pool1d_output_desc(a, test::at(in, 0), out);
-}
-inline Status pooling_output_desc(const PoolingAttributes& a, std::span<const TensorDesc> in,
-                                  TensorDesc& out)
-{
-    return pooling_output_desc(a, test::at(in, 0), out);
-}
-inline Status reduce_output_desc(const ReduceAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return reduce_output_desc(a, test::at(in, 0), out);
-}
-inline Status resize_output_desc(const ResizeAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return resize_output_desc(a, test::at(in, 0), out);
-}
-inline Status slice_output_desc(const SliceAttributes& a, std::span<const TensorDesc> in,
-                                TensorDesc& out)
-{
-    return slice_output_desc(a, test::at(in, 0), out);
-}
-inline Status softmax_output_desc(const SoftmaxAttributes& a, std::span<const TensorDesc> in,
-                                  TensorDesc& out)
-{
-    return softmax_output_desc(a, test::at(in, 0), out);
-}
-inline Status tile_output_desc(const TileAttributes& a, std::span<const TensorDesc> in,
-                               TensorDesc& out)
-{
-    return tile_output_desc(a, test::at(in, 0), out);
-}
-inline Status expand_output_desc(const ExpandAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return expand_output_desc(a, test::at(in, 0), out);
-}
-inline Status unary_output_desc(const UnaryAttributes& a, std::span<const TensorDesc> in,
-                                TensorDesc& out)
-{
-    return unary_output_desc(a, test::at(in, 0), out);
-}
-inline Status quantize_linear_output_desc(const QuantLinearAttributes& a,
-                                          std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return quantize_linear_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                       out);
-}
-inline Status dequantize_linear_output_desc(const QuantLinearAttributes& a,
-                                            std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return dequantize_linear_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                         out);
-}
-
-// ---- shape queries: two descriptors in --------------------------------------
-inline Status compare_output_desc(const CompareAttributes& a,
-                                  std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return compare_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status logical_output_desc(const LogicalAttributes& a,
-                                  std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return logical_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status eltwise_output_desc(const EltwiseAttributes& a,
-                                  std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return eltwise_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status embed_output_desc(const EmbedAttributes& a, std::span<const TensorDesc> in,
-                                TensorDesc& out)
-{
-    return embed_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status gather_output_desc(const GatherAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return gather_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status gather_elements_output_desc(const GatherElementsAttributes& a,
-                                          std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return gather_elements_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status gather_nd_output_desc(const GatherNDAttributes& a,
-                                    std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return gather_nd_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status grid_sample_output_desc(const GridSampleAttributes& a,
-                                      std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return grid_sample_output_desc(a, test::at(in, 0), test::at(in, 1), out);
-}
-inline Status scatter_elements_output_desc(const ScatterElementsAttributes& a,
-                                           std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return scatter_elements_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                        out);
-}
-inline Status scatter_nd_output_desc(const ScatterNDAttributes& a,
-                                     std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return scatter_nd_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status where_output_desc(const WhereAttributes& a, std::span<const TensorDesc> in,
-                                TensorDesc& out)
-{
-    return where_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status roi_align_output_desc(const RoiAlignAttributes& a,
-                                    std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return roi_align_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-
-// ---- shape queries: conv / gemm family (bias optional) ---------------------
-inline Status conv1d_output_desc(const Conv1DAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return conv1d_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status conv2d_output_desc(const Conv2DAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return conv2d_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status conv3d_output_desc(const Conv3DAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return conv3d_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status depthwise_conv_output_desc(const DepthwiseConvAttributes& a,
-                                         std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return depthwise_conv_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                      out);
-}
-inline Status depthwise_transpose_conv2d_output_desc(
-    const DepthwiseTransposeConv2DAttributes& a, std::span<const TensorDesc> in,
-    TensorDesc& out)
-{
-    return depthwise_transpose_conv2d_output_desc(a, test::at(in, 0), test::at(in, 1),
-                                                  test::at(in, 2), out);
-}
-inline Status transpose_conv2d_output_desc(const TransposeConv2DAttributes& a,
-                                           std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return transpose_conv2d_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                        out);
-}
-inline Status transpose_conv3d_output_desc(const TransposeConv3DAttributes& a,
-                                           std::span<const TensorDesc> in, TensorDesc& out)
-{
-    return transpose_conv3d_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                        out);
-}
-inline Status linear_output_desc(const LinearAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return linear_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-inline Status matmul_output_desc(const MatMulAttributes& a, std::span<const TensorDesc> in,
-                                 TensorDesc& out)
-{
-    return matmul_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2), out);
-}
-
-// ---- shape queries: multi-output -------------------------------------------
-inline Status topk_output_desc(const TopKAttributes& a, std::span<const TensorDesc> in,
-                               TensorDesc& values, TensorDesc& indices)
-{
-    return topk_output_desc(a, test::at(in, 0), values, indices);
-}
-inline Status split_output_desc(const SplitAttributes& a, std::span<const TensorDesc> in,
-                                std::span<TensorDesc> outs)
-{
-    return split_output_desc(a, test::at(in, 0), outs);
-}
-inline Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& a,
-                                              std::span<const TensorDesc> in,
-                                              TensorDesc& indices, TensorDesc& num_selected)
+/// The positional-list named-input builders shared by the output_desc and
+/// validate wrappers below.
+inline NonMaxSuppressionInputsDesc nms_descs_from(std::span<const TensorDesc> in)
 {
     NonMaxSuppressionInputsDesc d;
-    d.boxes = test::at(in, 0);
-    d.scores = test::at(in, 1);
-    d.max_output_boxes_per_class = test::at(in, 2);
-    d.iou_threshold = test::at(in, 3);
-    d.score_threshold = test::at(in, 4);
-    return non_max_suppression_output_desc(a, d, indices, num_selected);
+    d.boxes = at(in, 0);
+    d.scores = at(in, 1);
+    d.max_output_boxes_per_class = at(in, 2);
+    d.iou_threshold = at(in, 3);
+    d.score_threshold = at(in, 4);
+    return d;
 }
 
-// ---- shape queries: named-input families -----------------------------------
-inline Status attention_output_desc(std::span<const TensorDesc> in, TensorDesc& out)
+inline AttentionInputsDesc attention_descs_from(std::span<const TensorDesc> in)
 {
     AttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.key = test::at(in, 1);
-    d.value = test::at(in, 2);
-    d.attention_bias = test::at(in, 3);
-    d.key_padding_mask = test::at(in, 4);
-    d.head_sink = test::at(in, 5);
-    d.cu_seqlens_q = test::at(in, 6);
-    d.cu_seqlens_k = test::at(in, 7);
-    d.output_gate = test::at(in, 8);
-    return attention_output_desc(AttentionAttributes{}, d, out);
+    d.query = at(in, 0);
+    d.key = at(in, 1);
+    d.value = at(in, 2);
+    d.attention_bias = at(in, 3);
+    d.key_padding_mask = at(in, 4);
+    d.head_sink = at(in, 5);
+    d.cu_seqlens_q = at(in, 6);
+    d.cu_seqlens_k = at(in, 7);
+    d.output_gate = at(in, 8);
+    return d;
 }
-inline Status attention_output_desc(std::span<const TensorDesc> in, TensorDesc& out,
-                                    const AttentionAttributes& attrs)
+
+inline CausalAttentionInputsDesc causal_attention_descs_from(std::span<const TensorDesc> in)
 {
-    AttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.key = test::at(in, 1);
-    d.value = test::at(in, 2);
-    d.attention_bias = test::at(in, 3);
-    d.key_padding_mask = test::at(in, 4);
-    d.head_sink = test::at(in, 5);
-    d.cu_seqlens_q = test::at(in, 6);
-    d.cu_seqlens_k = test::at(in, 7);
-    d.output_gate = test::at(in, 8);
-    return attention_output_desc(attrs, d, out);
+    CausalAttentionInputsDesc d;
+    d.query = at(in, 0);
+    d.k_cache = at(in, 1);
+    d.v_cache = at(in, 2);
+    d.kv_seqlens = at(in, 3);
+    d.position_ids = at(in, 4);
+    d.k_scale = at(in, 5);
+    d.v_scale = at(in, 6);
+    d.head_sink = at(in, 7);
+    d.output_gate = at(in, 8);
+    return d;
 }
-inline Status rope_output_desc(std::span<const TensorDesc> in, TensorDesc& out)
-{
-    RoPEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.scale = test::at(in, 1);
-    d.bias = test::at(in, 2);
-    d.cos = test::at(in, 3);
-    d.sin = test::at(in, 4);
-    d.position_ids = test::at(in, 5);
-    return rope_output_desc(RoPEAttributes{}, d, out);
-}
-inline Status rope_output_desc(std::span<const TensorDesc> in, TensorDesc& out,
-                               const RoPEAttributes& attrs)
+
+inline RoPEInputsDesc rope_descs_from(std::span<const TensorDesc> in)
 {
     RoPEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.scale = test::at(in, 1);
-    d.bias = test::at(in, 2);
-    d.cos = test::at(in, 3);
-    d.sin = test::at(in, 4);
-    d.position_ids = test::at(in, 5);
-    return rope_output_desc(attrs, d, out);
+    d.input = at(in, 0);
+    d.scale = at(in, 1);
+    d.bias = at(in, 2);
+    d.cos = at(in, 3);
+    d.sin = at(in, 4);
+    d.position_ids = at(in, 5);
+    return d;
 }
-inline Status norm_output_desc(const NormAttributes& a, std::span<const TensorDesc> in,
-                               TensorDesc& out)
-{
-    return norm_output_desc(a, test::norm_descs_from(in, a), out);
-}
-inline Status moe_output_desc(const MoEAttributes& a, std::span<const TensorDesc> in,
-                              TensorDesc& out)
+
+inline MoEInputsDesc moe_descs_from(std::span<const TensorDesc> in)
 {
     MoEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.router_probs = test::at(in, 1);
-    d.fc1_experts_weights = test::at(in, 2);
-    d.fc1_experts_bias = test::at(in, 3);
-    d.fc2_experts_weights = test::at(in, 4);
-    d.fc2_experts_bias = test::at(in, 5);
-    d.fc3_experts_weights = test::at(in, 6);
-    d.fc3_experts_bias = test::at(in, 7);
-    d.router_weights = test::at(in, 8);
-    return moe_output_desc(a, d, out);
+    d.input = at(in, 0);
+    d.router_probs = at(in, 1);
+    d.fc1_experts_weights = at(in, 2);
+    d.fc1_experts_bias = at(in, 3);
+    d.fc2_experts_weights = at(in, 4);
+    d.fc2_experts_bias = at(in, 5);
+    d.fc3_experts_weights = at(in, 6);
+    d.fc3_experts_bias = at(in, 7);
+    d.router_weights = at(in, 8);
+    return d;
 }
-inline Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& a,
-                                                 std::span<const TensorDesc> in,
-                                                 TensorDesc& out)
+
+inline MultiLatentAttentionInputsDesc mla_descs_from(
+    const MultiLatentAttentionAttributes& a, std::span<const TensorDesc> in)
 {
     MultiLatentAttentionInputsDesc d;
     size_t i = 0;
-    d.query = test::at(in, i++);
-    d.key = test::at(in, i++);
-    if (!a.absorbed) { d.value = test::at(in, i++); }
-    d.attention_bias = test::at(in, i++);
-    d.past_key = test::at(in, i++);
-    if (!a.absorbed) { d.past_value = test::at(in, i++); }
-    d.seqlens_k = test::at(in, i++);
-    d.position_ids = test::at(in, i++);
-    d.cu_seqlens_q = test::at(in, i++);
-    d.cu_seqlens_k = test::at(in, i++);
-    return multi_latent_attention_output_desc(a, d, out);
-}
-inline Status linear_attention_output_desc(const LinearAttentionAttributes& a,
-                                           std::span<const TensorDesc> in, TensorDesc& out,
-                                           TensorDesc& state)
-{
-    LinearAttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.key = test::at(in, 1);
-    d.value = test::at(in, 2);
-    d.gate = test::at(in, 3);
-    d.conv_weight = test::at(in, 4);
-    d.beta = test::at(in, 5);
-    return linear_attention_output_desc(a, d, out, state);
+    d.query = at(in, i++);
+    d.key = at(in, i++);
+    if (!a.absorbed) { d.value = at(in, i++); }
+    d.attention_bias = at(in, i++);
+    d.past_key = at(in, i++);
+    if (!a.absorbed) { d.past_value = at(in, i++); }
+    d.seqlens_k = at(in, i++);
+    d.position_ids = at(in, i++);
+    d.cu_seqlens_q = at(in, i++);
+    d.cu_seqlens_k = at(in, i++);
+    return d;
 }
 
-namespace test {
+inline LinearAttentionInputsDesc linear_attention_descs_from(std::span<const TensorDesc> in)
+{
+    LinearAttentionInputsDesc d;
+    d.query = at(in, 0);
+    d.key = at(in, 1);
+    d.value = at(in, 2);
+    d.gate = at(in, 3);
+    d.conv_weight = at(in, 4);
+    d.beta = at(in, 5);
+    return d;
+}
 
 inline RecurrentInputsDesc recurrent_descs_from(std::span<const TensorDesc> in)
 {
@@ -484,8 +225,207 @@ inline RecurrentInputsDesc recurrent_descs_from(std::span<const TensorDesc> in)
     return d;
 }
 
-}  // namespace test
+}  // namespace nnops::test
 
+namespace nnops {
+
+#define NNOPS_SPAN_DESC1(fn, Attr)                                                     \
+    inline Status fn##_output_desc(const Attr& a, std::span<const TensorDesc> in,     \
+                                   TensorDesc& out)                                    \
+    {                                                                                  \
+        return fn##_output_desc(a, test::at(in, 0), out);                              \
+    }
+#define NNOPS_SPAN_DESC2(fn, Attr)                                                     \
+    inline Status fn##_output_desc(const Attr& a, std::span<const TensorDesc> in,     \
+                                   TensorDesc& out)                                    \
+    {                                                                                  \
+        return fn##_output_desc(a, test::at(in, 0), test::at(in, 1), out);             \
+    }
+#define NNOPS_SPAN_DESC3(fn, Attr)                                                     \
+    inline Status fn##_output_desc(const Attr& a, std::span<const TensorDesc> in,     \
+                                   TensorDesc& out)                                    \
+    {                                                                                  \
+        return fn##_output_desc(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),  \
+                                out);                                                  \
+    }
+
+#define NNOPS_SPAN_VAL1(fn, Attr)                                                      \
+    inline Status fn##_validate(const Attr& a, std::span<const TensorDesc> in,        \
+                                std::span<const TensorDesc> out)                       \
+    {                                                                                  \
+        return fn##_validate(a, test::at(in, 0), test::at(out, 0));                    \
+    }
+#define NNOPS_SPAN_VAL2(fn, Attr)                                                      \
+    inline Status fn##_validate(const Attr& a, std::span<const TensorDesc> in,        \
+                                std::span<const TensorDesc> out)                       \
+    {                                                                                  \
+        return fn##_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));   \
+    }
+#define NNOPS_SPAN_VAL3(fn, Attr)                                                      \
+    inline Status fn##_validate(const Attr& a, std::span<const TensorDesc> in,        \
+                                std::span<const TensorDesc> out)                       \
+    {                                                                                  \
+        return fn##_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),     \
+                             test::at(out, 0));                                        \
+    }
+
+// ---- shape queries and contract checks: one/two/three descriptors in -------
+
+NNOPS_SPAN_DESC1(argminmax, ArgMinMaxAttributes)
+NNOPS_SPAN_DESC1(cast, CastAttributes)
+NNOPS_SPAN_DESC1(clamp, ClampAttributes)
+NNOPS_SPAN_DESC1(cumsum, CumSumAttributes)
+NNOPS_SPAN_DESC1(flatten, FlattenAttributes)
+NNOPS_SPAN_DESC1(pad, PadAttributes)
+NNOPS_SPAN_DESC1(permute, PermuteAttributes)
+NNOPS_SPAN_DESC1(space_to_depth, SpaceToDepthAttributes)
+NNOPS_SPAN_DESC1(pixel_shuffle, PixelShuffleAttributes)
+NNOPS_SPAN_DESC1(pool1d, Pool1DAttributes)
+NNOPS_SPAN_DESC1(pooling, PoolingAttributes)
+NNOPS_SPAN_DESC1(reduce, ReduceAttributes)
+NNOPS_SPAN_DESC1(resize, ResizeAttributes)
+NNOPS_SPAN_DESC1(slice, SliceAttributes)
+NNOPS_SPAN_DESC1(softmax, SoftmaxAttributes)
+NNOPS_SPAN_DESC1(tile, TileAttributes)
+NNOPS_SPAN_DESC1(expand, ExpandAttributes)
+NNOPS_SPAN_DESC1(unary, UnaryAttributes)
+
+NNOPS_SPAN_DESC2(activation, ActivationAttributes)
+NNOPS_SPAN_DESC2(compare, CompareAttributes)
+NNOPS_SPAN_DESC2(logical, LogicalAttributes)
+NNOPS_SPAN_DESC2(eltwise, EltwiseAttributes)
+NNOPS_SPAN_DESC2(embed, EmbedAttributes)
+NNOPS_SPAN_DESC2(gather, GatherAttributes)
+NNOPS_SPAN_DESC2(gather_elements, GatherElementsAttributes)
+NNOPS_SPAN_DESC2(gather_nd, GatherNDAttributes)
+NNOPS_SPAN_DESC2(grid_sample, GridSampleAttributes)
+
+NNOPS_SPAN_DESC3(quantize_linear, QuantLinearAttributes)
+NNOPS_SPAN_DESC3(dequantize_linear, QuantLinearAttributes)
+NNOPS_SPAN_DESC3(scatter_elements, ScatterElementsAttributes)
+NNOPS_SPAN_DESC3(scatter_nd, ScatterNDAttributes)
+NNOPS_SPAN_DESC3(where, WhereAttributes)
+NNOPS_SPAN_DESC3(roi_align, RoiAlignAttributes)
+NNOPS_SPAN_DESC3(conv1d, Conv1DAttributes)
+NNOPS_SPAN_DESC3(conv2d, Conv2DAttributes)
+NNOPS_SPAN_DESC3(conv3d, Conv3DAttributes)
+NNOPS_SPAN_DESC3(depthwise_conv, DepthwiseConvAttributes)
+NNOPS_SPAN_DESC3(depthwise_transpose_conv2d, DepthwiseTransposeConv2DAttributes)
+NNOPS_SPAN_DESC3(transpose_conv2d, TransposeConv2DAttributes)
+NNOPS_SPAN_DESC3(transpose_conv3d, TransposeConv3DAttributes)
+NNOPS_SPAN_DESC3(linear, LinearAttributes)
+NNOPS_SPAN_DESC3(matmul, MatMulAttributes)
+
+NNOPS_SPAN_VAL1(argminmax, ArgMinMaxAttributes)
+NNOPS_SPAN_VAL1(cast, CastAttributes)
+NNOPS_SPAN_VAL1(clamp, ClampAttributes)
+NNOPS_SPAN_VAL1(cumsum, CumSumAttributes)
+NNOPS_SPAN_VAL1(flatten, FlattenAttributes)
+NNOPS_SPAN_VAL1(pad, PadAttributes)
+NNOPS_SPAN_VAL1(permute, PermuteAttributes)
+NNOPS_SPAN_VAL1(space_to_depth, SpaceToDepthAttributes)
+NNOPS_SPAN_VAL1(pixel_shuffle, PixelShuffleAttributes)
+NNOPS_SPAN_VAL1(pool1d, Pool1DAttributes)
+NNOPS_SPAN_VAL1(pooling, PoolingAttributes)
+NNOPS_SPAN_VAL1(reduce, ReduceAttributes)
+NNOPS_SPAN_VAL1(resize, ResizeAttributes)
+NNOPS_SPAN_VAL1(slice, SliceAttributes)
+NNOPS_SPAN_VAL1(softmax, SoftmaxAttributes)
+NNOPS_SPAN_VAL1(tile, TileAttributes)
+NNOPS_SPAN_VAL1(expand, ExpandAttributes)
+NNOPS_SPAN_VAL1(unary, UnaryAttributes)
+
+NNOPS_SPAN_VAL2(activation, ActivationAttributes)
+NNOPS_SPAN_VAL2(compare, CompareAttributes)
+NNOPS_SPAN_VAL2(logical, LogicalAttributes)
+NNOPS_SPAN_VAL2(eltwise, EltwiseAttributes)
+NNOPS_SPAN_VAL2(embed, EmbedAttributes)
+NNOPS_SPAN_VAL2(gather, GatherAttributes)
+NNOPS_SPAN_VAL2(gather_elements, GatherElementsAttributes)
+NNOPS_SPAN_VAL2(gather_nd, GatherNDAttributes)
+NNOPS_SPAN_VAL2(grid_sample, GridSampleAttributes)
+
+NNOPS_SPAN_VAL3(quantize_linear, QuantLinearAttributes)
+NNOPS_SPAN_VAL3(dequantize_linear, QuantLinearAttributes)
+NNOPS_SPAN_VAL3(scatter_elements, ScatterElementsAttributes)
+NNOPS_SPAN_VAL3(scatter_nd, ScatterNDAttributes)
+NNOPS_SPAN_VAL3(where, WhereAttributes)
+NNOPS_SPAN_VAL3(roi_align, RoiAlignAttributes)
+NNOPS_SPAN_VAL3(conv1d, Conv1DAttributes)
+NNOPS_SPAN_VAL3(conv2d, Conv2DAttributes)
+NNOPS_SPAN_VAL3(conv3d, Conv3DAttributes)
+NNOPS_SPAN_VAL3(depthwise_conv, DepthwiseConvAttributes)
+NNOPS_SPAN_VAL3(depthwise_transpose_conv2d, DepthwiseTransposeConv2DAttributes)
+NNOPS_SPAN_VAL3(transpose_conv2d, TransposeConv2DAttributes)
+NNOPS_SPAN_VAL3(transpose_conv3d, TransposeConv3DAttributes)
+NNOPS_SPAN_VAL3(linear, LinearAttributes)
+NNOPS_SPAN_VAL3(matmul, MatMulAttributes)
+
+#undef NNOPS_SPAN_DESC1
+#undef NNOPS_SPAN_DESC2
+#undef NNOPS_SPAN_DESC3
+#undef NNOPS_SPAN_VAL1
+#undef NNOPS_SPAN_VAL2
+#undef NNOPS_SPAN_VAL3
+
+// ---- multi-output and named-input families ---------------------------------
+
+inline Status topk_output_desc(const TopKAttributes& a, std::span<const TensorDesc> in,
+                               TensorDesc& values, TensorDesc& indices)
+{
+    return topk_output_desc(a, test::at(in, 0), values, indices);
+}
+inline Status split_output_desc(const SplitAttributes& a, std::span<const TensorDesc> in,
+                                std::span<TensorDesc> outs)
+{
+    return split_output_desc(a, test::at(in, 0), outs);
+}
+inline Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& a,
+                                              std::span<const TensorDesc> in,
+                                              TensorDesc& indices, TensorDesc& num_selected)
+{
+    return non_max_suppression_output_desc(a, test::nms_descs_from(in), indices, num_selected);
+}
+inline Status attention_output_desc(std::span<const TensorDesc> in, TensorDesc& out)
+{
+    return attention_output_desc(AttentionAttributes{}, test::attention_descs_from(in), out);
+}
+inline Status attention_output_desc(std::span<const TensorDesc> in, TensorDesc& out,
+                                    const AttentionAttributes& attrs)
+{
+    return attention_output_desc(attrs, test::attention_descs_from(in), out);
+}
+inline Status rope_output_desc(std::span<const TensorDesc> in, TensorDesc& out)
+{
+    return rope_output_desc(RoPEAttributes{}, test::rope_descs_from(in), out);
+}
+inline Status rope_output_desc(std::span<const TensorDesc> in, TensorDesc& out,
+                               const RoPEAttributes& attrs)
+{
+    return rope_output_desc(attrs, test::rope_descs_from(in), out);
+}
+inline Status norm_output_desc(const NormAttributes& a, std::span<const TensorDesc> in,
+                               TensorDesc& out)
+{
+    return norm_output_desc(a, test::norm_descs_from(in, a), out);
+}
+inline Status moe_output_desc(const MoEAttributes& a, std::span<const TensorDesc> in,
+                              TensorDesc& out)
+{
+    return moe_output_desc(a, test::moe_descs_from(in), out);
+}
+inline Status multi_latent_attention_output_desc(const MultiLatentAttentionAttributes& a,
+                                                 std::span<const TensorDesc> in,
+                                                 TensorDesc& out)
+{
+    return multi_latent_attention_output_desc(a, test::mla_descs_from(a, in), out);
+}
+inline Status linear_attention_output_desc(const LinearAttentionAttributes& a,
+                                           std::span<const TensorDesc> in, TensorDesc& out,
+                                           TensorDesc& state)
+{
+    return linear_attention_output_desc(a, test::linear_attention_descs_from(in), out, state);
+}
 inline Status rnn_output_desc(const RnnAttributes& a, std::span<const TensorDesc> in,
                               TensorDesc& y, TensorDesc& y_h)
 {
@@ -502,246 +442,6 @@ inline Status lstm_output_desc(const LstmAttributes& a, std::span<const TensorDe
     return lstm_output_desc(a, test::recurrent_descs_from(in), y, y_h, y_c);
 }
 
-// ---- contract checks: the same positional lists ----------------------------
-inline Status activation_validate(const ActivationAttributes& a,
-                                  std::span<const TensorDesc> in,
-                                  std::span<const TensorDesc> out)
-{
-    return activation_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status argminmax_validate(const ArgMinMaxAttributes& a,
-                                 std::span<const TensorDesc> in,
-                                 std::span<const TensorDesc> out)
-{
-    return argminmax_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status cast_validate(const CastAttributes& a, std::span<const TensorDesc> in,
-                            std::span<const TensorDesc> out)
-{
-    return cast_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status clamp_validate(const ClampAttributes& a, std::span<const TensorDesc> in,
-                             std::span<const TensorDesc> out)
-{
-    return clamp_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status cumsum_validate(const CumSumAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return cumsum_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status flatten_validate(const FlattenAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return flatten_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status pad_validate(const PadAttributes& a, std::span<const TensorDesc> in,
-                           std::span<const TensorDesc> out)
-{
-    return pad_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status permute_validate(const PermuteAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return permute_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status space_to_depth_validate(const SpaceToDepthAttributes& a,
-                                      std::span<const TensorDesc> in,
-                                      std::span<const TensorDesc> out)
-{
-    return space_to_depth_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status pixel_shuffle_validate(const PixelShuffleAttributes& a,
-                                     std::span<const TensorDesc> in,
-                                     std::span<const TensorDesc> out)
-{
-    return pixel_shuffle_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status pool1d_validate(const Pool1DAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return pool1d_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status pooling_validate(const PoolingAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return pooling_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status reduce_validate(const ReduceAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return reduce_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status resize_validate(const ResizeAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return resize_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status slice_validate(const SliceAttributes& a, std::span<const TensorDesc> in,
-                             std::span<const TensorDesc> out)
-{
-    return slice_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status softmax_validate(const SoftmaxAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return softmax_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status tile_validate(const TileAttributes& a, std::span<const TensorDesc> in,
-                            std::span<const TensorDesc> out)
-{
-    return tile_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status expand_validate(const ExpandAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return expand_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status unary_validate(const UnaryAttributes& a, std::span<const TensorDesc> in,
-                             std::span<const TensorDesc> out)
-{
-    return unary_validate(a, test::at(in, 0), test::at(out, 0));
-}
-inline Status quantize_linear_validate(const QuantLinearAttributes& a,
-                                       std::span<const TensorDesc> in,
-                                       std::span<const TensorDesc> out)
-{
-    return quantize_linear_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                    test::at(out, 0));
-}
-inline Status dequantize_linear_validate(const QuantLinearAttributes& a,
-                                         std::span<const TensorDesc> in,
-                                         std::span<const TensorDesc> out)
-{
-    return dequantize_linear_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                      test::at(out, 0));
-}
-inline Status compare_validate(const CompareAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return compare_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status logical_validate(const LogicalAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return logical_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status eltwise_validate(const EltwiseAttributes& a, std::span<const TensorDesc> in,
-                               std::span<const TensorDesc> out)
-{
-    return eltwise_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status embed_validate(const EmbedAttributes& a, std::span<const TensorDesc> in,
-                             std::span<const TensorDesc> out)
-{
-    return embed_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status gather_validate(const GatherAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return gather_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status gather_elements_validate(const GatherElementsAttributes& a,
-                                       std::span<const TensorDesc> in,
-                                       std::span<const TensorDesc> out)
-{
-    return gather_elements_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status gather_nd_validate(const GatherNDAttributes& a, std::span<const TensorDesc> in,
-                                 std::span<const TensorDesc> out)
-{
-    return gather_nd_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status grid_sample_validate(const GridSampleAttributes& a,
-                                   std::span<const TensorDesc> in,
-                                   std::span<const TensorDesc> out)
-{
-    return grid_sample_validate(a, test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline Status scatter_elements_validate(const ScatterElementsAttributes& a,
-                                        std::span<const TensorDesc> in,
-                                        std::span<const TensorDesc> out)
-{
-    return scatter_elements_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                     test::at(out, 0));
-}
-inline Status scatter_nd_validate(const ScatterNDAttributes& a,
-                                  std::span<const TensorDesc> in,
-                                  std::span<const TensorDesc> out)
-{
-    return scatter_nd_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                               test::at(out, 0));
-}
-inline Status where_validate(const WhereAttributes& a, std::span<const TensorDesc> in,
-                             std::span<const TensorDesc> out)
-{
-    return where_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                          test::at(out, 0));
-}
-inline Status roi_align_validate(const RoiAlignAttributes& a, std::span<const TensorDesc> in,
-                                 std::span<const TensorDesc> out)
-{
-    return roi_align_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                              test::at(out, 0));
-}
-inline Status conv1d_validate(const Conv1DAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return conv1d_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                           test::at(out, 0));
-}
-inline Status conv2d_validate(const Conv2DAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return conv2d_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                           test::at(out, 0));
-}
-inline Status conv3d_validate(const Conv3DAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return conv3d_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                           test::at(out, 0));
-}
-inline Status depthwise_conv_validate(const DepthwiseConvAttributes& a,
-                                      std::span<const TensorDesc> in,
-                                      std::span<const TensorDesc> out)
-{
-    return depthwise_conv_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                   test::at(out, 0));
-}
-inline Status depthwise_transpose_conv2d_validate(
-    const DepthwiseTransposeConv2DAttributes& a, std::span<const TensorDesc> in,
-    std::span<const TensorDesc> out)
-{
-    return depthwise_transpose_conv2d_validate(a, test::at(in, 0), test::at(in, 1),
-                                               test::at(in, 2), test::at(out, 0));
-}
-inline Status transpose_conv2d_validate(const TransposeConv2DAttributes& a,
-                                        std::span<const TensorDesc> in,
-                                        std::span<const TensorDesc> out)
-{
-    return transpose_conv2d_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                     test::at(out, 0));
-}
-inline Status transpose_conv3d_validate(const TransposeConv3DAttributes& a,
-                                        std::span<const TensorDesc> in,
-                                        std::span<const TensorDesc> out)
-{
-    return transpose_conv3d_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                     test::at(out, 0));
-}
-inline Status linear_validate(const LinearAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return linear_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                           test::at(out, 0));
-}
-inline Status matmul_validate(const MatMulAttributes& a, std::span<const TensorDesc> in,
-                              std::span<const TensorDesc> out)
-{
-    return matmul_validate(a, test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                           test::at(out, 0));
-}
 inline Status topk_validate(const TopKAttributes& a, std::span<const TensorDesc> in,
                             std::span<const TensorDesc> out)
 {
@@ -756,57 +456,26 @@ inline Status non_max_suppression_validate(const NonMaxSuppressionAttributes& a,
                                            std::span<const TensorDesc> in,
                                            std::span<const TensorDesc> out)
 {
-    NonMaxSuppressionInputsDesc d;
-    d.boxes = test::at(in, 0);
-    d.scores = test::at(in, 1);
-    d.max_output_boxes_per_class = test::at(in, 2);
-    d.iou_threshold = test::at(in, 3);
-    d.score_threshold = test::at(in, 4);
-    return non_max_suppression_validate(a, d, test::at(out, 0), test::at(out, 1));
+    return non_max_suppression_validate(a, test::nms_descs_from(in), test::at(out, 0),
+                                        test::at(out, 1));
 }
 inline Status attention_validate(const AttentionAttributes& a,
                                  std::span<const TensorDesc> in,
                                  std::span<const TensorDesc> out)
 {
-    AttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.key = test::at(in, 1);
-    d.value = test::at(in, 2);
-    d.attention_bias = test::at(in, 3);
-    d.key_padding_mask = test::at(in, 4);
-    d.head_sink = test::at(in, 5);
-    d.cu_seqlens_q = test::at(in, 6);
-    d.cu_seqlens_k = test::at(in, 7);
-    d.output_gate = test::at(in, 8);
-    return attention_validate(a, d, test::at(out, 0));
+    return attention_validate(a, test::attention_descs_from(in), test::at(out, 0));
 }
 inline Status causal_attention_validate(const AttentionAttributes& a,
                                         std::span<const TensorDesc> in,
                                         std::span<const TensorDesc> out)
 {
-    CausalAttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.k_cache = test::at(in, 1);
-    d.v_cache = test::at(in, 2);
-    d.kv_seqlens = test::at(in, 3);
-    d.position_ids = test::at(in, 4);
-    d.k_scale = test::at(in, 5);
-    d.v_scale = test::at(in, 6);
-    d.head_sink = test::at(in, 7);
-    d.output_gate = test::at(in, 8);
-    return causal_attention_validate(a, d, test::at(out, 0));
+    return causal_attention_validate(a, test::causal_attention_descs_from(in),
+                                     test::at(out, 0));
 }
 inline Status rope_validate(const RoPEAttributes& a, std::span<const TensorDesc> in,
                             std::span<const TensorDesc> out)
 {
-    RoPEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.scale = test::at(in, 1);
-    d.bias = test::at(in, 2);
-    d.cos = test::at(in, 3);
-    d.sin = test::at(in, 4);
-    d.position_ids = test::at(in, 5);
-    return rope_validate(a, d, test::at(out, 0));
+    return rope_validate(a, test::rope_descs_from(in), test::at(out, 0));
 }
 inline Status norm_validate(const NormAttributes& a, std::span<const TensorDesc> in,
                             std::span<const TensorDesc> out)
@@ -816,48 +485,20 @@ inline Status norm_validate(const NormAttributes& a, std::span<const TensorDesc>
 inline Status moe_validate(const MoEAttributes& a, std::span<const TensorDesc> in,
                            std::span<const TensorDesc> out)
 {
-    MoEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.router_probs = test::at(in, 1);
-    d.fc1_experts_weights = test::at(in, 2);
-    d.fc1_experts_bias = test::at(in, 3);
-    d.fc2_experts_weights = test::at(in, 4);
-    d.fc2_experts_bias = test::at(in, 5);
-    d.fc3_experts_weights = test::at(in, 6);
-    d.fc3_experts_bias = test::at(in, 7);
-    d.router_weights = test::at(in, 8);
-    return moe_validate(a, d, test::at(out, 0));
+    return moe_validate(a, test::moe_descs_from(in), test::at(out, 0));
 }
 inline Status multi_latent_attention_validate(const MultiLatentAttentionAttributes& a,
                                               std::span<const TensorDesc> in,
                                               std::span<const TensorDesc> out)
 {
-    MultiLatentAttentionInputsDesc d;
-    size_t i = 0;
-    d.query = test::at(in, i++);
-    d.key = test::at(in, i++);
-    if (!a.absorbed) { d.value = test::at(in, i++); }
-    d.attention_bias = test::at(in, i++);
-    d.past_key = test::at(in, i++);
-    if (!a.absorbed) { d.past_value = test::at(in, i++); }
-    d.seqlens_k = test::at(in, i++);
-    d.position_ids = test::at(in, i++);
-    d.cu_seqlens_q = test::at(in, i++);
-    d.cu_seqlens_k = test::at(in, i++);
-    return multi_latent_attention_validate(a, d, test::at(out, 0));
+    return multi_latent_attention_validate(a, test::mla_descs_from(a, in), test::at(out, 0));
 }
 inline Status linear_attention_validate(const LinearAttentionAttributes& a,
                                         std::span<const TensorDesc> in,
                                         std::span<const TensorDesc> out)
 {
-    LinearAttentionInputsDesc d;
-    d.query = test::at(in, 0);
-    d.key = test::at(in, 1);
-    d.value = test::at(in, 2);
-    d.gate = test::at(in, 3);
-    d.conv_weight = test::at(in, 4);
-    d.beta = test::at(in, 5);
-    return linear_attention_validate(a, d, test::at(out, 0), test::at(out, 1));
+    return linear_attention_validate(a, test::linear_attention_descs_from(in),
+                                     test::at(out, 0), test::at(out, 1));
 }
 inline Status rnn_validate(const RnnAttributes& a, std::span<const TensorDesc> in,
                            std::span<const TensorDesc> out)
@@ -879,47 +520,40 @@ inline Status lstm_validate(const LstmAttributes& a, std::span<const TensorDesc>
 }
 
 // ---- in-place: the same positional lists -----------------------------------
-inline bool activation_supports_inplace(std::span<const TensorDesc> in,
-                                        std::span<const TensorDesc> out) noexcept
-{
-    return activation_supports_inplace(test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline bool cast_supports_inplace(std::span<const TensorDesc> in,
-                                  std::span<const TensorDesc> out) noexcept
-{
-    return cast_supports_inplace(test::at(in, 0), test::at(out, 0));
-}
-inline bool clamp_supports_inplace(std::span<const TensorDesc> in,
-                                   std::span<const TensorDesc> out) noexcept
-{
-    return clamp_supports_inplace(test::at(in, 0), test::at(out, 0));
-}
-inline bool cumsum_supports_inplace(std::span<const TensorDesc> in,
-                                    std::span<const TensorDesc> out) noexcept
-{
-    return cumsum_supports_inplace(test::at(in, 0), test::at(out, 0));
-}
-inline bool softmax_supports_inplace(std::span<const TensorDesc> in,
-                                     std::span<const TensorDesc> out) noexcept
-{
-    return softmax_supports_inplace(test::at(in, 0), test::at(out, 0));
-}
-inline bool unary_supports_inplace(std::span<const TensorDesc> in,
-                                   std::span<const TensorDesc> out) noexcept
-{
-    return unary_supports_inplace(test::at(in, 0), test::at(out, 0));
-}
-inline bool eltwise_supports_inplace(std::span<const TensorDesc> in,
-                                     std::span<const TensorDesc> out) noexcept
-{
-    return eltwise_supports_inplace(test::at(in, 0), test::at(in, 1), test::at(out, 0));
-}
-inline bool where_supports_inplace(std::span<const TensorDesc> in,
-                                   std::span<const TensorDesc> out) noexcept
-{
-    return where_supports_inplace(test::at(in, 0), test::at(in, 1), test::at(in, 2),
-                                  test::at(out, 0));
-}
+
+#define NNOPS_SPAN_INPLACE1(fn)                                                        \
+    inline bool fn##_supports_inplace(std::span<const TensorDesc> in,                  \
+                                      std::span<const TensorDesc> out) noexcept        \
+    {                                                                                  \
+        return fn##_supports_inplace(test::at(in, 0), test::at(out, 0));               \
+    }
+#define NNOPS_SPAN_INPLACE2(fn)                                                        \
+    inline bool fn##_supports_inplace(std::span<const TensorDesc> in,                  \
+                                      std::span<const TensorDesc> out) noexcept        \
+    {                                                                                  \
+        return fn##_supports_inplace(test::at(in, 0), test::at(in, 1), test::at(out, 0)); \
+    }
+#define NNOPS_SPAN_INPLACE3(fn)                                                        \
+    inline bool fn##_supports_inplace(std::span<const TensorDesc> in,                  \
+                                      std::span<const TensorDesc> out) noexcept        \
+    {                                                                                  \
+        return fn##_supports_inplace(test::at(in, 0), test::at(in, 1), test::at(in, 2), \
+                                     test::at(out, 0));                                \
+    }
+
+NNOPS_SPAN_INPLACE1(cast)
+NNOPS_SPAN_INPLACE1(clamp)
+NNOPS_SPAN_INPLACE1(cumsum)
+NNOPS_SPAN_INPLACE1(softmax)
+NNOPS_SPAN_INPLACE1(unary)
+NNOPS_SPAN_INPLACE2(activation)
+NNOPS_SPAN_INPLACE2(eltwise)
+NNOPS_SPAN_INPLACE3(where)
+
+#undef NNOPS_SPAN_INPLACE1
+#undef NNOPS_SPAN_INPLACE2
+#undef NNOPS_SPAN_INPLACE3
+
 inline bool norm_supports_inplace(std::span<const TensorDesc> in,
                                   std::span<const TensorDesc> out) noexcept
 {
@@ -940,14 +574,7 @@ inline bool rope_supports_inplace(std::span<const TensorDesc> in,
                                   std::span<const TensorDesc> out,
                                   Backend backend = Backend::CPU) noexcept
 {
-    RoPEInputsDesc d;
-    d.input = test::at(in, 0);
-    d.scale = test::at(in, 1);
-    d.bias = test::at(in, 2);
-    d.cos = test::at(in, 3);
-    d.sin = test::at(in, 4);
-    d.position_ids = test::at(in, 5);
-    return rope_supports_inplace(d, test::at(out, 0), backend);
+    return rope_supports_inplace(test::rope_descs_from(in), test::at(out, 0), backend);
 }
 
 }  // namespace nnops

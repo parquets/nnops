@@ -15,6 +15,15 @@
 #include <vector>
 #include <cstring>
 #include <span>
+#include "nnops/ops/pad.hpp"
+#include "nnops/ops/permute.hpp"
+#include "nnops/ops/slice.hpp"
+#include "nnops/ops/split.hpp"
+#include "nnops/ops/tile.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -557,3 +566,89 @@ NNOPS_TEST(concat_ndhwc_axis4_W) {
     // W-axis concat
     test_concat_nhwc({{1, 3, 2, 4, 6}, {1, 3, 2, 4, 4}}, 4);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_concat_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+
+// ============================================================
+// Concat and Split
+// ============================================================
+
+NNOPS_TEST(cuda_concat_axis0) {
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        HostTensor a = mv_rnd({2, 3}, dt, true);
+        HostTensor b = mv_rnd({3, 3}, dt);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_axis0");
+    }
+}
+
+
+NNOPS_TEST(cuda_concat_axis2) {
+    HostTensor a = mv_rnd({2, 3, 4});
+    HostTensor b = mv_rnd({2, 3, 2});
+    HostTensor c = mv_rnd({2, 3, 1});
+    const HostTensor in[] = {std::move(a), std::move(b), std::move(c)};
+    run_op_both(free_op(ConcatAttributes{2}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+             std::span<const HostTensor>(in), "cuda_concat_axis2");
+}
+
+
+NNOPS_TEST(cuda_concat_negative_axis_and_rank1) {
+    {
+        HostTensor a = mv_rnd({2, 3}, DataType::f16);
+        HostTensor b = mv_rnd({2, 4}, DataType::f16);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{-1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_neg_axis");
+    }
+    {
+        // Rank 1 is the plain-copy path: no axis to band.
+        HostTensor a = mv_rnd({3}, DataType::f32);
+        HostTensor b = mv_rnd({2}, DataType::f32);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_rank1");
+    }
+}
+
+
+NNOPS_TEST(cuda_concat_int_dtypes) {
+    for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
+        HostTensor a = mv_raw({2, 3}, dt);
+        HostTensor b = mv_raw({3, 3}, dt);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_int");
+    }
+    {
+        // Last-axis bands keep the copy a run; the rank-1 form is the flat copy.
+        HostTensor a = mv_raw({2, 3, 4}, DataType::s64);
+        HostTensor b = mv_raw({2, 3, 2}, DataType::s64);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{-1}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_int_last_axis");
+    }
+    {
+        HostTensor a = mv_raw({3}, DataType::s64);
+        HostTensor b = mv_raw({2}, DataType::s64);
+        const HostTensor in[] = {std::move(a), std::move(b)};
+        run_op_both(free_op(ConcatAttributes{0}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return concat_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return concat(a, o[0], i, c); }),
+                 std::span<const HostTensor>(in), "cuda_concat_rank1_s64");
+    }
+}
+
+}  // namespace cuda_merged_move_test_concat_cpp
+#endif  // NNOPS_HAS_CUDA

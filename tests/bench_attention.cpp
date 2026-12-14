@@ -48,80 +48,15 @@ using bfloat16 = nnops::backend::cpu::bfloat16;
 
 namespace {
 
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
-
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
-
-template <typename T> constexpr DataType dt_of()
-{
-    if constexpr (std::is_same_v<T, float>) { return DataType::f32; }
-    else if constexpr (std::is_same_v<T, bfloat16>) { return DataType::bf16; }
-    else { return DataType::f16; }
-}
+using nnops::test::dt_of;
 
 /// float -> f32, half -> f16, bfloat16 -> bf16.
-template <typename T>
-auto make_random(std::span<const int64_t> shape, uint64_t seed) {
-    if constexpr (std::is_same_v<T, float>) {
-        return test::make_random_tensor(shape, -1.0f, 1.0f, seed);
-    } else if constexpr (std::is_same_v<T, bfloat16>) {
-        return test::make_random_bf16_tensor(shape, -1.0f, 1.0f, seed);
-    } else {
-        return test::make_random_f16_tensor(shape, -1.0f, 1.0f, seed);
-    }
-}
+using nnops::test::make_random;
 
 /// The attention bench thread ladder; NNOPS_BENCH_THREADS="1,4" pins it.
-std::vector<int> thread_list() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1, 2, 4, 8};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 1 && std::find(threads.begin(), threads.end(), hw) == threads.end()) {
-        threads.push_back(hw);
-    }
-    return threads;
-}
+using nnops::test::bench_threads;
 
 /// Time `body(ctx)` over the thread list; returns GFLOPS at each width.
 template <typename Body>
@@ -286,7 +221,7 @@ void run_mha(const MhaCase& c, const std::vector<int>& threads, int iters) {
 
 void bench_mha(const MhaCase& c) {
     const int iters = 20;
-    const auto threads = thread_list();
+    const auto threads = bench_threads();
     if (c.f16) { run_mha<half>(c, threads, iters); }
     else       { run_mha<float>(c, threads, iters); }
 }
@@ -426,7 +361,7 @@ void run_gqa(const GqaCase& c, const std::vector<int>& threads, int iters) {
 
 void bench_gqa(const GqaCase& c) {
     const int iters = 20;
-    const auto threads = thread_list();
+    const auto threads = bench_threads();
     if (c.f16) { run_gqa<half>(c, threads, iters); }
     else       { run_gqa<float>(c, threads, iters); }
 }
@@ -531,7 +466,7 @@ void run_mla(const MlaCase& c, const std::vector<int>& threads, int iters) {
 
 void bench_mla(const MlaCase& c) {
     const int iters = 20;
-    const auto threads = thread_list();
+    const auto threads = bench_threads();
     if (c.f16) { run_mla<half>(c, threads, iters); }
     else       { run_mla<float>(c, threads, iters); }
 }
@@ -547,19 +482,9 @@ void bench_mla(const MlaCase& c) {
 // no route of its own: it rides the same plan, and on aarch64 the two GEMMs go
 // through the BFMMLA kernels rather than a widening fallback.
 
-template <typename Fn>
-double time_ms(Fn&& fn, int iters) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) { fn(); }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
-           std::max(iters, 1);
-}
+using nnops::test::time_ms;
 
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
+using nnops::test::median_of;
 
 /// One built case: the call, plus a one-line description of what it runs.
 struct DtypeArm {
@@ -678,7 +603,7 @@ DtypeArm make_mha_arm(const MhaCase& c, double& flops) {
 
     DtypeArm arm;
     arm.note = route_note(cpu::get_attention_plan(bcfg, descs, out_descs,
-                                                  thread_list().back(),
+                                                  bench_threads().back(),
                                                   /*use_thread_slots=*/true));
     arm.run = [op, ins = std::move(ins), output, q_buf, k_buf, v_buf, m_buf, ck_buf,
                cv_buf, out_buf](const ComputeContext& ctx) mutable {
@@ -793,7 +718,7 @@ DtypeArm make_gqa_arm(const GqaCase& c, double& flops) {
 
     DtypeArm arm;
     arm.note = route_note(cpu::get_attention_plan(cfg, descs, out_descs,
-                                                  thread_list().back(), true));
+                                                  bench_threads().back(), true));
     arm.run = [op, ins = std::move(ins), output, q_buf, k_buf, v_buf, pk_buf, pv_buf,
                ck_buf, cv_buf, out_buf](const ComputeContext& ctx) mutable {
         op->compute(output, ins, ctx);
@@ -865,7 +790,7 @@ DtypeArm make_mla_arm(const MlaCase& c, double& flops) {
 
     DtypeArm arm;
     arm.note = route_note(cpu::get_attention_plan(cfg, descs, out_descs,
-                                                  thread_list().back(), true));
+                                                  bench_threads().back(), true));
     arm.run = [op, ins = std::move(ins), output, q_buf, kv_buf, pkv_buf, out_buf]
               (const ComputeContext& ctx) mutable {
         op->compute(output, ins, ctx);
@@ -879,7 +804,7 @@ DtypeArm make_mla_arm(const MlaCase& c, double& flops) {
 void print_dtype_ab(const char* name, const DtypeArm& a, const char* la,
                     const DtypeArm& b, const char* lb, double flops,
                     int iters, int rounds) {
-    const auto threads = thread_list();
+    const auto threads = bench_threads();
     std::printf("  %s\n    %s\n", name, a.note.c_str());
     for (int nt : threads) {
         BenchPool pool(nt);
@@ -1166,7 +1091,7 @@ void bench_gqa_qk8_ab(const char* tag, int64_t B, int64_t Sq, int64_t Sk, int64_
         (long long)D, plan.use_flash ? "flash" : (plan.use_decode ? "decode" : "standard"),
         plan.flash_qk_i8 ? 1 : 0);
 
-    const std::vector<int> threads = thread_list();
+    const std::vector<int> threads = bench_threads();
     std::printf("    ");
     for (int nt : threads) {
         BenchPool pool(nt);

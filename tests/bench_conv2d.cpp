@@ -107,54 +107,11 @@ void bprepack_into(const Conv2DAttributes& attrs, std::span<const TensorView> in
 // Pool / timing
 // ============================================================
 
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
+using nnops::test::time_ms;
 
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
-
-template <class Fn>
-double time_ms(Fn&& fn, int iters) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) { fn(); }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
-           std::max(iters, 1);
-}
-
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
+using nnops::test::median_of;
 
 /// One interleaved A/B measurement at @p nt threads, in per-call ms.
 struct AbResult {
@@ -186,23 +143,7 @@ AbResult measure_ab(int nt, FA&& a, FB&& b, int iters, int rounds) {
     return {median_of(a_ms), median_of(b_ms), median_of(null_pct)};
 }
 
-std::vector<int> bench_threads() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 1) { threads.push_back(hw); }
-    return threads;
-}
+using nnops::test::bench_threads;
 
 // ============================================================
 // The layer list
@@ -637,7 +578,7 @@ template <class T>
 void run_wino_table(const char* title) {
     const int iters = 10, rounds = 3;
     std::printf("\n== %s ==\n", title);
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::printf("    %-32s %7s %8s %8s | %8s %8s | %s | %s\n",
                     "layer", "order", "im gemm ms", "GFLOPS", "wino ms", "GFLOPS",
@@ -681,7 +622,7 @@ template <class T>
 void run_wino_order_ab(const char* title) {
     const int iters = 10, rounds = 3;
     std::printf("\n== %s ==\n", title);
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::printf("    %-32s | %8s %8s | %8s %8s | %s | %s\n",
                     "layer", "F(2,3) ms", "GFLOPS", "F(4,3) ms", "GFLOPS",
@@ -840,7 +781,7 @@ template <class T>
 void run_wino_dq_table(const char* title) {
     const int iters = 10, rounds = 3;
     std::printf("\n== %s ==\n", title);
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::printf("    %-32s %7s %8s %8s | %8s %8s | %s | %4s | %s\n",
                     "layer", "order", "int8 im ms", "GFLOPS", "wino dq ms", "GFLOPS",
@@ -1021,7 +962,7 @@ template <class T>
 void run_wino_dq_vs_fp_table(const char* title) {
     const int iters = 10, rounds = 3;
     std::printf("\n== %s ==\n", title);
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::printf("    %-32s %8s %8s | %8s %8s | %s | %s\n",
                     "layer", "fp wino ms", "GFLOPS", "dq wino ms", "GFLOPS",
@@ -1199,7 +1140,7 @@ void run_filter_table(const char* title,
                       const std::vector<Shape>& shapes = sweep()) {
     const int iters = 10, rounds = 3;
     std::printf("\n== %s ==\n", title);
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::printf("    %-34s %8s %8s | %8s %8s | %s | %s\n",
                     "layer", "raw ms", "GFLOPS", "packed ms", "GFLOPS",
@@ -1294,7 +1235,7 @@ const std::vector<Shape>& mobile_graph() {
 NNOPS_BENCH(conv2d_mobile_graph) {
     const int passes = 5;
     std::printf("\n== f32: MobileNetV2's convs as a graph (cold) ==\n");
-    for (int nt : bench_threads()) {
+    for (int nt : bench_threads({1})) {
         std::printf("  %d thread%s\n", nt, nt == 1 ? "" : "s");
         std::vector<std::unique_ptr<AbFp<float>>> ops;
         for (const auto& c : mobile_graph()) {

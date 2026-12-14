@@ -45,72 +45,13 @@ namespace {
 
 /// The same two schedulers the other benches carry: OpenMP when the build has
 /// it, else a thread-per-call pool.
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
+using nnops::test::time_ms;
 
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::median_of;
 
-template <class Fn>
-double time_ms(Fn&& fn, int iters) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) { fn(); }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
-           std::max(iters, 1);
-}
-
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
-
-std::vector<int> bench_threads() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 1) { threads.push_back(hw); }
-    return threads;
-}
+using nnops::test::bench_threads;
 
 template <class T>
 constexpr DataType dtype_of() {
@@ -264,7 +205,7 @@ struct Layer {
 
 template <class T>
 void run_table(const char* tag) {
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1});
     const int rounds = 3;
 
     std::printf("  %s\n", tag);
@@ -419,9 +360,9 @@ NNOPS_BENCH(moe_f32) { run_table<float>("f32"); }
 NNOPS_BENCH(moe_f16) { run_table<half>("f16"); }
 
 NNOPS_BENCH(moe_prepack_ab_f32) {
-    bench_pack_ab<float>("f32", bench_threads(), 3);
+    bench_pack_ab<float>("f32", bench_threads({1}), 3);
 }
 
 NNOPS_BENCH(moe_prepack_ab_f16) {
-    bench_pack_ab<half>("f16", bench_threads(), 3);
+    bench_pack_ab<half>("f16", bench_threads({1}), 3);
 }

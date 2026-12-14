@@ -15,6 +15,16 @@
 #include "ops/validate_api.hpp"
 
 #include <vector>
+#include "nnops/ops/concat.hpp"
+#include "nnops/ops/permute.hpp"
+#include "nnops/ops/slice.hpp"
+#include "nnops/ops/split.hpp"
+#include "nnops/ops/tile.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -229,3 +239,111 @@ NNOPS_TEST(pad_rejects_bad_attributes) {
         NNOPS_EXPECT_TRUE(pad_validate(attrs, in_arr, out_arr) == Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_pad_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+
+// ============================================================
+// Pad
+// ============================================================
+
+NNOPS_TEST(cuda_pad_constant) {
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        HostTensor a = mv_rnd({2, 3}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            PadAttributes attrs;
+            attrs.pads = {1, 0, 1, 2};
+            attrs.constant_value = -1.5f;
+            return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_constant");
+    }
+}
+
+
+NNOPS_TEST(cuda_pad_edge) {
+    HostTensor a = mv_rnd({2, 3, 4}, DataType::f32);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both([] {
+        PadAttributes attrs;
+        attrs.pads = {0, 2, 1, 0, 1, 3};
+        attrs.mode = PadAttributes::Mode::Edge;
+        return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_edge");
+}
+
+
+NNOPS_TEST(cuda_pad_reflect) {
+    HostTensor a = mv_rnd({2, 4, 5}, DataType::f16);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both([] {
+        PadAttributes attrs;
+        attrs.pads = {0, 2, 1, 0, 3, 2};
+        attrs.mode = PadAttributes::Mode::Reflect;
+        return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_reflect");
+}
+
+
+NNOPS_TEST(cuda_pad_wrap) {
+    HostTensor a = mv_rnd({3, 4}, DataType::f32);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both([] {
+        PadAttributes attrs;
+        attrs.pads = {5, 1, 2, 6};
+        attrs.mode = PadAttributes::Mode::Wrap;
+        return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_pad_wrap");
+}
+
+
+NNOPS_TEST(cuda_pad_crop_and_rank1) {
+    {
+        HostTensor a = mv_rnd({2, 6, 6}, DataType::f32, true);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            PadAttributes attrs;
+            attrs.pads = {0, -1, -2, 0, 2, 1};
+            attrs.constant_value = 0.25f;
+            return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_crop");
+    }
+    {
+        HostTensor a = mv_raw({5}, DataType::s8);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            PadAttributes attrs;
+            attrs.pads = {2, 3};
+            attrs.constant_value = 7.0f;
+            return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_rank1_s8");
+    }
+}
+
+
+NNOPS_TEST(cuda_pad_int_dtypes) {
+    for (DataType dt : {DataType::s32, DataType::u8, DataType::s64}) {
+        HostTensor a = mv_raw({2, 3}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            PadAttributes attrs;
+            attrs.pads = {1, 1, 1, 1};
+            attrs.mode = PadAttributes::Mode::Edge;
+            return free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return pad_output_desc(at, d, o); },
+                            [](auto& a, auto o, auto i, auto& c) { return pad(a, o[0], i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_pad_int");
+    }
+}
+
+}  // namespace cuda_merged_move_test_pad_cpp
+#endif  // NNOPS_HAS_CUDA

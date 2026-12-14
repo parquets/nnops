@@ -51,6 +51,7 @@
 
 #include "linear_attention_wy_host.hpp"
 
+#include "backend/cuda/common/workspace.hpp"
 #include "backend/cuda/matmul/ptx.h"
 
 #include <cuda_fp16.h>
@@ -673,54 +674,19 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
     }
 }
 
-/// Scratch for the panels, through a private pool: the default pool releases on
-/// every free, which on WDDM costs milliseconds a pair, and the route asks for
-/// one allocation of tens of megabytes.
-cudaMemPool_t wy_pool()
+/// Scratch for the panels, through the shared private-pool workspace.
+inline void* wy_alloc(int64_t bytes, cudaStream_t stream)
 {
-    static const cudaMemPool_t pool = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return cudaMemPool_t{};
-        }
-        cudaMemPoolProps props{};
-        props.allocType = cudaMemAllocationTypePinned;
-        props.handleTypes = cudaMemHandleTypeNone;
-        props.location.type = cudaMemLocationTypeDevice;
-        props.location.id = dev;
-        cudaMemPool_t p = nullptr;
-        if (cudaMemPoolCreate(&p, &props) != cudaSuccess) {
-            cudaGetLastError();
-            return cudaMemPool_t{};
-        }
-        unsigned long long keep = 128ull << 20;
-        cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &keep);
-        return p;
-    }();
-    return pool;
+    return workspace_alloc(bytes, stream).ptr;
 }
 
-void* wy_alloc(int64_t bytes, cudaStream_t stream)
-{
-    void* ptr = nullptr;
-    const cudaMemPool_t pool = wy_pool();
-    if (pool != nullptr &&
-        cudaMallocFromPoolAsync(&ptr, size_t(bytes), pool, stream) == cudaSuccess) {
-        return ptr;
-    }
-    cudaGetLastError();
-    if (cudaMalloc(&ptr, size_t(bytes)) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    return ptr;
-}
-
-void wy_free(void* ptr, cudaStream_t stream)
+inline void wy_free(void* ptr, cudaStream_t stream)
 {
     if (ptr == nullptr) {
         return;
     }
+    // The allocation path used cudaMallocAsync for the pooled arm and plain
+    // cudaMalloc otherwise; the common pool's free handles either.
     if (cudaFreeAsync(ptr, stream) == cudaSuccess) {
         return;
     }

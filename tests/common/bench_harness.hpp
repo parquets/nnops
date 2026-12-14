@@ -10,12 +10,14 @@
 #include "nnops/core/status.hpp"
 #include "pool_arena.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nnops::test {
@@ -62,6 +64,36 @@ inline std::vector<int> bench_thread_pin(std::vector<int> fallback)
         }
     }
     return fallback;
+}
+
+/// A bench's default thread ladder, with the machine's hardware width appended
+/// when it is absent and at least @p hw_min. `NNOPS_BENCH_THREADS` pins it.
+inline std::vector<int> bench_threads(std::vector<int> base = {1, 2, 4, 8},
+                                       int hw_min = 2)
+{
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw >= hw_min && std::find(base.begin(), base.end(), hw) == base.end()) {
+        base.push_back(hw);
+    }
+    return bench_thread_pin(std::move(base));
+}
+
+/// Mean milliseconds per call over @p iters calls.
+template <class Fn>
+double time_ms(Fn&& fn, int iters)
+{
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iters; ++i) { fn(); }
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
+           std::max(iters, 1);
+}
+
+/// Median of a sample list (the upper middle element for even counts).
+inline double median_of(std::vector<double> v)
+{
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
 }
 
 struct BenchResult {

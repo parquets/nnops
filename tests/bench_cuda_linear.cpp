@@ -73,12 +73,7 @@ template <typename F> double timed_launch(F&& launch, cudaEvent_t begin, cudaEve
     return double(elapsed);
 }
 
-double median_of(std::vector<double> ms)
-{
-    const size_t mid = ms.size() / 2;
-    std::nth_element(ms.begin(), ms.begin() + std::ptrdiff_t(mid), ms.end());
-    return ms[mid];
-}
+using nnops::test::median_of;
 
 /// One Linear call, timed with events. Returns GFLOPS.
 double run_linear(const std::vector<int64_t>& x_shape, int64_t n, DataType dt,

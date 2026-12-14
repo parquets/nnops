@@ -19,6 +19,19 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -1451,3 +1464,67 @@ NNOPS_TEST(rope_precomputed_tables_reject) {
         NNOPS_EXPECT_TRUE(rope_run(RoPEAttributes{}, outs, ins) == Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_rope_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  RoPE
+// =========================================================================
+
+NNOPS_TEST(cuda_rope_modes) {
+    // [outer, S, D]: the last axis is the head width and the second-to-last
+    // the sequence, so this is two outer rows of four positions.
+    HostTensor x = cg_rand_t({1, 2, 4, 8}, DataType::f32, false, 359, -1.0f, 1.0f);
+    for (bool interleaved : {true, false}) {
+        RoPEAttributes a;
+        a.interleaved = interleaved;
+        a.position_offset = 3;
+        cg_check(test::rope_op(a), {&x}, 1e-6, "rope base");
+
+        a.rotary_dim = 4;
+        cg_check(test::rope_op(a), {&x}, 1e-6, "rope partial");
+
+        // Fused RMSNorm before the rotation.
+        HostTensor g = cg_rand_t({8}, DataType::f32, false, 367, -1.0f, 1.0f);
+        HostTensor be = cg_rand_t({8}, DataType::f32, false, 373, -1.0f, 1.0f);
+        RoPEAttributes n = a;
+        n.rotary_dim = 8;
+        cg_check(test::rope_op(n), {&x, &g, &be}, 1e-6, "rope fused norm");
+
+        // A caller's cos/sin pair replaces the angle schedule.
+        HostTensor cs = cg_rand_t({4, 4}, DataType::f32, false, 379, -1.0f, 1.0f);
+        HostTensor sn = cg_rand_t({4, 4}, DataType::f32, false, 383, -1.0f, 1.0f);
+        RoPEAttributes t = a;
+        t.rotary_dim = 8;
+        cg_check(test::rope_op(t), {&x, nullptr, nullptr, &cs, &sn}, 1e-6,
+              "rope supplied table");
+
+        // per-batch first positions.
+        HostTensor ids = cg_int_t({1}, DataType::s64, 389, 5, 5);
+        cg_check(test::rope_op(t), {&x, nullptr, nullptr, nullptr, nullptr, &ids}, 1e-6,
+              "rope position_ids");
+    }
+
+    // Long-context scaling modes.
+    RoPEAttributes s;
+    s.original_max_position = 16;
+    s.scaling_factor = 2.0f;
+    for (RoPEScalingType type :
+         {RoPEScalingType::Linear, RoPEScalingType::Dynamic, RoPEScalingType::YaRN,
+          RoPEScalingType::Llama3}) {
+        s.scaling_type = type;
+        cg_check(test::rope_op(s), {&x}, 1e-6, "rope scaling");
+    }
+
+    HostTensor hx = cg_rand_t({1, 2, 4, 8}, DataType::f16, false, 397, -1.0f, 1.0f);
+    RoPEAttributes h;
+        cg_check(test::rope_op(h), {&hx}, 0.0, "rope f16");
+}
+
+}  // namespace cuda_merged_general_test_rope_cpp
+#endif  // NNOPS_HAS_CUDA

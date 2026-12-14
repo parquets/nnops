@@ -13,6 +13,7 @@
 /// A pitched table is walked by its row stride.
 
 #include "cuda_common.cuh"
+#include "backend/cuda/common/workspace.hpp"
 #include "nnops/ops/embed.hpp"
 
 namespace nnops::backend::cuda {
@@ -73,51 +74,7 @@ __global__ void embed_dequant_kernel(const W* __restrict__ table, const void* __
     }
 }
 
-/// A stream-ordered staging buffer for the row parameters (host -> device).
-struct Stage {
-    void* ptr = nullptr;
-    bool async = false;
-
-    bool alloc(int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        if (cudaMallocAsync(&ptr, size_t(bytes), stream) == cudaSuccess) {
-            async = true;
-            return true;
-        }
-        cudaGetLastError();
-        if (cudaMalloc(&ptr, size_t(bytes)) == cudaSuccess) {
-            return true;
-        }
-        cudaGetLastError();
-        return false;
-    }
-    bool upload(const void* src, int64_t bytes, cudaStream_t stream)
-    {
-        if (bytes <= 0) {
-            return true;
-        }
-        return cudaMemcpyAsync(ptr, src, size_t(bytes), cudaMemcpyHostToDevice, stream) ==
-               cudaSuccess;
-    }
-    void release(cudaStream_t stream)
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (async) {
-            if (cudaFreeAsync(ptr, stream) == cudaSuccess) {
-                ptr = nullptr;
-                return;
-            }
-            cudaGetLastError();
-        }
-        cudaFree(ptr);
-        ptr = nullptr;
-    }
-};
+using Stage = DeviceScratch;
 
 template <class T>
 Status embed_fp(const TensorView& weight, const TensorView& indices, TensorView& output,

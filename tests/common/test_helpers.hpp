@@ -16,6 +16,7 @@
 #include "random_tensor.hpp"
 #include <algorithm>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace nnops {
@@ -159,6 +160,32 @@ make_random_bf16_tensor(std::initializer_list<int64_t> shape,
 {
     return make_random_bf16_tensor(std::span<const int64_t>(shape.begin(), shape.size()),
                                    min, max, seed);
+}
+
+/// Compile-time DataType for a floating element type.
+template <typename T> constexpr DataType dt_of() noexcept
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return DataType::f32;
+    } else if constexpr (std::is_same_v<T, nnops::backend::cpu::bfloat16>) {
+        return DataType::bf16;
+    } else {
+        return DataType::f16;
+    }
+}
+
+/// Random tensor of T, returning (storage, view).
+template <typename T>
+auto make_random(std::span<const int64_t> shape, uint64_t seed = 12345,
+                       float lo = -1.0f, float hi = 1.0f)
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return make_random_tensor(shape, lo, hi, seed);
+    } else if constexpr (std::is_same_v<T, nnops::backend::cpu::bfloat16>) {
+        return make_random_bf16_tensor(shape, lo, hi, seed);
+    } else {
+        return make_random_f16_tensor(shape, lo, hi, seed);
+    }
 }
 
 }  // namespace test

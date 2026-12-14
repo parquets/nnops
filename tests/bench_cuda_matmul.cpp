@@ -348,12 +348,7 @@ double timed_launch(F&& launch, cudaEvent_t begin, cudaEvent_t end)
     return double(elapsed);
 }
 
-double median_of(std::vector<double> ms)
-{
-    const size_t mid = ms.size() / 2;
-    std::nth_element(ms.begin(), ms.begin() + std::ptrdiff_t(mid), ms.end());
-    return ms[mid];
-}
+using nnops::test::median_of;
 
 std::pair<double, double> bench_vs_cublas(int64_t m, int64_t n, int64_t k, DataType dt,
                                           bool tb = false,
@@ -2197,7 +2192,7 @@ NNOPS_BENCH(cuda_matmul_i8) {
 
 /// The int8 operator route across its output dtypes and both B layouts, on the
 /// interleaved harness: twelve samples, so the number is not one lucky launch.
-/// Correctness has already been settled by the CPU oracle in test_cuda_matmul.
+/// Correctness has already been settled by the CPU oracle in test_matmul.
 NNOPS_BENCH(cuda_matmul_i8_ptx) {
     print_cuda_header("CUDA MatMul int8 u8xs8->s32: output dtypes, both B layouts");
 

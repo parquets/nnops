@@ -22,6 +22,19 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -590,3 +603,92 @@ NNOPS_TEST(embed_int8_repeat_agrees) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_embed_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  Embed
+// =========================================================================
+
+NNOPS_TEST(cuda_embed_fp_and_indices) {
+    HostTensor w = cg_rand_t({16, 8}, DataType::f32, false, 149, -1.0f, 1.0f);
+    HostTensor idx = cg_int_t({2, 3}, DataType::s64, 151, -2, 20); // clamped
+    cg_check(free_op(EmbedAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return embed_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&w, &idx}, 0.0,
+          "embed f32 s64");
+
+    HostTensor hw = cg_rand_t({11, 5}, DataType::f16, false, 157, -1.0f, 1.0f);
+    HostTensor i32 = cg_int_t({7}, DataType::s32, 163, 0, 10);
+    cg_check(free_op(EmbedAttributes{}, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return embed_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return embed(a, o[0], i[0], i[1], c); }), {&hw, &i32}, 0.0,
+          "embed f16 s32");
+}
+
+
+NNOPS_TEST(cuda_embed_int8_per_row) {
+    const int64_t V = 12, D = 6;
+    HostTensor w8 = cg_int_t({V, D}, DataType::s8, 167, -128, 127);
+    std::vector<float> scale(static_cast<size_t>(V));
+    std::vector<int32_t> zp(static_cast<size_t>(V));
+    XorShift128 rng(173);
+    for (int64_t v = 0; v < V; ++v) {
+        scale[static_cast<size_t>(v)] = 0.002f + 0.006f * rng.next_float(0.0f, 1.0f);
+        zp[static_cast<size_t>(v)] = static_cast<int32_t>(rng.next_u64() % 9) - 4;
+    }
+    QuantParams qp;
+    qp.granularity = QuantGranularity::PerToken;
+    qp.scale_data = scale.data();
+    qp.zero_point_data = zp.data();
+    qp.num_scales = V;
+
+    const int64_t ws[2] = {V, D};
+    TensorView wv(std::span<const int64_t>(ws, 2), DataType::s8, w8.bytes.data(),
+                  TensorLayout::Dense, qp);
+
+    HostTensor idx = cg_int_t({2, 4}, DataType::s32, 179, 0, V - 1);
+    // The device view has to carry the same QuantParams (the backend stages
+    // the host arrays), which `to_device` does not copy.
+    const int64_t os[3] = {2, 4, D};
+    HostTensor out = make_host_zeroed(std::span<const int64_t>(os, 3), DataType::f32, false);
+
+    std::vector<TensorDesc> descs = {wv.desc(), idx.view.desc()};
+    TensorDesc embed_out_d;
+    if (!is_ok(embed_output_desc(EmbedAttributes{}, descs, embed_out_d))) {
+        throw std::runtime_error("embed int8: no output desc");
+    }
+    const std::vector<TensorDesc> odescs = {embed_out_d};
+    std::vector<HostTensor> ref;
+    std::vector<HostTensor> got;
+    ref.push_back(make_host_zeroed(odescs[0].dims, odescs[0].dtype, false));
+    got.push_back(make_host_zeroed(odescs[0].dims, odescs[0].dtype, false));
+    std::vector<TensorView> rv = {ref[0].view};
+    std::vector<TensorView> gv = {got[0].view};
+    if (embed(EmbedAttributes{}, rv[0], wv, idx.view, cpu_context()) != Status::ok) {
+        throw std::runtime_error("embed int8: cpu compute failed");
+    }
+
+    DeviceTensor dw = to_device(w8);
+    dw.view = TensorView(std::span<const int64_t>(ws, 2), DataType::s8, dw.buf.data(),
+                         TensorLayout::Dense, qp);
+    DeviceTensor di = to_device(idx);
+    DeviceTensor dout = alloc_like(gv[0], got[0]);
+    std::vector<TensorView> dv = {dw.view, di.view};
+    std::vector<TensorView> do_views = {dout.view};
+    const Status st = embed(EmbedAttributes{}, do_views[0], dv[0], dv[1], cuda_context());
+    if (st != Status::ok) {
+        throw std::runtime_error(std::string("embed int8: cuda compute returned ") +
+                                 to_string(st));
+    }
+    CudaBuffer::sync();
+    from_device(dout, got[0]);
+    cg_expect_close_any(got[0], ref[0], 1e-6, "embed s8 per-row dequant");
+    (void)out;
+}
+
+}  // namespace cuda_merged_general_test_embed_cpp
+#endif  // NNOPS_HAS_CUDA

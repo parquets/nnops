@@ -27,6 +27,12 @@
 
 #include <vector>
 #include <cmath>
+#include "nnops/ops/activation.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/eltwise.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_elementwise_helpers.hpp"
 
 using namespace nnops;
 
@@ -642,3 +648,58 @@ NNOPS_TEST(unary_new_types_random_sweep) {
     check_unary_f32(UnaryType::Atanh, unit, [](float x) { return std::atanh(x); }, 1e-4f);
     check_unary_f32(UnaryType::Erfc,  unit, [](float x) { return std::erfc(x); }, 1e-4f);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_unary_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+
+
+NNOPS_TEST(cuda_unary_quant) {
+    HostTensor x = make_host_int(std::vector<int64_t>{4, 48}, DataType::s8, 331, -128, 127);
+    const QuantParams xq = per_tensor(0.02f, 3);
+    const QuantParams yq = per_tensor(0.01f, -5);
+    const TensorView xv = with_quant_params(x.view, xq);
+    const TensorView ins[] = {xv};
+    const HostTensor* owners[] = {&x};
+
+    for (UnaryType t : {UnaryType::Exp, UnaryType::Tanh, UnaryType::Abs, UnaryType::Sign}) {
+        UnaryAttributes attrs;
+        attrs.type = t;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
+                     std::span<const TensorView>(ins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "unary quant per-tensor");
+    }
+}
+
+
+NNOPS_TEST(cuda_unary_quant_per_token_u8) {
+    const int64_t rows = 3, cols = 32;
+    HostTensor x = make_host_int(std::vector<int64_t>{rows, cols}, DataType::u8, 337, 0, 255);
+    std::vector<float> xs, ys;
+    std::vector<int32_t> xz, yz;
+    QuantParams xq, yq;
+    fill_per_token(rows, 339, xs, xz, xq);
+    fill_per_token(rows, 341, ys, yz, yq);
+    // A u8 zero point instead of the signed spread.
+    for (int64_t r = 0; r < rows; ++r) {
+        xz[static_cast<size_t>(r)] = 100 + static_cast<int32_t>(r);
+        yz[static_cast<size_t>(r)] = 120 - static_cast<int32_t>(r);
+    }
+    const TensorView xv = with_quant_params(x.view, xq);
+    const TensorView ins[] = {xv};
+    const HostTensor* owners[] = {&x};
+    UnaryAttributes attrs;
+    attrs.type = UnaryType::Sin;
+    run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
+                 std::span<const TensorView>(ins, 1),
+                 std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                 "unary quant per-token u8");
+}
+
+}  // namespace cuda_merged_elem_test_unary_cpp
+#endif  // NNOPS_HAS_CUDA

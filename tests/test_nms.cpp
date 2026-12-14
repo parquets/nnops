@@ -14,6 +14,20 @@
 #include "common/test_helpers.hpp"
 
 #include <vector>
+#include "nnops/nnops.hpp"
+#include "nnops/ops/cast.hpp"   // not in the umbrella header
+#include "nnops/ops/cumsum.hpp" // ditto
+#include "nnops/ops/reduce.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/topk.hpp"
+#include "nnops/ops/pool1d.hpp" // not in the umbrella header
+#include "common/cuda_test_helper.hpp"
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
 
 using namespace nnops;
 
@@ -322,3 +336,49 @@ NNOPS_TEST(nms_validation) {
                           Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_nms_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+
+
+// =========================================================================
+//  NonMaxSuppression
+// =========================================================================
+
+NNOPS_TEST(cuda_nms_selection) {
+    HostTensor boxes = cg_rand_t({2, 6, 4}, DataType::f32, false, 401, 0.0f, 10.0f);
+    HostTensor scores = cg_rand_t({2, 3, 6}, DataType::f32, false, 409, -0.5f, 0.5f);
+    // A tie must resolve by the lower box index on both backends.
+    auto* sp = reinterpret_cast<float*>(scores.bytes.data());
+    sp[0 * 6 + 0] = sp[0 * 6 + 1] = 0.25f;
+    // A box with zero area checks the degenerate-IoU path.
+    auto* bptr = reinterpret_cast<float*>(boxes.bytes.data());
+    bptr[0] = bptr[2] = 1.0f; // y1 == y2, x1 == x2 for box 0 of batch 0
+
+    HostTensor max_out = cg_int_t({1}, DataType::s32, 419, 3, 3);
+    HostTensor iou = cg_rand_t({1}, DataType::f32, false, 421, 0.3f, 0.6f);
+    HostTensor score_thr = cg_rand_t({1}, DataType::f32, false, 431, -0.2f, 0.0f);
+
+    for (int64_t top_k : {0, 3}) {
+        for (int64_t center : {0, 1}) {
+            NonMaxSuppressionAttributes a;
+            a.top_k = top_k;
+            a.center_point_box = center;
+            cg_check(cg_nms_op(a),
+                  {&boxes, &scores, &max_out, &iou, &score_thr}, 0.0, "nms f32");
+        }
+    }
+
+    HostTensor hb = cg_rand_t({2, 6, 4}, DataType::f16, false, 433, 0.0f, 10.0f);
+    HostTensor hs = cg_rand_t({2, 3, 6}, DataType::f16, false, 439, -0.5f, 0.5f);
+    NonMaxSuppressionAttributes a;
+    a.top_k = 4;
+    cg_check(cg_nms_op(a),
+          {&hb, &hs, &max_out, &iou}, 0.0, "nms f16 no score threshold");
+}
+
+}  // namespace cuda_merged_general_test_nms_cpp
+#endif  // NNOPS_HAS_CUDA

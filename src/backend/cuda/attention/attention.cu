@@ -44,6 +44,7 @@
 #include "attention_mla_host.hpp"
 #include "backend/common/attention_config.hpp"
 #include "backend/common/attention_mask.hpp"
+#include "backend/cuda/common/device.hpp"
 #include "backend/cuda/matmul/gemm_common.cuh" // the split-KV scratch pool
 #include "detail/bench_knobs.hpp"
 
@@ -69,40 +70,7 @@ inline int64_t tile_smem_bytes(int bc, int64_t dqk, int64_t dv)
             static_cast<int64_t>(bc) * dv + static_cast<int64_t>(kBr) * sstride + 3 * kBr);
 }
 
-/// The largest tile width that fits the device's per-block shared memory,
-/// capped at 96 KB. Queried once; a multi-device call pays one probe.
-inline int smem_budget()
-{
-    static int budget = [] {
-        int v = 48 * 1024;
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-            int m = 0;
-            if (cudaDeviceGetAttribute(&m, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) ==
-                cudaSuccess) {
-                v = m;
-            }
-        }
-        return std::min(v, 96 * 1024);
-    }();
-    return budget;
-}
 
-/// The multiprocessor count, for the split decision. Queried once per process.
-inline int sm_count()
-{
-    static int sms = [] {
-        int dev = 0;
-        int n = 1;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            n = 1;
-        }
-        return std::max(n, 1);
-    }();
-    return sms;
-}
 
 /// How many ways to cut a decode step's key run.
 ///
@@ -115,7 +83,7 @@ inline int sm_count()
 /// wave). So the target is 85% of one wave, never more.
 inline int choose_decode_splits(int64_t rows, int64_t sk, int resident)
 {
-    const int64_t wave = static_cast<int64_t>(sm_count()) * std::max(resident, 1);
+    const int64_t wave = static_cast<int64_t>(device_sm_count_or_one()) * std::max(resident, 1);
     int splits = 1;
     if (rows > 0 && rows < 2 * wave) {
         splits = static_cast<int>((wave * 17 / 20 + rows / 2) / rows);
@@ -193,7 +161,7 @@ inline bool blocked_eligible(const AttnParams<T, KV8>& p)
     return !p.has_bias && !p.has_keep && !p.softcap_on && p.Dqk <= 192 && p.Dv <= 128 &&
            (p.Dqk % 4) == 0 && (p.Dv % 4) == 0 &&
            blocked::smem_bytes(p.Dqk, p.Dv, blocked::kVsMin) <=
-               static_cast<int64_t>(smem_budget());
+               static_cast<int64_t>(device_smem_budget());
 }
 
 /// Whether the tensor-core tile can carry this call: a 16-bit cache, the score
@@ -237,7 +205,7 @@ inline bool launch_tc_shape(const AttnParams<T, false>& p, const dim3& grid, cud
 template <class T>
 inline bool launch_tc(const AttnParams<T, false>& p, cudaStream_t stream)
 {
-    const size_t budget = static_cast<size_t>(smem_budget());
+    const size_t budget = static_cast<size_t>(device_smem_budget());
     const dim3 grid(static_cast<unsigned>(p.H),
                     static_cast<unsigned>(ceil_div(p.Sq, static_cast<int64_t>(f16::kBlockM))),
                     static_cast<unsigned>(p.B));
@@ -326,7 +294,7 @@ inline bool launch_i8(AttnParams<T, true> p, cudaStream_t stream)
     const dim3 grid(static_cast<unsigned>(p.H),
                     static_cast<unsigned>(ceil_div(p.Sq, static_cast<int64_t>(i8::kBlockM))),
                     static_cast<unsigned>(p.B));
-    const size_t budget = static_cast<size_t>(smem_budget());
+    const size_t budget = static_cast<size_t>(device_smem_budget());
     auto fits = [&](int64_t dqk, int64_t dv) {
         return static_cast<size_t>(i8::smem_bytes(dqk, dv, p.quantize_pv)) <= budget;
     };
@@ -466,25 +434,6 @@ Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
 /// process, like the linear attention route's.
 std::atomic<int64_t> g_mla_runs{0};
 
-/// The absorbed tile's shared slab is larger than the 96 KB the other attention
-/// kernels are capped at — it stages the whole 576-wide latent row once and
-/// reads the value out of that panel — so it asks the device for its own limit
-/// rather than the shared cap above. Queried once per process.
-inline int mla_smem_budget()
-{
-    static int budget = [] {
-        int v = 48 * 1024;
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
-                cudaSuccess) {
-            (void)cudaGetLastError();
-            v = 48 * 1024;
-        }
-        return v;
-    }();
-    return budget;
-}
 
 /// Whether the absorbed-MLA tile can carry this call: the latent value form, the
 /// score features that need no per-element gather, sixteen query heads under one
@@ -534,8 +483,8 @@ inline int mla_decode_splits(int64_t blocks, int64_t sk)
     int splits = 1;
     if (forced >= 0) {
         splits = forced;
-    } else if (blocks > 0 && blocks < sm_count()) {
-        splits = static_cast<int>(sm_count() / blocks);
+    } else if (blocks > 0 && blocks < device_sm_count_or_one()) {
+        splits = static_cast<int>(device_sm_count_or_one() / blocks);
     }
     splits = static_cast<int>(std::min<int64_t>(splits, std::max<int64_t>(1, sk / (4 * mla::kBlockN))));
     return std::max(1, std::min(splits, 16));
@@ -552,7 +501,7 @@ inline bool launch_mla(const AttnParams<T, false>& p, cudaStream_t stream)
     // kernel whose panel stride disagrees with its staging.
     constexpr int kDqk = 576, kDv = 512;
     const size_t slab = static_cast<size_t>(mla::smem_bytes(kDqk));
-    if (slab > static_cast<size_t>(mla_smem_budget())) {
+    if (slab > static_cast<size_t>(device_max_smem_optin())) {
         return false;
     }
     const int64_t blocks = p.B * (p.H / mla::kRows);
@@ -646,14 +595,14 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
     // The tiled kernel walks 16 lane groups, so its tile is at most 32 keys
     // (two per thread); shrink until it fits the shared-memory budget.
     const int bc = [&] {
-        const int budget = smem_budget();
+        const int budget = device_smem_budget();
         int w = 32;
         while (w > 8 && tile_smem_bytes(w, Dqk, Dv) > budget) {
             w >>= 1;
         }
         return w;
     }();
-    if (tile_smem_bytes(bc, Dqk, Dv) > smem_budget()) {
+    if (tile_smem_bytes(bc, Dqk, Dv) > device_smem_budget()) {
         return Status::unsupported;
     }
     const size_t smem_bytes = static_cast<size_t>(tile_smem_bytes(bc, Dqk, Dv));
@@ -833,7 +782,7 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
             // 128-wide query panel, 16 beside a 192-wide one, 8 if even that
             // will not fit. Every slice costs two barriers a tile, so the
             // depths are worth stepping down in tens rather than eights.
-            const size_t budget = static_cast<size_t>(smem_budget());
+            const size_t budget = static_cast<size_t>(device_smem_budget());
             const dim3 bgrid(
                 static_cast<unsigned>(H),
                 static_cast<unsigned>(ceil_div(Sq, static_cast<int64_t>(blocked::kBlockM))),

@@ -82,72 +82,13 @@ NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> 
 
 namespace {
 
-struct BenchPool {
-    explicit BenchPool(int nthreads) : nthreads_(nthreads) {
-        if (nnops::test::bench_use_openmp()) {
-            cpu = nnops::openmp_backend(nthreads);
-            return;
-        }
-        cpu.parallel_for = [this](int64_t begin, int64_t end, const ParallelForBody& body) {
-            this->parallel_for(begin, end, body);
-        };
-        cpu.num_threads = [this]() { return nthreads_; };
-        cpu.thread_id = []() { return current_thread_id_; };
-    }
+using nnops::test::BenchPool;
 
-    void parallel_for(int64_t begin, int64_t end, const ParallelForBody& body) {
-        std::atomic<int64_t> next{begin};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads_));
-        for (int t = 0; t < nthreads_; ++t) {
-            workers.emplace_back([&, t]() {
-                current_thread_id_ = t;
-                for (;;) {
-                    int64_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= end) { break; }
-                    body(i);
-                }
-            });
-        }
-        for (auto& w : workers) { w.join(); }
-    }
+using nnops::test::time_ms;
 
-    int nthreads_;
-    CpuBackend cpu;
-    inline static thread_local int current_thread_id_ = 0;
-};
+using nnops::test::median_of;
 
-template <class Fn>
-double time_ms(Fn&& fn, int iters) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) { fn(); }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
-           std::max(iters, 1);
-}
-
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
-
-std::vector<int> bench_threads() {
-    std::vector<int> threads;
-    if (const char* env = std::getenv("NNOPS_BENCH_THREADS")) {
-        for (const char* p = env; *p;) {
-            char* end = nullptr;
-            const long v = std::strtol(p, &end, 10);
-            if (end != p && v > 0) { threads.push_back(static_cast<int>(v)); }
-            p = (end != p) ? end : p + 1;
-            if (*p == ',') { ++p; }
-        }
-        if (!threads.empty()) { return threads; }
-    }
-    threads = {1, 2, 4};
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw > 4) { threads.push_back(hw); }
-    return threads;
-}
+using nnops::test::bench_threads;
 
 struct Shape { int64_t M, H; };
 
@@ -231,7 +172,7 @@ void run_shape(const Shape& s, DataType dt, const std::vector<int>& threads) {
 
 NNOPS_BENCH(norm_pre_add_residual) {
     std::printf("  RMSNorm(x + r) fused against Add + RMSNorm  (ms/call, GB/s = 5 reads/writes)\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1, 2, 4}, 5);
     const Shape shapes[] = {{1, 4096}, {16, 4096}, {512, 4096}, {16, 11008}};
     for (const Shape& s : shapes) {
         run_shape(s, DataType::f32, threads);
@@ -323,7 +264,7 @@ void run_gated_shape(const Shape& s, DataType dt, const std::vector<int>& thread
 
 NNOPS_BENCH(norm_gated) {
     std::printf("  RMSNormGated fused against RMSNorm -> Silu -> Mul\n");
-    const std::vector<int> threads = bench_threads();
+    const std::vector<int> threads = bench_threads({1, 2, 4}, 5);
     const Shape shapes[] = {{1, 4096}, {16, 4096}, {512, 4096}, {16, 11008}};
     for (const Shape& s : shapes) {
         run_gated_shape(s, DataType::f32, threads);

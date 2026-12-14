@@ -13,6 +13,16 @@
 #include "ops/validate_api.hpp"
 
 #include <vector>
+#include "nnops/ops/concat.hpp"
+#include "nnops/ops/pad.hpp"
+#include "nnops/ops/permute.hpp"
+#include "nnops/ops/slice.hpp"
+#include "nnops/ops/tile.hpp"
+#include "common/cuda_test_helper.hpp"
+#include <span>
+#include <utility>
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_move_helpers.hpp"
 
 using namespace nnops;
 
@@ -130,3 +140,102 @@ NNOPS_TEST(split_rejects_bad_lengths) {
         NNOPS_EXPECT_TRUE(split_validate(attrs, in_arr, descs) == Status::invalid_argument);
     }
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_move_test_split_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+
+
+NNOPS_TEST(cuda_split_int_dtypes) {
+    for (DataType dt : {DataType::s8, DataType::u8, DataType::s32, DataType::s64}) {
+        HostTensor a = mv_raw({5, 4}, dt);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            SplitAttributes attrs;
+            attrs.axis = 0;
+            attrs.split = {2, 3};
+            return free_op_variadic(
+                attrs,
+                [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                    std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                    return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                    : std::vector<TensorDesc>{};
+                },
+                [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_split_int");
+    }
+    {
+        HostTensor a = mv_raw({2, 6}, DataType::s64);
+        const HostTensor in[] = {std::move(a)};
+        run_op_both([] {
+            SplitAttributes attrs;
+            attrs.axis = -1;
+            attrs.split = {1, 2, 3};
+            return free_op_variadic(
+                attrs,
+                [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                    std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                    return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                    : std::vector<TensorDesc>{};
+                },
+                [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+        }(), std::span<const HostTensor>(in), "cuda_split_int_last_axis");
+    }
+}
+
+
+NNOPS_TEST(cuda_split_axis0) {
+    HostTensor a = mv_rnd({5, 4});
+    const HostTensor in[] = {std::move(a)};
+    run_op_both([] {
+        SplitAttributes attrs;
+        attrs.axis = 0;
+        attrs.split = {2, 3};
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_axis0");
+}
+
+
+NNOPS_TEST(cuda_split_equal_and_negative_axis) {
+    HostTensor a = mv_rnd({2, 6}, DataType::f16);
+    const HostTensor in[] = {std::move(a)};
+    run_op_both([] {
+        SplitAttributes attrs;
+        attrs.axis = 1;
+        attrs.split = {1, 2, 3};
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_axis1");
+
+    run_op_both([] {
+        SplitAttributes attrs;
+        attrs.axis = -1;
+        attrs.num_outputs = 2;
+        return free_op_variadic(
+            attrs,
+            [](const SplitAttributes& a, std::span<const TensorDesc> d) {
+                std::vector<TensorDesc> outs(static_cast<size_t>(a.output_count()));
+                return is_ok(split_output_desc(a, d, outs)) ? outs
+                                                                : std::vector<TensorDesc>{};
+            },
+            [](auto& a, auto o, auto i, auto& c) { return split(a, o, i[0], c); });
+    }(), std::span<const HostTensor>(in), "cuda_split_equal");
+}
+
+}  // namespace cuda_merged_move_test_split_cpp
+#endif  // NNOPS_HAS_CUDA

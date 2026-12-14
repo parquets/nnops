@@ -27,6 +27,12 @@
 
 #include <vector>
 #include <cmath>
+#include "nnops/ops/activation.hpp"
+#include "nnops/ops/softmax.hpp"
+#include "nnops/ops/unary.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_elementwise_helpers.hpp"
 
 using namespace nnops;
 
@@ -1001,3 +1007,87 @@ NNOPS_TEST(eltwise_rank0_layout_follows_first) {
     NNOPS_EXPECT_EQ(desc0.rank, 4);
     NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::NHWC);
 }
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_eltwise_cpp {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+
+
+NNOPS_TEST(cuda_eltwise_broadcast) {
+    // The operator broadcasts under the NumPy rules (eltwise's contract says
+    // so); the CUDA kernels used to assume both operands had the output's
+    // shape, so a bias add read past the short operand.
+    const auto run = [](EltwiseType type, std::vector<int64_t> as, std::vector<int64_t> bs,
+                        bool add_to, const char* what, bool padded_out = false,
+                        TensorLayout layout = TensorLayout::Dense) {
+        EltwiseAttributes attrs;
+        attrs.type = type;
+        attrs.add_to = add_to;
+        HostTensor a = make_host_random(as, DataType::f32, false, 31, -1.0f, 1.0f, layout);
+        HostTensor b = make_host_random(bs, DataType::f32, false, 32, -1.0f, 1.0f, layout);
+        const HostTensor ins[] = {a, b};
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }), ins, 1e-5f, 1e-5f,
+                     what, padded_out);
+    };
+    // Trailing-axis broadcast: the bias add a graph produces.
+    run(EltwiseType::Add, {64, 128}, {128}, false, "eltwise broadcast row");
+    // A leading broadcast axis, and the same axis twice.
+    run(EltwiseType::Mul, {4, 8, 16}, {4, 1, 16}, false, "eltwise broadcast mid");
+    run(EltwiseType::Sub, {1, 8, 16}, {6, 8, 16}, false, "eltwise broadcast lead");
+    // The same run accumulating into the old output.
+    run(EltwiseType::Add, {8, 32}, {32}, true, "eltwise broadcast add_to");
+    // A row that is not a whole 32 B unit, so the output is pitched: the row
+    // walk has to read the destination through its own stride, not the flat
+    // index.
+    run(EltwiseType::Add, {2, 3, 5, 13}, {13}, false, "eltwise broadcast short row", true);
+    run(EltwiseType::Mul, {2, 3, 5, 13}, {2, 1, 5, 13}, true, "eltwise broadcast short row add_to",
+        true);
+    // The SE scale: a [1, 1, 1, C] gate against an NHWC plane. The output's
+    // row is the channel axis, not the pitch's W*C line, so the row step is
+    // the stride above the last axis.
+    run(EltwiseType::Mul, {1, 7, 7, 16}, {1, 1, 1, 16}, false, "eltwise broadcast nhwc gate",
+        false, TensorLayout::NHWC);
+    run(EltwiseType::Mul, {1, 7, 7, 16}, {1, 1, 1, 16}, true, "eltwise broadcast nhwc gate add_to",
+        false, TensorLayout::NHWC);
+    // f16 takes the same walk.
+    EltwiseAttributes attrs;
+    attrs.type = EltwiseType::Add;
+    HostTensor a = make_host_random(std::vector<int64_t>{16, 24}, DataType::f16, false, 33,
+                                    -1.0f, 1.0f);
+    HostTensor b = make_host_random(std::vector<int64_t>{24}, DataType::f16, false, 34,
+                                    -1.0f, 1.0f);
+    const HostTensor ins[] = {a, b};
+    run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }), ins, 2e-3f, 2e-3f,
+                 "eltwise broadcast f16");
+}
+
+
+NNOPS_TEST(cuda_eltwise_quant) {
+    HostTensor a = make_host_int(std::vector<int64_t>{2, 8, 16}, DataType::s8, 343, -128, 127);
+    HostTensor b = make_host_int(std::vector<int64_t>{2, 8, 16}, DataType::s8, 347, -128, 127);
+    const QuantParams aq = per_tensor(0.02f, -1);
+    const QuantParams bq = per_tensor(0.03f, 2);
+    const QuantParams yq = per_tensor(0.04f, -7);
+    const TensorView av = with_quant_params(a.view, aq);
+    const TensorView bv = with_quant_params(b.view, bq);
+    const TensorView ins[] = {av, bv};
+    const HostTensor* owners[] = {&a, &b};
+
+    for (EltwiseType t : {EltwiseType::Add, EltwiseType::Mul, EltwiseType::Max,
+                          EltwiseType::Sub}) {
+        EltwiseAttributes attrs;
+        attrs.type = t;
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
+                     std::span<const TensorView>(ins, 2),
+                     std::span<const HostTensor* const>(owners, 2), yq, 1.0f,
+                     "eltwise quant per-tensor");
+    }
+}
+
+}  // namespace cuda_merged_elem_test_eltwise_cpp
+#endif  // NNOPS_HAS_CUDA
