@@ -33,6 +33,26 @@ int f16_auto_tile_slots()
     return sm > 0 ? sm * residents : 0;
 }
 
+namespace {
+
+template <class S, bool Pipe = false, bool Fold = false>
+bool f16_launch_grouped(const F16Params& q, const GemmGroupEntry* group, int experts,
+                        const int32_t* off, int32_t* mt_off, cudaStream_t stream)
+{
+    const dim3 grid(unsigned((q.m + S::BM - 1) / S::BM + experts),
+                    unsigned((q.n + S::BN - 1) / S::BN), unsigned(q.split_k));
+    if (grid.y > 65535 || grid.z > 65535 ||
+        !f16_grouped_prepare<S, __half, true, Pipe, Fold>()) {
+        return false;
+    }
+    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+    f16_gemm_grouped_kernel<S, __half, true, Pipe, Fold>
+        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} // namespace
+
 bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int experts,
                       const int32_t* off, int32_t* mt_off, cudaStream_t stream)
 {
@@ -42,12 +62,9 @@ bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int e
         return false;
     }
     F16Call call = call_in;
-    // The widest cp.async every expert's slice supports. The group's A bases are
-    // the gather plus a whole-row count, so the row pitch decides for all of
-    // them -- the same rule the plain call applies to its own base.
-    call.avec = detail::gemm_copy_width(call.a, call.lda, 2);
-    call.bvec = detail::gemm_copy_width(call.b, call.ldb, 2);
-    call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
+    // The group's A bases are the gather plus a whole-row count, so the row
+    // pitch decides the widest copy for every expert.
+    detail::gemm_resolve_copy_widths(call, 2);
 
     F16Params q = f16_params_from(call);
     q.epi.act_lut = gelu_phi_lut();
@@ -58,60 +75,21 @@ bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int e
     // and the grouped reduce widens each before adding.
     q.partial16 = q.partial != nullptr ? 1 : 0;
 
-    // A routed FFN's rows per expert decide the tile: a batch with a full 128
-    // rows a piece halves the panel re-reads on the deep row, while a few rows
-    // a piece would waste its m.
+    // A routed FFN's rows per expert decide the tile: a full 128 rows a piece
+    // takes the deep (pipelined) row, where the chunk fold is compiled in.
     if (moe_deep_rows(call.m, experts)) {
-        // The pipelined row is the one the chunk fold is compiled for: its
-        // flush stages through the panel buffer, so the plane is written in
-        // 16 B runs instead of the scattered 4 B pairs a split plane costs.
-        using S = TileDeep;
-        const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
-                        unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
-        if (grid.y > 65535 || grid.z > 65535) {
-            return false;
-        }
-        moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
-        if (q.chunk_tiles > 0) {
-            if (!f16_grouped_prepare<S, __half, true, true, true>()) {
-                return false;
-            }
-            f16_gemm_grouped_kernel<S, __half, true, true, true>
-                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
-        } else {
-            if (!f16_grouped_prepare<S, __half, true, true>()) {
-                return false;
-            }
-            f16_gemm_grouped_kernel<S, __half, true, true>
-                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
-        }
-        return cudaGetLastError() == cudaSuccess;
+        return q.chunk_tiles > 0 ?
+                   f16_launch_grouped<TileDeep, true, true>(q, group, experts, off, mt_off,
+                                                            stream) :
+                   f16_launch_grouped<TileDeep, true>(q, group, experts, off, mt_off, stream);
     }
-
     // A thin average route count takes the 16-row row: no idle rows for the
     // 16-row-per-expert case the many-expert layers pose.
-    if (moe_thin_rows(call.m, experts)) {
-        using S = TileThin16;
-        const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
-                        unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
-        if (grid.y <= 65535 && grid.z <= 65535 && f16_grouped_prepare<S, __half, true>()) {
-            moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
-            f16_gemm_grouped_kernel<S, __half, true>
-                <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
-            return cudaGetLastError() == cudaSuccess;
-        }
+    if (moe_thin_rows(call.m, experts) &&
+        f16_launch_grouped<TileThin16>(q, group, experts, off, mt_off, stream)) {
+        return true;
     }
-
-    using S = TileRaster;
-    const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM + experts),
-                    unsigned((call.n + S::BN - 1) / S::BN), unsigned(q.split_k));
-    if (grid.y > 65535 || grid.z > 65535 || !f16_grouped_prepare<S, __half, true>()) {
-        return false;
-    }
-    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
-    f16_gemm_grouped_kernel<S, __half, true>
-        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
-    return cudaGetLastError() == cudaSuccess;
+    return f16_launch_grouped<TileRaster>(q, group, experts, off, mt_off, stream);
 }
 
 /// The narrow-n row: an output of at most 48 channels leaves most of a 64-wide
@@ -136,18 +114,12 @@ bool f16_dense_call(const F16Call& call_in, cudaStream_t stream, bool force)
     if (call_in.m <= 0 || call_in.n <= 0 || call_in.k <= 0) {
         return false;
     }
-    // The fill's copy width is per operand, resolved below. A view whose rows
-    // are only 2 B aligned keeps the scalar path -- the same code the tile's
-    // edges run -- so every pose stays covered.
+    // The fill's copy width is per operand; a row that is only 2 B aligned
+    // keeps the scalar path the tile's edges run.
     F16Call call = call_in;
-    // Widest cp.async each operand supports; a row that is only 2 B aligned
-    // keeps the fill's scalar path.
-    call.avec = detail::gemm_copy_width(call.a, call.lda, 2);
-    call.bvec = detail::gemm_copy_width(call.b, call.ldb, 2);
-    call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
-    // A broadcast-batched product is one taller matrix (see `fold_broadcast_batch`):
-    // the batch axis and the m axis fill the grid the same way, and only the
-    // flattened shape lets the tile menu see the whole product.
+    detail::gemm_resolve_copy_widths(call, 2);
+    // A broadcast-batched product is one taller matrix (see
+    // `fold_broadcast_batch`).
     fold_broadcast_batch(call);
 
     // An explicit tile skips the gate -- that is how a sweep reaches every

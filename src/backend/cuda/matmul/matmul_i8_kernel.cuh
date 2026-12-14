@@ -49,6 +49,41 @@
 
 namespace nnops::backend::cuda {
 
+/// The compensation's per-row and per-column scalars: `v = raw - P*R - Q*S`
+/// with the row factor P/Q/scale and the column factor R/S/scale.
+struct I8RowFactors {
+    int32_t P = 0;
+    int32_t Q = 0;
+    float scale = 0.0f;
+};
+
+struct I8ColFactors {
+    int32_t sum = 0;
+    int32_t zp = 0;
+    float scale = 0.0f;
+};
+
+__device__ __forceinline__ I8RowFactors i8_row_factors(const GemmI8Params& q,
+                                                        const int32_t* r_a_b, int row)
+{
+    const int32_t zp = (q.zp_a != nullptr ? q.zp_a[row] : q.zp_a_scalar) + q.a_shift;
+    I8RowFactors f;
+    f.P = zp;
+    f.Q = r_a_b[row] + q.a_shift * q.g.k - q.g.k * zp;
+    f.scale = q.sc_a != nullptr ? q.sc_a[row] : q.sc_a_scalar;
+    return f;
+}
+
+__device__ __forceinline__ I8ColFactors i8_col_factors(const GemmI8Params& q,
+                                                        const int32_t* r_b_b, int col)
+{
+    I8ColFactors f;
+    f.sum = r_b_b[col];
+    f.zp = q.zp_b != nullptr ? q.zp_b[col] : q.zp_b_scalar;
+    f.scale = q.sc_b != nullptr ? q.sc_b[col] : q.sc_b_scalar;
+    return f;
+}
+
 /// The integer GEMM: per-warp value tile from `S`, cp.async ring, k-major panels.
 template <class S, class AElem, bool TransA, bool TransB, bool Dequant>
 __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI8Params q)
@@ -227,22 +262,14 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 int8_t* const rowp = ce + int64_t(gm) * gp.ldc;
                 int8_t* const row8p = rowp + 8 * gp.ldc;
                 const bool lo8 = gm + 8 < M;
-                const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
-                const int32_t P0 = zp0;
-                const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
-                const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
-                const int32_t zp8 =
-                    lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
-                const int32_t P8 = zp8;
-                const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
-                const float sa8 =
-                    lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
-                const auto code = [&](int32_t raw, int32_t P, int32_t Q, int32_t R, int32_t S,
-                                      float sa, float sb, float b, int32_t bi) {
-                    const int32_t v = raw - P * R - Q * S;
-                    float f = float(v) * (sa * sb);
+                const I8RowFactors r0 = i8_row_factors(q, r_a_b, gm);
+                const I8RowFactors r8 = lo8 ? i8_row_factors(q, r_a_b, gm + 8) : I8RowFactors{};
+                const auto code = [&](int32_t raw, const I8RowFactors& rr,
+                                      const I8ColFactors& cc, float b, int32_t bi) {
+                    const int32_t v = raw - rr.P * cc.sum - rr.Q * cc.zp;
+                    float f = float(v) * (rr.scale * cc.scale);
                     if (q.bias_int) {
-                        f += float(bi) * (sa * sb);
+                        f += float(bi) * (rr.scale * cc.scale);
                     } else if (b != 0.0f) {
                         f += b;
                     }
@@ -255,27 +282,22 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                         continue;
                     }
                     const bool hi = gn + 1 < N;
-                    const int32_t R0 = r_b_b[gn];
-                    const int32_t S0 = q.zp_b != nullptr ? q.zp_b[gn] : q.zp_b_scalar;
-                    const float sb0 = q.sc_b != nullptr ? q.sc_b[gn] : q.sc_b_scalar;
-                    const int32_t R1 = hi ? r_b_b[gn + 1] : 0;
-                    const int32_t S1 = hi ? (q.zp_b != nullptr ? q.zp_b[gn + 1] : q.zp_b_scalar) : 0;
-                    const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
+                    const I8ColFactors c0 = i8_col_factors(q, r_b_b, gn);
+                    const I8ColFactors c1 = hi ? i8_col_factors(q, r_b_b, gn + 1) : I8ColFactors{};
                     const float b0 = bias_at(gn);
                     const float b1 = hi ? bias_at(gn + 1) : 0.0f;
                     const int32_t bi0 =
                         q.bias_int ? static_cast<const int32_t*>(q.bias)[gn] : 0;
                     const int32_t bi1 =
                         (q.bias_int && hi) ? static_cast<const int32_t*>(q.bias)[gn + 1] : 0;
-                    rowp[gn] = code(acc[i][j][0], P0, Q0, R0, S0, sa0, sb0, b0, bi0);
+                    rowp[gn] = code(acc[i][j][0], r0, c0, b0, bi0);
                     if (hi) {
-                        rowp[gn + 1] = code(acc[i][j][1], P0, Q0, R1, S1, sa0, sb1, b1, bi1);
+                        rowp[gn + 1] = code(acc[i][j][1], r0, c1, b1, bi1);
                     }
                     if (lo8) {
-                        row8p[gn] = code(acc[i][j][2], P8, Q8, R0, S0, sa8, sb0, b0, bi0);
+                        row8p[gn] = code(acc[i][j][2], r8, c0, b0, bi0);
                         if (hi) {
-                            row8p[gn + 1] =
-                                code(acc[i][j][3], P8, Q8, R1, S1, sa8, sb1, b1, bi1);
+                            row8p[gn + 1] = code(acc[i][j][3], r8, c1, b1, bi1);
                         }
                     }
                 }
@@ -299,16 +321,14 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
         // where the profile said the instructions were: in an int8 GEMM there is
         // one MMA per output element, so every instruction the epilogue spends
         // is one the tensor pipe does not get.
-        const auto vint = [](int32_t raw, int32_t P, int32_t Q, int32_t R, int32_t S, int32_t bias,
-                             bool relu) {
-            int32_t v = raw - P * R - Q * S + bias;
+        const auto vint = [](int32_t raw, const I8RowFactors& rr, const I8ColFactors& cc,
+                             int32_t bias, bool relu) {
+            int32_t v = raw - rr.P * cc.sum - rr.Q * cc.zp + bias;
             if (relu) {
                 v = v < 0 ? 0 : v;
             }
             return v;
         };
-        const int32_t zp_b_scalar = q.zp_b_scalar;
-        const int32_t* const zp_b = q.zp_b;
         const int32_t* const bias32 = static_cast<const int32_t*>(q.bias);
         // The requant's two scale factors are per row and per column as well.
         // A division, not a reciprocal multiply: the CPU oracle divides, and
@@ -325,17 +345,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
             int32_t* const r32 = wide ? c32 + int64_t(gm) * gp.ldc : nullptr;
             int8_t* const rb = wide ? nullptr : c8 + int64_t(gm) * gp.ldc;
             const bool lo8 = gm + 8 < M;
-            // Rows gm and gm+8: two scalars each, and the requant's row factor.
-            const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
-            const int32_t P0 = zp0;
-            const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
-            const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
-            const int32_t zp8 =
-                lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
-            const int32_t P8 = zp8;
-            const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
-            const float sa8 =
-                lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
+            const I8RowFactors r0 = i8_row_factors(q, r_a_b, gm);
+            const I8RowFactors r8 = lo8 ? i8_row_factors(q, r_a_b, gm + 8) : I8RowFactors{};
 #pragma unroll
             for (int j = 0; j < NA; ++j) {
                 const int gn = n_tile + warp_n * WN + j * 8 + cn;
@@ -343,26 +354,21 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                     continue;
                 }
                 const bool hi = gn + 1 < N;
-                // Columns gn and gn+1.
-                const int32_t R0 = r_b_b[gn];
-                const int32_t S0 = zp_b != nullptr ? zp_b[gn] : zp_b_scalar;
+                const I8ColFactors c0 = i8_col_factors(q, r_b_b, gn);
+                const I8ColFactors c1 = hi ? i8_col_factors(q, r_b_b, gn + 1) : I8ColFactors{};
                 const int32_t B0 = bias32 != nullptr ? bias32[gn] : 0;
-                const float sb0 = q.sc_b != nullptr ? q.sc_b[gn] : q.sc_b_scalar;
-                const int32_t R1 = hi ? r_b_b[gn + 1] : 0;
-                const int32_t S1 = hi ? (zp_b != nullptr ? zp_b[gn + 1] : zp_b_scalar) : 0;
                 const int32_t B1 = (hi && bias32 != nullptr) ? bias32[gn + 1] : 0;
-                const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
                 // (s_a * s_b) / s_out, ORT's QLinearConv association.
-                const float m00 = (sa0 * sb0) / rq_out;
-                const float m01 = (sa0 * sb1) / rq_out;
-                const float m80 = (sa8 * sb0) / rq_out;
-                const float m81 = (sa8 * sb1) / rq_out;
+                const float m00 = (r0.scale * c0.scale) / rq_out;
+                const float m01 = (r0.scale * c1.scale) / rq_out;
+                const float m80 = (r8.scale * c0.scale) / rq_out;
+                const float m81 = (r8.scale * c1.scale) / rq_out;
                 if (wide) {
-                    const int32_t v0 = vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu);
-                    const int32_t v1 = hi ? vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu) : 0;
-                    const int32_t v2 = lo8 ? vint(acc[i][j][2], P8, Q8, R0, S0, B0, q.relu) : 0;
+                    const int32_t v0 = vint(acc[i][j][0], r0, c0, B0, q.relu);
+                    const int32_t v1 = hi ? vint(acc[i][j][1], r0, c1, B1, q.relu) : 0;
+                    const int32_t v2 = lo8 ? vint(acc[i][j][2], r8, c0, B0, q.relu) : 0;
                     const int32_t v3 =
-                        (lo8 && hi) ? vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu) : 0;
+                        (lo8 && hi) ? vint(acc[i][j][3], r8, c1, B1, q.relu) : 0;
                     int32_t* const row8 = r32 + 8 * gp.ldc;
                     if (pair32 && hi) {
                         *reinterpret_cast<int2*>(r32 + gn) = make_int2(v0, v1);
@@ -384,35 +390,20 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 } else {
                     // Same factoring, and the requant's per-row and per-column
                     // scales are already resolved above.
-                    const uint8_t b0 = uint8_t(
-                        s8out ?
-                            int32_t(detail::i8_requant<int8_t>(
-                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), m00, rq_zp)) :
-                            int32_t(detail::i8_requant<uint8_t>(
-                                vint(acc[i][j][0], P0, Q0, R0, S0, B0, q.relu), m00, rq_zp)));
+                    const auto rq = [&](int32_t value, float mult) {
+                        return uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
+                                                  value, mult, rq_zp)) :
+                                               int32_t(detail::i8_requant<uint8_t>(
+                                                  value, mult, rq_zp)));
+                    };
+                    const uint8_t b0 = rq(vint(acc[i][j][0], r0, c0, B0, q.relu), m00);
                     const uint8_t b1 =
-                        hi ? uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
-                                                 vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu),
-                                                 m01, rq_zp)) :
-                                             int32_t(detail::i8_requant<uint8_t>(
-                                                 vint(acc[i][j][1], P0, Q0, R1, S1, B1, q.relu),
-                                                 m01, rq_zp))) :
-                             uint8_t(0);
+                        hi ? rq(vint(acc[i][j][1], r0, c1, B1, q.relu), m01) : uint8_t(0);
                     const uint8_t b2 =
-                        lo8 ? uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
-                                                  vint(acc[i][j][2], P8, Q8, R0, S0, B0, q.relu),
-                                                  m80, rq_zp)) :
-                                              int32_t(detail::i8_requant<uint8_t>(
-                                                  vint(acc[i][j][2], P8, Q8, R0, S0, B0, q.relu),
-                                                  m80, rq_zp))) :
-                              uint8_t(0);
-                    const uint8_t b3 =
-                        (lo8 && hi) ?
-                            uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
-                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), m81, rq_zp)) :
-                                            int32_t(detail::i8_requant<uint8_t>(
-                                                vint(acc[i][j][3], P8, Q8, R1, S1, B1, q.relu), m81, rq_zp))) :
-                            uint8_t(0);
+                        lo8 ? rq(vint(acc[i][j][2], r8, c0, B0, q.relu), m80) : uint8_t(0);
+                    const uint8_t b3 = (lo8 && hi) ?
+                                           rq(vint(acc[i][j][3], r8, c1, B1, q.relu), m81) :
+                                           uint8_t(0);
                     int8_t* const row8 = rb + 8 * gp.ldc;
                     if (pair2 && hi) {
                         *reinterpret_cast<uint16_t*>(rb + gn) = uint16_t(b0 | (uint16_t(b1) << 8));
@@ -453,19 +444,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
         float* const rf = wide ? cf + int64_t(gm) * gp.ldc : nullptr;
         __half* const rh = wide ? nullptr : ch + int64_t(gm) * gp.ldc;
         const bool lo8 = gm + 8 < M;
-        // The compensation factored into per-row and per-column scalars, the
-        // form the integer write-back below already uses: `v = raw - P*R - Q*S`
-        // is two IMADs, where the per-element form reloads r_a/r_b and redoes
-        // the whole expression for every output.
-        const int32_t zp0 = (q.zp_a != nullptr ? q.zp_a[gm] : q.zp_a_scalar) + q.a_shift;
-        const int32_t P0 = zp0;
-        const int32_t Q0 = r_a_b[gm] + q.a_shift * gp.k - gp.k * zp0;
-        const float sa0 = q.sc_a != nullptr ? q.sc_a[gm] : q.sc_a_scalar;
-        const int32_t zp8 =
-            lo8 ? (q.zp_a != nullptr ? q.zp_a[gm + 8] : q.zp_a_scalar) + q.a_shift : 0;
-        const int32_t P8 = zp8;
-        const int32_t Q8 = lo8 ? r_a_b[gm + 8] + q.a_shift * gp.k - gp.k * zp8 : 0;
-        const float sa8 = lo8 ? (q.sc_a != nullptr ? q.sc_a[gm + 8] : q.sc_a_scalar) : 0.0f;
+        const I8RowFactors r0 = i8_row_factors(q, r_a_b, gm);
+        const I8RowFactors r8 = lo8 ? i8_row_factors(q, r_a_b, gm + 8) : I8RowFactors{};
         // The bias rides the output's own element type; read it once a column.
         const auto bias_at = [&](int n) -> float {
             if (q.bias == nullptr) {
@@ -479,10 +459,10 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
             }
             return __half2float(static_cast<const __half*>(q.bias)[n]);
         };
-        const auto fval = [&](int32_t raw, int32_t P, int32_t Q, int32_t R, int32_t S, float sa,
-                              float sb, float b) {
-            const int32_t v = raw - P * R - Q * S;
-            float f = float(v) * (sa * sb);
+        const auto fval = [&](int32_t raw, const I8RowFactors& rr, const I8ColFactors& cc,
+                              float b) {
+            const int32_t v = raw - rr.P * cc.sum - rr.Q * cc.zp;
+            float f = float(v) * (rr.scale * cc.scale);
             if (b != 0.0f) {
                 f += b;
             }
@@ -495,19 +475,14 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 continue;
             }
             const bool hi = gn + 1 < N;
-            const int32_t R0 = r_b_b[gn];
-            const int32_t S0 = q.zp_b != nullptr ? q.zp_b[gn] : q.zp_b_scalar;
-            const float sb0 = q.sc_b != nullptr ? q.sc_b[gn] : q.sc_b_scalar;
-            const int32_t R1 = hi ? r_b_b[gn + 1] : 0;
-            const int32_t S1 = hi ? (q.zp_b != nullptr ? q.zp_b[gn + 1] : q.zp_b_scalar) : 0;
-            const float sb1 = hi ? (q.sc_b != nullptr ? q.sc_b[gn + 1] : q.sc_b_scalar) : 0.0f;
+            const I8ColFactors c0 = i8_col_factors(q, r_b_b, gn);
+            const I8ColFactors c1 = hi ? i8_col_factors(q, r_b_b, gn + 1) : I8ColFactors{};
             const float b0 = bias_at(gn);
             const float b1 = hi ? bias_at(gn + 1) : 0.0f;
-            const float f0 = fval(acc[i][j][0], P0, Q0, R0, S0, sa0, sb0, b0);
-            const float f1 = hi ? fval(acc[i][j][1], P0, Q0, R1, S1, sa0, sb1, b1) : 0.0f;
-            const float f2 = lo8 ? fval(acc[i][j][2], P8, Q8, R0, S0, sa8, sb0, b0) : 0.0f;
-            const float f3 =
-                (lo8 && hi) ? fval(acc[i][j][3], P8, Q8, R1, S1, sa8, sb1, b1) : 0.0f;
+            const float f0 = fval(acc[i][j][0], r0, c0, b0);
+            const float f1 = hi ? fval(acc[i][j][1], r0, c1, b1) : 0.0f;
+            const float f2 = lo8 ? fval(acc[i][j][2], r8, c0, b0) : 0.0f;
+            const float f3 = (lo8 && hi) ? fval(acc[i][j][3], r8, c1, b1) : 0.0f;
             if (wide) {
                 float* const row8 = rf + 8 * gp.ldc;
                 if (pair32 && hi) {

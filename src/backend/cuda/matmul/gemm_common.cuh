@@ -119,6 +119,33 @@ namespace detail {
 
 constexpr int kGemmThreads = 128;
 
+/// Reorder the (m, n) tile grid into strips of `Raster` m tiles so the CTAs of
+/// one strip walk n before m and reuse the strip's B panels from L2. A zero
+/// strip leaves the plain order. Explicit grouped coordinates skip this.
+template <int Raster>
+__device__ inline void gemm_raster_tile(int& blk_m, int& blk_n)
+{
+    if constexpr (Raster <= 0) {
+        return;
+    } else {
+        const int bm = int(gridDim.x), bn = int(gridDim.y);
+        const int gsize = Raster * bn;
+        const int full = bm / Raster;
+        const int bid = blk_n * bm + blk_m;
+        if (bid < full * gsize) {
+            const int gid = bid / gsize;
+            const int idx = bid - gid * gsize;
+            blk_m = gid * Raster + idx % Raster;
+            blk_n = idx / Raster;
+        } else {
+            const int rem = bm - full * Raster;
+            const int idx = bid - full * gsize;
+            blk_m = full * Raster + idx % rem;
+            blk_n = idx / rem;
+        }
+    }
+}
+
 /// Shared memory a block can ask for on this class of part (GA10x: 128 KB minus
 /// the L1 carveout). A tile's `blocks` target has to fit under it.
 constexpr int kSmemPerSm = 100 * 1024;
@@ -200,6 +227,15 @@ inline int gemm_copy_width(const void* p, int64_t pitch, int elem_bytes)
         return 4;
     }
     return 0;
+}
+
+/// Resolve `avec`/`bvec` for a call and its legacy all-16-byte `vec` flag.
+template <class Call>
+inline void gemm_resolve_copy_widths(Call& call, int elem_bytes)
+{
+    call.avec = gemm_copy_width(call.a, call.lda, elem_bytes);
+    call.bvec = gemm_copy_width(call.b, call.ldb, elem_bytes);
+    call.vec = (call.avec == 16 && call.bvec == 16) ? 1 : 0;
 }
 
 // ---- split-K --------------------------------------------------------------

@@ -244,24 +244,8 @@ __device__ __forceinline__ void q4_gemm_body(F16Params p, int64_t b_row_blocks, 
     // walk n before m, so the strip's B blocks are the ones still in the cache.
     int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
     int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
-    if constexpr (S::Raster > 0) {
-        if (blk_m_in < 0 && blk_n_in < 0) {
-            const int bm = int(gridDim.x), bn = int(gridDim.y);
-            const int gsize = S::Raster * bn;
-            const int full = bm / S::Raster;
-            const int bid = blk_n * bm + blk_m;
-            if (bid < full * gsize) {
-                const int gid = bid / gsize;
-                const int idx = bid - gid * gsize;
-                blk_m = gid * S::Raster + idx % S::Raster;
-                blk_n = idx / S::Raster;
-            } else {
-                const int rem = bm - full * S::Raster;
-                const int idx = bid - full * gsize;
-                blk_m = full * S::Raster + idx % rem;
-                blk_n = idx / rem;
-            }
-        }
+    if (blk_m_in < 0 && blk_n_in < 0) {
+        detail::gemm_raster_tile<S::Raster>(blk_m, blk_n);
     }
     const int m_tile = blk_m * BM;
     const int n_tile = blk_n * BN;
@@ -531,6 +515,63 @@ template <class S, class Elem, bool TransB> bool q4_grouped_prepare()
     return ok;
 }
 
+/// One k value's rank-1 update from the staged A column `row`.
+template <int BM, int APAD>
+__device__ __forceinline__ void q4_rank1(const float* row, float b, float (&acc)[BM])
+{
+    float av[APAD];
+#pragma unroll
+    for (int m = 0; m < BM; m += 4) {
+        const float4 v = *reinterpret_cast<const float4*>(row + m);
+        av[m] = v.x;
+        av[m + 1] = v.y;
+        av[m + 2] = v.z;
+        av[m + 3] = v.w;
+    }
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        acc[m] = fmaf(av[m], b, acc[m]);
+    }
+}
+
+/// Decode one 32-value block and accumulate its `lim` live values into `acc`.
+template <int BM, int APAD, int KC>
+__device__ __forceinline__ void q4_accum_block(const Q4Block& q, const uint8_t* blk, int kb,
+                                               int lim, DataType fmt,
+                                               const float (&sAt)[KC][APAD], float (&acc)[BM])
+{
+    int kk = 0;
+    for (; kk + 8 <= lim; kk += 8) {
+        float v[8];
+        q4_block8(q, kk, fmt, v);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            q4_rank1<BM, APAD>(sAt[kb + kk + t], v[t], acc);
+        }
+    }
+    for (; kk < lim; ++kk) {
+        q4_rank1<BM, APAD>(sAt[kb + kk], q4_decode1(blk, kk, fmt), acc);
+    }
+}
+
+/// Write a split's partial column of the block weight's narrow loop.
+template <int BM>
+__device__ __forceinline__ void q4_plane_store(const GemmParams& p, int batch, int split, int M,
+                                               int N, int col, const float (&acc)[BM])
+{
+    if (col >= N) {
+        return;
+    }
+    const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
+    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * plane_m * N;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            part[int64_t(m) * N + col] = acc[m];
+        }
+    }
+}
+
 /// The narrow-m GEMV for a block weight: at most sixteen rows, one thread per
 /// column, the weight staged through shared memory as a block stream.
 ///
@@ -618,22 +659,6 @@ void q4_small_nt_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block
         acc[m] = 0.0f;
     }
 
-    const auto rank1 = [&](int kk, float b) {
-        float av[APAD];
-#pragma unroll
-        for (int m = 0; m < BM; m += 4) {
-            const float4 v = *reinterpret_cast<const float4*>(&sAt[kk][m]);
-            av[m] = v.x;
-            av[m + 1] = v.y;
-            av[m + 2] = v.z;
-            av[m + 3] = v.w;
-        }
-#pragma unroll
-        for (int m = 0; m < BM; ++m) {
-            acc[m] = fmaf(av[m], b, acc[m]);
-        }
-    };
-
     for (int k0 = k_begin; k0 < k_end; k0 += KC) {
         const int kc = min(KC, k_end - k0);
         const int nblk = (kc + 31) >> 5;
@@ -679,33 +704,11 @@ void q4_small_nt_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, int block
             const uint8_t* blk = sb + b * block_bytes;
             Q4Block q;
             q4_load_block(blk, fmt, q);
-            const int lim = min(32, kc - b * 32);
-            int kk = 0;
-            for (; kk + 8 <= lim; kk += 8) {
-                float v[8];
-                q4_block8(q, kk, fmt, v);
-#pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    rank1(b * 32 + kk + t, v[t]);
-                }
-            }
-            for (; kk < lim; ++kk) {
-                rank1(b * 32 + kk, q4_decode1(blk, kk, fmt));
-            }
+            q4_accum_block<BM, APAD>(q, blk, b * 32, min(32, kc - b * 32), fmt, sAt, acc);
         }
     }
 
-    if (c0 + tid >= N) {
-        return;
-    }
-    const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
-    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * plane_m * N;
-#pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        if (m < M) {
-            part[int64_t(m) * N + c0 + tid] = acc[m];
-        }
-    }
+    q4_plane_store<BM>(p, batch, split, M, N, c0 + tid, acc);
 }
 
 /// The route this file shipped first, kept as the bench's arm: each thread
@@ -753,22 +756,6 @@ void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, in
         acc[m] = 0.0f;
     }
 
-    const auto rank1 = [&](int kk, float b) {
-        float av[APAD];
-#pragma unroll
-        for (int m = 0; m < BM; m += 4) {
-            const float4 v = *reinterpret_cast<const float4*>(&sAt[kk][m]);
-            av[m] = v.x;
-            av[m + 1] = v.y;
-            av[m + 2] = v.z;
-            av[m + 3] = v.w;
-        }
-#pragma unroll
-        for (int m = 0; m < BM; ++m) {
-            acc[m] = fmaf(av[m], b, acc[m]);
-        }
-    };
-
     for (int k0 = k_begin; k0 < k_end; k0 += KC) {
         const int kc = min(KC, k_end - k0);
         __syncthreads();
@@ -790,36 +777,12 @@ void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, in
             nblk = b + 1;
         }
         for (int b = 0; b < nblk; ++b) {
-            const int kb = b * 32;
-            const uint8_t* blk = bbase + int64_t(b) * block_bytes;
-            const Q4Block& cur = qb[b];
-            const int lim = min(32, kc - kb);
-            int kk = 0;
-            for (; kk + 8 <= lim; kk += 8) {
-                float v[8];
-                q4_block8(cur, kk, fmt, v);
-#pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    rank1(kb + kk + t, v[t]);
-                }
-            }
-            for (; kk < lim; ++kk) {
-                rank1(kb + kk, q4_decode1(blk, kk, fmt));
-            }
+            q4_accum_block<BM, APAD>(qb[b], bbase + int64_t(b) * block_bytes, b * 32,
+                                     min(32, kc - b * 32), fmt, sAt, acc);
         }
     }
 
-    const int64_t plane_m = p.split_plane_ld > 0 ? p.split_plane_ld : M;
-    float* part = p.partial + (int64_t(batch) * p.k_splits + split) * plane_m * N;
-    if (col >= N) {
-        return;
-    }
-#pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        if (m < M) {
-            part[int64_t(m) * N + col] = acc[m];
-        }
-    }
+    q4_plane_store<BM>(p, batch, split, M, N, col, acc);
 }
 
 /// The dynamic shared memory opt-in, once per (element type, pose).

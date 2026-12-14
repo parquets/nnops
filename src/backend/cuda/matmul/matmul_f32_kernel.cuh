@@ -119,24 +119,8 @@ __device__ __forceinline__ void f32_gemm_body(F32Params p, int blk_m_in = -1,
     // B panels are the ones still in the cache.
     int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
     int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
-    if constexpr (S::Raster > 0) {
-        if (blk_m_in < 0 && blk_n_in < 0) {
-            const int bm = int(gridDim.x), bn = int(gridDim.y);
-            const int gsize = S::Raster * bn;
-            const int full = bm / S::Raster;
-            const int bid = blk_n * bm + blk_m;
-            if (bid < full * gsize) {
-                const int gid = bid / gsize;
-                const int idx = bid - gid * gsize;
-                blk_m = gid * S::Raster + idx % S::Raster;
-                blk_n = idx / S::Raster;
-            } else {
-                const int rem = bm - full * S::Raster;
-                const int idx = bid - full * gsize;
-                blk_m = full * S::Raster + idx % rem;
-                blk_n = idx / rem;
-            }
-        }
+    if (blk_m_in < 0 && blk_n_in < 0) {
+        detail::gemm_raster_tile<S::Raster>(blk_m, blk_n);
     }
     const int m_tile = blk_m * BM;
     const int n_tile = blk_n * BN;
@@ -401,56 +385,10 @@ __device__ __forceinline__ void f32_gemm_body(F32Params p, int blk_m_in = -1,
         return;
     }
 
-    switch (epi.type) {
-    case EpilogueActivateType::None:
-        f32_gemm_writeback<S, TransA, EpilogueTag::None>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                         epi);
-        break;
-    case EpilogueActivateType::Relu:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Relu>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                         epi);
-        break;
-    case EpilogueActivateType::Gelu:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Gelu>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                         epi);
-        break;
-    case EpilogueActivateType::GeluExact:
-        f32_gemm_writeback<S, TransA, EpilogueTag::GeluExact>(p, acc, m_tile, n_tile, row0, col0,
-                                                              C, epi);
-        break;
-    case EpilogueActivateType::HardSwish:
-        f32_gemm_writeback<S, TransA, EpilogueTag::HardSwish>(p, acc, m_tile, n_tile, row0, col0,
-                                                              C, epi);
-        break;
-    case EpilogueActivateType::Silu:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Silu>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                         epi);
-        break;
-    case EpilogueActivateType::Sigmoid:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Sigmoid>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                            epi);
-        break;
-    case EpilogueActivateType::Relu6:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Relu6>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                          epi);
-        break;
-    case EpilogueActivateType::Tanh:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Tanh>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                         epi);
-        break;
-    case EpilogueActivateType::LeakyRelu:
-        f32_gemm_writeback<S, TransA, EpilogueTag::LeakyRelu>(p, acc, m_tile, n_tile, row0, col0,
-                                                              C, epi);
-        break;
-    case EpilogueActivateType::Elu:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Elu>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                        epi);
-        break;
-    default:
-        f32_gemm_writeback<S, TransA, EpilogueTag::Generic>(p, acc, m_tile, n_tile, row0, col0, C,
-                                                            epi);
-        break;
-    }
+#define NNOPS_F32_WB(tag) \
+    f32_gemm_writeback<S, TransA, EpilogueTag::tag>(p, acc, m_tile, n_tile, row0, col0, C, epi)
+    NNOPS_EPILOGUE_SWITCH(epi.type, NNOPS_F32_WB);
+#undef NNOPS_F32_WB
 }
 
 template <class S, bool TransA, bool TransB>
@@ -702,44 +640,10 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
         constexpr int kThreads = 256;
         const int64_t plane = int64_t(call.m) * call.n;
         const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), 1, 1);
-        switch (q.epi.type) {
-        case EpilogueActivateType::None:
-            f32_gemm_reduce_kernel<EpilogueTag::None><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Relu:
-            f32_gemm_reduce_kernel<EpilogueTag::Relu><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Gelu:
-            f32_gemm_reduce_kernel<EpilogueTag::Gelu><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::GeluExact:
-            f32_gemm_reduce_kernel<EpilogueTag::GeluExact><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::HardSwish:
-            f32_gemm_reduce_kernel<EpilogueTag::HardSwish><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Silu:
-            f32_gemm_reduce_kernel<EpilogueTag::Silu><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Sigmoid:
-            f32_gemm_reduce_kernel<EpilogueTag::Sigmoid><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Relu6:
-            f32_gemm_reduce_kernel<EpilogueTag::Relu6><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Tanh:
-            f32_gemm_reduce_kernel<EpilogueTag::Tanh><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::LeakyRelu:
-            f32_gemm_reduce_kernel<EpilogueTag::LeakyRelu><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        case EpilogueActivateType::Elu:
-            f32_gemm_reduce_kernel<EpilogueTag::Elu><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        default:
-            f32_gemm_reduce_kernel<EpilogueTag::Generic><<<rgrid, kThreads, 0, stream>>>(q, splits);
-            break;
-        }
+#define NNOPS_F32_REDUCE(tag) \
+    f32_gemm_reduce_kernel<EpilogueTag::tag><<<rgrid, kThreads, 0, stream>>>(q, splits)
+        NNOPS_EPILOGUE_SWITCH(q.epi.type, NNOPS_F32_REDUCE);
+#undef NNOPS_F32_REDUCE
         detail::gemm_workspace_free(partial_ws, stream);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess && std::getenv("NNOPS_GEMM_LOG") != nullptr) {

@@ -101,12 +101,29 @@ inline bool q4_narrow_applies(const Q4Call& call)
            call.gemm.k >= 1024 && call.gemm.n >= 1;
 }
 
+/// One grouped tile launch for the block weight.
+template <class S>
+bool q4_launch_grouped(const F16Params& q, const Q4Call& call, const GemmGroupEntry* group,
+                       int experts, const int32_t* off, int32_t* mt_off, int arm,
+                       cudaStream_t stream)
+{
+    const dim3 grid(unsigned((q.m + S::BM - 1) / S::BM + experts),
+                    unsigned((q.n + S::BN - 1) / S::BN), unsigned(q.split_k));
+    if (grid.y > 65535 || grid.z > 65535 || !q4_grouped_prepare<S, __half, true>()) {
+        return false;
+    }
+    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
+    q4_gemm_grouped_kernel<S, __half, true>
+        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, call.b_row_blocks, call.fmt, arm,
+                                                      mt_off, experts);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 } // namespace
 
 bool q4_grouped_call(const Q4Call& call_in, const GemmGroupEntry* group, int experts,
                      const int32_t* off, int32_t* mt_off, cudaStream_t stream)
 {
-    using S = Q4Tile;
     if (group == nullptr || off == nullptr || mt_off == nullptr || experts <= 0 ||
         call_in.gemm.m <= 0 || call_in.gemm.n <= 0 || call_in.gemm.k <= 0 ||
         call_in.gemm.trans_a || !call_in.gemm.trans_b || call_in.gemm.bf16) {
@@ -116,40 +133,18 @@ bool q4_grouped_call(const Q4Call& call_in, const GemmGroupEntry* group, int exp
         call_in.fmt != int(DataType::q8_0)) {
         return false;
     }
-    const int splits = call_in.gemm.k_splits > 0 ? call_in.gemm.k_splits : 1;
-    const dim3 grid(unsigned((call_in.gemm.m + S::BM - 1) / S::BM + experts),
-                    unsigned((call_in.gemm.n + S::BN - 1) / S::BN), unsigned(splits));
-    if (grid.y > 65535 || grid.z > 65535) {
-        return false;
-    }
-    if (!q4_grouped_prepare<S, __half, true>()) {
-        return false;
-    }
     F16Params q = f16_params_from(call_in.gemm);
     q.epi.act_lut = gelu_phi_lut();
-    q.split_k = splits;
+    q.split_k = call_in.gemm.k_splits > 0 ? call_in.gemm.k_splits : 1;
     const int arm = ::nnops::detail::cuda_q4_fill.load(std::memory_order_relaxed);
 
     // A thin average route count takes the 32x64 row, as on the dense f16
     // route: half the m waste and a fifth resident CTA.
-    if (call_in.gemm.m <= 16 * experts) {
-        using D = TileThin;
-        const dim3 dgrid(unsigned((call_in.gemm.m + D::BM - 1) / D::BM + experts),
-                         unsigned((call_in.gemm.n + D::BN - 1) / D::BN), unsigned(splits));
-        if (dgrid.y <= 65535 && dgrid.z <= 65535 && q4_grouped_prepare<D, __half, true>()) {
-            moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, D::BM);
-            q4_gemm_grouped_kernel<D, __half, true>
-                <<<dgrid, D::threads, D::kSmemBytes, stream>>>(q, group, call_in.b_row_blocks,
-                                                               call_in.fmt, arm, mt_off, experts);
-            return cudaGetLastError() == cudaSuccess;
-        }
+    if (call_in.gemm.m <= 16 * experts &&
+        q4_launch_grouped<TileThin>(q, call_in, group, experts, off, mt_off, arm, stream)) {
+        return true;
     }
-
-    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
-    q4_gemm_grouped_kernel<S, __half, true>
-        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, call_in.b_row_blocks,
-                                                      call_in.fmt, arm, mt_off, experts);
-    return cudaGetLastError() == cudaSuccess;
+    return q4_launch_grouped<Q4Tile>(q, call_in, group, experts, off, mt_off, arm, stream);
 }
 
 bool q4_dense_call(const Q4Call& call_in, cudaStream_t stream)

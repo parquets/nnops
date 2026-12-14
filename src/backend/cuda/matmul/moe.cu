@@ -313,6 +313,42 @@ struct MoeStage {
     void* acc = nullptr; ///< the fold plane's uniform base
 };
 
+/// Fill the shared dense call block of any grouped engine (`Q4Call` wraps the
+/// block in `gemm`; the dense calls inherit it) from a stage.
+template <class Call>
+void moe_fill_call(Call& f, const MoeStage& s)
+{
+    GemmParams* base;
+    if constexpr (requires { f.gemm; }) {
+        base = &f.gemm;
+    } else {
+        base = &f;
+    }
+    GemmParams& g = *base;
+    g.m = static_cast<int>(s.m);
+    g.a = s.a;
+    g.b = s.b;
+    g.c = s.c;
+    g.n = static_cast<int>(s.n);
+    g.k = static_cast<int>(s.k);
+    g.lda = s.lda;
+    g.ldb = s.ldb;
+    g.ldc = s.ldc;
+    g.partial = s.splits > 1 ? static_cast<float*>(s.partial) : nullptr;
+    g.k_splits = s.splits;
+    g.split_plane_ld = s.splits > 1 ? s.m : 0;
+    g.epi = gemm_epilogue(s.ep);
+    g.epi.alpha = 1.0f;
+    g.epi.beta = 0.0f;
+    if constexpr (requires { f.trans_a; }) {
+        f.trans_a = false;
+        f.trans_b = true;
+    } else {
+        f.gemm.trans_a = false;
+        f.gemm.trans_b = true;
+    }
+}
+
 /// Sum a stage's k slices and write its destination through the epilogue. A
 /// no-op when the stage did not cut its reduction.
 inline Status moe_reduce_stage(DataType dt, const MoeStage& s, int experts, const int32_t* off,
@@ -341,100 +377,36 @@ inline Status moe_grouped_stage(DataType dt, const MoeStage& s, const GemmGroupE
         return Status::unsupported;
     }
     const bool packed = is_block_packed_dtype(s.wdt);
+    bool ok = false;
+    bool half_plane = false;
     if (packed) {
         if (dt != DataType::f16) {
             return Status::unsupported;
         }
         Q4Call q;
-        q.gemm.m = static_cast<int>(s.m);
-        q.gemm.a = s.a;
-        q.gemm.b = s.b;
-        q.gemm.c = s.c;
-        q.gemm.n = static_cast<int>(s.n);
-        q.gemm.k = static_cast<int>(s.k);
-        q.gemm.lda = s.lda;
-        q.gemm.ldb = s.ldb;
-        q.gemm.ldc = s.ldc;
-        q.gemm.partial = s.splits > 1 ? static_cast<float*>(s.partial) : nullptr;
-        q.gemm.k_splits = s.splits;
-        q.gemm.split_plane_ld = s.splits > 1 ? s.m : 0;
-        q.gemm.epi = gemm_epilogue(s.ep);
-        q.gemm.epi.alpha = 1.0f;
-        q.gemm.epi.beta = 0.0f;
-        q.gemm.trans_a = false;
-        q.gemm.trans_b = true;
+        moe_fill_call(q, s);
         q.b_row_blocks = s.ldb;
         q.fmt = static_cast<int>(s.wdt);
-        if (!q4_grouped_call(q, group, experts, off, mt_off, stream)) {
-            return Status::unsupported;
-        }
-        Status st = cuda_launch_status();
-        if (is_ok(st)) {
-            // The w4a16 tile accumulates in f32, so its plane is f32.
-            st = moe_reduce_stage(dt, s, experts, off, /*half_plane=*/false, stream);
-        }
-        return st;
-    }
-    if (s.wdt != dt) {
+        ok = q4_grouped_call(q, group, experts, off, mt_off, stream);
+    } else if (s.wdt != dt) {
         return Status::unsupported;
-    }
-    if (dt == DataType::f32) {
+    } else if (dt == DataType::f32) {
         F32Call f;
-        f.m = static_cast<int>(s.m);
-        f.a = s.a;
-        f.b = s.b;
-        f.c = s.c;
-        f.n = static_cast<int>(s.n);
-        f.k = static_cast<int>(s.k);
-        f.lda = s.lda;
-        f.ldb = s.ldb;
-        f.ldc = s.ldc;
-        f.partial = s.splits > 1 ? static_cast<float*>(s.partial) : nullptr;
-        f.k_splits = s.splits;
-        f.split_plane_ld = s.splits > 1 ? s.m : 0;
-        f.epi = gemm_epilogue(s.ep);
-        f.epi.alpha = 1.0f;
-        f.epi.beta = 0.0f;
-        f.trans_a = false;
-        f.trans_b = true;
-        if (!f32_grouped_call(f, group, experts, off, mt_off, stream)) {
-            return Status::unsupported;
-        }
-        Status st = cuda_launch_status();
-        if (is_ok(st)) {
-            st = moe_reduce_stage(dt, s, experts, off, /*half_plane=*/false, stream);
-        }
-        return st;
+        moe_fill_call(f, s);
+        ok = f32_grouped_call(f, group, experts, off, mt_off, stream);
+    } else {
+        F16Call f;
+        moe_fill_call(f, s);
+        f.chunk_tiles = s.chunk_tiles;
+        ok = f16_grouped_call(f, group, experts, off, mt_off, stream);
+        // The f16 tile accumulates in halves, so its plane is halves.
+        half_plane = true;
     }
-    F16Call f;
-    f.m = static_cast<int>(s.m);
-    f.a = s.a;
-    f.b = s.b;
-    f.c = s.c;
-    f.n = static_cast<int>(s.n);
-    f.k = static_cast<int>(s.k);
-    f.lda = s.lda;
-    f.ldb = s.ldb;
-    f.ldc = s.ldc;
-    f.partial = s.splits > 1 ? static_cast<float*>(s.partial) : nullptr;
-    f.k_splits = s.splits;
-    f.split_plane_ld = s.splits > 1 ? s.m : 0;
-    f.chunk_tiles = s.chunk_tiles;
-    f.epi = gemm_epilogue(s.ep);
-    f.epi.alpha = 1.0f;
-    f.epi.beta = 0.0f;
-    f.trans_a = false;
-    f.trans_b = true;
-    if (!f16_grouped_call(f, group, experts, off, mt_off, stream)) {
+    if (!ok) {
         return Status::unsupported;
     }
     Status st = cuda_launch_status();
-    if (is_ok(st)) {
-        // The f16 tile accumulates in halves, so the plane is halves and the
-        // reduce widens each before adding.
-        st = moe_reduce_stage(dt, s, experts, off, /*half_plane=*/true, stream);
-    }
-    return st;
+    return is_ok(st) ? moe_reduce_stage(dt, s, experts, off, half_plane, stream) : st;
 }
 
 /// The k slices a grouped stage cuts. Two reasons: a starved grid fills the
@@ -773,60 +745,38 @@ Status moe_cuda_impl(const MoEAttributes& attrs, TensorView& output,
     const int group_blocks = static_cast<int>((E + kMoeThreads - 1) / kMoeThreads);
 
     if (is_ok(st)) {
+        const auto launch_group = [&](const uint8_t* a_base, const uint8_t* w_base,
+                                      const uint8_t* bias_base, uint8_t* c_base,
+                                      GemmGroupEntry* out, int64_t width, int64_t a_ld,
+                                      int64_t c_ld, int64_t w_pitch, int64_t bias_ld, int splits,
+                                      int64_t elem, int chunk) {
+            MoeGroupSpec g;
+            g.off = off;
+            g.a_base = a_base;
+            g.w_base = w_base;
+            g.bias_base = bias_base;
+            g.c_base = c_base;
+            g.out = out;
+            g.partial = splits > 1 ? static_cast<uint8_t*>(plane) : nullptr;
+            g.partial_row_bytes = width * elem;
+            g.acc = chunk > 0 ? static_cast<uint8_t*>(plane) : nullptr;
+            g.acc_row_bytes = width * 2;
+            g.a_ld = a_ld;
+            g.c_ld = c_ld;
+            g.w_expert_bytes = width * w_pitch;
+            g.bias_expert_stride = bias_ld;
+            g.esz = esz;
+            moe_group_kernel<<<group_blocks, kMoeThreads, 0, stream>>>(g, static_cast<int>(E));
+        };
         // FC1 (gate) and, on the Separate layout, FC3 (value).
-        MoeGroupSpec s1;
-        s1.off = off;
-        s1.a_base = a1;
-        s1.w_base = fc1_base;
-        s1.bias_base = fc1b_base;
-        s1.c_base = c1;
-        s1.out = group1;
-        s1.partial = splits1 > 1 ? static_cast<uint8_t*>(plane) : nullptr;
-        s1.partial_row_bytes = fc1_out * elem1;
-        s1.acc = chunk1 > 0 ? static_cast<uint8_t*>(plane) : nullptr;
-        s1.acc_row_bytes = fc1_out * 2;
-        s1.a_ld = H;
-        s1.c_ld = ld1;
-        s1.w_expert_bytes = fc1_out * fc1_pitch;
-        s1.bias_expert_stride = fc1b_ld;
-        s1.esz = esz;
-        moe_group_kernel<<<group_blocks, kMoeThreads, 0, stream>>>(s1, static_cast<int>(E));
+        launch_group(a1, fc1_base, fc1b_base, c1, group1, fc1_out, H, ld1, fc1_pitch, fc1b_ld,
+                     splits1, elem1, chunk1);
         if (separate) {
-            MoeGroupSpec s3;
-            s3.off = off;
-            s3.a_base = a1;
-            s3.w_base = fc3_base;
-            s3.bias_base = fc3b_base;
-            s3.c_base = reinterpret_cast<uint8_t*>(values);
-            s3.out = group3;
-            s3.partial = splits3 > 1 ? static_cast<uint8_t*>(plane) : nullptr;
-            s3.partial_row_bytes = I * elem3;
-            s3.acc = chunk3 > 0 ? static_cast<uint8_t*>(plane) : nullptr;
-            s3.acc_row_bytes = I * 2;
-            s3.a_ld = H;
-            s3.c_ld = I;
-            s3.w_expert_bytes = I * fc3_pitch;
-            s3.bias_expert_stride = fc3b_ld;
-            s3.esz = esz;
-            moe_group_kernel<<<group_blocks, kMoeThreads, 0, stream>>>(s3, static_cast<int>(E));
+            launch_group(a1, fc3_base, fc3b_base, reinterpret_cast<uint8_t*>(values), group3, I, H,
+                         I, fc3_pitch, fc3b_ld, splits3, elem3, chunk3);
         }
-        MoeGroupSpec s2;
-        s2.off = off;
-        s2.a_base = a2;
-        s2.w_base = fc2_base;
-        s2.bias_base = fc2b_base;
-        s2.c_base = c2;
-        s2.out = group2;
-        s2.partial = splits2 > 1 ? static_cast<uint8_t*>(plane) : nullptr;
-        s2.partial_row_bytes = H * elem2;
-        s2.acc = chunk2 > 0 ? static_cast<uint8_t*>(plane) : nullptr;
-        s2.acc_row_bytes = H * 2;
-        s2.a_ld = ld2;
-        s2.c_ld = H;
-        s2.w_expert_bytes = H * fc2_pitch;
-        s2.bias_expert_stride = fc2b_ld;
-        s2.esz = esz;
-        moe_group_kernel<<<group_blocks, kMoeThreads, 0, stream>>>(s2, static_cast<int>(E));
+        launch_group(a2, fc2_base, fc2b_base, c2, group2, H, ld2, H, fc2_pitch, fc2b_ld, splits2,
+                     elem2, chunk2);
         st = cuda_launch_status();
     }
 

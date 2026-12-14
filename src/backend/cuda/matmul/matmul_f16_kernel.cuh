@@ -402,56 +402,11 @@ __device__ __forceinline__ void f16_gemm_epilogue(const F16Params& p, Elem* cons
                                                   int lane, Elem* const C,
                                                   const GemmEpilogue& epi, const AccRead& acc)
 {
-    switch (epi.type) {
-    case EpilogueActivateType::None:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::None>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Relu:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Relu>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Gelu:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Gelu>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::GeluExact:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::GeluExact>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::HardSwish:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::HardSwish>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Silu:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Silu>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Sigmoid:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Sigmoid>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Relu6:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Relu6>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Tanh:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Tanh>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::LeakyRelu:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::LeakyRelu>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    case EpilogueActivateType::Elu:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Elu>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    default:
-        f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::Generic>(
-            p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc);
-        break;
-    }
+#define NNOPS_F16_WB(tag) \
+    f16_gemm_writeback<S, Elem, AccRead, EpilogueTag::tag>( \
+        p, smem, m_tile, n_tile, warp_m, warp_n, lane, C, epi, acc)
+    NNOPS_EPILOGUE_SWITCH(epi.type, NNOPS_F16_WB);
+#undef NNOPS_F16_WB
 }
 
 /// The epilogue, built after the mainloop: the residual is this slice's, so it
@@ -874,56 +829,11 @@ __device__ __forceinline__ void f16_gemm_finish_pipe(const F16Params& p, Elem* c
         const int r1 = (r0 + kStageRows < S::BM) ? r0 + kStageRows : S::BM;
         f16_stage_acc<S, Elem>(stage, warp_m, warp_n, lane, acc, r0, r1);
         __syncthreads();
-        switch (epi.type) {
-        case EpilogueActivateType::None:
-            f16_drain_stage<S, Elem, EpilogueTag::None>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                        r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Relu:
-            f16_drain_stage<S, Elem, EpilogueTag::Relu>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                        r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Gelu:
-            f16_drain_stage<S, Elem, EpilogueTag::Gelu>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                        r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::GeluExact:
-            f16_drain_stage<S, Elem, EpilogueTag::GeluExact>(p, stage, m_tile, n_tile, C, epi,
-                                                             plane, r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::HardSwish:
-            f16_drain_stage<S, Elem, EpilogueTag::HardSwish>(p, stage, m_tile, n_tile, C, epi,
-                                                             plane, r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Silu:
-            f16_drain_stage<S, Elem, EpilogueTag::Silu>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                        r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Sigmoid:
-            f16_drain_stage<S, Elem, EpilogueTag::Sigmoid>(p, stage, m_tile, n_tile, C, epi,
-                                                           plane, r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Relu6:
-            f16_drain_stage<S, Elem, EpilogueTag::Relu6>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                         r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Tanh:
-            f16_drain_stage<S, Elem, EpilogueTag::Tanh>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                        r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::LeakyRelu:
-            f16_drain_stage<S, Elem, EpilogueTag::LeakyRelu>(p, stage, m_tile, n_tile, C, epi,
-                                                             plane, r0, r1, M, N, tid);
-            break;
-        case EpilogueActivateType::Elu:
-            f16_drain_stage<S, Elem, EpilogueTag::Elu>(p, stage, m_tile, n_tile, C, epi, plane,
-                                                       r0, r1, M, N, tid);
-            break;
-        default:
-            f16_drain_stage<S, Elem, EpilogueTag::Generic>(p, stage, m_tile, n_tile, C, epi,
-                                                           plane, r0, r1, M, N, tid);
-            break;
-        }
+#define NNOPS_F16_DRAIN(tag) \
+    f16_drain_stage<S, Elem, EpilogueTag::tag>(p, stage, m_tile, n_tile, C, epi, plane, r0, r1, \
+                                               M, N, tid)
+        NNOPS_EPILOGUE_SWITCH(epi.type, NNOPS_F16_DRAIN);
+#undef NNOPS_F16_DRAIN
         __syncthreads();
     }
 }
@@ -983,24 +893,8 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p, int blk_m_in =
     // B panels are the ones still in the cache (the f32 engine's scheme).
     int blk_m = (blk_m_in >= 0) ? blk_m_in : int(blockIdx.x);
     int blk_n = (blk_n_in >= 0) ? blk_n_in : int(blockIdx.y);
-    if constexpr (S::Raster > 0) {
-        if (blk_m_in < 0 && blk_n_in < 0) {
-            const int bm = int(gridDim.x), bn = int(gridDim.y);
-            const int gsize = S::Raster * bn;
-            const int full = bm / S::Raster;
-            const int bid = blk_n * bm + blk_m;
-            if (bid < full * gsize) {
-                const int gid = bid / gsize;
-                const int idx = bid - gid * gsize;
-                blk_m = gid * S::Raster + idx % S::Raster;
-                blk_n = idx / S::Raster;
-            } else {
-                const int rem = bm - full * S::Raster;
-                const int idx = bid - full * gsize;
-                blk_m = full * S::Raster + idx % rem;
-                blk_n = idx / rem;
-            }
-        }
+    if (blk_m_in < 0 && blk_n_in < 0) {
+        detail::gemm_raster_tile<S::Raster>(blk_m, blk_n);
     }
     const int M = int(p.m), N = int(p.n), K = int(p.k);
     // A tile that would end past the operand is moved back to end on the
@@ -2096,44 +1990,10 @@ template <class S, class Elem, bool Pipe = false> bool f16_run(const F16Call& ca
         // every batch itself, so a y axis would only repeat the work. Only
         // reached when the serial close could not be set up.
         const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), 1, 1);
-        switch (q.epi.type) {
-        case EpilogueActivateType::None:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::None><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Relu:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Relu><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Gelu:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Gelu><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::GeluExact:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::GeluExact><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::HardSwish:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::HardSwish><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Silu:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Silu><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Sigmoid:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Sigmoid><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Relu6:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Relu6><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Tanh:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Tanh><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::LeakyRelu:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::LeakyRelu><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        case EpilogueActivateType::Elu:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Elu><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        default:
-            f16_gemm_reduce_kernel<Elem, EpilogueTag::Generic><<<rgrid, kThreads, 0, stream>>>(q);
-            break;
-        }
+#define NNOPS_F16_REDUCE(tag) \
+    f16_gemm_reduce_kernel<Elem, EpilogueTag::tag><<<rgrid, kThreads, 0, stream>>>(q)
+        NNOPS_EPILOGUE_SWITCH(q.epi.type, NNOPS_F16_REDUCE);
+#undef NNOPS_F16_REDUCE
         detail::gemm_workspace_free(partial_ws, stream);
         return cudaGetLastError() == cudaSuccess;
     }

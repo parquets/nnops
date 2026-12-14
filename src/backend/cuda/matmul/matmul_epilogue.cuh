@@ -253,4 +253,24 @@ __device__ __forceinline__ float gemm_epilogue_element(const GemmEpilogue& e, fl
     return x;
 }
 
+/// Expand the epilogue dispatch switch over every tag. `BODY(name)` is invoked
+/// once per arm with an `EpilogueTag::name` literal (and `Generic` as the
+/// default), so each engine names only the call it makes rather than repeating
+/// the twelve-arm switch.
+#define NNOPS_EPILOGUE_SWITCH(type_expr, BODY)                       \
+    switch (type_expr) {                                             \
+    case EpilogueActivateType::None: BODY(None); break;              \
+    case EpilogueActivateType::Relu: BODY(Relu); break;              \
+    case EpilogueActivateType::Relu6: BODY(Relu6); break;            \
+    case EpilogueActivateType::Gelu: BODY(Gelu); break;              \
+    case EpilogueActivateType::GeluExact: BODY(GeluExact); break;    \
+    case EpilogueActivateType::HardSwish: BODY(HardSwish); break;    \
+    case EpilogueActivateType::Silu: BODY(Silu); break;              \
+    case EpilogueActivateType::Sigmoid: BODY(Sigmoid); break;        \
+    case EpilogueActivateType::Tanh: BODY(Tanh); break;              \
+    case EpilogueActivateType::LeakyRelu: BODY(LeakyRelu); break;    \
+    case EpilogueActivateType::Elu: BODY(Elu); break;                \
+    default: BODY(Generic); break;                                   \
+    }
+
 } // namespace nnops::backend::cuda
