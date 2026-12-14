@@ -13,6 +13,7 @@
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "cuda_common.cuh"
+#include "quant_math.cuh"
 #include "backend/cuda/common/workspace.hpp"
 
 #include <type_traits>
@@ -25,16 +26,11 @@ template <class TIn, class TOut>
 __global__ void quantize_activation_kernel(const TIn* __restrict__ src,
                                            TOut* __restrict__ dst, int64_t n,
                                            float inv_scale, int32_t zero) {
-    constexpr bool kU8 = std::is_same_v<TOut, uint8_t>;
-    constexpr int32_t kLo = kU8 ? 0 : -128;
-    constexpr int32_t kHi = kU8 ? 255 : 127;
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
     }
-    int32_t q = int32_t(rintf(elem_to_float(src[i]) * inv_scale)) + zero;
-    q = q < kLo ? kLo : (q > kHi ? kHi : q);
-    dst[i] = TOut(q);
+    dst[i] = quantize_round<TOut>(elem_to_float(src[i]), inv_scale, float(zero));
 }
 
 template <class TIn>

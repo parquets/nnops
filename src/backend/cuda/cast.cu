@@ -154,7 +154,7 @@ Status cast_run(const TensorView& in, TensorView& out, const CastGeom& g, cudaSt
 {
     cast_scalar_kernel<S, D><<<g.grid, kThreads, 0, stream>>>(in.ptr<S>(), out.ptr<D>(), g.rows,
                                                               g.cols, g.in_ld, g.out_ld);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class S>
@@ -167,7 +167,7 @@ Status cast_from(DataType dst, const TensorView& in, TensorView& out, const Cast
             if constexpr (sizeof(S) == 2 && !std::is_same_v<S, int16_t>) {
                 cast_f32_widen_kernel<S><<<g.grid, kThreads, 0, stream>>>(
                     in.ptr<S>(), out.ptr<float>(), g.rows, g.cols, g.in_ld, g.out_ld);
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
         return cast_run<S, float>(in, out, g, stream);
@@ -175,14 +175,14 @@ Status cast_from(DataType dst, const TensorView& in, TensorView& out, const Cast
         if constexpr (std::is_same_v<S, float>) {
             cast_f32_narrow_kernel<__half><<<g.grid, kThreads, 0, stream>>>(
                 in.ptr<float>(), out.ptr<__half>(), g.rows, g.cols, g.in_ld, g.out_ld);
-            return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+            return cuda_launch_status();
         }
         return cast_run<S, __half>(in, out, g, stream);
     case DataType::bf16:
         if constexpr (std::is_same_v<S, float>) {
             cast_f32_narrow_kernel<__nv_bfloat16><<<g.grid, kThreads, 0, stream>>>(
                 in.ptr<float>(), out.ptr<__nv_bfloat16>(), g.rows, g.cols, g.in_ld, g.out_ld);
-            return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+            return cuda_launch_status();
         }
         return cast_run<S, __nv_bfloat16>(in, out, g, stream);
     case DataType::s32:
@@ -208,24 +208,9 @@ Status cast_cuda(const CastAttributes& attrs, TensorView& output,
     if (!cast_geom(inputs[0], output, g)) {
         return Status::ok;
     }
-    switch (inputs[0].data_type()) {
-    case DataType::f32:
-        return cast_from<float>(attrs.to, inputs[0], output, g, stream);
-    case DataType::f16:
-        return cast_from<__half>(attrs.to, inputs[0], output, g, stream);
-    case DataType::bf16:
-        return cast_from<__nv_bfloat16>(attrs.to, inputs[0], output, g, stream);
-    case DataType::s32:
-        return cast_from<int32_t>(attrs.to, inputs[0], output, g, stream);
-    case DataType::s64:
-        return cast_from<int64_t>(attrs.to, inputs[0], output, g, stream);
-    case DataType::s8:
-        return cast_from<int8_t>(attrs.to, inputs[0], output, g, stream);
-    case DataType::u8:
-        return cast_from<uint8_t>(attrs.to, inputs[0], output, g, stream);
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_dtype(inputs[0].data_type(), [&](auto tag) {
+        return cast_from<typename decltype(tag)::type>(attrs.to, inputs[0], output, g, stream);
+    });
 }
 
 } // namespace nnops::backend::cuda

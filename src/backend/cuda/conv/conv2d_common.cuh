@@ -502,6 +502,13 @@ inline int conv_pick_splits(int m, int n, int K, int64_t zg, int bM, int bN, int
     return splits >= 2 ? int(splits) : 1;
 }
 
+/// Cached `NNOPS_CONV_LOG` switch.
+inline bool conv_log()
+{
+    static const bool on = std::getenv("NNOPS_CONV_LOG") != nullptr;
+    return on;
+}
+
 /// `NNOPS_SPLITK_LOG=1` reports the split count each launch chose, against the
 /// geometry it was chosen from. Read once, so a timed launch pays nothing.
 inline bool conv_splitk_log()

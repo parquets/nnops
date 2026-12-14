@@ -52,6 +52,7 @@
 #include "linear_attention_wy_host.hpp"
 
 #include "backend/cuda/common/workspace.hpp"
+#include "backend/cuda/cuda_common.cuh"
 #include "backend/cuda/matmul/ptx.h"
 
 #include <cuda_fp16.h>
@@ -720,7 +721,7 @@ bool wy_recurrent_launch(const LaWyParams& p, cudaStream_t stream)
     }
     const int smem = int(sizeof(__half) * kSmemHalfs);
     la_wy_kernel<<<unsigned(p.b * p.hv), kThreads, smem, stream>>>(p);
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 } // namespace

@@ -78,7 +78,7 @@ template <class Elem> bool q4_launch_small_nt(const Q4Call& call, cudaStream_t s
     }
     detail::launch_splitk_reduce<Elem>(q, stream);
     detail::gemm_workspace_free(ws, stream);
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 /// The pose the column-parallel loop covers: a `Linear` weight, at most
@@ -116,7 +116,7 @@ bool q4_launch_grouped(const F16Params& q, const Q4Call& call, const GemmGroupEn
     q4_gemm_grouped_kernel<S, __half, true>
         <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, call.b_row_blocks, call.fmt, arm,
                                                       mt_off, experts);
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 } // namespace

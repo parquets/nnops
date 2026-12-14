@@ -87,6 +87,29 @@ inline BcastOperand make_bcast(const TensorView& v, const int64_t (&out_dims)[8]
     return o;
 }
 
+/// Resolve the row base of one operand: a dense operand advances by the flat
+/// row offset, a broadcast one uses the shared decoded offset.
+__device__ inline int64_t bcast_row_base(const BcastOperand& op, int64_t slot,
+                                         int64_t base) noexcept
+{
+    return op.linear ? base : slot;
+}
+
+/// Decode every broadcast operand's row offset once on thread 0 and publish it
+/// through `s_off`; a fully dense row takes no barrier at all.
+template <class... Ops>
+__device__ inline void bcast_prepare_row(int64_t base, int64_t* s_off, const Ops&... ops) noexcept
+{
+    if ((ops.linear && ...)) {
+        return;
+    }
+    if (threadIdx.x == 0) {
+        int i = 0;
+        ((s_off[i++] = ops.linear ? base : bcast_offset(ops.layout, base)), ...);
+    }
+    __syncthreads();
+}
+
 /// The launch shape for a row walk: a block covers a slice of one row, and the
 /// rows ride `gridDim.y`. Rows past the 16-bit grid axis are looped.
 constexpr int kBcastThreads = 256;

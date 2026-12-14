@@ -254,42 +254,52 @@ Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_o
     const int64_t cap = indices_out.shape(0);
 
     // The three optionals are device scalars; the host needs them to size the
-    // scratch and the per-class capacity, so they are read back once.
+    // scratch and the per-class capacity. Issue every readback first and wait
+    // once, rather than one round trip per optional.
     int64_t max_out = 0;
+    int32_t max_out32 = 0;
     float iou_thr = 0.0f;
     float score_thr = 0.0f;
-    if (inputs.size() >= 3 && !inputs[2].is_empty()) {
-        const TensorView& v = inputs[2];
-        if (v.data_type() == DataType::s32) {
-            int32_t m = 0;
-            cudaMemcpyAsync(&m, v.ptr<int32_t>(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            max_out = m;
-        } else {
-            cudaMemcpyAsync(&max_out, v.ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost,
-                            stream);
-            cudaStreamSynchronize(stream);
-        }
+    const bool has_max = inputs.size() >= 3 && !inputs[2].is_empty();
+    const bool max_is_s32 = has_max && inputs[2].data_type() == DataType::s32;
+    const bool has_iou = inputs.size() >= 4 && !inputs[3].is_empty();
+    const bool has_score = inputs.size() >= 5 && !inputs[4].is_empty();
+    bool copied = true;
+    if (has_max) {
+        copied = max_is_s32 ? cudaMemcpyAsync(&max_out32, inputs[2].ptr<int32_t>(),
+                                              sizeof(int32_t), cudaMemcpyDeviceToHost, stream) ==
+                                  cudaSuccess
+                            : cudaMemcpyAsync(&max_out, inputs[2].ptr<int64_t>(), sizeof(int64_t),
+                                              cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    }
+    if (copied && has_iou) {
+        copied = cudaMemcpyAsync(&iou_thr, inputs[3].ptr<float>(), sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    }
+    if (copied && has_score) {
+        copied = cudaMemcpyAsync(&score_thr, inputs[4].ptr<float>(), sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    }
+    if (!copied) {
+        (void)cudaGetLastError();
+        return Status::internal;
+    }
+    if ((has_max || has_iou || has_score) && cudaStreamSynchronize(stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return Status::internal;
+    }
+    if (has_max) {
+        max_out = max_is_s32 ? int64_t(max_out32) : max_out;
         if (max_out < 0) {
             max_out = 0;
         }
-    }
-    if (inputs.size() >= 4 && !inputs[3].is_empty()) {
-        cudaMemcpyAsync(&iou_thr, inputs[3].ptr<float>(), sizeof(float), cudaMemcpyDeviceToHost,
-                        stream);
-        cudaStreamSynchronize(stream);
-    }
-    if (inputs.size() >= 5 && !inputs[4].is_empty()) {
-        cudaMemcpyAsync(&score_thr, inputs[4].ptr<float>(), sizeof(float),
-                        cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
     }
 
     if (max_out == 0 || cap == 0 || N == 0 || B == 0 || C == 0) {
         const int64_t zero = 0;
         cudaMemcpyAsync(count_out.ptr<int64_t>(), &zero, sizeof(int64_t), cudaMemcpyHostToDevice,
                         stream);
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
 
     const int64_t pc = std::min(max_out, attrs.top_k > 0 ? attrs.top_k : N);
@@ -332,7 +342,7 @@ Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_o
                          stream>>>(counts, offsets, kept, indices_out.ptr<int64_t>(), classes, C,
                                    pc, cap, indices_out.row_stride_elems());
 
-    const Status st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    const Status st = cuda_launch_status();
     scratch.release(stream);
     return st;
 }

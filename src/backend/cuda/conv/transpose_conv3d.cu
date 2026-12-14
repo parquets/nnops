@@ -179,7 +179,7 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
     // false, and everything else falls through to the GEMM below.
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     if (transpose_conv3d_depthwise_cuda(p, int64_t(act.shape(0)), fp32, stream)) {
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
 
     if (!c3_rows_fit<true>(p)) {

@@ -12,6 +12,7 @@
 #include "backend/common/attention_geometry.hpp"
 #include "backend/common/attention_window.hpp"
 #include "backend/cuda/cuda_common.cuh"
+#include "backend/cuda/device_activation.cuh"
 #include "backend/cuda/matmul/ptx.h" // PTX_SM80_ENABLED gates the mma wrappers below
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -216,15 +217,15 @@ __device__ __forceinline__ float gate_act_value(int act, float g)
 {
     switch (act) {
     case int(EpilogueActivateType::Silu):
-        return g / (1.0f + __expf(-g));
+        return fast_silu(g);
     case int(EpilogueActivateType::Gelu):
-        return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+        return act_gelu(g);
     case int(EpilogueActivateType::Relu):
-        return g > 0.0f ? g : 0.0f;
+        return act_relu(g);
     case int(EpilogueActivateType::Sigmoid):
-        return 1.0f / (1.0f + __expf(-g));
+        return fast_sigmoid(g);
     case int(EpilogueActivateType::Tanh):
-        return tanhf(g);
+        return act_tanh(g);
     default:
         return g;
     }

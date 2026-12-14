@@ -46,16 +46,15 @@ __device__ inline float gate_finish(const GateEpilogue& e, float x)
 template <EpilogueActivateType Act> __device__ inline float gate_act_value(float g, float alpha)
 {
     if constexpr (Act == EpilogueActivateType::Silu) {
-        return g / (1.0f + expf(-alpha * g));
+        return act_quick_gelu(g, alpha);
     } else if constexpr (Act == EpilogueActivateType::Gelu) {
-        constexpr float c = 0.7978845608028654f;
-        return 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * g * g * g)));
+        return act_gelu(g);
     } else if constexpr (Act == EpilogueActivateType::Relu) {
-        return fmaxf(g, 0.0f);
+        return act_relu(g);
     } else if constexpr (Act == EpilogueActivateType::Sigmoid) {
-        return 1.0f / (1.0f + expf(-g));
+        return act_sigmoid(g);
     } else if constexpr (Act == EpilogueActivateType::Tanh) {
-        return tanhf(g);
+        return act_tanh(g);
     } else {
         return g;
     }

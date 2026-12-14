@@ -19,6 +19,7 @@
 /// the offline route materializes comes out in.
 
 #include "../cuda_common.cuh"
+#include "../quant_math.cuh"
 #include "nnops/core/status.hpp"
 
 #include <cstdint>
@@ -35,9 +36,7 @@ constexpr int kWarps = kThreads / kCudaWarpSize;
 /// after the quotient is rounded (ONNX QuantizeLinear order).
 template <class D> __device__ inline D quant_value(float v, float inv_scale, float zp) noexcept
 {
-    constexpr float kLo = std::is_same_v<D, uint8_t> ? 0.0f : -128.0f;
-    constexpr float kHi = std::is_same_v<D, uint8_t> ? 255.0f : 127.0f;
-    return static_cast<D>(fminf(fmaxf(rintf(v * inv_scale) + zp, kLo), kHi));
+    return quantize_round<D>(v, inv_scale, zp);
 }
 
 /// The offline form: one row's parameters come from the staged tables (null for
@@ -146,7 +145,7 @@ inline Status quantize_fixed(DataType dt, DataType dst_dt, const void* src, int6
     default:
         return Status::unsupported;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 /// The dynamic form: `scales` is written by the kernel (one float a row).
@@ -173,7 +172,7 @@ inline Status quantize_dynamic(DataType dt, const void* src, int64_t rows, int64
     default:
         return Status::unsupported;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // namespace qrows

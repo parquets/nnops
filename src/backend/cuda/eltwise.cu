@@ -19,6 +19,7 @@
 
 #include "bcast.cuh"
 #include "cuda_common.cuh"
+#include "elementwise_common.cuh"
 #include "quant_elementwise.cuh"
 #include "nnops/ops/eltwise.hpp"
 #include "nnops/detail/assert.hpp"
@@ -195,15 +196,9 @@ __global__ void eltwise_bcast_kernel(const T* __restrict__ a, const T* __restric
     const int64_t stride = int64_t(blockDim.x) * gridDim.x;
     for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         const int64_t base = r * cols;
-        if (!(pa.linear && pb.linear)) {
-            if (threadIdx.x == 0) {
-                s_off[0] = pa.linear ? base : bcast_offset(pa.layout, base);
-                s_off[1] = pb.linear ? base : bcast_offset(pb.layout, base);
-            }
-            __syncthreads();
-        }
-        const T* const arow = a + (pa.linear ? base : s_off[0]);
-        const T* const brow = b + (pb.linear ? base : s_off[1]);
+        bcast_prepare_row(base, s_off, pa, pb);
+        const T* const arow = a + bcast_row_base(pa, s_off[0], base);
+        const T* const brow = b + bcast_row_base(pb, s_off[1], base);
         // The output is walked by its own pitch: a row shorter than the 32 B
         // alignment is padded, and the flat index is not the address there.
         T* const orow = out + r * o_row_stride;
@@ -223,13 +218,13 @@ __global__ void eltwise_bcast_kernel(const T* __restrict__ a, const T* __restric
 // ============================================================
 
 template <typename T>
-void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
-                       std::span<const TensorView> inputs, const ComputeContext& ctx)
+Status eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
+                         std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& A = inputs[0];
     const auto& B = inputs[1];
     if (output.numel() == 0) {
-        return;
+        return Status::ok;
     }
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 
@@ -245,7 +240,7 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
         const int64_t cols = dims[orank - 1];
         const int64_t rows = cols > 0 ? output.numel() / cols : 0;
         if (rows <= 0 || cols <= 0) {
-            return;
+            return Status::ok;
         }
         const int64_t o_row_stride =
             orank >= 2 ? output.stride_elems(orank - 2) : int64_t{1};
@@ -253,35 +248,20 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
         eltwise_bcast_kernel<T><<<grid, kBcastThreads, 0, stream>>>(
             A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, o_row_stride, pa, pb,
             attrs.type, attrs.add_to);
-        return;
+        return cuda_launch_status();
     }
 
-    const int64_t total = A.numel();
-    const int64_t rank = A.rank();
-    const int64_t last_dim =
-        rank >= 2
-            ? ((rank >= 3 && is_channel_last(A.layout()))
-                   ? A.shape(rank - 2) * A.shape(rank - 1)
-                   : A.shape(rank - 1))
-            : total;
-    const int64_t num_rows = A.total_rows();
-    const int64_t a_row_stride = A.row_stride_elems();
-    const int64_t b_row_stride = B.row_stride_elems();
-    const int64_t o_row_stride = output.row_stride_elems();
-    const int row_block = std::max(1, std::min(static_cast<int>(last_dim), kCudaBlockSize));
-    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
-    const int flat_grid = std::min(
-        static_cast<int>(ceil_div(total, static_cast<int64_t>(kCudaBlockSize) * VEC)), 65535);
+    const elem::Geometry g = elem::make_geometry(A, output, elem::vec_width<T>());
 
 #define NNOPS_ELTWISE_LAUNCH(Op)                                                         \
     do {                                                                                 \
-        if (rank <= 1) {                                                                 \
-            eltwise_flat_kernel<T, Op><<<flat_grid, kCudaBlockSize, 0, stream>>>(        \
-                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), total, attrs.add_to);           \
+        if (g.flat) {                                                                    \
+            eltwise_flat_kernel<T, Op><<<g.grid, kCudaBlockSize, 0, stream>>>(           \
+                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), g.total, attrs.add_to);         \
         } else {                                                                         \
-            eltwise_kernel<T, Op><<<num_rows, row_block, 0, stream>>>(                   \
-                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), num_rows, last_dim,             \
-                a_row_stride, b_row_stride, o_row_stride, attrs.add_to);                 \
+            eltwise_kernel<T, Op><<<g.grid, g.block, 0, stream>>>(                       \
+                A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), g.rows, g.cols, g.in_ld,        \
+                B.row_stride_elems(), g.out_ld, attrs.add_to);                           \
         }                                                                                \
     } while (false)
 
@@ -295,6 +275,7 @@ void eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
     case EltwiseType::Pow: NNOPS_ELTWISE_LAUNCH(EltwiseType::Pow); break;
     }
 #undef NNOPS_ELTWISE_LAUNCH
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -356,19 +337,9 @@ Status eltwise_cuda(const EltwiseAttributes& attrs, TensorView& output,
         }
         return eltwise_quant_pair<uint8_t>(attrs, output, inputs, stream);
     }
-    switch (dtype) {
-    case DataType::f32:
-        eltwise_cuda_impl<float>(attrs, output, inputs, ctx);
-        return Status::ok;
-    case DataType::f16:
-        eltwise_cuda_impl<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
-    case DataType::bf16:
-        eltwise_cuda_impl<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_float_dtype(dtype, [&](auto tag) {
+        return eltwise_cuda_impl<typename decltype(tag)::type>(attrs, output, inputs, ctx);
+    });
 }
 
 } // namespace nnops::backend::cuda

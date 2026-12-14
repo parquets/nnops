@@ -955,10 +955,10 @@ Status pooling_quant_run(const PoolingAttributes& attrs, TensorView& output,
     switch (output.data_type()) {
     case DataType::s8:
         pooling_quant_impl<InT, int8_t>(attrs, output, inputs, ctx);
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     case DataType::u8:
         pooling_quant_impl<InT, uint8_t>(attrs, output, inputs, ctx);
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     default:
         return Status::invalid_argument;
     }

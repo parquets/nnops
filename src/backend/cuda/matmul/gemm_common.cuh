@@ -10,6 +10,8 @@
 #pragma once
 
 #include "matmul_dense_host.hpp"
+#include "../cuda_common.cuh"
+#include "../device_activation.cuh"
 #include "../common/device.hpp"
 #include "../common/workspace.hpp"
 
@@ -63,29 +65,25 @@ __device__ inline float gemm_apply_epilogue(EpilogueActivateType ep, float alpha
     case EpilogueActivateType::None:
         return x;
     case EpilogueActivateType::Relu:
-        return fmaxf(x, 0.0f);
+        return act_relu(x);
     case EpilogueActivateType::Relu6:
-        return fminf(fmaxf(x, 0.0f), 6.0f);
+        return act_relu6(x);
     case EpilogueActivateType::LeakyRelu:
-        return (x > 0.0f) ? x : alpha * x;
+        return act_leaky_relu(x, alpha);
     case EpilogueActivateType::Sigmoid:
-        return 1.0f / (1.0f + expf(-x));
+        return act_sigmoid(x);
     case EpilogueActivateType::Tanh:
-        return tanhf(x);
-    case EpilogueActivateType::Gelu: {
-        constexpr float c = 0.7978845608028654f;
-        return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
-    }
+        return act_tanh(x);
+    case EpilogueActivateType::Gelu:
+        return act_gelu(x);
     case EpilogueActivateType::Silu:
-        return x / (1.0f + expf(-x));
-    case EpilogueActivateType::HardSwish: {
-        const float r = fminf(fmaxf(x + 3.0f, 0.0f), 6.0f);
-        return x * r * (beta / 6.0f);
-    }
+        return act_silu(x);
+    case EpilogueActivateType::HardSwish:
+        return act_hard_swish(x, beta);
     case EpilogueActivateType::Elu:
-        return (x > 0.0f) ? x : alpha * (expf(x) - 1.0f);
+        return act_elu(x, alpha);
     case EpilogueActivateType::GeluExact:
-        return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
+        return act_gelu_exact(x);
     }
     return x;
 }
@@ -108,11 +106,11 @@ template <> __device__ inline float gemm_to_float<float>(float x) { return x; }
 // Geometry
 // ============================================================
 
-/// The status of the launches issued since the last check: every engine's
-/// entry point ends on it.
-inline Status cuda_launch_status()
+/// Cached `NNOPS_GEMM_LOG` switch.
+inline bool gemm_log()
 {
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    static const bool on = std::getenv("NNOPS_GEMM_LOG") != nullptr;
+    return on;
 }
 
 namespace detail {

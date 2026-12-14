@@ -346,14 +346,14 @@ bool dw3_run(const C3Params& p, int64_t batch, cudaStream_t stream)
                                      unsigned(p.oh), unsigned(int64_t(batch) * p.od)),
                                 dim3(unsigned(bx), unsigned(by)), 0, stream>>>(q, ow_blocks);
         detail::gemm_workspace_free(ws, stream);
-        return cudaGetLastError() == cudaSuccess;
+        return cuda_launch_status() == Status::ok;
     }
 
     const int64_t total = batch * p.oc * p.od * p.oh * p.ow;
     const unsigned blocks = static_cast<unsigned>(
         std::min<int64_t>((total + kCudaBlockSize - 1) / kCudaBlockSize, int64_t(65535)));
     dw3_scalar_kernel<Elem><<<blocks, kCudaBlockSize, 0, stream>>>(p, total);
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 } // anonymous namespace

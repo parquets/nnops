@@ -1669,7 +1669,7 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
             static_cast<__half*>(output.ptr<void>()), m, int(ic),
             make_qdq_stage(attrs.epilogue), int(attrs.epilogue.type), attrs.epilogue.alpha,
             attrs.epilogue.beta, attrs.epilogue.min_clip, attrs.epilogue.max_clip);
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
     // The knob's 1 forces the arm through this gate so a bench can price both
     // engines on a shape the rule declines; the automatic route stops here.
@@ -1735,7 +1735,7 @@ Status conv_pointwise_gemm(const Conv2DAttributes& attrs, const TensorView& act,
 
     const Status st = dense_gemm_status(p, act.data_type(), /*transpose_a=*/false,
                                         /*transpose_b=*/fws.ptr != nullptr, stream);
-    if (st != Status::ok && std::getenv("NNOPS_CONV_LOG") != nullptr) {
+    if (st != Status::ok && conv_log()) {
         std::fprintf(stderr,
                      "conv2d: pointwise gemm declined: m=%d n=%d k=%d lda=%d ldb=%d st=%s\n",
                      int(p.m), int(p.n), int(p.k), int(p.lda), int(p.ldb), to_string(st));
@@ -1826,7 +1826,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        if (std::getenv("NNOPS_CONV_LOG") != nullptr) {
+        if (conv_log()) {
             std::fprintf(stderr,
                          "conv2d: cuda %s (n=%d ic=%d oc=%d hw=%dx%d k=%dx%d g=%d stride=%d,%d "
                          "pad=%d,%d has_bias=%d add_to=%d epi=%d)\n",

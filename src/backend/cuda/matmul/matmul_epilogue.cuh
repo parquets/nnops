@@ -9,6 +9,7 @@
 #pragma once
 
 #include "matmul_dense_host.hpp"
+#include "../device_activation.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -55,24 +56,6 @@ __device__ inline float gelu_phi_at(const float2* lut, float x)
     return p.x + (u - float(i)) * (p.y - p.x);
 }
 
-/// tanh from one exponential, which is two instructions against libdevice
-/// `tanhf`'s polynomial and range reduction. Written as (e^2x − 1)/(e^2x + 1)
-/// rather than 1 − 2/(e^2x + 1): the latter cancels near zero, where tanh is the
-/// identity and a 1e-8 absolute error becomes a 1e-8/x relative one. The
-/// saturating ends exit before e^2x overflows, and a f32 epilogue's own
-/// tolerance (1e-4 relative here) is four orders above what this costs.
-__device__ __forceinline__ float gemm_fast_tanh(float x)
-{
-    if (x > 15.0f) {
-        return 1.0f;
-    }
-    if (x < -15.0f) {
-        return -1.0f;
-    }
-    const float e = __expf(2.0f * x);
-    return (e - 1.0f) / (e + 1.0f);
-}
-
 __device__ __forceinline__ float gemm_apply_activation(EpilogueActivateType ep, float a,
                                                        float b, float x)
 {
@@ -80,29 +63,25 @@ __device__ __forceinline__ float gemm_apply_activation(EpilogueActivateType ep, 
     case EpilogueActivateType::None:
         return x;
     case EpilogueActivateType::Relu:
-        return fmaxf(x, 0.0f);
+        return act_relu(x);
     case EpilogueActivateType::Relu6:
-        return fminf(fmaxf(x, 0.0f), 6.0f);
+        return act_relu6(x);
     case EpilogueActivateType::LeakyRelu:
-        return (x > 0.0f) ? x : a * x;
+        return act_leaky_relu(x, a);
     case EpilogueActivateType::Sigmoid:
-        return __fdividef(1.0f, 1.0f + __expf(-x));
+        return fast_sigmoid(x);
     case EpilogueActivateType::Tanh:
-        return gemm_fast_tanh(x);
-    case EpilogueActivateType::Gelu: {
-        constexpr float c = 0.7978845608028654f;
-        return 0.5f * x * (1.0f + gemm_fast_tanh(c * (x + 0.044715f * x * x * x)));
-    }
+        return fast_tanh(x);
+    case EpilogueActivateType::Gelu:
+        return fast_gelu(x);
     case EpilogueActivateType::Silu:
-        return __fdividef(x, 1.0f + __expf(-x));
-    case EpilogueActivateType::HardSwish: {
-        const float r = fminf(fmaxf(x + 3.0f, 0.0f), 6.0f);
-        return x * r * (b / 6.0f);
-    }
+        return fast_silu(x);
+    case EpilogueActivateType::HardSwish:
+        return act_hard_swish(x, b);
     case EpilogueActivateType::Elu:
-        return (x > 0.0f) ? x : a * (__expf(x) - 1.0f);
+        return fast_elu(x, a);
     case EpilogueActivateType::GeluExact:
-        return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
+        return act_gelu_exact(x);
     }
     return x;
 }
@@ -165,33 +144,28 @@ __device__ __forceinline__ float gemm_activate(const GemmEpilogue& e, float x)
     if constexpr (Tag == EpilogueTag::None) {
         return x;
     } else if constexpr (Tag == EpilogueTag::Relu) {
-        return fmaxf(x, 0.0f);
+        return act_relu(x);
     } else if constexpr (Tag == EpilogueTag::Relu6) {
-        return fminf(fmaxf(x, 0.0f), 6.0f);
+        return act_relu6(x);
     } else if constexpr (Tag == EpilogueTag::Tanh) {
-        return e.fast_math ? __tanhf(x) : gemm_fast_tanh(x);
+        return e.fast_math ? __tanhf(x) : fast_tanh(x);
     } else if constexpr (Tag == EpilogueTag::LeakyRelu) {
-        return x > 0.0f ? x : e.ep_alpha * x;
+        return act_leaky_relu(x, e.ep_alpha);
     } else if constexpr (Tag == EpilogueTag::Elu) {
-        return x > 0.0f ? x : e.ep_alpha * (__expf(x) - 1.0f);
+        return fast_elu(x, e.ep_alpha);
     } else if constexpr (Tag == EpilogueTag::Gelu) {
         constexpr float c = 0.7978845608028654f;
         const float t = c * (x + 0.044715f * x * x * x);
-        return 0.5f * x * (1.0f + (e.fast_math ? __tanhf(t) : gemm_fast_tanh(t)));
+        return 0.5f * x * (1.0f + (e.fast_math ? __tanhf(t) : fast_tanh(t)));
     } else if constexpr (Tag == EpilogueTag::HardSwish) {
-        const float r = fminf(fmaxf(x + 3.0f, 0.0f), 6.0f);
-        return x * r * (e.ep_beta / 6.0f);
+        return act_hard_swish(x, e.ep_beta);
     } else if constexpr (Tag == EpilogueTag::Silu) {
         // sigma(x) = 0.5 + 0.5·tanh(x/2): one approx-tanh instead of ex2 + rcp.
-        return e.fast_math ? x * (0.5f + 0.5f * __tanhf(0.5f * x))
-                           : __fdividef(x, 1.0f + __expf(-x));
+        return e.fast_math ? x * (0.5f + 0.5f * __tanhf(0.5f * x)) : fast_silu(x);
     } else if constexpr (Tag == EpilogueTag::Sigmoid) {
-        return e.fast_math ? 0.5f + 0.5f * __tanhf(0.5f * x)
-                           : __fdividef(1.0f, 1.0f + __expf(-x));
+        return e.fast_math ? 0.5f + 0.5f * __tanhf(0.5f * x) : fast_sigmoid(x);
     } else if constexpr (Tag == EpilogueTag::GeluExact) {
-        return e.act_lut != nullptr
-                   ? x * gelu_phi_at(e.act_lut, x)
-                   : 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
+        return e.act_lut != nullptr ? x * gelu_phi_at(e.act_lut, x) : act_gelu_exact(x);
     } else {
         if (e.act_lut != nullptr && e.type == EpilogueActivateType::GeluExact) {
             return x * gelu_phi_at(e.act_lut, x);

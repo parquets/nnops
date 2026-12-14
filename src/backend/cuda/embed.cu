@@ -100,7 +100,7 @@ Status embed_fp(const TensorView& weight, const TensorView& indices, TensorView&
             weight.ptr<T>(), idx, i64, output.ptr<T>() + r0 * o_ld, take, dim,
             weight.row_stride_elems(), o_ld, V);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class W, class D>
@@ -149,7 +149,7 @@ Status embed_int(const TensorView& weight, const TensorView& indices, TensorView
             zp.ptr != nullptr ? static_cast<const int32_t*>(zp.ptr) : nullptr);
     }
 
-    const Status st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    const Status st = cuda_launch_status();
     scale.release(stream);
     zp.release(stream);
     return st;

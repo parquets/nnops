@@ -14,6 +14,7 @@
 /// Workspace: not used.
 
 #include "cuda_common.cuh"
+#include "elementwise_common.cuh"
 #include "quant_elementwise.cuh"
 #include "nnops/ops/unary.hpp"
 #include "nnops/detail/assert.hpp"
@@ -123,136 +124,70 @@ __device__ UnaryFn get_unary_fn(UnaryType type)
 }
 
 // ============================================================
-// Main unary CUDA kernel — row-by-row, pitch-aware
+// Main unary CUDA kernels - row-by-row and flat
 // ============================================================
 
-template <typename T>
+/// The unary op as a compile-time choice, so the vector loop is straight-line
+/// code instead of an indirect device-function call per element.
+template <UnaryType Type> struct UnaryApply {
+    __device__ __forceinline__ float operator()(float x) const
+    {
+        if constexpr (Type == UnaryType::Exp) return unary_exp(x);
+        else if constexpr (Type == UnaryType::Log) return unary_log(x);
+        else if constexpr (Type == UnaryType::Sin) return unary_sin(x);
+        else if constexpr (Type == UnaryType::Cos) return unary_cos(x);
+        else if constexpr (Type == UnaryType::Tan) return unary_tan(x);
+        else if constexpr (Type == UnaryType::Tanh) return unary_tanh(x);
+        else if constexpr (Type == UnaryType::Abs) return unary_abs(x);
+        else if constexpr (Type == UnaryType::Neg) return unary_neg(x);
+        else if constexpr (Type == UnaryType::Sqrt) return unary_sqrt(x);
+        else if constexpr (Type == UnaryType::Erf) return unary_erf(x);
+        else if constexpr (Type == UnaryType::Round) return unary_round(x);
+        else if constexpr (Type == UnaryType::Ceil) return unary_ceil(x);
+        else if constexpr (Type == UnaryType::Floor) return unary_floor(x);
+        else if constexpr (Type == UnaryType::Recip) return unary_recip(x);
+        else if constexpr (Type == UnaryType::Sign) return unary_sign(x);
+        else if constexpr (Type == UnaryType::Exp2) return unary_exp2(x);
+        else if constexpr (Type == UnaryType::Log2) return unary_log2(x);
+        else if constexpr (Type == UnaryType::Log10) return unary_log10(x);
+        else if constexpr (Type == UnaryType::Asin) return unary_asin(x);
+        else if constexpr (Type == UnaryType::Acos) return unary_acos(x);
+        else if constexpr (Type == UnaryType::Atan) return unary_atan(x);
+        else if constexpr (Type == UnaryType::Sinh) return unary_sinh(x);
+        else if constexpr (Type == UnaryType::Cosh) return unary_cosh(x);
+        else if constexpr (Type == UnaryType::Asinh) return unary_asinh(x);
+        else if constexpr (Type == UnaryType::Acosh) return unary_acosh(x);
+        else if constexpr (Type == UnaryType::Atanh) return unary_atanh(x);
+        else return unary_erfc(x);
+    }
+};
+
+template <typename T, UnaryType Type>
 __global__ void unary_kernel(const T* __restrict__ input, T* __restrict__ output, int64_t num_rows,
                              int64_t last_dim, int64_t in_row_stride, int64_t out_row_stride,
-                             UnaryType type, bool add_to)
+                             bool add_to)
 {
-    const UnaryFn fn = get_unary_fn(type);
-    constexpr int VEC = sizeof(T) == 2 ? 8 : 4; // 128-bit / sizeof(T)
-
-    const int tid = threadIdx.x;
-    const int row = blockIdx.x;
-
-    if (row >= num_rows)
+    const int64_t row = blockIdx.x;
+    if (row >= num_rows) {
         return;
-
+    }
     const T* in_row = input + row * in_row_stride;
     T* out_row = output + row * out_row_stride;
-
-    // An unaligned row walks the scalar loop instead of the 16 B one.
+    constexpr int VEC = elem::vec_width<T>();
     const int64_t vec_end = aligned16(in_row, out_row) ? (last_dim / VEC) * VEC : 0;
-
-    // 128-bit vectorized loop: VEC elements per iteration
-    if constexpr (sizeof(T) == 4) {
-        // f32 path: float4 = 4 floats
-        for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-            float4 vin = v4_load(&in_row[i]);
-            float r0 = fn(vin.x), r1 = fn(vin.y), r2 = fn(vin.z), r3 = fn(vin.w);
-            if (add_to) {
-                float4 vout = v4_load(&out_row[i]);
-                v4_store(&out_row[i],
-                         make_float4(vout.x + r0, vout.y + r1, vout.z + r2, vout.w + r3));
-            } else {
-                v4_store(&out_row[i], make_float4(r0, r1, r2, r3));
-            }
-        }
-    } else {
-        // 2-byte path: pack8<T> = 8 elements
-        for (int64_t i = tid * VEC; i < vec_end; i += blockDim.x * VEC) {
-            pack8<T> vin = v4_load(&in_row[i]);
-            float r0 = fn(elem_to_float(vin.data[0]));
-            float r1 = fn(elem_to_float(vin.data[1]));
-            float r2 = fn(elem_to_float(vin.data[2]));
-            float r3 = fn(elem_to_float(vin.data[3]));
-            float r4 = fn(elem_to_float(vin.data[4]));
-            float r5 = fn(elem_to_float(vin.data[5]));
-            float r6 = fn(elem_to_float(vin.data[6]));
-            float r7 = fn(elem_to_float(vin.data[7]));
-            if (add_to) {
-                v4_store(&out_row[i],
-                         pack8_add<T>(v4_load(&out_row[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-            } else {
-                v4_store(&out_row[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-            }
-        }
-    }
-
-    // Scalar tail for remaining elements
-    for (int64_t i = vec_end + tid; i < last_dim; i += blockDim.x) {
-        float x = s_load(&in_row[i]);
-        float rv = fn(x);
-        if (add_to) {
-            s_store(&out_row[i], s_load(&out_row[i]) + rv);
-        } else {
-            s_store(&out_row[i], rv);
-        }
-    }
+    elem::unary_run<T>(in_row, out_row, last_dim, vec_end, threadIdx.x, blockDim.x, add_to,
+                       UnaryApply<Type>{});
 }
 
-// ============================================================
-// Flat kernel for 1D / scalar tensors
-// ============================================================
-
-template <typename T>
+template <typename T, UnaryType Type>
 __global__ void unary_flat_kernel(const T* __restrict__ input, T* __restrict__ output,
-                                  int64_t total, UnaryType type, bool add_to)
+                                  int64_t total, bool add_to)
 {
-    const UnaryFn fn = get_unary_fn(type);
-    constexpr int VEC = sizeof(T) == 2 ? 8 : 4; // 128-bit / sizeof(T)
-
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = gridDim.x * blockDim.x;
+    constexpr int VEC = elem::vec_width<T>();
+    const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t nth = int64_t(gridDim.x) * blockDim.x;
     const int64_t vec_end = aligned16(input, output) ? (total / VEC) * VEC : 0;
-
-    // 128-bit vectorized grid-stride loop
-    if constexpr (sizeof(T) == 4) {
-        // f32 path: float4 = 4 floats
-        for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-            float4 vin = v4_load(&input[i]);
-            float r0 = fn(vin.x), r1 = fn(vin.y), r2 = fn(vin.z), r3 = fn(vin.w);
-            if (add_to) {
-                float4 vout = v4_load(&output[i]);
-                v4_store(&output[i],
-                         make_float4(vout.x + r0, vout.y + r1, vout.z + r2, vout.w + r3));
-            } else {
-                v4_store(&output[i], make_float4(r0, r1, r2, r3));
-            }
-        }
-    } else {
-        // 2-byte path: pack8<T> = 8 elements
-        for (int64_t i = tid * VEC; i < vec_end; i += stride * VEC) {
-            pack8<T> vin = v4_load(&input[i]);
-            float r0 = fn(elem_to_float(vin.data[0]));
-            float r1 = fn(elem_to_float(vin.data[1]));
-            float r2 = fn(elem_to_float(vin.data[2]));
-            float r3 = fn(elem_to_float(vin.data[3]));
-            float r4 = fn(elem_to_float(vin.data[4]));
-            float r5 = fn(elem_to_float(vin.data[5]));
-            float r6 = fn(elem_to_float(vin.data[6]));
-            float r7 = fn(elem_to_float(vin.data[7]));
-            if (add_to) {
-                v4_store(&output[i],
-                         pack8_add<T>(v4_load(&output[i]), r0, r1, r2, r3, r4, r5, r6, r7));
-            } else {
-                v4_store(&output[i], pack8_set<T>(r0, r1, r2, r3, r4, r5, r6, r7));
-            }
-        }
-    }
-
-    // Scalar tail for remaining elements
-    for (int64_t i = vec_end + tid; i < total; i += stride) {
-        float x = s_load(&input[i]);
-        float rv = fn(x);
-        if (add_to) {
-            s_store(&output[i], s_load(&output[i]) + rv);
-        } else {
-            s_store(&output[i], rv);
-        }
-    }
+    elem::unary_run<T>(input, output, total, vec_end, tid, nth, add_to, UnaryApply<Type>{});
 }
 
 // ============================================================
@@ -260,40 +195,59 @@ __global__ void unary_flat_kernel(const T* __restrict__ input, T* __restrict__ o
 // ============================================================
 
 template <typename T>
-void unary_cuda_impl(const UnaryAttributes& attrs, TensorView& output,
-                     std::span<const TensorView> inputs, const ComputeContext& ctx)
+Status unary_cuda_impl(const UnaryAttributes& attrs, TensorView& output,
+                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& input = inputs[0];
-    const int64_t total = input.numel();
-    if (total == 0)
-        return;
-
-    const int64_t rank = input.rank();
-    cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-
-    if (rank <= 1) {
-        // Flat tensor — use flat kernel with grid-stride loop
-        const int block_size = kCudaBlockSize;
-        const int grid_size =
-            std::min(static_cast<int>(ceil_div(total, static_cast<int64_t>(block_size))), 65535);
-        unary_flat_kernel<<<grid_size, block_size, 0, stream>>>(input.ptr<T>(), output.ptr<T>(),
-                                                                total, attrs.type, attrs.add_to);
-    } else {
-        // Row-by-row processing, respecting pitch. An NHWC row is one
-        // spatial line — W pixels × C channels.
-        const int64_t last_dim = (rank >= 3 && is_channel_last(input.layout())) ?
-                                     input.shape(rank - 2) * input.shape(rank - 1) :
-                                     input.shape(rank - 1);
-        const int64_t num_rows = input.total_rows();
-        const int64_t in_row_stride = input.row_stride_elems();
-        const int64_t out_row_stride = output.row_stride_elems();
-
-        const int block_size = std::min(static_cast<int>(last_dim), kCudaBlockSize);
-
-        unary_kernel<<<num_rows, block_size, 0, stream>>>(input.ptr<T>(), output.ptr<T>(), num_rows,
-                                                          last_dim, in_row_stride, out_row_stride,
-                                                          attrs.type, attrs.add_to);
+    if (input.numel() == 0) {
+        return Status::ok;
     }
+    cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    const elem::Geometry g = elem::make_geometry(input, output, elem::vec_width<T>());
+
+#define NNOPS_UNARY_LAUNCH(TypeConst)                                                     \
+    do {                                                                                  \
+        if (g.flat) {                                                                     \
+            unary_flat_kernel<T, TypeConst><<<g.grid, kCudaBlockSize, 0, stream>>>(       \
+                input.ptr<T>(), output.ptr<T>(), g.total, attrs.add_to);                  \
+        } else {                                                                          \
+            unary_kernel<T, TypeConst><<<g.grid, g.block, 0, stream>>>(                   \
+                input.ptr<T>(), output.ptr<T>(), g.rows, g.cols, g.in_ld, g.out_ld,       \
+                attrs.add_to);                                                            \
+        }                                                                                 \
+    } while (false)
+
+    switch (attrs.type) {
+    case UnaryType::Exp: NNOPS_UNARY_LAUNCH(UnaryType::Exp); break;
+    case UnaryType::Log: NNOPS_UNARY_LAUNCH(UnaryType::Log); break;
+    case UnaryType::Sin: NNOPS_UNARY_LAUNCH(UnaryType::Sin); break;
+    case UnaryType::Cos: NNOPS_UNARY_LAUNCH(UnaryType::Cos); break;
+    case UnaryType::Tan: NNOPS_UNARY_LAUNCH(UnaryType::Tan); break;
+    case UnaryType::Tanh: NNOPS_UNARY_LAUNCH(UnaryType::Tanh); break;
+    case UnaryType::Abs: NNOPS_UNARY_LAUNCH(UnaryType::Abs); break;
+    case UnaryType::Neg: NNOPS_UNARY_LAUNCH(UnaryType::Neg); break;
+    case UnaryType::Sqrt: NNOPS_UNARY_LAUNCH(UnaryType::Sqrt); break;
+    case UnaryType::Erf: NNOPS_UNARY_LAUNCH(UnaryType::Erf); break;
+    case UnaryType::Round: NNOPS_UNARY_LAUNCH(UnaryType::Round); break;
+    case UnaryType::Ceil: NNOPS_UNARY_LAUNCH(UnaryType::Ceil); break;
+    case UnaryType::Floor: NNOPS_UNARY_LAUNCH(UnaryType::Floor); break;
+    case UnaryType::Recip: NNOPS_UNARY_LAUNCH(UnaryType::Recip); break;
+    case UnaryType::Sign: NNOPS_UNARY_LAUNCH(UnaryType::Sign); break;
+    case UnaryType::Exp2: NNOPS_UNARY_LAUNCH(UnaryType::Exp2); break;
+    case UnaryType::Log2: NNOPS_UNARY_LAUNCH(UnaryType::Log2); break;
+    case UnaryType::Log10: NNOPS_UNARY_LAUNCH(UnaryType::Log10); break;
+    case UnaryType::Asin: NNOPS_UNARY_LAUNCH(UnaryType::Asin); break;
+    case UnaryType::Acos: NNOPS_UNARY_LAUNCH(UnaryType::Acos); break;
+    case UnaryType::Atan: NNOPS_UNARY_LAUNCH(UnaryType::Atan); break;
+    case UnaryType::Sinh: NNOPS_UNARY_LAUNCH(UnaryType::Sinh); break;
+    case UnaryType::Cosh: NNOPS_UNARY_LAUNCH(UnaryType::Cosh); break;
+    case UnaryType::Asinh: NNOPS_UNARY_LAUNCH(UnaryType::Asinh); break;
+    case UnaryType::Acosh: NNOPS_UNARY_LAUNCH(UnaryType::Acosh); break;
+    case UnaryType::Atanh: NNOPS_UNARY_LAUNCH(UnaryType::Atanh); break;
+    case UnaryType::Erfc: NNOPS_UNARY_LAUNCH(UnaryType::Erfc); break;
+    }
+#undef NNOPS_UNARY_LAUNCH
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -352,20 +306,9 @@ Status unary_cuda(const UnaryAttributes& attrs, TensorView& output,
         }
         return unary_quant_pair<uint8_t>(attrs, output, inputs, stream);
     }
-    switch (dtype) {
-    case DataType::f32:
-        unary_cuda_impl<float>(attrs, output, inputs, ctx);
-        return Status::ok;
-    case DataType::f16:
-        unary_cuda_impl<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
-    case DataType::bf16:
-        unary_cuda_impl<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
-    default:
-        return Status::unsupported;
-    }
-    return Status::ok;
+    return dispatch_float_dtype(dtype, [&](auto tag) {
+        return unary_cuda_impl<typename decltype(tag)::type>(attrs, output, inputs, ctx);
+    });
 }
 
 } // namespace nnops::backend::cuda

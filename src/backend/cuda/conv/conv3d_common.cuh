@@ -1085,7 +1085,7 @@ inline Status c3_launch_h(const C3Params& p, dim3 grid, cudaStream_t stream)
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
     kernel<<<grid, S::threads, smem, stream>>>(p);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class Elem, bool TRANS>
@@ -1095,7 +1095,7 @@ inline Status c3_launch(const C3Params& p, dim3 grid, int tile, cudaStream_t str
         using S = C3Shape<Elem, TRANS>;
         constexpr int smem = S::panel_bytes(false, false);
         conv3d_kernel_f<S, TRANS><<<grid, S::threads, smem, stream>>>(p);
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     } else if (tile == 1) {
         return c3_launch_h<C3ShapeHW, Elem, TRANS>(p, grid, stream);
     } else if (tile == 2) {

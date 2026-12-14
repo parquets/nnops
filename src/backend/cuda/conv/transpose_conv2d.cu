@@ -674,7 +674,7 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     } else {
         return Status::unsupported;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // namespace nnops::backend::cuda

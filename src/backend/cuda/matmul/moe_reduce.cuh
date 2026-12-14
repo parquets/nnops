@@ -93,7 +93,7 @@ bool moe_split_reduce(const void* plane, int splits, int64_t total, int64_t n,
         moe_split_reduce_kernel<T, false><<<grid, kCudaBlockSize, 0, stream>>>(
             plane, splits, total, n, off, experts, bias_base, bias_ld, dst, ldc, e);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 } // namespace detail

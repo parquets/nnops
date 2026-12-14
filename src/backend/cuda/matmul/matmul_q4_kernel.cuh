@@ -38,7 +38,7 @@
 
 #include "moe_plan.cuh"
 
-#include "matmul_f16_kernel.cuh"
+#include "matmul_f16_support.cuh"
 #include "matmul_narrow.cuh"
 #include "matmul_q4_host.hpp"
 
@@ -860,11 +860,11 @@ template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stre
         const dim3 rgrid(unsigned((plane + kThreads - 1) / kThreads), 1, 1);
         f16_gemm_reduce_kernel<Elem><<<rgrid, kThreads, 0, stream>>>(q);
         detail::gemm_workspace_free(partial_ws, stream);
-        return cudaGetLastError() == cudaSuccess;
+        return cuda_launch_status() == Status::ok;
     }
 
     launch(dim3(grid.x, grid.y, unsigned(q.batch)));
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 } // namespace nnops::backend::cuda

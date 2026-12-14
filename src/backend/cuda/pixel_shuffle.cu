@@ -195,7 +195,7 @@ Status space_to_depth_entry(const SpaceToDepthAttributes& attrs, TensorView& out
                                           0, stream>>>(
             input.ptr<T>(), output.ptr<T>(), total, Ho, Wo, cb2, b, xs0, xs1, xs2, ys0, ys1, ys2);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class T>
@@ -232,7 +232,7 @@ Status pixel_shuffle_entry(const PixelShuffleAttributes& attrs, TensorView& outp
             input.ptr<T>(), output.ptr<T>(), total, Ho, Wo, c_out, b, crd, xs0, xs1, xs2, ys0,
             ys1, ys2);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

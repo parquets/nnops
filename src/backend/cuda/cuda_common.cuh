@@ -11,6 +11,9 @@
 
 #pragma once
 
+#include "nnops/core/data_type.hpp"
+#include "nnops/core/status.hpp"
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -18,6 +21,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace nnops::backend::cuda {
 
@@ -57,6 +61,51 @@ __host__ __device__ inline bool row_resident_worth(int64_t size, int64_t esz,
 template <typename T, typename U> __host__ __device__ constexpr auto ceil_div(T a, U b) noexcept
 {
     return (a + b - 1) / b;
+}
+
+/// The status of the launches issued since the last check.
+inline Status cuda_launch_status()
+{
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+}
+
+/// Dispatch a whole-element dtype set (f32, f16, bf16, s8, u8, s32, s64) to
+/// `fn(std::type_identity<T>{})`, the same set the CPU movement engine carries.
+template <typename Fn> Status dispatch_dtype(DataType dt, Fn&& fn)
+{
+    switch (dt) {
+    case DataType::f32:
+        return fn(std::type_identity<float>{});
+    case DataType::f16:
+        return fn(std::type_identity<__half>{});
+    case DataType::bf16:
+        return fn(std::type_identity<__nv_bfloat16>{});
+    case DataType::s8:
+        return fn(std::type_identity<int8_t>{});
+    case DataType::u8:
+        return fn(std::type_identity<uint8_t>{});
+    case DataType::s32:
+        return fn(std::type_identity<int32_t>{});
+    case DataType::s64:
+        return fn(std::type_identity<int64_t>{});
+    default:
+        return Status::unsupported;
+    }
+}
+
+/// Dispatch the floating element dtypes only.
+template <typename Fn> Status dispatch_float_dtype(DataType dt, Fn&& fn)
+{
+    switch (dt) {
+    case DataType::f32:
+        return fn(std::type_identity<float>{});
+    case DataType::f16:
+        return fn(std::type_identity<__half>{});
+    case DataType::bf16:
+        return fn(std::type_identity<__nv_bfloat16>{});
+    default:
+        return Status::unsupported;
+    }
 }
 
 // ============================================================

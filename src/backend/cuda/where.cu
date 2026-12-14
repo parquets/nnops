@@ -29,17 +29,10 @@ __global__ void where_kernel(const uint8_t* __restrict__ cond, const T* __restri
     const int64_t stride = int64_t(blockDim.x) * gridDim.x;
     for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         const int64_t base = r * cols;
-        if (!(pc.linear && px.linear && py.linear)) {
-            if (threadIdx.x == 0) {
-                s_off[0] = pc.linear ? base : bcast_offset(pc.layout, base);
-                s_off[1] = px.linear ? base : bcast_offset(px.layout, base);
-                s_off[2] = py.linear ? base : bcast_offset(py.layout, base);
-            }
-            __syncthreads();
-        }
-        const uint8_t* crow = cond + (pc.linear ? base : s_off[0]);
-        const T* xrow = x + (px.linear ? base : s_off[1]);
-        const T* yrow = y + (py.linear ? base : s_off[2]);
+        bcast_prepare_row(base, s_off, pc, px, py);
+        const uint8_t* crow = cond + bcast_row_base(pc, s_off[0], base);
+        const T* xrow = x + bcast_row_base(px, s_off[1], base);
+        const T* yrow = y + bcast_row_base(py, s_off[2], base);
         T* orow = out + base;
 
         constexpr int VEC = std::is_same_v<T, float> ? 4 : (sizeof(T) == 2 ? 8 : 1);
@@ -103,7 +96,7 @@ Status where_type(TensorView& output, std::span<const TensorView> inputs, cudaSt
     constexpr int kVec = std::is_same_v<T, float> ? 4 : (sizeof(T) == 2 ? 8 : 1);
     where_kernel<T><<<bcast_grid(cols, rows, kVec), kThreads, 0, stream>>>(
         cond.ptr<uint8_t>(), x.ptr<T>(), y.ptr<T>(), output.ptr<T>(), rows, cols, pc, px, py);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace
@@ -114,24 +107,9 @@ Status where_cuda(const WhereAttributes&, TensorView& output,
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     // The condition is u8/s8; a signed byte is nonzero exactly when its bits
     // are, so both read through the same pointer.
-    switch (inputs[1].data_type()) {
-    case DataType::f32:
-        return where_type<float>(output, inputs, stream);
-    case DataType::f16:
-        return where_type<__half>(output, inputs, stream);
-    case DataType::bf16:
-        return where_type<__nv_bfloat16>(output, inputs, stream);
-    case DataType::s8:
-        return where_type<int8_t>(output, inputs, stream);
-    case DataType::u8:
-        return where_type<uint8_t>(output, inputs, stream);
-    case DataType::s32:
-        return where_type<int32_t>(output, inputs, stream);
-    case DataType::s64:
-        return where_type<int64_t>(output, inputs, stream);
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_dtype(inputs[1].data_type(), [&](auto tag) {
+        return where_type<typename decltype(tag)::type>(output, inputs, stream);
+    });
 }
 
 } // namespace nnops::backend::cuda

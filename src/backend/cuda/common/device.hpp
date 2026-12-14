@@ -69,4 +69,61 @@ inline int device_smem_budget(int cap = 96 * 1024) {
     return std::min(device_max_smem_optin(), cap);
 }
 
+/// Opt one kernel in to `bytes` of dynamic shared memory, cached per kernel
+/// pointer so a decode loop does not call the driver on every launch. When
+/// `max_carveout` is set the kernel also prefers the largest shared partition
+/// (the tensor-core tiles that need two resident CTAs).
+inline bool device_set_dyn_smem(const void* fn, size_t bytes, bool max_carveout = false) {
+    if (bytes <= 48 * 1024 && !max_carveout) {
+        return true;
+    }
+    struct Entry {
+        const void* fn = nullptr;
+        int bytes = 0;
+        bool carveout = false;
+    };
+    constexpr int kCacheSize = 128;
+    static thread_local Entry cache[kCacheSize];
+    static thread_local int used = 0;
+    Entry* hit = nullptr;
+    Entry* free_slot = nullptr;
+    for (int i = 0; i < used; ++i) {
+        if (cache[i].fn == fn) {
+            hit = &cache[i];
+            break;
+        }
+    }
+    const int need = static_cast<int>(bytes);
+    if (hit != nullptr && hit->bytes >= need && (!max_carveout || hit->carveout)) {
+        return true;
+    }
+    if (hit == nullptr && used < kCacheSize) {
+        free_slot = &cache[used];
+    }
+    if (need > 48 * 1024 && (hit == nullptr || hit->bytes < need)) {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, need) !=
+            cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    if (max_carveout && (hit == nullptr || !hit->carveout)) {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    if (hit != nullptr) {
+        hit->bytes = std::max(hit->bytes, need);
+        hit->carveout = hit->carveout || max_carveout;
+    } else if (free_slot != nullptr) {
+        free_slot->fn = fn;
+        free_slot->bytes = need;
+        free_slot->carveout = max_carveout;
+        ++used;
+    }
+    return true;
+}
+
 } // namespace nnops::backend::cuda

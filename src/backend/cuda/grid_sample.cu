@@ -399,7 +399,7 @@ Status grid_sample_entry(const GridSampleAttributes& attrs, TensorView& output,
             in_row, out_n, out_row, grid_n, grid_row, grid_pix, attrs.align_corners, pad,
             nearest, attrs.add_to);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

@@ -35,11 +35,20 @@ struct F16Call : GemmParams {
     bool bf16 = false;
 };
 
-/// Launch one element type's tile menu: the f16 and bf16 kernels are compiled in
-/// separate translation units so the instantiations build in parallel.
-bool f16_tile_half_lo(const F16Call& call, int tile, cudaStream_t stream);
-bool f16_tile_half_hi(const F16Call& call, int tile, cudaStream_t stream);
-bool f16_tile_bf16(const F16Call& call, int tile, cudaStream_t stream);
+/// Per-tile-family launch entry points, each instantiated in its own
+/// translation unit so ptxas optimizes the families in parallel.
+namespace detail {
+bool f16_launch_half_plain(const F16Call& call, cudaStream_t stream);
+bool f16_launch_half_raster(const F16Call& call, cudaStream_t stream);
+bool f16_launch_half_deep(const F16Call& call, cudaStream_t stream);
+bool f16_launch_half_wide(const F16Call& call, cudaStream_t stream);
+bool f16_launch_half_narrow(const F16Call& call, cudaStream_t stream);
+bool f16_launch_half_mega(const F16Call& call, cudaStream_t stream);
+bool f16_launch_bf16_plain(const F16Call& call, cudaStream_t stream);
+bool f16_launch_bf16_raster(const F16Call& call, cudaStream_t stream);
+bool f16_launch_bf16_deep(const F16Call& call, cudaStream_t stream);
+bool f16_launch_bf16_narrow(const F16Call& call, cudaStream_t stream);
+} // namespace detail
 
 /// Launch the hand-written kernel; false when the call is outside its pose.
 /// `force` skips the grid-fill gate: a shallow product runs on this tile too,

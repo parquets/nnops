@@ -61,15 +61,9 @@ __global__ void compare_kernel(const T* __restrict__ a, const T* __restrict__ b,
         // A dense operand's offset is the flat index. A broadcast one decodes
         // once per row on thread 0 and shares it: the odometer is 16 int64 of
         // layout, which is far too much state for every thread of a thin row.
-        if (!(pa.linear && pb.linear)) {
-            if (threadIdx.x == 0) {
-                s_off[0] = pa.linear ? base : bcast_offset(pa.layout, base);
-                s_off[1] = pb.linear ? base : bcast_offset(pb.layout, base);
-            }
-            __syncthreads();
-        }
-        const T* arow = a + (pa.linear ? base : s_off[0]);
-        const T* brow = b + (pb.linear ? base : s_off[1]);
+        bcast_prepare_row(base, s_off, pa, pb);
+        const T* arow = a + bcast_row_base(pa, s_off[0], base);
+        const T* brow = b + bcast_row_base(pb, s_off[1], base);
         uint8_t* orow = out + base;
 
         constexpr int VEC = std::is_same_v<T, float> ? 4 : (sizeof(T) == 2 ? 8 : 1);
@@ -122,7 +116,7 @@ Status compare_run(const TensorView& a, const TensorView& b, TensorView& out, in
     const dim3 grid = bcast_grid(cols, rows, kVec);
     compare_kernel<T, REL><<<grid, kThreads, 0, stream>>>(
         a.ptr<T>(), b.ptr<T>(), out.ptr<uint8_t>(), rows, cols, pa, pb);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class T>
@@ -157,15 +151,9 @@ __global__ void logical_binary_kernel(const T* __restrict__ a, const T* __restri
         // A dense operand's offset is the flat index. A broadcast one decodes
         // once per row on thread 0 and shares it: the odometer is 16 int64 of
         // layout, which is far too much state for every thread of a thin row.
-        if (!(pa.linear && pb.linear)) {
-            if (threadIdx.x == 0) {
-                s_off[0] = pa.linear ? base : bcast_offset(pa.layout, base);
-                s_off[1] = pb.linear ? base : bcast_offset(pb.layout, base);
-            }
-            __syncthreads();
-        }
-        const T* arow = a + (pa.linear ? base : s_off[0]);
-        const T* brow = b + (pb.linear ? base : s_off[1]);
+        bcast_prepare_row(base, s_off, pa, pb);
+        const T* arow = a + bcast_row_base(pa, s_off[0], base);
+        const T* brow = b + bcast_row_base(pb, s_off[1], base);
         uint8_t* orow = out + base;
         for (int64_t i = tid; i < cols; i += stride) {
             const bool x = arow[i * pa.step] != 0;
@@ -185,11 +173,13 @@ template <class T>
 __global__ void logical_not_kernel(const T* __restrict__ a, uint8_t* __restrict__ out,
                                    int64_t rows, int64_t cols, BcastOperand pa)
 {
+    __shared__ int64_t s_off[1];
     const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t stride = int64_t(blockDim.x) * gridDim.x;
     for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         const int64_t base = r * cols;
-        const T* arow = a + (pa.linear ? base : bcast_offset(pa.layout, base));
+        bcast_prepare_row(base, s_off, pa);
+        const T* arow = a + bcast_row_base(pa, s_off[0], base);
         uint8_t* orow = out + base;
         for (int64_t i = tid; i < cols; i += stride) {
             orow[i] = arow[i * pa.step] == 0 ? 1 : 0;
@@ -227,7 +217,7 @@ Status logical_binary_type(LogicalType type, const TensorView& a, const TensorVi
     default:
         return Status::unsupported;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class T>
@@ -243,7 +233,7 @@ Status logical_not_type(const TensorView& a, TensorView& out, int64_t rank, cuda
     }
     logical_not_kernel<T><<<bcast_grid(cols, rows, 1), kThreads, 0, stream>>>(
         a.ptr<T>(), out.ptr<uint8_t>(), rows, cols, pa);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace
@@ -257,21 +247,18 @@ Status compare_cuda(const CompareAttributes& attrs, TensorView& output,
     if (rank <= 0) {
         return Status::ok;
     }
-    switch (inputs[0].data_type()) {
-    case DataType::f32:
-        return compare_type<float>(attrs.type, inputs[0], inputs[1], output, rank, stream);
-    case DataType::f16:
-        return compare_type<__half>(attrs.type, inputs[0], inputs[1], output, rank, stream);
-    case DataType::bf16:
-        return compare_type<__nv_bfloat16>(attrs.type, inputs[0], inputs[1], output, rank,
-                                           stream);
-    case DataType::s32:
-        return compare_type<int32_t>(attrs.type, inputs[0], inputs[1], output, rank, stream);
-    case DataType::s64:
-        return compare_type<int64_t>(attrs.type, inputs[0], inputs[1], output, rank, stream);
-    default:
-        return Status::unsupported;
+    const DataType dt = inputs[0].data_type();
+    if (dt == DataType::f32 || dt == DataType::f16 || dt == DataType::bf16 ||
+        dt == DataType::s32 || dt == DataType::s64) {
+        return dispatch_dtype(dt, [&](auto tag) {
+            using T = typename decltype(tag)::type;
+            if constexpr (!std::is_same_v<T, int8_t> && !std::is_same_v<T, uint8_t>) {
+                return compare_type<T>(attrs.type, inputs[0], inputs[1], output, rank, stream);
+            }
+            return Status::unsupported;
+        });
     }
+    return Status::unsupported;
 }
 
 Status logical_cuda(const LogicalAttributes& attrs, TensorView& output,
@@ -283,40 +270,26 @@ Status logical_cuda(const LogicalAttributes& attrs, TensorView& output,
         if (rank <= 0) {
             return Status::ok;
         }
-        switch (inputs[0].data_type()) {
-        case DataType::s8:
-            return logical_not_type<int8_t>(inputs[0], output, rank, stream);
-        case DataType::u8:
-            return logical_not_type<uint8_t>(inputs[0], output, rank, stream);
-        case DataType::s32:
-            return logical_not_type<int32_t>(inputs[0], output, rank, stream);
-        case DataType::s64:
-            return logical_not_type<int64_t>(inputs[0], output, rank, stream);
-        default:
+        return dispatch_dtype(inputs[0].data_type(), [&](auto tag) {
+            using T = typename decltype(tag)::type;
+            if constexpr (std::is_integral_v<T>) {
+                return logical_not_type<T>(inputs[0], output, rank, stream);
+            }
             return Status::unsupported;
-        }
+        });
     }
     const int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
                                                              : inputs[1].rank();
     if (rank <= 0) {
         return Status::ok;
     }
-    switch (inputs[0].data_type()) {
-    case DataType::s8:
-        return logical_binary_type<int8_t>(attrs.type, inputs[0], inputs[1], output, rank,
-                                           stream);
-    case DataType::u8:
-        return logical_binary_type<uint8_t>(attrs.type, inputs[0], inputs[1], output, rank,
-                                            stream);
-    case DataType::s32:
-        return logical_binary_type<int32_t>(attrs.type, inputs[0], inputs[1], output, rank,
-                                            stream);
-    case DataType::s64:
-        return logical_binary_type<int64_t>(attrs.type, inputs[0], inputs[1], output, rank,
-                                            stream);
-    default:
+    return dispatch_dtype(inputs[0].data_type(), [&](auto tag) {
+        using T = typename decltype(tag)::type;
+        if constexpr (std::is_integral_v<T>) {
+            return logical_binary_type<T>(attrs.type, inputs[0], inputs[1], output, rank, stream);
+        }
         return Status::unsupported;
-    }
+    });
 }
 
 } // namespace nnops::backend::cuda

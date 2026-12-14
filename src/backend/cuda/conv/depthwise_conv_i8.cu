@@ -409,7 +409,7 @@ Status dw_i8_run(const DepthwiseConvAttributes& attrs, TensorView& output,
     }
     // The staged arrays die on the stream, after the kernel that reads them.
     detail::gemm_workspace_free(ws, stream);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 }  // namespace

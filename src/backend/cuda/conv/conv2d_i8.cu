@@ -974,7 +974,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
     const auto unsupported = [&](const char* why) {
-        if (std::getenv("NNOPS_CONV_LOG") != nullptr) {
+        if (conv_log()) {
             std::fprintf(stderr,
                          "conv2d_i8: %s (ic=%lld oc=%lld k=%dx%d g=%lld adt=%d wl=%d)\n",
                          why, (long long)act.shape(3), (long long)output.shape(3),
@@ -1150,7 +1150,7 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
 
     detail::gemm_workspace_free(ws, stream);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 // ============================================================

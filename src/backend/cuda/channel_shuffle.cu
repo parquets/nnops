@@ -322,7 +322,7 @@ Status shuffle_entry(const ChannelShuffleAttributes& attrs, TensorView& output,
                     av.ptr<T>(), av.row_stride_elems(), av.shape(rank - 1), a_seg.start,
                     bv.ptr<T>(), bv.row_stride_elems(), bv.shape(rank - 1), b_seg.start,
                     output.ptr<T>(), out_row, channels, per_group, spatial_rows, width);
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
 
@@ -342,7 +342,7 @@ Status shuffle_entry(const ChannelShuffleAttributes& attrs, TensorView& output,
             }
             start += channels_in;
         }
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     }
 
     // Channel-first: one launch per input, one block per plane.
@@ -373,7 +373,7 @@ Status shuffle_entry(const ChannelShuffleAttributes& attrs, TensorView& output,
         }
         start += channels_in;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

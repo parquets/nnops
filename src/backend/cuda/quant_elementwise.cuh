@@ -25,6 +25,7 @@
 /// pitched view is read as if it were dense, exactly as the CPU reads it.
 
 #include "cuda_common.cuh"
+#include "quant_math.cuh"
 #include "backend/cuda/common/workspace.hpp"
 #include "nnops/core/quant_params.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -94,12 +95,7 @@ __device__ inline float dequant(uint8_t x, const RowParam& p) noexcept
 /// would round `x/scale + zp` and lose the fraction a large zp needs.
 template <class T> __device__ inline T requant(float v, const RowParam& p) noexcept
 {
-    const float q = rintf(v * p.inv_scale) + p.zero;
-    if constexpr (std::is_same_v<T, int8_t>) {
-        return static_cast<int8_t>(fminf(fmaxf(q, -128.0f), 127.0f));
-    } else {
-        return static_cast<uint8_t>(fminf(fmaxf(q, 0.0f), 255.0f));
-    }
+    return quantize_round<T>(v, p.inv_scale, p.zero);
 }
 
 /// A quantized storage type stores through `requant`; every float type through
@@ -223,7 +219,7 @@ Status launch_quant_unary(const TensorView& input, TensorView& output, Op op,
                         static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
         quant_unary_row_kernel<InT, OutT, Op><<<grid, block_size, 0, stream>>>(
             input.ptr<InT>(), output.ptr<OutT>(), rows, cols, qin, qout, op);
-        st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        st = cuda_launch_status();
     }
     in_scale_s.release(stream);
     in_zp_s.release(stream);
@@ -301,7 +297,7 @@ Status launch_quant_binary(const TensorView& a, const TensorView& b, TensorView&
                         static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
         quant_binary_row_kernel<InT, OutT, Op><<<grid, block_size, 0, stream>>>(
             a.ptr<InT>(), b.ptr<InT>(), output.ptr<OutT>(), rows, cols, qa, qb, qo, op);
-        st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        st = cuda_launch_status();
     }
     a_s.release(stream);
     a_z.release(stream);

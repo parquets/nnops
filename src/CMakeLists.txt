@@ -220,13 +220,33 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/matmul/gate_combine.cu
         backend/cuda/matmul/moe.cu
         backend/cuda/matmul/matmul_f16.cu
-        backend/cuda/matmul/matmul_f16_tail.cu
-        backend/cuda/matmul/matmul_bf16.cu
+        backend/cuda/matmul/matmul_f16_reduce.cu
+        backend/cuda/matmul/matmul_f16_tile_plain.cu
+        backend/cuda/matmul/matmul_f16_tile_raster.cu
+        backend/cuda/matmul/matmul_f16_tile_deep.cu
+        backend/cuda/matmul/matmul_f16_tile_wide.cu
+        backend/cuda/matmul/matmul_f16_tile_narrow.cu
+        backend/cuda/matmul/matmul_f16_tile_mega.cu
+        backend/cuda/matmul/matmul_f16_tile_thin16.cu
+        backend/cuda/matmul/matmul_bf16_tile_plain.cu
+        backend/cuda/matmul/matmul_bf16_tile_raster.cu
+        backend/cuda/matmul/matmul_bf16_tile_deep.cu
+        backend/cuda/matmul/matmul_bf16_tile_narrow.cu
         # w4a16: the same 16-bit tile with the weight panel decoded from a
         # llama.cpp Q4_0/Q4_1/Q8_0 block stream.
         backend/cuda/matmul/matmul_q4.cu
         backend/cuda/matmul/matmul_f32.cu
+        backend/cuda/matmul/matmul_f32_reduce.cu
+        backend/cuda/matmul/matmul_f32_tile9.cu
+        backend/cuda/matmul/matmul_f32_tile1.cu
+        backend/cuda/matmul/matmul_f32_tile2.cu
+        backend/cuda/matmul/matmul_f32_tile_thin.cu
         backend/cuda/matmul/matmul_i8.cu
+        backend/cuda/matmul/matmul_i8_narrow.cu
+        backend/cuda/matmul/matmul_i8_tiles_s8_fp.cu
+        backend/cuda/matmul/matmul_i8_tiles_s8_dq.cu
+        backend/cuda/matmul/matmul_i8_tiles_u8_fp.cu
+        backend/cuda/matmul/matmul_i8_tiles_u8_dq.cu
         # The exact-GELU Phi table, one definition for every engine.
         backend/cuda/matmul/matmul_epilogue_lut.cu
         backend/cuda/conv/conv2d.cu

@@ -111,20 +111,11 @@ template <class K> inline int resident_blocks(K kernel, size_t smem)
     return n < 1 ? 1 : n;
 }
 
-/// Point one kernel at a shared-memory size above the 48 KB default. False
-/// means the device will not carry the launch.
+/// Point one kernel at a shared-memory size above the 48 KB default, cached per
+/// kernel pointer so a decode loop does not call the driver every launch.
 template <class K> inline bool set_dyn_smem(K kernel, size_t bytes)
 {
-    if (bytes <= 48 * 1024) {
-        return true;
-    }
-    if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(bytes)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    return true;
+    return device_set_dyn_smem(reinterpret_cast<const void*>(kernel), bytes, false);
 }
 
 /// The same, plus the largest shared partition. The tensor tile asks for a size
@@ -133,13 +124,7 @@ template <class K> inline bool set_dyn_smem(K kernel, size_t bytes)
 /// takes it: every other attention kernel wants the L1 side of the split.
 template <class K> inline bool set_dyn_smem_packed(K kernel, size_t bytes)
 {
-    if (!set_dyn_smem(kernel, bytes)) {
-        return false;
-    }
-    (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    return true;
+    return device_set_dyn_smem(reinterpret_cast<const void*>(kernel), bytes, true);
 }
 
 /// Whether the register-blocked tile can carry this call: the shapes its shared
@@ -199,7 +184,7 @@ inline bool launch_tc_shape(const AttnParams<T, false>& p, const dim3& grid, cud
         }
         f16::attention_kernel<T, DQK, DV, true, kB><<<grid, f16::kThreads, bytes, stream>>>(p);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 template <class T>
@@ -270,7 +255,7 @@ inline bool launch_i8_shape(const AttnParams<T, true>& p, const dim3& grid, cuda
         return false;
     }
     i8::attention_kernel<T, DQK, DV, PV8><<<grid, i8::kThreads, bytes, stream>>>(p);
-    return cudaGetLastError() == cudaSuccess;
+    return cuda_launch_status() == Status::ok;
 }
 
 /// The value product's dtype decides the instantiation: an f32 query has no
@@ -798,18 +783,18 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
                 if (set_dyn_smem(&blocked::attention_blocked_kernel<T, blocked::kVsMax>, bsmem)) {
                     blocked::attention_blocked_kernel<T, blocked::kVsMax>
                         <<<bgrid, blocked::kThreads, bsmem, stream>>>(p);
-                    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                    return cuda_launch_status();
                 }
             } else if (kvs == blocked::kVsMid) {
                 if (set_dyn_smem(&blocked::attention_blocked_kernel<T, blocked::kVsMid>, bsmem)) {
                     blocked::attention_blocked_kernel<T, blocked::kVsMid>
                         <<<bgrid, blocked::kThreads, bsmem, stream>>>(p);
-                    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                    return cuda_launch_status();
                 }
             } else if (set_dyn_smem(&blocked::attention_blocked_kernel<T, blocked::kVsMin>, bsmem)) {
                 blocked::attention_blocked_kernel<T, blocked::kVsMin>
                     <<<bgrid, blocked::kThreads, bsmem, stream>>>(p);
-                return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+                return cuda_launch_status();
             }
         }
     }
@@ -822,7 +807,7 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
                     static_cast<unsigned>(H), static_cast<unsigned>(B));
     const dim3 block(kThreads);
     attention_kernel<T, KV8><<<grid, block, smem_bytes, stream>>>(p);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 /// Dispatch on the query dtype (and whether the cache is an s8 one).
@@ -931,10 +916,12 @@ Status attention_varlen(const AttentionConfig& cfg, TensorView& out,
     // The offsets drive the host-side segment loop, so they have to be readable
     // here: the views point into device memory, so copy them down in one go.
     std::vector<int32_t> hq(static_cast<size_t>(nseg + 1)), hk(static_cast<size_t>(nseg + 1));
-    if (cudaMemcpy(hq.data(), cq.ptr<int32_t>(), hq.size() * sizeof(int32_t),
-                   cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(hk.data(), ck.ptr<int32_t>(), hk.size() * sizeof(int32_t),
-                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+    const bool copied =
+        cudaMemcpyAsync(hq.data(), cq.ptr<int32_t>(), hq.size() * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaMemcpyAsync(hk.data(), ck.ptr<int32_t>(), hk.size() * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    if (!copied || cudaStreamSynchronize(stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return Status::internal;
     }

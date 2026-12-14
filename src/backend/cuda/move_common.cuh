@@ -284,24 +284,7 @@ Status launch_move(const T* src, T* dst, const MovePlan& plan, cudaStream_t stre
 /// (f8, s4/u4, q4_1) have no per-element copy and answer unsupported.
 template <typename Fn> Status dispatch_move_dtype(DataType dt, Fn&& fn)
 {
-    switch (dt) {
-    case DataType::f32:
-        return fn(std::type_identity<float>{});
-    case DataType::f16:
-        return fn(std::type_identity<__half>{});
-    case DataType::bf16:
-        return fn(std::type_identity<__nv_bfloat16>{});
-    case DataType::s8:
-        return fn(std::type_identity<int8_t>{});
-    case DataType::u8:
-        return fn(std::type_identity<uint8_t>{});
-    case DataType::s32:
-        return fn(std::type_identity<int32_t>{});
-    case DataType::s64:
-        return fn(std::type_identity<int64_t>{});
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_dtype(dt, std::forward<Fn>(fn));
 }
 
 } // namespace nnops::backend::cuda

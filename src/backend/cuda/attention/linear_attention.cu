@@ -727,7 +727,7 @@ template <typename T, int GQ, int CV>
 Status la_launch(const LaParams& p, dim3 grid, int smem, cudaStream_t stream)
 {
     linear_attention_kernel<T, GQ, CV><<<grid, kLaThreads, smem, stream>>>(p);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 /// The conv pose: 0 no conv, 1 the four taps a gated delta layer carries (its

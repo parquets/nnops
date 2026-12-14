@@ -1,20 +1,12 @@
 /// @file matmul_f16.cu
-/// @brief The f16 GEMM's entry point, plus the first half of its tile menu.
-///
-/// One kernel instantiation costs nvcc a few seconds, so the two element types'
-/// 48 kernels are spread over three translation units (this one,
-/// matmul_f16_tail.cu and matmul_bf16.cu) and build in parallel.
+/// @brief The 16-bit GEMM's host front end: the automatic tile pick, the
+///        grouped entry and the per-family launch dispatch. The kernel
+///        instantiations live in the per-tile translation units.
 
-#include "matmul_f16_kernel.cuh"
-
-#include <cuda_fp16.h>
+#include "matmul_f16_support.cuh"
+#include "moe_plan.cuh"
 
 namespace nnops::backend::cuda {
-
-bool f16_tile_half_lo(const F16Call& call, int tile, cudaStream_t stream)
-{
-    return f16_dispatch_lo<__half>(call, tile, stream);
-}
 
 int f16_auto_tile_blocks(int64_t m, int64_t n)
 {
@@ -32,26 +24,6 @@ int f16_auto_tile_slots()
                               1;
     return sm > 0 ? sm * residents : 0;
 }
-
-namespace {
-
-template <class S, bool Pipe = false, bool Fold = false>
-bool f16_launch_grouped(const F16Params& q, const GemmGroupEntry* group, int experts,
-                        const int32_t* off, int32_t* mt_off, cudaStream_t stream)
-{
-    const dim3 grid(unsigned((q.m + S::BM - 1) / S::BM + experts),
-                    unsigned((q.n + S::BN - 1) / S::BN), unsigned(q.split_k));
-    if (grid.y > 65535 || grid.z > 65535 ||
-        !f16_grouped_prepare<S, __half, true, Pipe, Fold>()) {
-        return false;
-    }
-    moe_mtile_kernel<<<1, 1, 0, stream>>>(off, mt_off, experts, S::BM);
-    f16_gemm_grouped_kernel<S, __half, true, Pipe, Fold>
-        <<<grid, S::threads, S::kSmemBytes, stream>>>(q, group, mt_off, experts);
-    return cudaGetLastError() == cudaSuccess;
-}
-
-} // namespace
 
 bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int experts,
                       const int32_t* off, int32_t* mt_off, cudaStream_t stream)
@@ -71,34 +43,18 @@ bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int e
     q.chunk_tiles = call.chunk_tiles > 0 ? call.chunk_tiles : 0;
     q.gacc = nullptr;
     q.split_k = call.k_splits > 0 ? call.k_splits : 1;
-    // The f16 tile accumulates in halves, so a split plane holds that half sum
-    // and the grouped reduce widens each before adding.
     q.partial16 = q.partial != nullptr ? 1 : 0;
 
-    // A routed FFN's rows per expert decide the tile: a full 128 rows a piece
-    // takes the deep (pipelined) row, where the chunk fold is compiled in.
     if (moe_deep_rows(call.m, experts)) {
-        return q.chunk_tiles > 0 ?
-                   f16_launch_grouped<TileDeep, true, true>(q, group, experts, off, mt_off,
-                                                            stream) :
-                   f16_launch_grouped<TileDeep, true>(q, group, experts, off, mt_off, stream);
+        return detail::f16_launch_grouped_deep(q, group, experts, off, mt_off, stream);
     }
-    // A thin average route count takes the 16-row row: no idle rows for the
-    // 16-row-per-expert case the many-expert layers pose.
     if (moe_thin_rows(call.m, experts) &&
-        f16_launch_grouped<TileThin16>(q, group, experts, off, mt_off, stream)) {
+        detail::f16_launch_grouped_thin16(q, group, experts, off, mt_off, stream)) {
         return true;
     }
-    return f16_launch_grouped<TileRaster>(q, group, experts, off, mt_off, stream);
+    return detail::f16_launch_grouped_raster(q, group, experts, off, mt_off, stream);
 }
 
-/// The narrow-n row: an output of at most 48 channels leaves most of a 64-wide
-/// n tile computing columns that do not exist, and on the mobile nets' layers
-/// the 64x16 tile measured ahead of the plain row everywhere from 196x40x96
-/// (+19%) to 12544x16x32 (+68%). At n = 64 the two are level and above it the
-/// plain row wins (1370x1152, where the short tile would cut the machine into
-/// 72 n tiles). A batched product is left alone unless it folds (above): the
-/// batch axis already multiplies its grid.
 inline int f16_narrow_tile(const F16Call& call, int sm)
 {
     if (sm <= 0 || call.n > 48 || call.n <= 0) {
@@ -229,9 +185,23 @@ bool f16_dense_call(const F16Call& call_in, cudaStream_t stream, bool force)
         return false;
     }
     if (call.bf16) {
-        return f16_tile_bf16(call, tile, stream);
+        switch (tile) {
+        case kF16TilePlain: return detail::f16_launch_bf16_plain(call, stream);
+        case kF16TileRaster: return detail::f16_launch_bf16_raster(call, stream);
+        case kF16TileDeep: return detail::f16_launch_bf16_deep(call, stream);
+        case kF16TileNarrow: return detail::f16_launch_bf16_narrow(call, stream);
+        default: return false;
+        }
     }
-    return f16_tile_half_lo(call, tile, stream) || f16_tile_half_hi(call, tile, stream);
+    switch (tile) {
+    case kF16TilePlain: return detail::f16_launch_half_plain(call, stream);
+    case kF16TileRaster: return detail::f16_launch_half_raster(call, stream);
+    case kF16TileDeep: return detail::f16_launch_half_deep(call, stream);
+    case kF16TileWide: return detail::f16_launch_half_wide(call, stream);
+    case kF16TileNarrow: return detail::f16_launch_half_narrow(call, stream);
+    case kF16TileMega: return detail::f16_launch_half_mega(call, stream);
+    default: return false;
+    }
 }
 
-} // namespace nnops::backend::cuda
+}

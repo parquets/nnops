@@ -23,7 +23,7 @@
 /// The fused epilogue is the engine's (clip + activation); a residual
 /// (`Linear`'s add_to) has no fold in the integer engine and is refused here.
 
-#include "matmul_i8_kernel.cuh"
+#include "matmul_i8_host.hpp"
 #include "matmul_op.cuh"
 #include "quant_rows.cuh"
 #include "nnops/core/quant_params.hpp"

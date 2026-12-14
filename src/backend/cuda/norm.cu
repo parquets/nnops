@@ -1079,7 +1079,7 @@ Status launch_norm_quant(const NormAttributes& attrs, TensorView& output,
                                                      y_stride, qin, qout, attrs.epsilon,
                                                      scale_scalar, attrs.one_plus_weight);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class InT, class OutT, bool HasMean, bool HasScale>
@@ -1265,16 +1265,9 @@ Status norm_cuda(const NormAttributes& attrs, TensorView& output,
         return norm_quant_cuda(attrs, output, inputs, stream);
     }
 
-    switch (x.data_type()) {
-    case DataType::f32:
-        return norm_entry<float>(attrs, output, inputs, stream);
-    case DataType::f16:
-        return norm_entry<__half>(attrs, output, inputs, stream);
-    case DataType::bf16:
-        return norm_entry<__nv_bfloat16>(attrs, output, inputs, stream);
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_float_dtype(x.data_type(), [&](auto tag) {
+        return norm_entry<typename decltype(tag)::type>(attrs, output, inputs, stream);
+    });
 }
 
 } // namespace nnops::backend::cuda

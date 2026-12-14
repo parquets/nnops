@@ -228,6 +228,66 @@ __global__ void rope_warp_kernel(const T* __restrict__ x, T* __restrict__ y,
 
 using Scratch = DeviceScratch;
 
+/// The uploaded per-pair plan changes only with the scaling attributes and the
+/// run's furthest start, so a decode loop reuses the same host table instead of
+/// re-evaluating `pow` and reallocating a vector every layer.
+struct RopePairCache {
+    bool valid = false;
+    RoPEScalingType scaling_type = RoPEScalingType::None;
+    int64_t rotary_dim = 0, seq_len = 0, half = 0, max_start = 0;
+    float base = 0.0f, scaling_factor = 0.0f, attention_factor = 0.0f;
+    int64_t original_max_position = 0;
+    float yarn_beta_fast = 0.0f, yarn_beta_slow = 0.0f;
+    float llama3_low = 0.0f, llama3_high = 0.0f;
+    std::vector<int64_t> mrope_dims;
+    std::vector<float> mrope_bases;
+    std::vector<float4> host_pairs;
+
+    bool matches(const RoPEAttributes& a, int64_t rdim, int64_t slen, int64_t h, int64_t mstart) const
+    {
+        return valid && scaling_type == a.scaling_type && rotary_dim == rdim && seq_len == slen &&
+               half == h && max_start == mstart && base == a.base &&
+               scaling_factor == a.scaling_factor && attention_factor == a.attention_factor &&
+               original_max_position == a.original_max_position &&
+               yarn_beta_fast == a.yarn_beta_fast && yarn_beta_slow == a.yarn_beta_slow &&
+               llama3_low == a.llama3_low_freq_factor && llama3_high == a.llama3_high_freq_factor &&
+               mrope_dims == a.mrope_section_dims && mrope_bases == a.mrope_section_bases;
+    }
+};
+
+inline const std::vector<float4>& rope_host_pairs(const RoPEAttributes& attrs, int64_t rotary_dim,
+                                                  int64_t seq_len, int64_t half, int64_t max_start)
+{
+    static thread_local RopePairCache cache;
+    if (!cache.matches(attrs, rotary_dim, seq_len, half, max_start)) {
+        const auto sections = plan_rope_sections(attrs, rotary_dim, seq_len, max_start);
+        const auto pairs = build_rope_pair_plans(sections, attrs, half);
+        cache.host_pairs.resize(static_cast<size_t>(half));
+        for (int64_t p = 0; p < half; ++p) {
+            const RopePairPlan& pp = pairs[static_cast<size_t>(p)];
+            cache.host_pairs[static_cast<size_t>(p)] =
+                make_float4(pp.ratio, pp.ramp, pp.smooth, pp.long_wl ? 1.0f : 0.0f);
+        }
+        cache.valid = true;
+        cache.scaling_type = attrs.scaling_type;
+        cache.rotary_dim = rotary_dim;
+        cache.seq_len = seq_len;
+        cache.half = half;
+        cache.max_start = max_start;
+        cache.base = attrs.base;
+        cache.scaling_factor = attrs.scaling_factor;
+        cache.attention_factor = attrs.attention_factor;
+        cache.original_max_position = attrs.original_max_position;
+        cache.yarn_beta_fast = attrs.yarn_beta_fast;
+        cache.yarn_beta_slow = attrs.yarn_beta_slow;
+        cache.llama3_low = attrs.llama3_low_freq_factor;
+        cache.llama3_high = attrs.llama3_high_freq_factor;
+        cache.mrope_dims = attrs.mrope_section_dims;
+        cache.mrope_bases = attrs.mrope_section_bases;
+    }
+    return cache.host_pairs;
+}
+
 inline unsigned grid_for(int64_t work) noexcept
 {
     return static_cast<unsigned>(std::min<int64_t>(work > 0 ? work : 1,
@@ -343,8 +403,6 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
             }
         }
         outer_per_block = blocks > 1 ? outer_count / batch : outer_count;
-        const auto sections = plan_rope_sections(attrs, rotary_dim, seq_len, max_start);
-        const auto pairs = build_rope_pair_plans(sections, attrs, half);
         const int64_t pair_bytes = half * int64_t(sizeof(float4));
         const int64_t start_bytes =
             dev_starts == nullptr ? int64_t(starts.size()) * int64_t(sizeof(int64_t)) : 0;
@@ -355,12 +413,8 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
         // then uploaded once.
         float4* dpairs = static_cast<float4*>(plan.ptr);
         int64_t* dstarts = reinterpret_cast<int64_t*>(static_cast<char*>(plan.ptr) + pair_bytes);
-        std::vector<float4> host_pairs(static_cast<size_t>(half));
-        for (int64_t p = 0; p < half; ++p) {
-            const RopePairPlan& pp = pairs[static_cast<size_t>(p)];
-            host_pairs[static_cast<size_t>(p)] =
-                make_float4(pp.ratio, pp.ramp, pp.smooth, pp.long_wl);
-        }
+        const std::vector<float4>& host_pairs =
+            rope_host_pairs(attrs, rotary_dim, seq_len, half, max_start);
         CUDA_CHECK(cudaMemcpyAsync(dpairs, host_pairs.data(), size_t(pair_bytes),
                                    cudaMemcpyHostToDevice, stream));
         if (start_bytes > 0) {
@@ -402,7 +456,7 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
             attrs.norm_epsilon, attrs.interleaved);
     }
 
-    const Status st = cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    const Status st = cuda_launch_status();
     plan.release(stream);
     tables.release(stream);
     return st;
@@ -414,16 +468,9 @@ Status rope_cuda(const RoPEAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    switch (inputs[0].data_type()) {
-    case DataType::f32:
-        return rope_entry<float>(attrs, output, inputs, stream);
-    case DataType::f16:
-        return rope_entry<__half>(attrs, output, inputs, stream);
-    case DataType::bf16:
-        return rope_entry<__nv_bfloat16>(attrs, output, inputs, stream);
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_float_dtype(inputs[0].data_type(), [&](auto tag) {
+        return rope_entry<typename decltype(tag)::type>(attrs, output, inputs, stream);
+    });
 }
 
 } // namespace nnops::backend::cuda

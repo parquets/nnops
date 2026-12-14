@@ -14,7 +14,7 @@
 /// output, with add_to after the epilogue.
 ///
 /// f32, f16 and bf16; an integer pair takes
-/// matmul_i8_kernel.cuh's MatMulInteger route (s32, s8/u8, f32/f16 destinations), but
+/// matmul_i8_host.hpp's MatMulInteger route (s32, s8/u8, f32/f16 destinations), but
 /// not add_to — an integer residual is not folded there yet. A floating x with
 /// active QuantParams against the same s8 weight takes matmul_dq.cuh, its add_to
 /// refused for the same reason.
@@ -22,7 +22,7 @@
 #include "gate_combine.cuh"
 #include "gemm_common.cuh"
 #include "matmul_dq.cuh"
-#include "matmul_i8_kernel.cuh"
+#include "matmul_i8_host.hpp"
 #include "matmul_f32_host.hpp"
 #include "matmul_f16_host.hpp"
 #include "detail/bench_knobs.hpp"

@@ -93,7 +93,7 @@ Status clamp_entry(const ClampAttributes& attrs, TensorView& output,
     clamp_kernel<T><<<grid, kThreads, 0, stream>>>(in.ptr<T>(), output.ptr<T>(), rows, cols,
                                                         in_ld, out_ld, attrs.min_val,
                                                         attrs.max_val, attrs.add_to);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace
@@ -102,16 +102,9 @@ Status clamp_cuda(const ClampAttributes& attrs, TensorView& output,
                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    switch (inputs[0].data_type()) {
-    case DataType::f32:
-        return clamp_entry<float>(attrs, output, inputs, stream);
-    case DataType::f16:
-        return clamp_entry<__half>(attrs, output, inputs, stream);
-    case DataType::bf16:
-        return clamp_entry<__nv_bfloat16>(attrs, output, inputs, stream);
-    default:
-        return Status::unsupported;
-    }
+    return dispatch_float_dtype(inputs[0].data_type(), [&](auto tag) {
+        return clamp_entry<typename decltype(tag)::type>(attrs, output, inputs, stream);
+    });
 }
 
 } // namespace nnops::backend::cuda

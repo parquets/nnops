@@ -33,4 +33,16 @@ bool f32_dense_call(const F32Call& call, cudaStream_t stream, bool force = false
 bool f32_grouped_call(const F32Call& call, const GemmGroupEntry* group, int experts,
                       const int32_t* off, int32_t* mt_off, cudaStream_t stream);
 
+namespace detail {
+bool f32_run_tile9(const F32Call& call, cudaStream_t stream);
+bool f32_run_tile1(const F32Call& call, cudaStream_t stream);
+bool f32_run_tile2(const F32Call& call, cudaStream_t stream);
+bool f32_grouped_tile9(const GemmParams& q, const GemmGroupEntry* group, int experts,
+                       const int32_t* off, int32_t* mt_off, cudaStream_t stream);
+bool f32_grouped_tile1(const GemmParams& q, const GemmGroupEntry* group, int experts,
+                       const int32_t* off, int32_t* mt_off, cudaStream_t stream);
+bool f32_grouped_tile_thin(const GemmParams& q, const GemmGroupEntry* group, int experts,
+                           const int32_t* off, int32_t* mt_off, cudaStream_t stream);
+} // namespace detail
+
 } // namespace nnops::backend::cuda

@@ -22,7 +22,7 @@
 /// stream, so the phase order is the stream's.
 ///
 /// f32, f16 and bf16 on the fp engine, and the CPU's W8A8 form: an s8 W and R
-/// put both products on the int8 MMA (matmul_i8_kernel.cuh), with the activation
+/// put both products on the int8 MMA (matmul_i8_host.hpp), with the activation
 /// quantized per row from its own max — or read from its QuantParams when X
 /// arrives as s8 — and the int32 accumulate dequantized back into the compute
 /// dtype before the same gate pass. The weight scales are per gate row, so a
@@ -35,7 +35,7 @@
 #include "backend/common/row_scales.hpp"
 #include "backend/cuda/cuda_common.cuh"
 #include "backend/cuda/matmul/gemm_common.cuh"
-#include "backend/cuda/matmul/matmul_i8_kernel.cuh"
+#include "backend/cuda/matmul/matmul_i8_host.hpp"
 #include "backend/cuda/matmul/matmul_op.cuh"
 #include "backend/cuda/matmul/quant_rows.cuh"
 
@@ -93,15 +93,15 @@ __device__ inline float rnn_act(float x, int a, float alpha) noexcept
 {
     switch (a) {
     case 0: // Sigmoid
-        return 1.0f / (1.0f + expf(-x));
+        return act_sigmoid(x);
     case 1: // Tanh
-        return tanhf(x);
+        return act_tanh(x);
     case 2: // Relu
-        return fmaxf(x, 0.0f);
+        return act_relu(x);
     case 3: // LeakyRelu
-        return fmaxf(x, 0.0f) + alpha * fminf(x, 0.0f);
+        return act_leaky_relu(x, alpha);
     case 4: // Elu
-        return fmaxf(x, 0.0f) + alpha * (expf(fminf(x, 0.0f)) - 1.0f);
+        return act_elu(x, alpha);
     default:
         return x;
     }
@@ -539,7 +539,7 @@ Status run_phase(const RecurrentParams& p, PhaseKind kind, int64_t gates, int64_
         recurrent_step_kernel<T, PhaseKind::GruH><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 /// The whole layer for one element type: resolve the views, carve one scratch
@@ -885,7 +885,7 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
             store_state_kernel<T><<<state_blocks, kCudaBlockSize, 0, s>>>(
                 yc_base + (d * B) * yc_ld, yc_ld, c_prev, seq_len, H, state_total);
         }
-        return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+        return cuda_launch_status();
     };
 
     Status status = Status::ok;

@@ -376,7 +376,7 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
             tconv::launch_scalar<float>(p, stream);
         }
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // namespace nnops::backend::cuda

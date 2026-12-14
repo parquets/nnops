@@ -424,7 +424,7 @@ Status reduce_empty(TensorView& output, ReduceType type, cudaStream_t stream)
         reduce_identity_kernel<T, kRedSum><<<blocks, kCudaBlockSize, 0, stream>>>(y, numel);
         break;
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

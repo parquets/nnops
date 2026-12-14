@@ -152,7 +152,7 @@ Status quantize_zp(const QuantLinearAttributes& attrs, const TensorView& x,
             x.ptr<S>(), output.ptr<D>(), scale.ptr<float>(),
             has_zp ? zp.ptr<uint8_t>() : nullptr, g, has_zp);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class S, class D>
@@ -172,7 +172,7 @@ Status dequantize_zp(const QuantLinearAttributes& attrs, const TensorView& x,
             x.ptr<S>(), output.ptr<D>(), scale.ptr<float>(),
             has_zp ? zp.ptr<uint8_t>() : nullptr, g, has_zp);
     }
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 template <class S>

@@ -255,7 +255,7 @@ Status roi_align_entry(const RoiAlignAttributes& attrs, TensorView& output,
         OW, X.stride_elems(0), X.stride_elems(1), X.stride_elems(2), output.stride_elems(0),
         output.stride_elems(1), output.stride_elems(2), scale, half_pixel, max_mode,
         attrs.sampling_ratio, attrs.add_to);
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace
