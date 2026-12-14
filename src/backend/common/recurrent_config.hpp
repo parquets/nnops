@@ -9,6 +9,7 @@
 /// per-backend headers add their own entry points: the CPU header also declares
 /// the packed-weight blob, which only the CPU packer and its reader share.
 
+#include "backend/common/recurrent_phase.hpp"
 #include "nnops/core/data_type.hpp"
 #include "nnops/ops/recurrent.hpp"
 

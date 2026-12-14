@@ -43,6 +43,7 @@
 #include "attention_mla.cuh"
 #include "attention_mla_host.hpp"
 #include "backend/common/attention_config.hpp"
+#include "backend/common/attention_mask.hpp"
 #include "backend/cuda/matmul/gemm_common.cuh" // the split-KV scratch pool
 #include "detail/bench_knobs.hpp"
 
@@ -706,37 +707,29 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
     p.o_s = head_seq_step(out, ql);
 
     // ---- masks ----
-    if (slot_present(cfg, cfg.bias_slot, in)) {
-        const TensorView& m = in[static_cast<size_t>(cfg.bias_slot)];
-        p.bias = m.ptr<T>();
-        p.has_bias = true;
-        if (m.rank() == 2) {
-            p.bias_row = m.stride_elems(0);
-        } else {
-            p.bias_b = m.shape(0) == 1 ? 0 : m.stride_elems(0);
-            p.bias_h = m.shape(1) == 1 ? 0 : m.stride_elems(1);
-            p.bias_row = m.stride_elems(2);
+    {
+        const MaskView mask = resolve_mask(cfg, in);
+        if (mask.bias != nullptr) {
+            p.bias = static_cast<const T*>(mask.bias);
+            p.has_bias = true;
+            p.bias_b = mask.bias_b;
+            p.bias_h = mask.bias_h;
+            p.bias_row = mask.bias_row;
         }
-    }
-    if (slot_present(cfg, cfg.kpm_slot, in)) {
-        const TensorView& m = in[static_cast<size_t>(cfg.kpm_slot)];
-        if (m.rank() >= 2) {
-            p.keep = m.ptr<int32_t>();
+        if (mask.keep != nullptr) {
+            p.keep = mask.keep;
             p.has_keep = true;
-            p.keep_b = m.stride_elems(0);
-            p.keep_row = m.rank() == 3 ? m.stride_elems(1) : 0;
+            p.keep_b = mask.keep_b;
+            p.keep_row = mask.keep_row;
         }
+        p.filter = mask.filter;
     }
-    p.filter = cfg.mask_filter_value;
 
     // ---- per-batch run length: seqlens_k first, else a rank-1 padding length ----
-    if (slot_present(cfg, cfg.seqlens_slot, in)) {
-        p.run_ptr = in[static_cast<size_t>(cfg.seqlens_slot)].ptr<int32_t>();
-        p.run_plus_one = !cfg.seqlens_is_length;
-    } else if (slot_present(cfg, cfg.kpm_slot, in) &&
-               in[static_cast<size_t>(cfg.kpm_slot)].rank() == 1) {
-        p.run_ptr = in[static_cast<size_t>(cfg.kpm_slot)].ptr<int32_t>();
-        p.run_plus_one = false;
+    {
+        const RunLengths rl = resolve_run_lengths(cfg, in);
+        p.run_ptr = rl.ptr;
+        p.run_plus_one = rl.plus_one;
     }
     if (slot_present(cfg, cfg.pos_ids_slot, in)) {
         p.pos_ids = in[static_cast<size_t>(cfg.pos_ids_slot)].ptr<int64_t>();

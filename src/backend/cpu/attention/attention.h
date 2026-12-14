@@ -69,8 +69,9 @@
 /// lo = max(0, pos_i - window + 1), and the batch's run length. cfg.sink_tokens
 /// additionally keeps [0, sink) visible, so the range becomes
 /// [0, sink) ∪ [lo, hi) — the StreamingLLM / Gemma-3 local pattern. Both bound
-/// functions come from attention_internal.h (causal_limit / key_lo,
-/// sink_prefix) so the plan and every route agree on them.
+/// functions come from backend/common/attention_window.hpp (wrapped by
+/// attention_mask.hpp as causal_limit / key_lo, sink_prefix) so the plan, every
+/// CPU route and every CUDA kernel agree on them.
 ///
 /// Softcap, when set, rewrites every score as cap·tanh(s/cap) after the scale
 /// and before the mask — the order Gemma2/3 use. It is a per-row pass on the

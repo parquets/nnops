@@ -210,24 +210,15 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
     float* Wo = Qs + hb * qs_stride;           // kWarps x hb x Dv
     float* wm = Wo + kWarps * hb * p.Dv;       // 2 x hb x kWarps: maxima, sums
 
-    int64_t run = p.Sk;
-    if (p.run_ptr != nullptr) {
-        int64_t v = p.run_ptr[b];
-        if (p.run_plus_one) {
-            ++v;
-        }
-        run = v <= 0 ? 0 : (v < p.Sk ? v : p.Sk);
-    }
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - 1); // Sq == 1
-    const int64_t sink_n = (p.sink_tokens > 0 && p.window > 0)
-                               ? (p.sink_tokens < run ? p.sink_tokens : run)
-                               : 0;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int64_t sink_n = attention_sink_prefix(p.window, p.sink_tokens, run);
 
     // The single query row is row 0 of the call; its absolute position fixes
     // the causal/window/sink bounds.
-    const int64_t hi = p.causal ? std::max<int64_t>(0, std::min<int64_t>(run, q0 + 1)) : run;
-    const int64_t lo = (p.window > 0 && p.causal) ? std::max<int64_t>(0, q0 - p.window + 1) : 0;
+    const int64_t hi = attention_causal_limit(p.causal, q0, 0, run);
+    const int64_t lo = attention_key_lo(p.causal, p.window, q0, 0, run);
 
     // This block's span of the visible run. A batch whose run ends before the
     // span contributes nothing (its m stays -FLT_MAX and the merge weights it
@@ -346,7 +337,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                 if (p.softcap_on) {
                     sv = p.softcap * tanhf(sv / p.softcap);
                 }
-                if (j >= lo || j < sink_n) {
+                if (attention_key_visible(j, j_end, lo, sink_n)) {
                     if (p.has_keep) {
                         const int64_t koff = b * p.keep_b + j; // query row 0
                         if (p.keep[koff] == 0) {

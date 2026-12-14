@@ -37,8 +37,9 @@ void attention_standard_impl(const AttentionConfig& cfg, TensorView& output,
     const auto& K = inputs[1];
     const auto& V = cfg.v_is_k ? inputs[1] : inputs[2];
     const MaskView mask = resolve_mask(cfg, inputs);
-    bool seqlens_plus_one = true;
-    const int32_t* seqlens = run_lengths_ptr(cfg, inputs, seqlens_plus_one);
+    const RunLengths rl = resolve_run_lengths(cfg, inputs);
+    const int32_t* seqlens = rl.ptr;
+    const bool seqlens_plus_one = rl.plus_one;
 
     const HeadShape hs = resolve_head_shape(cfg, inputs);
     NNOPS_ASSERT(hs.Sk_past == 0); // the plan sends a split run to flash

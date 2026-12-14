@@ -20,6 +20,7 @@
 #include "attention.h"
 
 #include "backend/common/attention_geometry.hpp"
+#include "backend/common/attention_mask.hpp"
 #include "backend/cpu/common/gate_combine.hpp" // gate_scale_row, the output gate
 #include "backend/cpu/matmul/matmul_helper.h"  // tile_mma_direct / tile_pack_rhs + panel constants
 #include "backend/cpu/simd_kernel/activation_kernels.hpp" // v_tanh, for softcapping
@@ -82,47 +83,6 @@ inline bool slot_is_activation(const AttentionConfig& cfg, int slot)
            slot == cfg.past_v_slot || slot == cfg.bias_slot || slot == cfg.gate_slot;
 }
 
-// ---- per-batch key-run length ---------------------------------------------
-//
-// Two inputs can shorten a batch's run. `seqlens_k` (GQA/MLA) stores the last
-// valid key index, onnxruntime's convention, so the run is entry + 1; a
-// key_padding_mask that carries per-batch lengths stores the length itself.
-// Either way the valid keys are the run's prefix, so right padding is truncated
-// and every batch may sit at its own position.
-
-inline int64_t run_length(const int32_t* seqlens, int64_t b, int64_t Sk, bool plus_one)
-{
-    if (seqlens == nullptr) {
-        return Sk;
-    }
-    int64_t v = static_cast<int64_t>(seqlens[b]);
-    if (plus_one) {
-        ++v;
-    }
-    if (v <= 0) {
-        return 0;
-    }
-    return v < Sk ? v : Sk;
-}
-
-/// The pointer the routes ask for batch lengths through: seqlens_k first, else
-/// a rank-1 key_padding_mask (a [B] length vector in onnxruntime's MHA).
-inline const int32_t* run_lengths_ptr(const AttentionConfig& cfg,
-                                      std::span<const TensorView> inputs, bool& plus_one)
-{
-    if (slot_present(cfg, cfg.seqlens_slot, inputs)) {
-        plus_one = !cfg.seqlens_is_length;
-        return inputs[static_cast<size_t>(cfg.seqlens_slot)].ptr<int32_t>();
-    }
-    if (slot_present(cfg, cfg.kpm_slot, inputs) &&
-        inputs[static_cast<size_t>(cfg.kpm_slot)].rank() == 1) {
-        plus_one = false;
-        return inputs[static_cast<size_t>(cfg.kpm_slot)].ptr<int32_t>();
-    }
-    plus_one = true;
-    return nullptr;
-}
-
 // ---- varlen (packed segments) --------------------------------------------
 
 /// cu_seqlens_q / cu_seqlens_k are int32 [segments + 1] prefix offsets into the
@@ -131,66 +91,6 @@ inline const int32_t* run_lengths_ptr(const AttentionConfig& cfg,
 inline bool has_varlen(const AttentionConfig& cfg, std::span<const TensorView> inputs)
 {
     return slot_present(cfg, cfg.cu_q_slot, inputs);
-}
-
-// ---- masks -----------------------------------------------------------------
-//
-// Two mask inputs, both folded into the score row before the softmax:
-//   attention_bias     float additive, rank 2 [Sq, Sk] shared by every batch
-//                      and head, or rank 4 [B|1, H|1, Sq, Sk] (extent 1
-//                      broadcasts), matching onnxruntime.
-//   key_padding_mask   int32, nonzero = keep (onnxruntime's MHA form); a padded
-//                      key takes cfg.mask_filter_value. Rank 1 [B] is a length
-//                      vector instead, which run_lengths_ptr reads.
-
-struct MaskView {
-    const void* bias = nullptr; ///< T additive attention_bias
-    int64_t bias_b = 0, bias_h = 0, bias_row = 0;
-    const int32_t* keep = nullptr; ///< int32 key_padding_mask, nonzero = keep
-    int64_t keep_b = 0, keep_h = 0, keep_row = 0;
-    float filter = -10000.0f;
-
-    bool any() const noexcept { return bias != nullptr || keep != nullptr; }
-};
-
-inline int64_t mask_offset(int64_t b, int64_t h, int64_t i, int64_t b_step, int64_t h_step,
-                           int64_t row_step)
-{
-    return b * b_step + h * h_step + i * row_step;
-}
-
-inline MaskView resolve_mask(const AttentionConfig& cfg, std::span<const TensorView> inputs)
-{
-    MaskView m;
-    m.filter = cfg.mask_filter_value;
-    if (slot_present(cfg, cfg.bias_slot, inputs)) {
-        const auto& v = inputs[static_cast<size_t>(cfg.bias_slot)];
-        m.bias = v.ptr<char>();
-        if (v.rank() == 2) {
-            // One row per query row, shared by every batch and head.
-            m.bias_row = v.stride_elems(0);
-        } else {
-            m.bias_b = v.shape(0) == 1 ? 0 : v.stride_elems(0);
-            m.bias_h = v.shape(1) == 1 ? 0 : v.stride_elems(1);
-            m.bias_row = v.stride_elems(2);
-        }
-    }
-    if (slot_present(cfg, cfg.kpm_slot, inputs) &&
-        inputs[static_cast<size_t>(cfg.kpm_slot)].rank() >= 2) {
-        const auto& v = inputs[static_cast<size_t>(cfg.kpm_slot)];
-        m.keep = v.ptr<int32_t>();
-        m.keep_b = v.stride_elems(0);
-        // A [B, Sk] mask is the same row for every query row of the batch.
-        m.keep_row = v.rank() == 3 ? v.stride_elems(1) : 0;
-    }
-    return m;
-}
-
-/// A mask is present only when a view carries data: a [B] key_padding_mask is a
-/// length vector, not a mask.
-inline bool has_mask_input(const AttentionConfig& cfg, std::span<const TensorView> inputs)
-{
-    return resolve_mask(cfg, inputs).any();
 }
 
 /// Apply a key_padding_mask to one score row: a padded key takes the filter
@@ -681,16 +581,6 @@ inline void qk_i8_dequant_row(T* dst, const int32_t* acc, const float* col_scale
     }
 }
 
-/// Keys [0, sink) are visible to every row regardless of the window.
-inline int64_t sink_prefix(const AttentionConfig& cfg, int64_t run)
-{
-    const int64_t n = cfg.sink_tokens;
-    if (n <= 0 || cfg.window <= 0) {
-        return 0;
-    }
-    return n < run ? n : run;
-}
-
 /// One row element as f32, for a fp or int8 KV cache alike.
 template <class KV> inline simd::v_f32x8 kv_load_f32(const KV* p)
 {
@@ -741,57 +631,9 @@ inline int64_t scratch_slot_of(const CpuBackend& cpu, int64_t tasks, int64_t idx
 }
 
 // ---- row limit -----------------------------------------------------------
-
-/// Exclusive end of query row @p i's valid key range: the batch's whole run
-/// when not causal, else q0 + i + 1 with q0 the row-0 position —
-/// cfg.position_offset when given, bottom-right (run - Sq) otherwise. @p run is
-/// the batch's valid key-run length (run_length), so a shorter run truncates
-/// both the padding and the causal diagonal.
-/// The absolute position of query row 0 for one batch: the explicit per-batch
-/// vector (int64 [B]), else the operator's scalar, else -1 — the bottom-right
-/// default (run - Sq), resolved by the callers.
-inline int64_t batch_pos0(const AttentionConfig& cfg, std::span<const TensorView> inputs,
-                          int64_t b)
-{
-    if (slot_present(cfg, cfg.pos_ids_slot, inputs)) {
-        return inputs[static_cast<size_t>(cfg.pos_ids_slot)].ptr<int64_t>()[b];
-    }
-    return cfg.position_offset;
-}
-
-inline int64_t causal_limit(const AttentionConfig& cfg, int64_t pos0, int64_t i, int64_t Sq,
-                            int64_t run)
-{
-    if (!cfg.causal) {
-        return run;
-    }
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - Sq);
-    const int64_t lim = q0 + i + 1;
-    if (lim < 0) {
-        return 0;
-    }
-    return lim > run ? run : lim;
-}
-
-/// Inclusive start of query row @p i's window: the first key position it may
-/// still read. 0 without a window, so the valid range stays [0, causal_limit).
-/// The window counts back from the row's own absolute position, the same q0 the
-/// causal limit uses, which makes it a band around the diagonal.
-inline int64_t key_lo(const AttentionConfig& cfg, int64_t pos0, int64_t i, int64_t Sq,
-                      int64_t run)
-{
-    // The window is a band around the causal diagonal: without a diagonal
-    // there is nothing to band.
-    if (cfg.window <= 0 || !cfg.causal) {
-        return 0;
-    }
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - Sq);
-    const int64_t lo = q0 + i - cfg.window + 1;
-    if (lo <= 0) {
-        return 0;
-    }
-    return lo > run ? run : lo;
-}
+// run_length/batch_pos0, causal_limit/key_lo and sink_prefix are the common
+// scalar visibility semantics in backend/common/attention_window.hpp, with the
+// config-bound wrappers in backend/common/attention_mask.hpp.
 
 template <class T> inline void row_fill(T* row, int64_t n, float val)
 {

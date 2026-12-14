@@ -188,20 +188,12 @@ __global__ void __launch_bounds__(kThreads, 1) attention_mla_kernel(AttnParams<T
     // The run and where this query row sits in it (vector > scalar >
     // bottom-right). Every row of the block is the same query position, so the
     // visible range is one pair of bounds for the whole tile.
-    int64_t run = p.Sk;
-    if (p.run_ptr != nullptr) {
-        const int64_t v = p.run_ptr[b];
-        run = p.run_plus_one ? v + 1 : v;
-        run = run <= 0 ? 0 : (run < p.Sk ? run : p.Sk);
-    }
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - p.Sq);
-    const int64_t pos = q0 + i;
-    const int64_t hi = p.causal ? std::max<int64_t>(0, std::min<int64_t>(run, pos + 1)) : run;
-    const int64_t lo = (p.window > 0 && p.causal) ? std::max<int64_t>(0, pos - p.window + 1) : 0;
-    const int sink_n = (p.sink_tokens > 0 && p.window > 0)
-                           ? static_cast<int>(std::min<int64_t>(p.sink_tokens, run))
-                           : 0;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int64_t hi = attention_causal_limit(p.causal, q0, i, run);
+    const int64_t lo = attention_key_lo(p.causal, p.window, q0, i, run);
+    const int sink_n = static_cast<int>(attention_sink_prefix(p.window, p.sink_tokens, run));
 
     // This block's key span: its split's slice of the run, then the sliding
     // window's skip of a fully masked prefix.
@@ -319,7 +311,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_mla_kernel(AttnParams<T
             // `jend` rather than `hi`: a split's last tile runs past its span,
             // and those keys belong to the next split's softmax.
             const int j = static_cast<int>(j0) + lane;
-            const bool vis = j < jend && (j >= lo || j < sink_n);
+            const bool vis = attention_key_visible(j, jend, lo, sink_n);
             float sv = 0.0f;
 #pragma unroll
             for (int dd = 0; dd < kDepthSplits; ++dd) {

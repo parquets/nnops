@@ -446,18 +446,10 @@ __global__ void __launch_bounds__(kThreads, blocks_per_sm(DQK, DV, kPv8))
     const int rows = static_cast<int>(std::min<int64_t>(kBlockM, p.Sq - i0));
 
     // ---- the run and this lane's two rows ----
-    int64_t run = p.Sk;
-    if (p.run_ptr != nullptr) {
-        const int64_t v = p.run_ptr[b];
-        run = (p.run_plus_one ? v + 1 : v);
-        run = run <= 0 ? 0 : (run < p.Sk ? run : p.Sk);
-    }
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - p.Sq);
-    const int sink_n =
-        (p.sink_tokens > 0 && p.window > 0)
-            ? static_cast<int>(p.sink_tokens < run ? p.sink_tokens : run)
-            : 0;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int sink_n = static_cast<int>(attention_sink_prefix(p.window, p.sink_tokens, run));
 
     const int r0 = lane >> 2;
     const int r1 = r0 + 8;
@@ -465,14 +457,10 @@ __global__ void __launch_bounds__(kThreads, blocks_per_sm(DQK, DV, kPv8))
     const int row1 = warp * kRowsPerWarp + r1;
     const bool live0 = row0 < rows;
     const bool live1 = row1 < rows;
-    const int pos_r0 = static_cast<int>(q0 + i0 + row0);
-    const int pos_r1 = static_cast<int>(q0 + i0 + row1);
-    const int hi0 =
-        p.causal ? std::max(0, std::min(static_cast<int>(run), pos_r0 + 1)) : static_cast<int>(run);
-    const int hi1 =
-        p.causal ? std::max(0, std::min(static_cast<int>(run), pos_r1 + 1)) : static_cast<int>(run);
-    const int lo0 = (p.window > 0 && p.causal) ? std::max(0, pos_r0 - static_cast<int>(p.window) + 1) : 0;
-    const int lo1 = (p.window > 0 && p.causal) ? std::max(0, pos_r1 - static_cast<int>(p.window) + 1) : 0;
+    const int hi0 = static_cast<int>(attention_causal_limit(p.causal, q0, i0 + row0, run));
+    const int hi1 = static_cast<int>(attention_causal_limit(p.causal, q0, i0 + row1, run));
+    const int lo0 = static_cast<int>(attention_key_lo(p.causal, p.window, q0, i0 + row0, run));
+    const int lo1 = static_cast<int>(attention_key_lo(p.causal, p.window, q0, i0 + row1, run));
 
     // ---- the query: one symmetric int8 scale per row, then the A fragments ----
     {
@@ -557,11 +545,10 @@ __global__ void __launch_bounds__(kThreads, blocks_per_sm(DQK, DV, kPv8))
     /// A chunk is one segment's when it does not straddle the past boundary.
     auto one_segment = [&](int64_t j) { return j + kBlockN <= p.Sk_past || j >= p.Sk_past; };
 
-    const int64_t kv_end =
-        p.causal ? std::max<int64_t>(0, std::min<int64_t>(run, q0 + i0 + rows)) : run;
+    const int64_t kv_end = attention_causal_limit(p.causal, q0, i0 + rows - 1, run);
     int64_t j_begin = 0;
     if (p.causal && p.window > 0 && sink_n == 0) {
-        const int64_t lo_min = std::max<int64_t>(0, q0 + i0 - p.window + 1);
+        const int64_t lo_min = attention_key_lo(p.causal, p.window, q0, i0, run);
         if (lo_min > kBlockN) {
             j_begin = ((lo_min - 1) / kBlockN) * kBlockN;
         }
@@ -608,19 +595,17 @@ __global__ void __launch_bounds__(kThreads, blocks_per_sm(DQK, DV, kPv8))
     const uint32_t vt_off = static_cast<uint32_t>(lane & 7) * static_cast<uint32_t>(kVtRow) +
                             static_cast<uint32_t>((lane >> 3) & 1) * 16u;
 
-    const int64_t jhi_w =
-        p.causal ? std::min<int64_t>(run, q0 + i0 + warp * kRowsPerWarp + kRowsPerWarp) : run;
+    const int64_t jhi_w = attention_causal_limit(
+        p.causal, q0, i0 + warp * kRowsPerWarp + kRowsPerWarp - 1, run);
     const int64_t jfull_w =
-        p.causal ? std::min<int64_t>(run, q0 + i0 + warp * kRowsPerWarp + 1) : run;
+        attention_causal_limit(p.causal, q0, i0 + warp * kRowsPerWarp, run);
     /// The chunk shortcut's two bounds are the binding row's: `jfull_w` the
     /// first key past the warp's *first* row (`hi` is the smallest of the
     /// sixteen), `lofull_w` the first key its *last* row can see (`lo` is the
     /// largest) -- the first row's floor would let a chunk straddling the
     /// floors through unmasked, which is any window of 32 keys or more.
-    const int64_t lofull_w =
-        (p.window > 0 && p.causal)
-            ? std::max<int64_t>(0, q0 + i0 + warp * kRowsPerWarp + kRowsPerWarp - p.window)
-            : 0;
+    const int64_t lofull_w = attention_key_lo(
+        p.causal, p.window, q0, i0 + warp * kRowsPerWarp + kRowsPerWarp - 1, run);
 
     const float l2e = 1.4426950408889634f;
     const float rm0 = p.scale * Qsc[row0] * l2e;
@@ -723,14 +708,14 @@ __global__ void __launch_bounds__(kThreads, blocks_per_sm(DQK, DV, kPv8))
             s[t][2] = static_cast<float>(a32[t][2]) * (rm1 * ks0);
             s[t][3] = static_cast<float>(a32[t][3]) * (rm1 * ks1);
             if (!full) {
-                s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
-                s[t][1] =
-                    (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1]
-                                                                                 : kNegInf;
-                s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
-                s[t][3] =
-                    (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n)) ? s[t][3]
-                                                                                  : kNegInf;
+                s[t][0] = (live0 && attention_key_visible(jc, hi0, lo0, sink_n)) ? s[t][0]
+                                                                                : kNegInf;
+                s[t][1] = (live0 && attention_key_visible(jc + 1, hi0, lo0, sink_n)) ? s[t][1]
+                                                                                    : kNegInf;
+                s[t][2] = (live1 && attention_key_visible(jc, hi1, lo1, sink_n)) ? s[t][2]
+                                                                                : kNegInf;
+                s[t][3] = (live1 && attention_key_visible(jc + 1, hi1, lo1, sink_n)) ? s[t][3]
+                                                                                    : kNegInf;
             }
             mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
             mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));

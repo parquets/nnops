@@ -457,9 +457,7 @@ void pack_fp_weights(const Run<T>& run, int64_t d, Arena& arena, const ComputeCo
         // Rbh belongs after the recurrent product under linear_before_reset,
         // so the h gate's bias vector takes Wb alone here. The h gate is the
         // third of a merged GRU phase and the only one of a h~ phase.
-        const int64_t h_gate = (g.kind == PhaseKind::GruZr)  ? -1 :
-                               (g.kind == PhaseKind::GruAll) ? 2 :
-                                                               0;
+        const int64_t h_gate = phase_h_gate(g.kind);
         const int64_t all_gates = (int64_t{1} << g.gates) - 1;
         const int64_t h_bit = (h_gate < 0) ? 0 : (int64_t{1} << h_gate);
         T* bp = arena.take<T>(g.cols);

@@ -18,6 +18,7 @@
 
 #include "backend/cpu/rnn/recurrent.h"
 
+#include "backend/common/recurrent_phase.hpp"
 #include "backend/common/row_scales.hpp"
 
 #include "backend/cpu/common/common_utils.hpp"
@@ -68,51 +69,11 @@ inline void vstore8(half* p, const v_f32x8& v) { v_store(p, v_cvt_f32_to_f16(v))
 inline void vstore8(bfloat16* p, const v_f32x8& v) { v_store(p, v); }
 
 // =========================================================================
-//  Phases — which gates one pass covers
-// =========================================================================
-
-/// GruAll is the GRU with linear_before_reset, whose three recurrent products
-/// all take H_{t-1} and so are one pass; without it h~'s operand is r⊙H_{t-1},
-/// which is only known once r is, so that GRU splits into GruZr then GruH.
-enum class PhaseKind : uint8_t {
-    Rnn,
-    Lstm,
-    GruAll,
-    GruZr,
-    GruH
-};
-
-constexpr int64_t phase_gates(PhaseKind k) noexcept
-{
-    return k == PhaseKind::Rnn    ? 1 :
-           k == PhaseKind::Lstm   ? 4 :
-           k == PhaseKind::GruAll ? 3 :
-           k == PhaseKind::GruZr  ? 2 :
-                                    1;
-}
-
-constexpr int64_t num_phases(RecurrentMode m, bool lbr) noexcept
-{
-    return (m == RecurrentMode::Gru && !lbr) ? 2 : 1;
-}
-
-constexpr PhaseKind phase_kind(RecurrentMode m, bool lbr, int64_t phase) noexcept
-{
-    return m == RecurrentMode::Rnn  ? PhaseKind::Rnn :
-           m == RecurrentMode::Lstm ? PhaseKind::Lstm :
-           lbr                      ? PhaseKind::GruAll :
-                                      (phase == 0 ? PhaseKind::GruZr : PhaseKind::GruH);
-}
-
-/// ONNX gate index of a phase's first row within W, R and B.
-constexpr int64_t phase_gate_offset(RecurrentMode m, bool lbr, int64_t phase) noexcept
-{
-    return (m == RecurrentMode::Gru && !lbr && phase == 1) ? 2 : 0;
-}
-
-// =========================================================================
 //  Plan
 // =========================================================================
+// The phase decomposition itself (PhaseKind, phase_gates, num_phases,
+// phase_kind, phase_gate_offset, phase_h_gate) lives in
+// backend/common/recurrent_phase.hpp, which recurrent_config.hpp includes.
 
 /// One pass over a range of the gate row: its interleaved width, its tile grid,
 /// its weights.

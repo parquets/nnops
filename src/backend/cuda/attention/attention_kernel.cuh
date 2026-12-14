@@ -58,19 +58,10 @@ __global__ void __launch_bounds__(kThreads) attention_kernel(AttnParams<T, KV8> 
     // The batch's run and where its query rows sit (vector > scalar >
     // bottom-right). The run bounds both the causal diagonal and the visible
     // prefix.
-    int64_t run = p.Sk;
-    if (p.run_ptr != nullptr) {
-        int64_t v = p.run_ptr[b];
-        if (p.run_plus_one) {
-            ++v;
-        }
-        run = v <= 0 ? 0 : (v < p.Sk ? v : p.Sk);
-    }
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - p.Sq);
-    const int64_t sink_n = (p.sink_tokens > 0 && p.window > 0)
-                               ? (p.sink_tokens < run ? p.sink_tokens : run)
-                               : 0;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int64_t sink_n = attention_sink_prefix(p.window, p.sink_tokens, run);
 
     const int cw = static_cast<int>((p.Dv + 15) >> 4); // value columns per thread
 
@@ -112,9 +103,7 @@ __global__ void __launch_bounds__(kThreads) attention_kernel(AttnParams<T, KV8> 
     }
     __syncthreads();
 
-    const int64_t kv_end = p.causal
-                               ? std::max<int64_t>(0, std::min<int64_t>(run, q0 + i0 + rows))
-                               : run;
+    const int64_t kv_end = attention_causal_limit(p.causal, q0, i0 + rows - 1, run);
 
     for (int64_t j0 = 0; j0 < kv_end; j0 += bcw) {
         __syncthreads(); // the previous P·V has finished reading Ks/Vs/Ss
@@ -137,12 +126,8 @@ __global__ void __launch_bounds__(kThreads) attention_kernel(AttnParams<T, KV8> 
         // ---- Q·Kᵀ ----
         if (r < rows && g < bcw) {
             const int64_t qi = i0 + r;
-            const int64_t hi =
-                p.causal ? std::max<int64_t>(0, std::min<int64_t>(run, q0 + qi + 1)) : run;
-            const int64_t lo =
-                (p.window > 0 && p.causal)
-                    ? std::max<int64_t>(0, q0 + qi - p.window + 1)
-                    : 0;
+            const int64_t hi = attention_causal_limit(p.causal, q0, qi, run);
+            const int64_t lo = attention_key_lo(p.causal, p.window, q0, qi, run);
             const float* qrow = Qs + static_cast<int64_t>(r) * kstride;
 
             const int c0 = g;
@@ -196,7 +181,7 @@ __global__ void __launch_bounds__(kThreads) attention_kernel(AttnParams<T, KV8> 
                 if (p.softcap_on) {
                     s = p.softcap * tanhf(s / p.softcap);
                 }
-                const bool vis = (j < hi) && (j >= lo || j < sink_n);
+                const bool vis = attention_key_visible(j, hi, lo, sink_n);
                 if (!vis) {
                     return kNegInf;
                 }

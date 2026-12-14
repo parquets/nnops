@@ -52,17 +52,6 @@ namespace {
 //  The elementwise epilogue
 // =========================================================================
 
-/// Which gates one pass covers. GruAll is the linear_before_reset GRU, whose
-/// three recurrent products all take H_{t-1}; without lbr the h gate's operand
-/// is r ⊙ H_{t-1}, so the step splits into GruZr then GruH.
-enum StepKind {
-    kRnn = 0,
-    kLstm = 1,
-    kGruAll = 2,
-    kGruZr = 3,
-    kGruH = 4,
-};
-
 /// One phase's view of a timestep. All pointers are device-resident; `proj`
 /// points at this timestep's first row of the chunk buffer, already advanced by
 /// the caller.
@@ -129,7 +118,7 @@ template <class T> __device__ inline float ld(const T* p, int64_t i) noexcept
     return s_load(p + i);
 }
 
-template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepParams<T> s)
+template <class T, PhaseKind Kind> __global__ void recurrent_step_kernel(StepParams<T> s)
 {
     const int64_t total = s.batch * s.hidden;
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -173,7 +162,7 @@ template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepPara
 
     const float h_prev = ld(s.h_prev + b * s.hidden, h);
 
-    if constexpr (Kind == kRnn) {
+    if constexpr (Kind == PhaseKind::Rnn) {
         const float v =
             rnn_act(rnn_clip(pre(0) + r_bias(0), s.clip), s.act_g, s.alpha_g);
         s_store(hn_row + h, v);
@@ -181,7 +170,7 @@ template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepPara
             s_store(y_row + h, v);
         }
 
-    } else if constexpr (Kind == kLstm) {
+    } else if constexpr (Kind == PhaseKind::Lstm) {
         // ONNX gate order is i, o, f, c.
         const float vi = rnn_act(rnn_clip(pre(0) + r_bias(0), s.clip), s.act_f, s.alpha_f);
         const float vo = rnn_act(rnn_clip(pre(1) + r_bias(1), s.clip), s.act_f, s.alpha_f);
@@ -198,7 +187,7 @@ template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepPara
             s_store(y_row + h, v);
         }
 
-    } else if constexpr (Kind == kGruAll) {
+    } else if constexpr (Kind == PhaseKind::GruAll) {
         // ONNX gate order is z, r, h. The h gate's recurrent term is the one r
         // scales, and linear_before_reset is why Rbh is added here rather than
         // folded into the projection.
@@ -217,7 +206,7 @@ template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepPara
             s_store(y_row + h, v);
         }
 
-    } else if constexpr (Kind == kGruZr) {
+    } else if constexpr (Kind == PhaseKind::GruZr) {
         // z and r, and the h~ phase's operand r ⊙ H_{t-1}. No state or Y write:
         // the step is only half finished.
         const float z =
@@ -227,7 +216,7 @@ template <class T, StepKind Kind> __global__ void recurrent_step_kernel(StepPara
         s_store(s.zb + b * s.hidden + h, z);
         s_store(s.aux + b * s.hidden + h, r * h_prev);
 
-    } else { // kGruH
+    } else { // GruH
         const float vh =
             rnn_act(rnn_clip(pre(0) + r_bias(0), s.clip), s.act_g, s.alpha_g);
         const float z = ld(s.zb + b * s.hidden, h);
@@ -499,7 +488,7 @@ Status q8_rec(const Q8Plan& q8, const T* a, int64_t B, int64_t H, int64_t gate_r
 /// One phase of one timestep: the recurrent product on the dense engine — fp,
 /// or the int8 one when the layer is quantized — then the fused gate pass.
 template <class T>
-Status run_phase(const RecurrentParams& p, StepKind kind, int64_t gates, int64_t gate_row,
+Status run_phase(const RecurrentParams& p, PhaseKind kind, int64_t gates, int64_t gate_row,
                  int64_t col_base, const T* a, const T* r_dir, int64_t r_ld, T* rec, int64_t batch,
                  int64_t hidden, StepParams<T> s, const Q8Plan* q8, int64_t d, int8_t* aq,
                  float* as, cudaStream_t stream)
@@ -534,20 +523,20 @@ Status run_phase(const RecurrentParams& p, StepKind kind, int64_t gates, int64_t
     const int64_t total = batch * hidden;
     const int blocks = launch_blocks(total);
     switch (kind) {
-    case kRnn:
-        recurrent_step_kernel<T, kRnn><<<blocks, kCudaBlockSize, 0, stream>>>(s);
+    case PhaseKind::Rnn:
+        recurrent_step_kernel<T, PhaseKind::Rnn><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
-    case kLstm:
-        recurrent_step_kernel<T, kLstm><<<blocks, kCudaBlockSize, 0, stream>>>(s);
+    case PhaseKind::Lstm:
+        recurrent_step_kernel<T, PhaseKind::Lstm><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
-    case kGruAll:
-        recurrent_step_kernel<T, kGruAll><<<blocks, kCudaBlockSize, 0, stream>>>(s);
+    case PhaseKind::GruAll:
+        recurrent_step_kernel<T, PhaseKind::GruAll><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
-    case kGruZr:
-        recurrent_step_kernel<T, kGruZr><<<blocks, kCudaBlockSize, 0, stream>>>(s);
+    case PhaseKind::GruZr:
+        recurrent_step_kernel<T, PhaseKind::GruZr><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
-    case kGruH:
-        recurrent_step_kernel<T, kGruH><<<blocks, kCudaBlockSize, 0, stream>>>(s);
+    case PhaseKind::GruH:
+        recurrent_step_kernel<T, PhaseKind::GruH><<<blocks, kCudaBlockSize, 0, stream>>>(s);
         break;
     }
     return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
@@ -833,28 +822,11 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                 T* const y_row =
                     y_base != nullptr ? y_base + ((t * D + d) * B) * y_ld : nullptr;
 
-                const int64_t nphases = grn ? 2 : 1;
+                const int64_t nphases = num_phases(p.mode, lbr);
                 for (int64_t ph = 0; ph < nphases; ++ph) {
-                    StepKind kind;
-                    int64_t gates;
-                    int64_t col_base;
-                    if (p.mode == RecurrentMode::Rnn) {
-                        kind = kRnn;
-                        gates = 1;
-                        col_base = 0;
-                    } else if (lstm) {
-                        kind = kLstm;
-                        gates = 4;
-                        col_base = 0;
-                    } else if (lbr) {
-                        kind = kGruAll;
-                        gates = 3;
-                        col_base = 0;
-                    } else {
-                        kind = ph == 0 ? kGruZr : kGruH;
-                        gates = ph == 0 ? 2 : 1;
-                        col_base = ph == 0 ? 0 : 2 * H;
-                    }
+                    const PhaseKind kind = phase_kind(p.mode, lbr, ph);
+                    const int64_t gates = phase_gates(kind);
+                    const int64_t col_base = phase_gate_offset(p.mode, lbr, ph) * H;
 
                     StepParams<T> step;
                     step.batch = B;

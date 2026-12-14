@@ -153,8 +153,9 @@ void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
     NNOPS_ASSERT(!(kInt8 && split)); // a quantized cache has no past segment
     const auto& Kp = split ? inputs[static_cast<size_t>(cfg.past_k_slot)] : K;
     const auto& Vp = split ? inputs[static_cast<size_t>(cfg.past_v_slot)] : V;
-    bool seqlens_plus_one = true;
-    const int32_t* seqlens = run_lengths_ptr(cfg, inputs, seqlens_plus_one);
+    const RunLengths rl = resolve_run_lengths(cfg, inputs);
+    const int32_t* seqlens = rl.ptr;
+    const bool seqlens_plus_one = rl.plus_one;
 
     const HeadShape hs = resolve_head_shape(cfg, inputs);
     const int64_t B = hs.B, H = hs.H, Hkv = hs.Hkv;

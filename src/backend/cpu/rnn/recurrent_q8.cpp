@@ -192,9 +192,7 @@ void prepare_q8_direction(const RecurrentParams& p, const RecurrentPackedHeader&
         const int64_t gate_off = phase_gate_offset(p.mode, lbr, ph);
         // Rbh belongs after the recurrent product under linear_before_reset, so
         // the h gate's bias vector takes Wb alone here.
-        const int64_t h_gate = (kind == PhaseKind::GruZr)  ? -1 :
-                               (kind == PhaseKind::GruAll) ? 2 :
-                                                             0;
+        const int64_t h_gate = phase_h_gate(kind);
         const int64_t all_gates = (int64_t{1} << gates) - 1;
         const int64_t h_bit = (h_gate < 0) ? 0 : (int64_t{1} << h_gate);
         build_bias<float>(wb, rb, H, gates, lbr ? (all_gates & ~h_bit) : all_gates, gate_off,

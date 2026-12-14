@@ -236,16 +236,11 @@ __global__ void __launch_bounds__(kThreads) attention_blocked_kernel(AttnParams<
     float* const Ps = ring; ///< the probability tile, once QK has read the ring
 
     // ---- the batch's run and where this block's rows sit ----
-    int run = static_cast<int>(p.Sk);
-    if (p.run_ptr != nullptr) {
-        const int64_t v = p.run_ptr[b] + (p.run_plus_one ? 1 : 0);
-        run = static_cast<int>(v <= 0 ? 0 : (v < p.Sk ? v : p.Sk));
-    }
+    const int64_t run64 = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
+    const int run = static_cast<int>(run64);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int q0 = static_cast<int>(pos0 >= 0 ? pos0 : (run - p.Sq));
-    const int sink_n = (p.sink_tokens > 0 && p.window > 0)
-                           ? static_cast<int>(p.sink_tokens < run ? p.sink_tokens : run)
-                           : 0;
+    const int q0 = static_cast<int>(attention_q0(pos0, run64, p.Sq));
+    const int sink_n = static_cast<int>(attention_sink_prefix(p.window, p.sink_tokens, run64));
 
     if (tid < kBlockM) {
         rM[tid] = kNegInf;
@@ -253,10 +248,10 @@ __global__ void __launch_bounds__(kThreads) attention_blocked_kernel(AttnParams<
         // The row's causal / window bounds. They live in shared because only
         // the diagonal tile's mask reads them, and a lane that held all sixteen
         // in registers had none left to software-pipeline the nest's loads.
-        const int pos = q0 + static_cast<int>(i0) + tid;
-        hilo[tid] = p.causal ? std::max(0, std::min(run, pos + 1)) : run;
+        const int64_t row = i0 + tid;
+        hilo[tid] = static_cast<int>(attention_causal_limit(p.causal, q0, row, run64));
         hilo[kBlockM + tid] =
-            (p.window > 0 && p.causal) ? std::max(0, pos - static_cast<int>(p.window) + 1) : 0;
+            static_cast<int>(attention_key_lo(p.causal, p.window, q0, row, run64));
     }
 
     // ---- the query block, staged once, pre-scaled ----
@@ -307,11 +302,9 @@ __global__ void __launch_bounds__(kThreads) attention_blocked_kernel(AttnParams<
 #pragma unroll
     for (int r = 0; r < kRowsPerLane; ++r) {
         const int row = lrow + 8 * r;
-        const int pos = q0 + static_cast<int>(i0) + row;
-        const int hi = p.causal ? std::max(0, std::min(run, pos + 1)) : run;
-        const int lo = (p.window > 0 && p.causal)
-                           ? std::max(0, pos - static_cast<int>(p.window) + 1)
-                           : 0;
+        const int64_t row_i = i0 + row;
+        const int hi = static_cast<int>(attention_causal_limit(p.causal, q0, row_i, run64));
+        const int lo = static_cast<int>(attention_key_lo(p.causal, p.window, q0, row_i, run64));
         min_hi = std::min(min_hi, hi);
         max_lo = std::max(max_lo, lo);
         live_all = live_all && (row < rows);
@@ -337,7 +330,7 @@ __global__ void __launch_bounds__(kThreads) attention_blocked_kernel(AttnParams<
     }
 
     const int kv_end =
-        p.causal ? std::max(0, std::min(run, q0 + static_cast<int>(i0) + rows)) : run;
+        static_cast<int>(attention_causal_limit(p.causal, q0, i0 + rows - 1, run64));
     const int nch = static_cast<int>((p.Dqk + kBlockK - 1) / kBlockK);
 
     for (int j0 = 0; j0 < kv_end; j0 += kBlockN) {
@@ -454,7 +447,7 @@ __global__ void __launch_bounds__(kThreads) attention_blocked_kernel(AttnParams<
 #pragma unroll
                     for (int c = 0; c < kColsPerLane; ++c) {
                         const int j = jb + c;
-                        const bool vis = (j < hi) && (j >= lo || j < sink_n);
+                        const bool vis = attention_key_visible(j, hi, lo, sink_n);
                         acc[r][c] = (live && vis) ? acc[r][c] : kNegInf;
                     }
                 }

@@ -10,6 +10,7 @@
 /// same description and the same mask semantics.
 
 #include "backend/common/attention_geometry.hpp"
+#include "backend/common/attention_window.hpp"
 #include "backend/cuda/cuda_common.cuh"
 #include "backend/cuda/matmul/ptx.h" // PTX_SM80_ENABLED gates the mma wrappers below
 #include "nnops/core/status.hpp"

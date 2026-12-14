@@ -95,7 +95,11 @@ public:
         split = has_past_view(cfg, inputs);
         const TensorView& Kp = split ? inputs[static_cast<size_t>(cfg.past_k_slot)] : K;
         const TensorView& Vp = split ? inputs[static_cast<size_t>(cfg.past_v_slot)] : V;
-        seqlens = run_lengths_ptr(cfg, inputs, seqlens_plus_one);
+        {
+            const RunLengths rl = resolve_run_lengths(cfg, inputs);
+            seqlens = rl.ptr;
+            seqlens_plus_one = rl.plus_one;
+        }
         if (slot_present(cfg, cfg.pos_ids_slot, inputs)) {
             pos_ids = inputs[static_cast<size_t>(cfg.pos_ids_slot)].ptr<int64_t>();
         }

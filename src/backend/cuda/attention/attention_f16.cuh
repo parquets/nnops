@@ -187,18 +187,10 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
     const int rows = static_cast<int>(std::min<int64_t>(kBlockM, p.Sq - i0));
 
     // ---- the run and this lane's two rows ----
-    int64_t run = p.Sk;
-    if (p.run_ptr != nullptr) {
-        const int64_t v = p.run_ptr[b];
-        run = (p.run_plus_one ? v + 1 : v);
-        run = run <= 0 ? 0 : (run < p.Sk ? run : p.Sk);
-    }
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
     const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
-    const int64_t q0 = pos0 >= 0 ? pos0 : (run - p.Sq);
-    const int sink_n =
-        (p.sink_tokens > 0 && p.window > 0)
-            ? static_cast<int>(p.sink_tokens < run ? p.sink_tokens : run)
-            : 0;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int sink_n = static_cast<int>(attention_sink_prefix(p.window, p.sink_tokens, run));
 
     const int r0 = lane >> 2;                        ///< this lane's first row
     const int r1 = r0 + 8;
@@ -206,14 +198,10 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
     const int row1 = warp * kRowsPerWarp + r1;
     const bool live0 = row0 < rows;
     const bool live1 = row1 < rows;
-    const int pos_r0 = static_cast<int>(q0 + i0 + row0);
-    const int pos_r1 = static_cast<int>(q0 + i0 + row1);
-    const int hi0 = p.causal ? std::max(0, std::min(static_cast<int>(run), pos_r0 + 1))
-                             : static_cast<int>(run);
-    const int hi1 = p.causal ? std::max(0, std::min(static_cast<int>(run), pos_r1 + 1))
-                             : static_cast<int>(run);
-    const int lo0 = (p.window > 0 && p.causal) ? std::max(0, pos_r0 - static_cast<int>(p.window) + 1) : 0;
-    const int lo1 = (p.window > 0 && p.causal) ? std::max(0, pos_r1 - static_cast<int>(p.window) + 1) : 0;
+    const int hi0 = static_cast<int>(attention_causal_limit(p.causal, q0, i0 + row0, run));
+    const int hi1 = static_cast<int>(attention_causal_limit(p.causal, q0, i0 + row1, run));
+    const int lo0 = static_cast<int>(attention_key_lo(p.causal, p.window, q0, i0 + row0, run));
+    const int lo1 = static_cast<int>(attention_key_lo(p.causal, p.window, q0, i0 + row1, run));
 
     // ---- the query panel: staged once, then held in the A fragments ----
     {
@@ -278,11 +266,10 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
 
     // Where this block's keys end, and -- for a window with no sink -- where the
     // first chunk that can still see a key starts.
-    const int64_t kv_end =
-        p.causal ? std::max<int64_t>(0, std::min<int64_t>(run, q0 + i0 + rows)) : run;
+    const int64_t kv_end = attention_causal_limit(p.causal, q0, i0 + rows - 1, run);
     int64_t j_begin = 0;
     if (p.causal && p.window > 0 && sink_n == 0) {
-        const int64_t lo_min = std::max<int64_t>(0, q0 + i0 - p.window + 1);
+        const int64_t lo_min = attention_key_lo(p.causal, p.window, q0, i0, run);
         if (lo_min > kBlockN) {
             j_begin = ((lo_min - 1) / kBlockN) * kBlockN;
         }
@@ -303,8 +290,8 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
                                 static_cast<uint32_t>(kvs) * 2u +
                             static_cast<uint32_t>(lane >> 4) * 16u;
 
-    const int64_t jhi_w =
-        p.causal ? std::min<int64_t>(run, q0 + i0 + warp * kRowsPerWarp + kRowsPerWarp) : run;
+    const int64_t jhi_w = attention_causal_limit(
+        p.causal, q0, i0 + warp * kRowsPerWarp + kRowsPerWarp - 1, run);
     // The window every row of this warp shares: a chunk whose keys all fall
     // inside it needs no per-score mask at all, which is every chunk but the
     // diagonal one. Both bounds are the binding row's: `jfull_w` is the first
@@ -313,11 +300,9 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
     // the sixteen) -- the first row's floor would let a chunk straddling the
     // floors through unmasked, which is any window of 32 keys or more.
     const int64_t jfull_w =
-        p.causal ? std::min<int64_t>(run, q0 + i0 + warp * kRowsPerWarp + 1) : run;
-    const int64_t lofull_w =
-        (p.window > 0 && p.causal)
-            ? std::max<int64_t>(0, q0 + i0 + warp * kRowsPerWarp + kRowsPerWarp - p.window)
-            : 0;
+        attention_causal_limit(p.causal, q0, i0 + warp * kRowsPerWarp, run);
+    const int64_t lofull_w = attention_key_lo(
+        p.causal, p.window, q0, i0 + warp * kRowsPerWarp + kRowsPerWarp - 1, run);
 
     int stage = 0;
     for (int64_t j0 = j_begin; j0 < kv_end; j0 += kBlockN) {
@@ -449,12 +434,14 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
 #pragma unroll
                 for (int t = 0; t < kScoreNt; ++t) {
                     const int jc = jc0 + 8 * t;
-                    s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
-                    s[t][1] =
-                        (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1]
-                                                                                       : kNegInf;
-                    s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
-                    s[t][3] = (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n))
+                    s[t][0] = (live0 && attention_key_visible(jc, hi0, lo0, sink_n)) ? s[t][0]
+                                                                                    : kNegInf;
+                    s[t][1] = (live0 && attention_key_visible(jc + 1, hi0, lo0, sink_n))
+                                  ? s[t][1]
+                                  : kNegInf;
+                    s[t][2] = (live1 && attention_key_visible(jc, hi1, lo1, sink_n)) ? s[t][2]
+                                                                                    : kNegInf;
+                    s[t][3] = (live1 && attention_key_visible(jc + 1, hi1, lo1, sink_n))
                                   ? s[t][3]
                                   : kNegInf;
                     mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
@@ -473,12 +460,14 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
 #pragma unroll
             for (int t = 0; t < kScoreNt; ++t) {
                 const int jc = jc0 + 8 * t;
-                s[t][0] = (live0 && jc < hi0 && (jc >= lo0 || jc < sink_n)) ? s[t][0] : kNegInf;
-                s[t][1] =
-                    (live0 && jc + 1 < hi0 && (jc + 1 >= lo0 || jc + 1 < sink_n)) ? s[t][1] : kNegInf;
-                s[t][2] = (live1 && jc < hi1 && (jc >= lo1 || jc < sink_n)) ? s[t][2] : kNegInf;
-                s[t][3] = (live1 && jc + 1 < hi1 && (jc + 1 >= lo1 || jc + 1 < sink_n)) ? s[t][3]
-                                                                                       : kNegInf;
+                s[t][0] = (live0 && attention_key_visible(jc, hi0, lo0, sink_n)) ? s[t][0]
+                                                                                : kNegInf;
+                s[t][1] = (live0 && attention_key_visible(jc + 1, hi0, lo0, sink_n)) ? s[t][1]
+                                                                                    : kNegInf;
+                s[t][2] = (live1 && attention_key_visible(jc, hi1, lo1, sink_n)) ? s[t][2]
+                                                                                : kNegInf;
+                s[t][3] = (live1 && attention_key_visible(jc + 1, hi1, lo1, sink_n)) ? s[t][3]
+                                                                                    : kNegInf;
                 mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
                 mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
             }
