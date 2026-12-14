@@ -460,6 +460,56 @@ NNOPS_TEST(argmin_class_1d) {
     NNOPS_EXPECT_EQ(out_data, 3);  // min 1.0 at idx 3
 }
 
+// The vector reduction must include the partial lane block past its last full
+// vector, and its NaN rule must match the scalar order: a NaN at index 0 keeps
+// index 0, a NaN later is skipped.
+NNOPS_TEST(argmax_vector_tail_and_nan) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    auto run_1d = [&](const std::vector<float>& vals, ArgMinMaxType type,
+                      const char* what) -> int64_t {
+        const int64_t shape[] = {static_cast<int64_t>(vals.size())};
+        TensorView in(shape, DataType::f32, const_cast<float*>(vals.data()));
+        ArgMinMaxAttributes attrs;
+        attrs.type = type;
+        attrs.axis = 0;
+        const TensorDesc d_in = in.desc();
+        const TensorDesc desc_arr[] = {d_in};
+        auto descs = argmax_desc(attrs, desc_arr);
+        int64_t out_data = -1;
+        auto output = test::make_channel_first(descs[0], &out_data);
+        const TensorView ins[] = {in};
+        const Status st = (type == ArgMinMaxType::Max) ? argmax_run(attrs, output, ins) :
+                                                         argmin_run(attrs, output, ins);
+        NNOPS_EXPECT_EQ(st, Status::ok);
+        (void)what;
+        return out_data;
+    };
+
+    {
+        std::vector<float> vals(37, 1.0f);
+        vals[36] = 9.0f;
+        NNOPS_EXPECT_EQ(run_1d(vals, ArgMinMaxType::Max, "tail max"), int64_t(36));
+    }
+    {
+        std::vector<float> vals(37, 1.0f);
+        vals[33] = -9.0f;
+        NNOPS_EXPECT_EQ(run_1d(vals, ArgMinMaxType::Min, "tail min"), int64_t(33));
+    }
+    {
+        std::vector<float> vals(64, 1.0f);
+        vals[5] = nan;
+        vals[50] = 7.0f;
+        NNOPS_EXPECT_EQ(run_1d(vals, ArgMinMaxType::Max, "mid nan"), int64_t(50));
+    }
+    {
+        std::vector<float> vals(64, 1.0f);
+        vals[0] = nan;
+        vals[50] = 7.0f;
+        NNOPS_EXPECT_EQ(run_1d(vals, ArgMinMaxType::Max, "first nan"), int64_t(0));
+    }
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_merged_argminmax {
 

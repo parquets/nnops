@@ -16,9 +16,9 @@
 #include "nnops/core/parallel_for.hpp"
 #include "simd_kernel/simd_resize.hpp"
 #include "common/dtype_dispatch.hpp"
+#include "common/scratch.hpp"
 
 #include <algorithm>
-#include <vector>
 
 namespace nnops::backend::cpu {
 
@@ -27,16 +27,23 @@ namespace k = nnops::kernel;
 namespace {
 
 struct CoordTable {
-    std::vector<int64_t> i0;
-    std::vector<int64_t> i1;
-    std::vector<float> w;
+    ScratchArray<int64_t> i0;
+    ScratchArray<int64_t> i1;
+    ScratchArray<float> w;
+
+    void bind(const ComputeContext& ctx)
+    {
+        i0.bind(ctx);
+        i1.bind(ctx);
+        w.bind(ctx);
+    }
 
     void build(int64_t in_size, int64_t out_size, CoordinateTransformMode coord_mode, bool linear,
                NearestMode nearest_mode)
     {
-        i0.resize(static_cast<size_t>(out_size));
-        i1.resize(static_cast<size_t>(out_size));
-        w.resize(static_cast<size_t>(out_size));
+        i0.reset(static_cast<size_t>(out_size));
+        i1.reset(static_cast<size_t>(out_size));
+        w.reset(static_cast<size_t>(out_size));
         for (int64_t o = 0; o < out_size; ++o) {
             const float src = k::resize_compute_src_coord(o, in_size, out_size, coord_mode);
             if (!linear) {
@@ -63,11 +70,13 @@ struct CoordTable {
 };
 
 struct CubicTable {
-    std::vector<k::ResizeCubicTap> taps;
+    ScratchArray<k::ResizeCubicTap> taps;
+
+    void bind(const ComputeContext& ctx) { taps.bind(ctx); }
 
     void build(int64_t in_size, int64_t out_size, CoordinateTransformMode coord_mode, float a)
     {
-        taps.resize(static_cast<size_t>(out_size));
+        taps.reset(static_cast<size_t>(out_size));
         for (int64_t o = 0; o < out_size; ++o) {
             taps[static_cast<size_t>(o)] = k::resize_make_cubic_tap(
                 k::resize_compute_src_coord(o, in_size, out_size, coord_mode), in_size, a);
@@ -132,12 +141,17 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
     CoordTable cx, cy, cz;
     CubicTable kx, ky;
     if (cubic) {
+        kx.bind(ctx);
+        ky.bind(ctx);
         kx.build(eff_IW, OW, attrs.coord_mode, attrs.cubic_coeff_a);
         ky.build(eff_IH, OH, attrs.coord_mode, attrs.cubic_coeff_a);
     } else {
+        cx.bind(ctx);
+        cy.bind(ctx);
         cx.build(eff_IW, OW, attrs.coord_mode, linear, attrs.nearest_mode);
         cy.build(eff_IH, OH, attrs.coord_mode, linear, attrs.nearest_mode);
         if (srank == 3) {
+            cz.bind(ctx);
             cz.build(eff_ID, OD, attrs.coord_mode, linear, attrs.nearest_mode);
         }
     }

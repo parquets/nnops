@@ -346,7 +346,28 @@ static inline __m256 exp256_ps(__m256 x)   { return _mm256_exp_ps(x); }
 static inline __m256 sin256_ps(__m256 x)   { return _mm256_sin_ps(x); }
 static inline __m256 cos256_ps(__m256 x)   { return _mm256_cos_ps(x); }
 static inline __m256 tan256_ps(__m256 x)   { return _mm256_tan_ps(x); }
-static inline __m256 tanh256_ps(const __m256 x) { return _mm256_tanh_ps(x); }
+static inline __m256 tanh256_ps(const __m256 x)
+{
+    // Cephes rational polynomial. SVML's _mm256_tanh_ps measured 2.9x slower
+    // than this on MSVC 19.44 (0.75 vs 0.26 ms per 1M f32), with the same
+    // accuracy (~1.8e-7 max error) and the same clamp to [-9, 9].
+    const __m256 v = _mm256_max_ps(_mm256_set1_ps(-9.0f),
+                                   _mm256_min_ps(_mm256_set1_ps(9.0f), x));
+    const __m256 v2 = _mm256_mul_ps(v, v);
+    __m256 p = _mm256_set1_ps(-2.76076847742355E-16f);
+    p = _mm256_fmadd_ps(v2, p, _mm256_set1_ps(2.00018790482477E-13f));
+    p = _mm256_fmadd_ps(p, v2, _mm256_set1_ps(-8.60467152213735E-11f));
+    p = _mm256_fmadd_ps(p, v2, _mm256_set1_ps(5.12229709037114E-08f));
+    p = _mm256_fmadd_ps(p, v2, _mm256_set1_ps(1.48572235717979E-05f));
+    p = _mm256_fmadd_ps(p, v2, _mm256_set1_ps(6.37261928875436E-04f));
+    p = _mm256_fmadd_ps(p, v2, _mm256_set1_ps(4.89352455891786E-03f));
+    p = _mm256_mul_ps(p, v);
+    __m256 q = _mm256_fmadd_ps(v2, _mm256_set1_ps(1.19825839466702e-06f),
+                               _mm256_set1_ps(1.18534705686654e-04f));
+    q = _mm256_fmadd_ps(q, v2, _mm256_set1_ps(2.26843463243900e-03f));
+    q = _mm256_fmadd_ps(q, v2, _mm256_set1_ps(4.89352455891786e-03f));
+    return _mm256_div_ps(p, q);
+}
 
 #endif  // _MSC_VER
 

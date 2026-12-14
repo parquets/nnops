@@ -219,6 +219,85 @@ NNOPS_TEST(cumsum_3d_axis_1) {
         }
     }
 }
+// Both vectorized exact-order layouts: an innermost-axis scan over enough rows
+// to take the lockstep path, and a middle-axis scan whose lower extent crosses a
+// full 64-lane chunk and leaves a scalar tail.
+NNOPS_TEST(cumsum_vector_paths) {
+    const auto check = [](const std::vector<float>& in_vec, const std::vector<int64_t>& shape,
+                          int64_t axis, bool reverse, bool exclusive) {
+        TensorView input(std::span<const int64_t>(shape.data(), shape.size()), DataType::f32,
+                         const_cast<float*>(in_vec.data()));
+        CumSumAttributes attrs;
+        attrs.axis = axis;
+        attrs.reverse = reverse;
+        attrs.exclusive = exclusive;
+        const TensorDesc d = input.desc();
+        const TensorDesc desc_arr[] = {d};
+        TensorDesc desc0;
+        cumsum_output_desc(attrs, desc_arr, desc0);
+        std::vector<float> out(static_cast<size_t>(desc0.numel()), 0.0f);
+        TensorView out_view(std::span<const int64_t>(desc0.dims.data(), desc0.rank),
+                            desc0.dtype, out.data());
+        const TensorView ins[] = {input};
+        NNOPS_EXPECT_EQ(cumsum(attrs, out_view, ins[0]), Status::ok);
+
+        const int64_t rank = static_cast<int64_t>(shape.size());
+        const int64_t dim = shape[static_cast<size_t>(axis)];
+        int64_t upper = 1, lower = 1;
+        for (int64_t i = 0; i < axis; ++i) upper *= shape[static_cast<size_t>(i)];
+        for (int64_t i = axis + 1; i < rank; ++i) lower *= shape[static_cast<size_t>(i)];
+        // Logical row-major strides of the dense tensor.
+        std::vector<int64_t> stride(static_cast<size_t>(rank), 1);
+        for (int64_t i = rank - 2; i >= 0; --i) {
+            stride[static_cast<size_t>(i)] =
+                stride[static_cast<size_t>(i + 1)] * shape[static_cast<size_t>(i + 1)];
+        }
+        const auto off = [&](int64_t u, int64_t k, int64_t l) {
+            // Decompose u over axes < axis and l over axes > axis.
+            int64_t base = 0;
+            int64_t rem = u;
+            for (int64_t i = axis - 1; i >= 0; --i) {
+                const int64_t n = shape[static_cast<size_t>(i)];
+                base += (rem % n) * stride[static_cast<size_t>(i)];
+                rem /= n;
+            }
+            base += k * stride[static_cast<size_t>(axis)];
+            int64_t lrem = l;
+            for (int64_t i = rank - 1; i > axis; --i) {
+                const int64_t n = shape[static_cast<size_t>(i)];
+                base += (lrem % n) * stride[static_cast<size_t>(i)];
+                lrem /= n;
+            }
+            return base;
+        };
+        for (int64_t u = 0; u < upper; ++u) {
+            for (int64_t l = 0; l < lower; ++l) {
+                float running = 0.0f;
+                const int64_t k0 = reverse ? dim - 1 : 0;
+                const int64_t step = reverse ? -1 : 1;
+                for (int64_t k = k0; k >= 0 && k < dim; k += step) {
+                    const int64_t o = off(u, k, l);
+                    if (exclusive) {
+                        NNOPS_EXPECT_NEAR(out[static_cast<size_t>(o)], running, 1e-4f);
+                    }
+                    running += in_vec[static_cast<size_t>(o)];
+                    if (!exclusive) {
+                        NNOPS_EXPECT_NEAR(out[static_cast<size_t>(o)], running, 1e-4f);
+                    }
+                }
+            }
+        }
+    };
+
+    auto [lock_in, _a] = test::make_random_tensor({6, 129}, -1.0f, 1.0f, 71);
+    check(lock_in, {6, 129}, 1, false, false);
+    check(lock_in, {6, 129}, 1, true, true);
+
+    auto [lane_in, _b] = test::make_random_tensor({2, 5, 70}, -1.0f, 1.0f, 72);
+    check(lane_in, {2, 5, 70}, 1, false, true);
+    check(lane_in, {2, 5, 70}, 1, true, false);
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_general_test_cumsum_cpp {
 using namespace nnops;

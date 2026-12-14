@@ -9,6 +9,11 @@
 ///
 /// The order is (value, index): a tie keeps the earlier index, which makes the
 /// result deterministic regardless of the scan (ONNX leaves ties unspecified).
+/// Since the scan visits indices in increasing order, a candidate can only
+/// beat the root on a strictly better value, so the per-element test is one
+/// comparison against the cached root value. On x86-64 (AVX2) a contiguous row
+/// is filtered eight values at a time; only a block containing a real candidate
+/// pays the per-lane heap update.
 ///
 /// The pool splits over the outer axes. When there are fewer outer positions
 /// than workers — top-k on one row of a vocabulary logit — the row itself is
@@ -31,8 +36,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 namespace nnops::backend::cpu {
 
@@ -52,12 +62,11 @@ constexpr int64_t kMaxMergeK = 64;
 /// Strict "a is the better candidate" order. The heap keeps its *maximum* at
 /// the root, and under this order the maximum is the worst kept candidate — the
 /// one a new element has to beat.
-struct Better {
-    bool is_max;
+template <bool IsMax> struct Better {
     bool operator()(const Pair& a, const Pair& b) const
     {
         if (a.value != b.value) {
-            return is_max ? (a.value > b.value) : (a.value < b.value);
+            return IsMax ? (a.value > b.value) : (a.value < b.value);
         }
         return a.index < b.index; // a tie keeps the earlier index
     }
@@ -65,42 +74,71 @@ struct Better {
 
 /// The best `k` of `count` elements at `row + j * axis_stride`, into `out`.
 /// `index_base` makes the recorded indices absolute for a sliced row.
-template <typename T>
+template <typename T, bool IsMax>
 void select_best(const T* row, int64_t axis_stride, int64_t count, int64_t k,
-                 int64_t index_base, const Better& better, Pair* out)
+                 int64_t index_base, Pair* out)
 {
+    const Better<IsMax> better;
     int64_t j = 0;
     for (; j < k; ++j) {
         out[j] = {s_load(row + j * axis_stride), index_base + j};
     }
     std::make_heap(out, out + k, better);
 
-    if (k == 1) {
-        // The root is the only candidate: one compare and no heap traffic.
-        for (; j < count; ++j) {
-            const Pair cand{s_load(row + j * axis_stride), index_base + j};
-            if (better(cand, out[0])) {
-                out[0] = cand;
-            }
+    float root = out[0].value;
+    const auto replace = [&](float val, int64_t index) {
+        if (k == 1) {
+            out[0] = Pair{val, index};
+            root = val;
+            return;
         }
-        return;
+        Pair cand{val, index};
+        std::pop_heap(out, out + k, better);
+        out[k - 1] = cand;
+        std::push_heap(out, out + k, better);
+        root = out[0].value;
+    };
+
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
+    if (axis_stride == 1) {
+        const int64_t n = count;
+        while (j + 8 <= n) {
+            const simd::v_f32x8 v = simd::v_load_f32(row + j);
+            const __m256 m = IsMax ? _mm256_cmp_ps(v.val, _mm256_set1_ps(root), _CMP_GT_OQ)
+                                   : _mm256_cmp_ps(v.val, _mm256_set1_ps(root), _CMP_LT_OQ);
+            const int mask = _mm256_movemask_ps(m);
+            if (mask == 0) {
+                j += 8;
+                continue;
+            }
+            for (int lane = 0; lane < 8; ++lane) {
+                if ((mask & (1 << lane)) == 0) {
+                    continue;
+                }
+                const float val = s_load(row + j + lane);
+                if (!(IsMax ? val > root : val < root)) {
+                    continue; // an earlier lane in this block already tightened root
+                }
+                replace(val, index_base + j + lane);
+            }
+            j += 8;
+        }
     }
+#endif
 
     for (; j < count; ++j) {
-        const Pair cand{s_load(row + j * axis_stride), index_base + j};
-        if (better(cand, out[0])) {
-            std::pop_heap(out, out + k, better);
-            out[k - 1] = cand;
-            std::push_heap(out, out + k, better);
+        const float val = s_load(row + j * axis_stride);
+        if (IsMax ? val > root : val < root) {
+            replace(val, index_base + j);
         }
     }
 }
 
 } // anonymous namespace
 
-template <typename T>
-void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& indices_out,
-               std::span<const TensorView> inputs, const ComputeContext& ctx)
+template <typename T, bool IsMax>
+void topk_impl_t(const TopKAttributes& attrs, TensorView& values_out, TensorView& indices_out,
+                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto& in = inputs[0];
     const int64_t rank = in.rank();
@@ -112,9 +150,8 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
     NNOPS_ASSERT(k <= axis_dim);
     NNOPS_ASSERT(ax >= 0 && ax < rank);
 
-    const bool is_max = (attrs.type == TopKType::Max);
     const bool sorted_opt = attrs.sorted;
-    const Better better{is_max};
+    const Better<IsMax> better;
 
     int64_t outer_dims = 1;
     for (int64_t d = 0; d < ax; ++d) {
@@ -204,8 +241,8 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
             const int64_t base = detail::axis_group_offset(unit / inner_size, pre) +
                                  detail::axis_group_offset(unit % inner_size, post) +
                                  m0 * axis_stride;
-            select_best(i_ptr + base, axis_stride, m1 - m0, k, m0, better,
-                        partial.data() + (t)*k);
+            select_best<T, IsMax>(i_ptr + base, axis_stride, m1 - m0, k, m0,
+                                  partial.data() + (t)*k);
         });
 
         ctx.cpu.run(0, units, [&](int64_t unit) {
@@ -219,11 +256,14 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
                     std::make_heap(heap, heap + k, better);
                     continue;
                 }
+                float root = heap[0].value;
                 for (int64_t j = 0; j < k; ++j) {
-                    if (better(src[j], heap[0])) {
+                    const float val = src[j].value;
+                    if (IsMax ? val > root : val < root) {
                         std::pop_heap(heap, heap + k, better);
                         heap[k - 1] = src[j];
                         std::push_heap(heap, heap + k, better);
+                        root = heap[0].value;
                     }
                 }
             }
@@ -241,7 +281,7 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
             const int64_t in_base = (outer > 0 ? detail::axis_group_offset(outer, pre) : 0) +
                                     (inner > 0 ? detail::axis_group_offset(inner, post) : 0);
 
-            select_best<T>(i_ptr + in_base, axis_stride, axis_dim, k, 0, better, heap.data());
+            select_best<T, IsMax>(i_ptr + in_base, axis_stride, axis_dim, k, 0, heap.data());
 
             const auto [v_base, i_base] = out_base(outer, inner);
             write_out(v_base, i_base, heap.data());
@@ -249,6 +289,17 @@ void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& 
     };
 
     ctx.cpu.run(0, outer_dims, process_outer);
+}
+
+template <typename T>
+void topk_impl(const TopKAttributes& attrs, TensorView& values_out, TensorView& indices_out,
+               std::span<const TensorView> inputs, const ComputeContext& ctx)
+{
+    if (attrs.type == TopKType::Max) {
+        topk_impl_t<T, true>(attrs, values_out, indices_out, inputs, ctx);
+    } else {
+        topk_impl_t<T, false>(attrs, values_out, indices_out, inputs, ctx);
+    }
 }
 
 Status topk_cpu(const TopKAttributes& attrs, TensorView& values, TensorView& indices,

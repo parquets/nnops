@@ -89,6 +89,20 @@ inline bool is_compact_view(const TensorView& v)
     return true;
 }
 
+
+/// True when axes [from_dim, rank) are one physically contiguous run.
+inline bool tail_dense(const TensorView& v, int64_t from_dim)
+{
+    int64_t want = 1;
+    for (int64_t d = v.rank() - 1; d >= from_dim; --d) {
+        if (v.shape(d) != 1 && v.stride_elems(d) != want) {
+            return false;
+        }
+        want *= v.shape(d);
+    }
+    return true;
+}
+
 /// The densest trailing run two views can move with one memcpy: the axes from
 /// `from_dim` to rank-1 agree in extent and are physically contiguous in both,
 /// so a run moves as `run` adjacent elements. Everything before `from_dim` is

@@ -355,7 +355,25 @@ static inline __m128 exp_ps(__m128 x)   { return _mm_exp_ps(x); }
 static inline __m128 sin_ps(__m128 x)   { return _mm_sin_ps(x); }
 static inline __m128 cos_ps(__m128 x)   { return _mm_cos_ps(x); }
 static inline __m128 tan_ps(__m128 x)   { return _mm_tan_ps(x); }
-static inline __m128 tanh_ps(const __m128 x) { return _mm_tanh_ps(x); }
+static inline __m128 tanh_ps(const __m128 x)
+{
+    // Cephes rational polynomial (see the AVX2 twin for why MSVC avoids SVML).
+    const __m128 v = _mm_max_ps(_mm_set1_ps(-9.0f), _mm_min_ps(_mm_set1_ps(9.0f), x));
+    const __m128 v2 = _mm_mul_ps(v, v);
+    __m128 p = _mm_set1_ps(-2.76076847742355E-16f);
+    p = _mm_fmadd_ps(v2, p, _mm_set1_ps(2.00018790482477E-13f));
+    p = _mm_fmadd_ps(p, v2, _mm_set1_ps(-8.60467152213735E-11f));
+    p = _mm_fmadd_ps(p, v2, _mm_set1_ps(5.12229709037114E-08f));
+    p = _mm_fmadd_ps(p, v2, _mm_set1_ps(1.48572235717979E-05f));
+    p = _mm_fmadd_ps(p, v2, _mm_set1_ps(6.37261928875436E-04f));
+    p = _mm_fmadd_ps(p, v2, _mm_set1_ps(4.89352455891786E-03f));
+    p = _mm_mul_ps(p, v);
+    __m128 q = _mm_fmadd_ps(v2, _mm_set1_ps(1.19825839466702e-06f),
+                            _mm_set1_ps(1.18534705686654e-04f));
+    q = _mm_fmadd_ps(q, v2, _mm_set1_ps(2.26843463243900e-03f));
+    q = _mm_fmadd_ps(q, v2, _mm_set1_ps(4.89352455891786e-03f));
+    return _mm_div_ps(p, q);
+}
 
 #endif  // _MSC_VER
 

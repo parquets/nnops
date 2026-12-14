@@ -12,10 +12,14 @@
 /// The mapping is the torch/torchvision shuffle: output channel c reads the
 /// concatenated channel (c % G)·(C/G) + c/G. The concatenated channel then
 /// names one input and a channel inside it through the inputs' prefix sums.
+/// Channel-last f32 handles the common two-group zip and four-group transpose
+/// with SIMD; other channel-last cases hoist each operand's pixel base pointer
+/// out of the channel loop.
 
 #include "nnops/ops/channel_shuffle.hpp"
 #include "common/dtype_dispatch.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "nnops/detail/simd/vec_f32x4.hpp"
 #include "nnops/core/tensor_layout.hpp"
 
 #include <algorithm>
@@ -28,10 +32,15 @@ namespace nnops::backend::cpu {
 namespace {
 
 /// For each output channel: which input it comes from and the channel inside
-/// that input.
+/// that input, packed into one word pair so the per-pixel loop reads both in a
+/// single cache access.
+struct ChannelSource {
+    int32_t input;
+    int32_t channel;
+};
+
 struct ChannelMap {
-    std::vector<int32_t> input;
-    std::vector<int32_t> channel;
+    std::vector<ChannelSource> source;
 };
 
 ChannelMap build_channel_map(const std::vector<int64_t>& in_channels, int64_t groups)
@@ -57,12 +66,12 @@ ChannelMap build_channel_map(const std::vector<int64_t>& in_channels, int64_t gr
         channel_of[static_cast<size_t>(source)] = static_cast<int32_t>(source - owner_start);
     }
     ChannelMap map;
-    map.input.resize(static_cast<size_t>(channels));
-    map.channel.resize(static_cast<size_t>(channels));
+    map.source.resize(static_cast<size_t>(channels));
     for (int64_t c = 0; c < channels; ++c) {
         const int64_t source = (c % groups) * per_group + c / groups;
-        map.input[static_cast<size_t>(c)] = owner_of[static_cast<size_t>(source)];
-        map.channel[static_cast<size_t>(c)] = channel_of[static_cast<size_t>(source)];
+        map.source[static_cast<size_t>(c)] = {
+            owner_of[static_cast<size_t>(source)],
+            channel_of[static_cast<size_t>(source)]};
     }
     return map;
 }
@@ -109,7 +118,7 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
         in_channels[i] = inputs[i].shape(axis);
     }
     const ChannelMap map = build_channel_map(in_channels, attrs.groups);
-    const int64_t channels = static_cast<int64_t>(map.input.size());
+    const int64_t channels = static_cast<int64_t>(map.source.size());
 
     std::vector<const T*> in_ptr(inputs.size());
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -136,8 +145,9 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
         ctx.cpu.run(0, outer * channels, [&](int64_t task) {
             const int64_t o = task / channels;
             const int64_t c = task % channels;
-            const size_t i = static_cast<size_t>(map.input[static_cast<size_t>(c)]);
-            const int64_t sc = map.channel[static_cast<size_t>(c)];
+            const ChannelSource cs = map.source[static_cast<size_t>(c)];
+            const size_t i = static_cast<size_t>(cs.input);
+            const int64_t sc = cs.channel;
             const TensorView& in = inputs[i];
             const T* src = in_ptr[i] + o * in.stride_elems(0) + sc * in.stride_elems(axis);
             T* dst = out_ptr + o * out_outer + c * out_plane;
@@ -197,6 +207,68 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
                 return;
             }
         }
+
+        // Four groups: output channel 4k+j reads group j at offset k, a 4x4
+        // transpose per four offsets when each group's source range sits in one
+        // input segment.
+        if (attrs.groups == 4 && channels % 4 == 0) {
+            const int64_t per = channels / 4;
+            Segment seg[4];
+            bool contiguous = true;
+            for (int64_t j = 0; j < 4; ++j) {
+                if (!half_segment(in_channels, j * per, (j + 1) * per, seg[j])) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous) {
+                const int64_t width = (rank >= 3) ? output.shape(rank - 2) : 1;
+                int64_t rows = 1;
+                for (int64_t d = 0; d + 2 < rank; ++d) {
+                    rows *= output.shape(d);
+                }
+                const int64_t out_row = output.row_stride_elems();
+                int64_t seg_row[4];
+                int64_t seg_pixel[4];
+                const T* seg_base[4];
+                int64_t seg_off[4];
+                for (int64_t j = 0; j < 4; ++j) {
+                    const TensorView& in = inputs[seg[j].input];
+                    seg_row[j] = in.row_stride_elems();
+                    seg_pixel[j] = in.shape(rank - 1);
+                    seg_base[j] = in_ptr[seg[j].input];
+                    seg_off[j] = seg[j].start;
+                }
+                ctx.cpu.run(0, rows * width, [&](int64_t p) {
+                    const int64_t r = p / width;
+                    const int64_t col = p % width;
+                    const T* g0 = seg_base[0] + r * seg_row[0] + col * seg_pixel[0] + seg_off[0];
+                    const T* g1 = seg_base[1] + r * seg_row[1] + col * seg_pixel[1] + seg_off[1];
+                    const T* g2 = seg_base[2] + r * seg_row[2] + col * seg_pixel[2] + seg_off[2];
+                    const T* g3 = seg_base[3] + r * seg_row[3] + col * seg_pixel[3] + seg_off[3];
+                    T* dst = out_ptr + r * out_row + col * channels;
+                    int64_t k = 0;
+                    for (; k + 4 <= per; k += 4) {
+                        auto v0 = simd::v_load_f32x4(g0 + k);
+                        auto v1 = simd::v_load_f32x4(g1 + k);
+                        auto v2 = simd::v_load_f32x4(g2 + k);
+                        auto v3 = simd::v_load_f32x4(g3 + k);
+                        simd::v_transpose_4x4_f32x4(v0, v1, v2, v3);
+                        simd::v_store(dst + 4 * k + 0, v0);
+                        simd::v_store(dst + 4 * k + 4, v1);
+                        simd::v_store(dst + 4 * k + 8, v2);
+                        simd::v_store(dst + 4 * k + 12, v3);
+                    }
+                    for (; k < per; ++k) {
+                        dst[4 * k + 0] = g0[k];
+                        dst[4 * k + 1] = g1[k];
+                        dst[4 * k + 2] = g2[k];
+                        dst[4 * k + 3] = g3[k];
+                    }
+                });
+                return;
+            }
+        }
     }
 
     // Channel-last: one task per pixel, each gathering its channel vector.
@@ -208,20 +280,37 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
         spatial_rows *= output.shape(d);
     }
     const int64_t out_row = output.row_stride_elems();
-    std::vector<int64_t> in_row(inputs.size());
-    std::vector<int64_t> in_pixel(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        in_row[i] = inputs[i].row_stride_elems();
-        in_pixel[i] = inputs[i].shape(rank - 1);
+    const size_t n_inputs = inputs.size();
+    int64_t in_row[8];
+    int64_t in_pixel[8];
+    if (n_inputs <= 8) {
+        for (size_t i = 0; i < n_inputs; ++i) {
+            in_row[i] = inputs[i].row_stride_elems();
+            in_pixel[i] = inputs[i].shape(rank - 1);
+        }
     }
+    const ChannelSource* src_map = map.source.data();
     ctx.cpu.run(0, spatial_rows * width, [&](int64_t p) {
         const int64_t r = p / width;
         const int64_t col = p % width;
         T* dst = out_ptr + r * out_row + col * channels;
+        if (n_inputs <= 8) {
+            const T* base[8];
+            for (size_t i = 0; i < n_inputs; ++i) {
+                base[i] = in_ptr[i] + r * in_row[i] + col * in_pixel[i];
+            }
+            for (int64_t c = 0; c < channels; ++c) {
+                const ChannelSource src = src_map[c];
+                dst[c] = base[src.input][src.channel];
+            }
+            return;
+        }
         for (int64_t c = 0; c < channels; ++c) {
-            const size_t i = static_cast<size_t>(map.input[static_cast<size_t>(c)]);
-            const int64_t sc = map.channel[static_cast<size_t>(c)];
-            dst[c] = in_ptr[i][r * in_row[i] + col * in_pixel[i] + sc];
+            const ChannelSource src = src_map[c];
+            const TensorView& in = inputs[static_cast<size_t>(src.input)];
+            dst[c] = in_ptr[static_cast<size_t>(src.input)]
+                                 [r * in.row_stride_elems() + col * in.shape(rank - 1) +
+                                  src.channel];
         }
     });
 }

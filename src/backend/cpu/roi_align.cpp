@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace nnops::backend::cpu {
 
@@ -127,12 +128,30 @@ void roi_align_impl(const RoiAlignAttributes& attrs, TensorView& output,
         const float inv_count =
             1.0f / static_cast<float>(grid_h * grid_w);
 
-        ScratchArray<float> acc_arr(ctx, static_cast<size_t>(C));
-        float* acc = acc_arr.data();
+        constexpr int64_t kStackAcc = 256;
+        float acc_stack[kStackAcc];
+        ScratchArray<float> acc_heap(ctx);
+        float* acc = acc_stack;
+        if (C > kStackAcc) {
+            acc_heap.reset(static_cast<size_t>(C));
+            acc = acc_heap.data();
+        }
 
         for (int64_t ph = 0; ph < OH; ++ph) {
             for (int64_t pw = 0; pw < OW; ++pw) {
-                std::fill_n(acc, C, max_mode ? neg_inf : 0.0f);
+                if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> ||
+                              std::is_same_v<T, bfloat16>) {
+                    const v_f32x8 vfill = v_set1_f32x8(max_mode ? neg_inf : 0.0f);
+                    int64_t c = 0;
+                    for (; c + 8 <= C; c += 8) {
+                        v_store(acc + c, vfill);
+                    }
+                    for (; c < C; ++c) {
+                        acc[c] = max_mode ? neg_inf : 0.0f;
+                    }
+                } else {
+                    std::fill_n(acc, C, max_mode ? neg_inf : 0.0f);
+                }
 
                 for (int64_t iy = 0; iy < grid_h; ++iy) {
                     const float y =
@@ -185,7 +204,41 @@ void roi_align_impl(const RoiAlignAttributes& attrs, TensorView& output,
                         const T* p10 = x_batch + y_high * xs1 + x_low * xs2;
                         const T* p11 = x_batch + y_high * xs1 + x_high * xs2;
 
-                        if (max_mode) {
+                        if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> ||
+                                      std::is_same_v<T, bfloat16>) {
+                            const v_f32x8 vw00 = v_set1_f32x8(w00);
+                            const v_f32x8 vw01 = v_set1_f32x8(w01);
+                            const v_f32x8 vw10 = v_set1_f32x8(w10);
+                            const v_f32x8 vw11 = v_set1_f32x8(w11);
+                            int64_t c = 0;
+                            if (max_mode) {
+                                for (; c + 8 <= C; c += 8) {
+                                    v_f32x8 v = v_mul(v_load_f32(p00 + c), vw00);
+                                    v = v_add(v, v_mul(v_load_f32(p01 + c), vw01));
+                                    v = v_add(v, v_mul(v_load_f32(p10 + c), vw10));
+                                    v = v_add(v, v_mul(v_load_f32(p11 + c), vw11));
+                                    const v_f32x8 a = v_load(acc + c);
+                                    v_store(acc + c, v_max(v, a));
+                                }
+                                for (; c < C; ++c) {
+                                    const float v = w00 * s_load(&p00[c]) + w01 * s_load(&p01[c]) +
+                                                    w10 * s_load(&p10[c]) + w11 * s_load(&p11[c]);
+                                    acc[c] = std::max(acc[c], v);
+                                }
+                            } else {
+                                for (; c + 8 <= C; c += 8) {
+                                    v_f32x8 v = v_mul(v_load_f32(p00 + c), vw00);
+                                    v = v_add(v, v_mul(v_load_f32(p01 + c), vw01));
+                                    v = v_add(v, v_mul(v_load_f32(p10 + c), vw10));
+                                    v = v_add(v, v_mul(v_load_f32(p11 + c), vw11));
+                                    v_store(acc + c, v_add(v_load(acc + c), v));
+                                }
+                                for (; c < C; ++c) {
+                                    acc[c] += w00 * s_load(&p00[c]) + w01 * s_load(&p01[c]) +
+                                              w10 * s_load(&p10[c]) + w11 * s_load(&p11[c]);
+                                }
+                            }
+                        } else if (max_mode) {
                             for (int64_t c = 0; c < C; ++c) {
                                 const float v = w00 * s_load(&p00[c]) + w01 * s_load(&p01[c]) +
                                                 w10 * s_load(&p10[c]) + w11 * s_load(&p11[c]);
@@ -201,7 +254,24 @@ void roi_align_impl(const RoiAlignAttributes& attrs, TensorView& output,
                 }
 
                 T* yp = y_roi + ph * ys1 + pw * ys2;
-                if (max_mode) {
+                if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> ||
+                              std::is_same_v<T, bfloat16>) {
+                    const v_f32x8 vinv = v_set1_f32x8(inv_count);
+                    int64_t c = 0;
+                    for (; c + 8 <= C; c += 8) {
+                        v_f32x8 val = v_load(acc + c);
+                        if (!max_mode) {
+                            val = v_mul(val, vinv);
+                        }
+                        if (add_to) {
+                            val = v_add(v_load_f32(yp + c), val);
+                        }
+                        v_store_f32(yp + c, val);
+                    }
+                    for (; c < C; ++c) {
+                        s_store_add(&yp[c], max_mode ? acc[c] : acc[c] * inv_count, add_to);
+                    }
+                } else if (max_mode) {
                     for (int64_t c = 0; c < C; ++c) {
                         s_store_add(&yp[c], acc[c], add_to);
                     }

@@ -12,6 +12,7 @@
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "nnops/core/compute_context.hpp"
+#include "common/scratch.hpp"
 #include "common/strided_walk.hpp"
 
 #include <algorithm>
@@ -20,7 +21,6 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#include <vector>
 
 namespace nnops::backend::cpu {
 
@@ -87,17 +87,14 @@ void pad_impl(const PadAttributes& attrs, TensorView& output, std::span<const Te
         in_dims[d] = input.shape(d);
     }
 
-    // One map per axis over that axis's output extent.
-    std::vector<int64_t> maps;
+    // One map per axis over that axis's output extent (from the caller arena).
     int64_t map_off[8];
-    {
-        size_t total = 0;
-        for (int64_t d = 0; d < rank; ++d) {
-            map_off[d] = static_cast<int64_t>(total);
-            total += static_cast<size_t>(odims[d]);
-        }
-        maps.resize(total);
+    size_t map_total = 0;
+    for (int64_t d = 0; d < rank; ++d) {
+        map_off[d] = static_cast<int64_t>(map_total);
+        map_total += static_cast<size_t>(odims[d]);
     }
+    ScratchArray<int64_t> maps(ctx, map_total);
     for (int64_t d = 0; d < rank; ++d) {
         const int64_t begin = attrs.pads[static_cast<size_t>(d)];
         for (int64_t o = 0; o < odims[d]; ++o) {
