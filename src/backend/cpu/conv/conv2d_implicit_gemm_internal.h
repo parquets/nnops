@@ -33,7 +33,7 @@ namespace impl {
 //  Plan block heuristics — shared, because the plan serves both families
 // =========================================================================
 
-constexpr int64_t kOcnBlock = 128; ///< output-channel tile (the GEMM's N)
+constexpr int64_t kOcnBlock = 512; ///< output-channel tile (the GEMM's N)
 /// An oc_per_group at or below this stays one block: every extra oc block costs
 /// a second pass over the pixels (A pack, accumulator fill, epilogue). Splitting
 /// 144 into 80 + 64 cost the int8 expand layer a quarter of its time.

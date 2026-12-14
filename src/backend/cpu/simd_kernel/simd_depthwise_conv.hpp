@@ -740,6 +740,322 @@ inline void dwconv_3x3_2v_masked_topbot(bool top_ok, bool bot_ok, T* out_rows, c
     }
 }
 
+// ============================================================
+// 5x5, two vectors, four rows — straight-line like the 3x3 body
+// ============================================================
+//
+// The generic rolled path reloads each tap vector and walks the 5x5 window
+// through two runtime loops, so a 5x5 depthwise block runs about 1.5x slower
+// than ORT on the same plane. The 25 taps cannot all stay in registers (50
+// weight vectors on AVX2), so the weights are packed per four-row group and
+// loaded with literal displacements inside the unrolled tap sequence; the
+// eight accumulators and the row table stay in registers, and the two padded
+// border rows/columns are masked at compile time or hoisted per kw.
+//
+// A four-row group misses at most the two leading rows (TOP_MISS) and at most
+// two trailing rows (BOT_MISS) when the plane is at least kRows tall; other
+// shapes fall back to the rolled kernel.
+
+#define NNOPS_DW_5X5_ROW_TAP(R, KH, OFF)                                             \
+    if constexpr (((R) * SH + (KH)) >= TOP_MISS &&                                   \
+                  ((R) * SH + (KH)) < kRows - BOT_MISS) {                            \
+        a##R##0 = v_fmadd(dw_src_load(row[(R) * SH + (KH)] + (OFF), p), w0, a##R##0); \
+        a##R##1 =                                                                     \
+            v_fmadd(dw_src_load(row[(R) * SH + (KH)] + (OFF) + kL, p), w1, a##R##1); \
+    }
+
+#define NNOPS_DW_5X5_TAP(KH, KW, OFF)                                        \
+    {                                                                        \
+        const V w0 = v_load(wsrc + ((KH) * 5 + (KW)) * 2 * kL);              \
+        const V w1 = v_load(wsrc + ((KH) * 5 + (KW)) * 2 * kL + kL);         \
+        NNOPS_DW_5X5_ROW_TAP(0, KH, OFF)                                     \
+        NNOPS_DW_5X5_ROW_TAP(1, KH, OFF)                                     \
+        NNOPS_DW_5X5_ROW_TAP(2, KH, OFF)                                     \
+        NNOPS_DW_5X5_ROW_TAP(3, KH, OFF)                                     \
+    }
+
+#define NNOPS_DW_5X5_STORE_AT(R, DST)                                                        \
+    if ((R) < rows_left) {                                                                   \
+        T* dst = (DST);                                                                      \
+        if constexpr (ACT == kStorePlain) {                                                  \
+            v_store(dst, a##R##0);                                                           \
+            v_store(dst + kL, a##R##1);                                                      \
+        } else if constexpr (ACT == kStoreRelu) {                                            \
+            v_store(dst, v_relu(a##R##0, v_zero(out_rows)));                                 \
+            v_store(dst + kL, v_relu(a##R##1, v_zero(out_rows)));                            \
+        } else if constexpr (ACT == kStoreRelu6) {                                           \
+            const V v0 = v_zero(out_rows);                                                   \
+            const V v6 = v_set1(out_rows, 6.0f);                                             \
+            v_store(dst, v_min(v_max(a##R##0, v0), v6));                                     \
+            v_store(dst + kL, v_min(v_max(a##R##1, v0), v6));                                \
+        } else {                                                                             \
+            V x0 = a##R##0;                                                                  \
+            V x1 = a##R##1;                                                                  \
+            if (pre_act) {                                                                   \
+                x0 = v_add(x0, v_load(dst));                                                 \
+                x1 = v_add(x1, v_load(dst + kL));                                            \
+            }                                                                                \
+            v_store_add(dst, nnops::backend::cpu::apply_epilogue_vec(epilogue, out_rows, x0), \
+                        add_to);                                                             \
+            v_store_add(dst + kL,                                                            \
+                        nnops::backend::cpu::apply_epilogue_vec(epilogue, out_rows, x1),     \
+                        add_to);                                                             \
+        }                                                                                    \
+    }
+
+#define NNOPS_DW_5X5_STORE(R) \
+    NNOPS_DW_5X5_STORE_AT(R, out_rows + (R) * p.out_row_stride + ow * pix)
+
+template <int SH, int TOP_MISS, int BOT_MISS, DwStore ACT, typename T, typename InT = T>
+inline void dwconv_5x5_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
+                               const T* bias_vec, const DwConvParams& p,
+                               const Epilogue& epilogue, bool add_to, bool pre_act)
+{
+    if constexpr (ACT != kStoreEpilogue) {
+        (void)epilogue;
+        (void)add_to;
+        (void)pre_act;
+    }
+    using V = decltype(dw_src_load(in_img, p));
+    constexpr int64_t kL = kChannelLanes;
+    constexpr int64_t kRows = 3 * SH + 5;
+    const int64_t pix = p.pix_stride;
+    const int64_t wtap = p.w_tap_stride;
+    const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
+
+    const V vb0 = bias_vec ? v_load(bias_vec) : v_zero(out_rows);
+    const V vb1 = bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows);
+
+    const InT* row[kRows];
+    const int64_t ih_base = p.oh * SH - p.PH;
+    for (int64_t i = 0; i < kRows; ++i) {
+        const int64_t ih = ih_base + i;
+        row[i] = in_img + ih * p.in_row_stride - p.PW * pix;
+    }
+    // A masked-out row never reaches an FMA; keep its pointer in the plane.
+    if constexpr (TOP_MISS > 0) {
+        for (int i = 0; i < TOP_MISS; ++i) {
+            row[i] = in_img;
+        }
+    }
+    if constexpr (BOT_MISS > 0) {
+        for (int i = kRows - BOT_MISS; i < kRows; ++i) {
+            row[i] = in_img;
+        }
+    }
+
+    alignas(32) T wpack[25 * 2 * kL];
+    for (int64_t k = 0; k < 25; ++k) {
+        v_store(wpack + k * 2 * kL, v_load(w_tap0 + k * wtap));
+        v_store(wpack + k * 2 * kL + kL, v_load(w_tap0 + k * wtap + kL));
+    }
+#if defined(NNOPS_ARCH_AARCH64)
+    const T* const wsrc = wpack;
+#else
+    const T* const volatile wsrc = wpack;
+#endif
+
+    const WindowSpan span = window_span(p, 5, p.DW);
+    const int64_t ow_lo = span.lo;
+    const int64_t ow_hi = span.hi;
+    const int64_t off_ok_lo = span.tap_lo;
+    const int64_t off_ok_hi = span.tap_hi;
+    const int64_t rows_left = p.OH - p.oh;
+
+    const auto masked_col = [&](int64_t ow) {
+        V a00 = vb0, a01 = vb1, a10 = vb0, a11 = vb1;
+        V a20 = vb0, a21 = vb1, a30 = vb0, a31 = vb1;
+        const int64_t ow_off = ow * p.SW;
+#define NNOPS_DW_5X5_MASKED_KW(KW)                                                     \
+    {                                                                                  \
+        const int64_t off = ow_off + (KW);                                             \
+        if (off >= off_ok_lo && off < off_ok_hi) {                                     \
+            const int64_t at = off * pix;                                              \
+            NNOPS_DW_5X5_TAP(0, KW, at)                                                \
+            NNOPS_DW_5X5_TAP(1, KW, at)                                                \
+            NNOPS_DW_5X5_TAP(2, KW, at)                                                \
+            NNOPS_DW_5X5_TAP(3, KW, at)                                                \
+            NNOPS_DW_5X5_TAP(4, KW, at)                                                \
+        }                                                                              \
+    }
+        NNOPS_DW_5X5_MASKED_KW(0)
+        NNOPS_DW_5X5_MASKED_KW(1)
+        NNOPS_DW_5X5_MASKED_KW(2)
+        NNOPS_DW_5X5_MASKED_KW(3)
+        NNOPS_DW_5X5_MASKED_KW(4)
+#undef NNOPS_DW_5X5_MASKED_KW
+        NNOPS_DW_5X5_STORE(0)
+        NNOPS_DW_5X5_STORE(1)
+        NNOPS_DW_5X5_STORE(2)
+        NNOPS_DW_5X5_STORE(3)
+    };
+
+    const int64_t iw_lo = (ow_lo > p.ow0) ? ow_lo : p.ow0;
+    const int64_t iw_hi = (ow_hi + 1 < ow_end) ? ow_hi + 1 : ow_end;
+    const int64_t iw_tail = (iw_hi > iw_lo) ? iw_hi : iw_lo;
+
+    for (int64_t ow = p.ow0; ow < iw_lo; ++ow) {
+        masked_col(ow);
+    }
+
+    const int64_t swpix = p.SW * pix;
+    const int64_t stride = p.out_row_stride;
+    int64_t o0 = iw_lo * swpix;
+    int64_t o1 = o0 + pix;
+    int64_t o2 = o1 + pix;
+    int64_t o3 = o2 + pix;
+    int64_t o4 = o3 + pix;
+    int64_t dpos = iw_lo * pix;
+    for (int64_t ow = iw_lo; ow < iw_hi;
+         ++ow, o0 += swpix, o1 += swpix, o2 += swpix, o3 += swpix, o4 += swpix, dpos += pix) {
+        T* dst0 = out_rows + dpos;
+        V a00 = vb0, a01 = vb1, a10 = vb0, a11 = vb1;
+        V a20 = vb0, a21 = vb1, a30 = vb0, a31 = vb1;
+        NNOPS_DW_5X5_TAP(0, 0, o0)
+        NNOPS_DW_5X5_TAP(0, 1, o1)
+        NNOPS_DW_5X5_TAP(0, 2, o2)
+        NNOPS_DW_5X5_TAP(0, 3, o3)
+        NNOPS_DW_5X5_TAP(0, 4, o4)
+        NNOPS_DW_5X5_TAP(1, 0, o0)
+        NNOPS_DW_5X5_TAP(1, 1, o1)
+        NNOPS_DW_5X5_TAP(1, 2, o2)
+        NNOPS_DW_5X5_TAP(1, 3, o3)
+        NNOPS_DW_5X5_TAP(1, 4, o4)
+        NNOPS_DW_5X5_TAP(2, 0, o0)
+        NNOPS_DW_5X5_TAP(2, 1, o1)
+        NNOPS_DW_5X5_TAP(2, 2, o2)
+        NNOPS_DW_5X5_TAP(2, 3, o3)
+        NNOPS_DW_5X5_TAP(2, 4, o4)
+        NNOPS_DW_5X5_TAP(3, 0, o0)
+        NNOPS_DW_5X5_TAP(3, 1, o1)
+        NNOPS_DW_5X5_TAP(3, 2, o2)
+        NNOPS_DW_5X5_TAP(3, 3, o3)
+        NNOPS_DW_5X5_TAP(3, 4, o4)
+        NNOPS_DW_5X5_TAP(4, 0, o0)
+        NNOPS_DW_5X5_TAP(4, 1, o1)
+        NNOPS_DW_5X5_TAP(4, 2, o2)
+        NNOPS_DW_5X5_TAP(4, 3, o3)
+        NNOPS_DW_5X5_TAP(4, 4, o4)
+        NNOPS_DW_5X5_STORE_AT(0, dst0)
+        NNOPS_DW_5X5_STORE_AT(1, dst0 + stride)
+        NNOPS_DW_5X5_STORE_AT(2, dst0 + 2 * stride)
+        NNOPS_DW_5X5_STORE_AT(3, dst0 + 3 * stride)
+    }
+
+    for (int64_t ow = iw_tail; ow < ow_end; ++ow) {
+        masked_col(ow);
+    }
+}
+
+#undef NNOPS_DW_5X5_STORE
+#undef NNOPS_DW_5X5_STORE_AT
+#undef NNOPS_DW_5X5_TAP
+#undef NNOPS_DW_5X5_ROW_TAP
+
+template <int SH, DwStore ACT, typename T>
+inline void dwconv_5x5_2v_4row_topbot(int top, int bot, T* out_rows, const T* in_img,
+                                      const T* w_tap0, const T* bias_vec, const DwConvParams& p,
+                                      const Epilogue& epilogue, bool add_to, bool pre_act)
+{
+#define NNOPS_DW_5X5_CALL(TM, BM)                                                          \
+    dwconv_5x5_2v_4row<SH, TM, BM, ACT, T>(out_rows, in_img, w_tap0, bias_vec, p, epilogue, \
+                                           add_to, pre_act)
+    if (top == 0) {
+        if (bot == 0) {
+            NNOPS_DW_5X5_CALL(0, 0);
+        } else if (bot == 1) {
+            NNOPS_DW_5X5_CALL(0, 1);
+        } else {
+            NNOPS_DW_5X5_CALL(0, 2);
+        }
+    } else if (top == 1) {
+        if (bot == 0) {
+            NNOPS_DW_5X5_CALL(1, 0);
+        } else if (bot == 1) {
+            NNOPS_DW_5X5_CALL(1, 1);
+        } else {
+            NNOPS_DW_5X5_CALL(1, 2);
+        }
+    } else {
+        if (bot == 0) {
+            NNOPS_DW_5X5_CALL(2, 0);
+        } else if (bot == 1) {
+            NNOPS_DW_5X5_CALL(2, 1);
+        } else {
+            NNOPS_DW_5X5_CALL(2, 2);
+        }
+    }
+#undef NNOPS_DW_5X5_CALL
+}
+
+inline bool dwconv_5x5_ok(const DwConvParams& p)
+{
+    return p.KD == 1 && p.KH == 5 && p.KW == 5 && p.DH == 1 && p.DW == 1 &&
+           (p.SH == 1 || p.SH == 2);
+}
+
+template <int SH, DwStore ACT, typename T>
+inline void dwconv_5x5_2v_4row_dispatch(int top, int bot, T* out_rows, const T* in_img,
+                                        const T* w_tap0, const T* bias_vec,
+                                        const DwConvParams& p, const Epilogue& epilogue,
+                                        bool add_to, bool pre_act)
+{
+    dwconv_5x5_2v_4row_topbot<SH, ACT, T>(top, bot, out_rows, in_img, w_tap0, bias_vec, p,
+                                          epilogue, add_to, pre_act);
+}
+
+/// Two-vector 5x5 for R = 4. Returns false when the geometry falls outside the
+/// straight-line body and the caller should use the rolled kernel.
+template <int R, int SH, typename T>
+inline bool dwconv_5x5_2v(T* out_rows, const T* in_img, const T* w_tap0, const T* bias_vec,
+                          const DwConvParams& p, const Epilogue& epilogue, bool add_to,
+                          bool pre_act)
+{
+    if constexpr (R != 4) {
+        return false;
+    } else {
+        const int64_t ih0 = p.oh * SH - p.PH;
+        constexpr int64_t kRows = 3 * SH + 5;
+        const int64_t top = ih0 < 0 ? -ih0 : 0;
+        const int64_t last = ih0 + kRows - 1;
+        const int64_t bot = last >= p.IH ? last - p.IH + 1 : 0;
+        if (top > 2 || bot > 2) {
+            return false;
+        }
+        const bool plain =
+            !add_to && !pre_act && epilogue.quant == EpilogueQuantType::None &&
+            epilogue.min_clip == -std::numeric_limits<float>::infinity() &&
+            epilogue.max_clip == std::numeric_limits<float>::infinity();
+        const DwStore act =
+            !nnops::epilogue_is_active(epilogue)                   ? kStorePlain :
+            (plain && epilogue.type == EpilogueActivateType::Relu)  ? kStoreRelu :
+            (plain && epilogue.type == EpilogueActivateType::Relu6) ? kStoreRelu6 :
+                                                                      kStoreEpilogue;
+        const int ti = static_cast<int>(top);
+        const int bi = static_cast<int>(bot);
+        switch (act) {
+        case kStorePlain:
+            dwconv_5x5_2v_4row_dispatch<SH, kStorePlain>(ti, bi, out_rows, in_img, w_tap0,
+                                                         bias_vec, p, epilogue, add_to, pre_act);
+            break;
+        case kStoreRelu:
+            dwconv_5x5_2v_4row_dispatch<SH, kStoreRelu>(ti, bi, out_rows, in_img, w_tap0,
+                                                        bias_vec, p, epilogue, add_to, pre_act);
+            break;
+        case kStoreRelu6:
+            dwconv_5x5_2v_4row_dispatch<SH, kStoreRelu6>(ti, bi, out_rows, in_img, w_tap0,
+                                                         bias_vec, p, epilogue, add_to, pre_act);
+            break;
+        default:
+            dwconv_5x5_2v_4row_dispatch<SH, kStoreEpilogue>(ti, bi, out_rows, in_img, w_tap0,
+                                                            bias_vec, p, epilogue, add_to,
+                                                            pre_act);
+            break;
+        }
+        return true;
+    }
+}
+
 /// The two-vector 3x3: sixteen channels, the same row table and eight
 /// accumulators, with the tap vectors loaded per column inside the width loop —
 /// eighteen of them plus eight accumulators is twenty-six registers — but one
@@ -916,6 +1232,21 @@ inline void dwconv_block(T* out_rows, const T* in_img, const T* w_tap0, const T*
                                 bool pre_act, int64_t lanes)
 {
     if (lanes > kChannelLanes) {
+        if constexpr (R == 4) {
+            if (lanes == 2 * kChannelLanes && dwconv_5x5_ok(p)) {
+                if (p.SH == 1) {
+                    if (dwconv_5x5_2v<4, 1>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
+                                            add_to, pre_act)) {
+                        return;
+                    }
+                } else {
+                    if (dwconv_5x5_2v<4, 2>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,
+                                            add_to, pre_act)) {
+                        return;
+                    }
+                }
+            }
+        }
         if (lanes == 2 * kChannelLanes && dwconv_3x3_ok(p)) {
             if (p.SH == 1) {
                 dwconv_3x3_2v<R, 1>(out_rows, in_img, w_tap0, bias_vec, p, epilogue,

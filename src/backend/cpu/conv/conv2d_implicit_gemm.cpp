@@ -279,6 +279,12 @@ template <class T> struct FpConvCtx {
     int64_t total = 0;
     bool per_thread = false;
     ScratchArray<T> bias_pad;
+    /// Inline bias padding for the common channel counts: per-call scratch
+    /// allocation and deallocation touch the arena lock, which is measurable
+    /// when every layer has a bias. Larger widths fall back to bias_pad.
+    static constexpr int64_t kBiasInline = 2048;
+    alignas(64) T bias_inline[kBiasInline];
+    const T* bias_seed_ptr = nullptr;
     SmeFpShared<T> sme;
 };
 
@@ -639,9 +645,18 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
     // readable `nr_max` past its last channel. One padded copy covers every
     // group: lanes past a group are only read, and the store drops them.
     if (c.bias_seed) {
-        c.bias_pad.assign(static_cast<size_t>(c.OC + FpConvCtx<T>::nr_max), T{});
-        std::memcpy(c.bias_pad.data(), c.b_ptr,
-                    static_cast<size_t>(c.OC) * sizeof(T));
+        const size_t need = static_cast<size_t>(c.OC + FpConvCtx<T>::nr_max);
+        if (need <= static_cast<size_t>(FpConvCtx<T>::kBiasInline)) {
+            std::memcpy(c.bias_inline, c.b_ptr,
+                        static_cast<size_t>(c.OC) * sizeof(T));
+            std::fill(c.bias_inline + c.OC, c.bias_inline + need, T{});
+            c.bias_seed_ptr = c.bias_inline;
+        } else {
+            c.bias_pad.assign(need, T{});
+            std::memcpy(c.bias_pad.data(), c.b_ptr,
+                        static_cast<size_t>(c.OC) * sizeof(T));
+            c.bias_seed_ptr = c.bias_pad.data();
+        }
     }
 
     pack_sme_weight_shared(c, c.sme);
@@ -775,7 +790,7 @@ void fp_mma_tile(const FpConvCtx<T>& c, int64_t g, int64_t icn, int64_t icnc, bo
     const int64_t ldc = c.OC;
     const T* const bias_g = c.b_ptr ? c.b_ptr + g * c.oc_per_group : nullptr;
     const T* const bias_col =
-        c.bias_seed ? c.bias_pad.data() + g * c.oc_per_group : nullptr;
+        c.bias_seed ? c.bias_seed_ptr + g * c.oc_per_group : nullptr;
 
     if (icn == 0 && c.attrs->add_to) {
         if (c.keep_orig) {
@@ -1352,11 +1367,16 @@ int64_t wide_split_chunks(const Conv2DAttributes& attrs, std::span<const TensorV
 Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
-    std::vector<TensorDesc> descs;
-    descs.reserve(inputs.size());
-    for (const auto& t : inputs) {
-        descs.push_back(t.desc());
+    // conv2d validates at most three operands; keep the descriptor bundle on
+    // the stack so the per-call path never allocates.
+    if (inputs.size() < 2 || inputs.size() > 3) {
+        return Status::invalid_argument;
     }
+    std::array<TensorDesc, 3> desc_storage;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        desc_storage[i] = inputs[i].desc();
+    }
+    const std::span<const TensorDesc> descs(desc_storage.data(), inputs.size());
     const TensorDesc outs[] = {output.desc()};
 
     const Conv2DGemmPlan plan =
@@ -1401,18 +1421,23 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
         return is_ok(r) ? Status::ok : r;
     }
 
-    // A pointwise call with no add_to needs no scratch; a zero-byte request is
-    // awkward for an allocator, so ask for one byte instead.
-    ScratchPtr scratch(ctx, plan.workspace_size ? plan.workspace_size : 1);
-    if (!scratch) {
-        return Status::out_of_memory;
+    // A pointwise call with no add_to needs no scratch; a small stack block
+    // keeps the unreferenced pointers valid without an arena round trip.
+    alignas(64) char no_scratch[64] = {};
+    ScratchPtr scratch;
+    void* scratch_ptr = no_scratch;
+    if (plan.workspace_size != 0) {
+        if (!scratch.reset(ctx, plan.workspace_size)) {
+            return Status::out_of_memory;
+        }
+        scratch_ptr = scratch.get();
     }
 
     // The weight's dtype is the family, whatever the activation is: an s8 weight
     // selects the quantized kernels, and a pre-quantized activation does not.
     return is_quantized_conv2d(inputs[1].data_type()) ?
-               impl::conv2d_quant_impl(attrs, output, inputs, ctx, plan, scratch.get()) :
-               impl::conv2d_fp_impl(attrs, output, inputs, ctx, plan, scratch.get());
+               impl::conv2d_quant_impl(attrs, output, inputs, ctx, plan, scratch_ptr) :
+               impl::conv2d_fp_impl(attrs, output, inputs, ctx, plan, scratch_ptr);
 }
 
 } // anonymous namespace

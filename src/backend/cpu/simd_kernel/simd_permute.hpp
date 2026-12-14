@@ -15,12 +15,69 @@ namespace nnops::kernel {
 
 using namespace simd;
 
+/// Narrow-row transpose [M × K] -> [K × M] with M <= 4: every 8x8 tile is a
+/// partial tile, so the generic body falls back to the scalar per-element walk
+/// for the whole plane. Walking output rows in order (and unrolling M) turns
+/// the 3-channel NCHW<->NHWC boundary into three sequential input streams and
+/// one sequential output stream.
+template <int M, typename T>
+inline void transpose_narrow_rows(const T* in_ptr, T* out_ptr, int64_t K, int64_t in_ld,
+                                  int64_t out_ld)
+{
+    for (int64_t k = 0; k < K; ++k) {
+        T* dst = out_ptr + k * out_ld;
+        for (int m = 0; m < M; ++m) {
+            dst[m] = in_ptr[m * in_ld + k];
+        }
+    }
+}
+
+/// Narrow-column transpose [M × K] -> [K × M] with K <= 4: walk source rows
+/// in order and scatter into the K sequential destination streams.
+template <int K, typename T>
+inline void transpose_narrow_cols(const T* in_ptr, T* out_ptr, int64_t M, int64_t in_ld,
+                                  int64_t out_ld)
+{
+    for (int64_t m = 0; m < M; ++m) {
+        const T* src = in_ptr + m * in_ld;
+        for (int k = 0; k < K; ++k) {
+            out_ptr[k * out_ld + m] = src[k];
+        }
+    }
+}
+
 /// Transpose [M × K] at @p in_ptr (row stride @p in_ld) to [K × M] at
 /// @p out_ptr (row stride @p out_ld).
 template <typename T>
 inline void tiled_transpose_2d(const T* in_ptr, T* out_ptr, int64_t M, int64_t K, int64_t in_ld,
                                int64_t out_ld)
 {
+    if (M >= 2 && M <= 4 && K >= 16) {
+        switch (M) {
+        case 2:
+            transpose_narrow_rows<2>(in_ptr, out_ptr, K, in_ld, out_ld);
+            return;
+        case 3:
+            transpose_narrow_rows<3>(in_ptr, out_ptr, K, in_ld, out_ld);
+            return;
+        default:
+            transpose_narrow_rows<4>(in_ptr, out_ptr, K, in_ld, out_ld);
+            return;
+        }
+    }
+    if (K >= 2 && K <= 4 && M >= 16) {
+        switch (K) {
+        case 2:
+            transpose_narrow_cols<2>(in_ptr, out_ptr, M, in_ld, out_ld);
+            return;
+        case 3:
+            transpose_narrow_cols<3>(in_ptr, out_ptr, M, in_ld, out_ld);
+            return;
+        default:
+            transpose_narrow_cols<4>(in_ptr, out_ptr, M, in_ld, out_ld);
+            return;
+        }
+    }
     constexpr int64_t TILE = 8; // SIMD lane width for both f32/f16
     const int64_t num_tile_rows = (M + TILE - 1) / TILE;
 
