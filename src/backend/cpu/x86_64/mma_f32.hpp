@@ -326,6 +326,7 @@ NNOPS_FORCEINLINE void f32_mma(const float* A, const float* B, int kc, int bstep
     const float* a_ptr = A;
     const float* b_ptr = B;
     for (int k = 0; k < kc; ++k) {
+        _mm_prefetch(reinterpret_cast<const char*>(b_ptr + 64 * bstep), _MM_HINT_T0);
         f32_group<MR, NG>(a_ptr, b_ptr, rr, acc);
         b_ptr += bstep;
     }
@@ -343,6 +344,7 @@ NNOPS_FORCEINLINE void f32_mma_rows(const float* (&a)[MR], const float* B, int k
     }
     const float* b_ptr = B;
     for (int k = 0; k < kc; ++k, b_ptr += bstep) {
+        _mm_prefetch(reinterpret_cast<const char*>(b_ptr + 64 * bstep), _MM_HINT_T0);
         f32_step_rows<MR, NG>(a, b_ptr, acc);
     }
 }
