@@ -208,6 +208,14 @@ void Session::close()
     }
     if (impl_->handle_open) {
         if (impl_->started) {
+            // Ask the DSP to release VTCM from its dspqueue thread (the VTCM
+            // mapping is thread-local, so stop() on the FastRPC thread cannot).
+            nnops_hex_req req{};
+            req.magic = NNOPS_HEX_MAGIC;
+            req.version = NNOPS_HEX_VERSION;
+            req.opcode = NNOPS_HEX_OP_SHUTDOWN;
+            nnops_hex_rsp rsp{};
+            (void)submit(&req, sizeof(req), nullptr, 0, &rsp, sizeof(rsp));
             (void)nnops_htp_stop(impl_->handle);
             impl_->started = false;
         }

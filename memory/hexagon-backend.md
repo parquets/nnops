@@ -32,6 +32,14 @@ caller-facing API mirrors the Vulkan backend (caller supplies handles).
   dspqueue callback, DCVS_v3 PERF vote + HVX power-up, dispatch) and
   `hvx_eltwise.h` (128B HVX kernels: aligned `HVX_Vector` fast path, `HVX_UVector`
   fallback, scalar tail; f32 uses qf32 on arch < 79, f16 native on >= 79).
+- VTCM + UDMA eltwise path: for >= 2 chunks (256 KB chunk), the DSP acquires
+  2 MB VTCM lazily on the dspqueue callback thread (mapping is thread-local;
+  timeout 1 ms so a busy VTCM falls back to direct HVX) and runs two VTCM slots
+  (A/B/O per slot). Each iteration starts one UDMA type0 descriptor chain
+  (store previous output from the other slot + prefetch next chunk) and
+  overlaps HVX compute of the current chunk; `dstbypass`/`srcbypass` = 1.
+  `NNOPS_HEX_OP_SHUTDOWN` releases VTCM on the same callback thread from
+  `Session::close()`.
 - Wire protocol: `src/backend/hexagon/hexagon_protocol.h` (pure C POD; op code,
   flags, attrs, tensor descriptors with `buf_index` into the unique buffer list).
   `add_to`, scalar broadcast (one operand numel == 1) supported; general NumPy
@@ -48,10 +56,12 @@ caller-facing API mirrors the Vulkan backend (caller supplies handles).
 - Build note: Android NDK arm64-v8a needs `-march=armv8.2-a+fp16+dotprod+bf16`
   for `nnops_cpu` (NEON fp16 / dotprod / bf16); added in the
   `NNOPS_BUILD_HEXAGON` CMake block.
-- Verified on SM8845 / V81: all 6 tests pass (f32/f16 ops, add_to, scalar
-  broadcast, contracts, perf). Perf probe: 1M f32 Add = ~1.7 ms/op (~7.2 GB/s
-  effective through dspqueue + cache maintenance; DSP handler ~1.2 ms, ~10 GB/s
-  cold DDR; standalone warm-cache HVX kernel ~0.75 ms, ~16.8 GB/s).
+- Verified on SM8845 / V81: all 8 tests pass (f32/f16 ops, add_to, scalar
+  broadcast, contracts, VTCM pipeline, session reopen, perf). Perf probe before
+  VTCM: 1M f32 Add = ~1.7 ms/op (~7.2 GB/s effective; DSP ~1.2 ms). With
+  VTCM+UDMA double buffering: 1M f32 Add = ~0.51-0.59 ms/op (~21-24 GB/s
+  effective, DSP ~0.31-0.35 ms); 2M f16 Add ~0.58-0.62 ms/op (~20-22 GB/s).
+  Host-side dspqueue/cache-maintenance overhead is ~0.2-0.25 ms of the total.
 - `HexagonBuffer::kOutputOnly` lets a write-only output skip flush/invalidate
   on the host request; the DSP response always flushes/invalidates the output.
   `Session::last_cycles()` reports the DSP-measured op time (microseconds).

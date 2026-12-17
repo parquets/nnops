@@ -281,54 +281,145 @@ NNOPS_TEST(eltwise_hexagon_contracts)
     NNOPS_EXPECT_EQ(st, Status::unsupported);
 }
 
+NNOPS_TEST(eltwise_hexagon_vtcm_pipeline)
+{
+    // > 3 DMA chunks (chunk = 64 KB) plus a non-vector tail, exercising the
+    // VTCM double-buffered path for both dtypes, add_to and scalar broadcast.
+    const int64_t nf32 = 3 * (64 * 1024 / 4) + 777;
+    const int64_t nf16 = 3 * (64 * 1024 / 2) + 777;
+    check_case<float>(EltwiseType::Add, false, nf32, 51);
+    check_case<float>(EltwiseType::Mul, false, nf32, 52);
+    check_case<float>(EltwiseType::Sub, false, nf32, 53);
+    check_case<float>(EltwiseType::Min, false, nf32, 54);
+    check_case<float>(EltwiseType::Max, false, nf32, 55);
+    check_case<Half>(EltwiseType::Add, false, nf16, 56);
+    check_case<Half>(EltwiseType::Mul, false, nf16, 57);
+    check_case<float>(EltwiseType::Add, true, nf32, 58);
+    check_case<Half>(EltwiseType::Mul, true, nf16, 59);
+
+    auto b = make_data<float>(nf32, 61, -2.0f, 2.0f);
+    std::vector<float> a1 = {1.5f};
+    auto out = run_case<float>(a1, b, nullptr, EltwiseType::Add, false, {1, nf32, nf32});
+    for (int64_t i = 0; i < nf32; ++i) {
+        NNOPS_EXPECT_NEAR(out[static_cast<size_t>(i)], 1.5f + b[static_cast<size_t>(i)], 1e-4f);
+    }
+    auto ah = make_data<Half>(nf16, 62, -2.0f, 2.0f);
+    std::vector<Half> bh = {from_float_half(0.5f)};
+    auto oh = run_case<Half>(ah, bh, nullptr, EltwiseType::Add, false, {nf16, 1, nf16});
+    for (int64_t i = 0; i < nf16; ++i) {
+        float expected = to_float(from_float_half(to_float(ah[static_cast<size_t>(i)]) + 0.5f));
+        NNOPS_EXPECT_NEAR(oh[static_cast<size_t>(i)], expected, 3e-3f);
+    }
+}
+
+NNOPS_TEST(eltwise_hexagon_session_reopen)
+{
+    // Two sessions in sequence: the first Session's close must release VTCM on
+    // the DSP so the second session acquires it again (and keeps the fast path).
+    const int64_t n = 1 << 20;
+    for (int round = 0; round < 4; ++round) {
+        hexagon::Session s;
+        expect_ok(s.open(), "session open");
+        hexagon::Buffer ba, bb, bo;
+        expect_ok(ba.allocate(s, static_cast<size_t>(n) * sizeof(float)), "alloc a");
+        expect_ok(bb.allocate(s, static_cast<size_t>(n) * sizeof(float)), "alloc b");
+        expect_ok(bo.allocate(s, static_cast<size_t>(n) * sizeof(float)), "alloc out");
+        float* pa = static_cast<float*>(ba.data());
+        float* pb = static_cast<float*>(bb.data());
+        for (int64_t i = 0; i < n; ++i) { pa[i] = 1.0f; pb[i] = 2.0f; }
+        ComputeContext ctx;
+        ctx.backend = Backend::Hexagon;
+        ctx.hexagon_session = &s;
+        HexagonBuffer bufs[3] = {ba.handle(), bb.handle(), bo.handle()};
+        ctx.hexagon_buffers = bufs;
+        ctx.hexagon_buffers_count = 3;
+        int64_t shape[1] = {n};
+        TensorView av(shape, DataType::f32, pa);
+        TensorView bv(shape, DataType::f32, pb);
+        TensorView ov(shape, DataType::f32, bo.data());
+        EltwiseAttributes attrs;
+        attrs.type = EltwiseType::Add;
+        expect_ok(eltwise(attrs, ov, av, bv, ctx), "eltwise");
+        float* po = static_cast<float*>(bo.data());
+        for (int64_t i = 0; i < n; ++i) {
+            if (po[i] != 3.0f) {
+                throw std::runtime_error("reopen output mismatch");
+            }
+        }
+        std::cout << "  [reopen] round " << round << ": DSP " << s.last_cycles() << " us"
+                  << std::endl;
+        // s closes at scope exit, sending SHUTDOWN and releasing VTCM.
+    }
+}
+
 NNOPS_TEST(eltwise_hexagon_perf)
 {
     Device& d = dev();
-    const int64_t n = 1 << 20;  // 4 MB per f32 tensor
-    hexagon::Buffer ba, bb, bo;
-    expect_ok(ba.allocate(d.session, static_cast<size_t>(n) * sizeof(float)), "alloc a");
-    expect_ok(bb.allocate(d.session, static_cast<size_t>(n) * sizeof(float)), "alloc b");
-    expect_ok(bo.allocate(d.session, static_cast<size_t>(n) * sizeof(float)), "alloc out");
-    float* pa = static_cast<float*>(ba.data());
-    float* pb = static_cast<float*>(bb.data());
-    for (int64_t i = 0; i < n; ++i) {
-        pa[i] = 1.0f;
-        pb[i] = 2.0f;
-    }
-
-    ComputeContext ctx;
-    ctx.backend = Backend::Hexagon;
-    ctx.hexagon_session = &d.session;
-    HexagonBuffer bufs[3] = {ba.handle(), bb.handle(), bo.handle()};
-    ctx.hexagon_buffers = bufs;
-    ctx.hexagon_buffers_count = 3;
-    int64_t shape[1] = {n};
-    TensorView av(shape, DataType::f32, pa);
-    TensorView bv(shape, DataType::f32, pb);
-    TensorView ov(shape, DataType::f32, bo.data());
-    EltwiseAttributes attrs;
-    attrs.type = EltwiseType::Add;
-
-    for (int i = 0; i < 5; ++i) {
-        expect_ok(eltwise(attrs, ov, av, bv, ctx), "warmup");
-    }
-    const int iters = 50;
-    auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) {
-        expect_ok(eltwise(attrs, ov, av, bv, ctx), "bench");
-    }
-    auto t1 = std::chrono::steady_clock::now();
-    double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
-    double bytes = 3.0 * static_cast<double>(n) * sizeof(float);
-    double gbs = bytes / (us * 1e-6) / 1e9;
-    std::cout << "  [perf] f32 add " << n << " elems: " << us << " us/op, "
-              << gbs << " GB/s (effective), DSP compute " << d.session.last_cycles()
-              << " us" << std::endl;
-
-    float* po = static_cast<float*>(bo.data());
-    for (int64_t i = 0; i < n; ++i) {
-        if (po[i] != 3.0f) {
-            throw std::runtime_error("perf output mismatch");
+    auto bench = [&](DataType dt, const char* name, const char* cast, int64_t n,
+                     size_t elem_size) {
+        hexagon::Buffer ba, bb, bo;
+        expect_ok(ba.allocate(d.session, static_cast<size_t>(n) * elem_size), "alloc a");
+        expect_ok(bb.allocate(d.session, static_cast<size_t>(n) * elem_size), "alloc b");
+        expect_ok(bo.allocate(d.session, static_cast<size_t>(n) * elem_size), "alloc out");
+        if (dt == DataType::f32) {
+            float* pa = static_cast<float*>(ba.data());
+            float* pb = static_cast<float*>(bb.data());
+            for (int64_t i = 0; i < n; ++i) { pa[i] = 1.0f; pb[i] = 2.0f; }
+        } else {
+            Half* pa = static_cast<Half*>(ba.data());
+            Half* pb = static_cast<Half*>(bb.data());
+            for (int64_t i = 0; i < n; ++i) {
+                pa[i] = from_float_half(1.0f);
+                pb[i] = from_float_half(2.0f);
+            }
         }
-    }
+
+        ComputeContext ctx;
+        ctx.backend = Backend::Hexagon;
+        ctx.hexagon_session = &d.session;
+        HexagonBuffer bufs[3] = {ba.handle(), bb.handle(), bo.handle()};
+        ctx.hexagon_buffers = bufs;
+        ctx.hexagon_buffers_count = 3;
+        int64_t shape[1] = {n};
+        TensorView av(shape, dt, ba.data());
+        TensorView bv(shape, dt, bb.data());
+        TensorView ov(shape, dt, bo.data());
+        EltwiseAttributes attrs;
+        attrs.type = EltwiseType::Add;
+
+        for (int i = 0; i < 5; ++i) {
+            expect_ok(eltwise(attrs, ov, av, bv, ctx), "warmup");
+        }
+        const int iters = 50;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            expect_ok(eltwise(attrs, ov, av, bv, ctx), "bench");
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        double bytes = 3.0 * static_cast<double>(n) * static_cast<double>(elem_size);
+        double gbs = bytes / (us * 1e-6) / 1e9;
+        std::cout << "  [perf] " << name << " add " << n << " elems: " << us << " us/op, "
+                  << gbs << " GB/s (effective), DSP " << d.session.last_cycles()
+                  << " us" << std::endl;
+
+        if (dt == DataType::f32) {
+            float* po = static_cast<float*>(bo.data());
+            for (int64_t i = 0; i < n; ++i) {
+                if (po[i] != 3.0f) {
+                    throw std::runtime_error("perf output mismatch (f32)");
+                }
+            }
+        } else {
+            Half* po = static_cast<Half*>(bo.data());
+            for (int64_t i = 0; i < n; ++i) {
+                if (to_float(po[i]) != 3.0f) {
+                    throw std::runtime_error("perf output mismatch (f16)");
+                }
+            }
+        }
+        (void)cast;
+    };
+    bench(DataType::f32, "f32", "", 1 << 20, sizeof(float));
+    bench(DataType::f16, "f16", "", 1 << 21, sizeof(Half));
 }

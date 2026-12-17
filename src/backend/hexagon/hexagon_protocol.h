@@ -36,6 +36,8 @@ enum nnops_hex_status {
 enum nnops_hex_opcode {
     NNOPS_HEX_OP_INVALID = 0,
     NNOPS_HEX_OP_ELTWISE = 1,
+    /* Internal: DSP releases VTCM on its dspqueue thread before teardown. */
+    NNOPS_HEX_OP_SHUTDOWN = 0x7fffffffu,
 };
 
 /* Mirrors nnops::DataType (values are the wire contract, not the C++ enum). */
