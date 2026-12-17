@@ -21,6 +21,7 @@ A self-contained, **zero-dependency** C++23 operator library for neural-network 
 | CPU aarch64 | ✅ | NEON; ARMv8.2+ for native fp16 kernels |
 | CUDA | ⚙️ optional | `-DNNOPS_BUILD_CUDA=ON` |
 | Vulkan | ⚙️ optional | `-DNNOPS_BUILD_VULKAN=ON` (eltwise + unary) |
+| Hexagon DSP | ⚙️ optional | `-DNNOPS_BUILD_HEXAGON=ON` (Android aarch64 + Hexagon SDK); `eltwise` f32/f16 on CDSP via FastRPC + dspqueue |
 
 `DataType` covers `f32`, `f16`, `bf16`, `s8`, `u8`, `s32`, `s64`, `f8_e4m3`, `f8_e5m2`, `s4`, `u4`. The optimized SIMD kernels target `f32` and `f16`; on aarch64 `bf16` is a first-class activation type across the GEMM/conv/attention/norm routes. `s8×s8 → s32/s8` integer GEMM is available for `MatMul` / `QuantLinear`, and a llama.cpp Q4_0, Q4_1 or Q8_0 weight decodes into an f32, f16 or (aarch64) bf16 GEMM.
 
@@ -43,6 +44,14 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNNOPS_BUILD_CUDA=ON \
 
 # With Vulkan (requires the Vulkan SDK's glslc)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNNOPS_BUILD_VULKAN=ON
+
+# With Hexagon (Android NDK aarch64 cross build + Hexagon SDK; see scripts/)
+HEXAGON_SDK_ROOT=/path/to/hexagon-sdk \
+    bash scripts/build_hexagon.sh
+adb push build-hexagon/tests/test_eltwise_hexagon /data/local/tmp/nnops_hexagon/
+# push libnnops-htp-v81.so alongside it, then:
+#   adb shell "cd /data/local/tmp/nnops_hexagon && \
+#              LD_LIBRARY_PATH=. ADSP_LIBRARY_PATH=. ./test_eltwise_hexagon"
 ```
 
 | Option | Default | Meaning |
@@ -52,6 +61,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNNOPS_BUILD_VULKAN=ON
 | `NNOPS_BUILD_CUDA` | `OFF` | Build the CUDA backend |
 | `NNOPS_CUTLASS_DIR` | auto-detected | CUTLASS checkout providing `include/cute`, required by the CUDA GEMM kernels (`D:/git/cutlass` and `$CUTLASS_DIR` are tried first) |
 | `NNOPS_BUILD_VULKAN` | `OFF` | Build the Vulkan backend |
+| `NNOPS_BUILD_HEXAGON` | `OFF` | Build the Hexagon DSP backend (Android aarch64 cross build; needs `HEXAGON_SDK_ROOT`) |
+| `HEXAGON_ARCHS` | `v81` | Semicolon-separated Hexagon DSP architectures to build DSP `.so` files for |
+| `HEXAGON_SDK_ROOT` | `$ENV{HEXAGON_SDK_ROOT}` | Hexagon SDK installation (provides `qaic`, `hexagon-clang`, FastRPC headers/libs) |
 | `NNOPS_ENABLE_SME` | `ON` | Build the AArch64 SME kernels (AArch64 only, ignored elsewhere) |
 | `NNOPS_ENABLE_I8MM` | `ON` | Build the AArch64 FEAT_I8MM (SMMLA) int8 kernels; `OFF` gives a pure-SDOT build (AArch64 only, ignored elsewhere) |
 
@@ -184,6 +196,7 @@ src/backend/cpu/        SIMD kernels, reference kernels, tiled GEMM/Conv/Attenti
   └── simd_kernel/      cross-platform SIMD primitives
 src/backend/cuda/       CUDA kernels (optional); gemm/ and conv/ build on CuTe only
 src/backend/vulkan/     Vulkan kernels (optional)
+src/backend/hexagon/    Hexagon DSP backend (optional): host session/dspqueue layer + dsp/ HVX kernels
 tests/                  Standalone test demos (one executable per file)
 ```
 

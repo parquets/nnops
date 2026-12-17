@@ -1,0 +1,18 @@
+/*
+ * FastRPC IDL for the nnops Hexagon backend.
+ *
+ * FastRPC only carries the session lifecycle (open/close/start/stop);
+ * operator requests travel over dspqueue as nnops_hex_req PODs.
+ */
+#ifndef NNOPS_HTP_IDL
+#define NNOPS_HTP_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface nnops_htp : remote_handle64 {
+    AEEResult start(in uint64 dsp_queue_id);
+    AEEResult stop();
+};
+
+#endif

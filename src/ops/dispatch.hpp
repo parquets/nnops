@@ -75,3 +75,7 @@ inline Status validate_views(Backend be, std::span<TensorView> outputs,
     namespace backend::metal {          \
     Status fn NNOPS_KERNEL_ARGS(Attrs); \
     }
+#define NNOPS_DECLARE_HEXAGON(Attrs, fn) \
+    namespace backend::hexagon {         \
+    Status fn NNOPS_KERNEL_ARGS(Attrs);  \
+    }

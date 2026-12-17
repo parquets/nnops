@@ -22,6 +22,24 @@
 
 namespace nnops {
 
+/// One shared-memory buffer handed to the Hexagon backend.
+///
+/// The backend reads only these handles for tensor data (the same convention as
+/// Vulkan's VkBuffers); TensorView data pointers are ignored. The buffer must
+/// be allocated from rpcmem and mapped into the DSP domain — the optional
+/// nnops::hexagon::Buffer helper does both.
+struct HexagonBuffer {
+    /// The DSP only writes this buffer (never reads its prior contents), so
+    /// the host request can skip flushing/invalidating it before submission.
+    static constexpr uint32_t kOutputOnly = 1u << 0;
+
+    int32_t fd = -1;          ///< rpcmem_to_fd() of the shared-memory block
+    uint32_t flags = 0;       ///< kOutputOnly or 0 (default: input/read-write)
+    void* ptr = nullptr;      ///< host virtual address
+    uint64_t dsp_va = 0;      ///< fastrpc_mmap result (reserved; 0 when unmapped)
+    uint64_t size = 0;        ///< buffer size in bytes
+};
+
 /// Caller-provided scratch allocator for the CPU operators.
 ///
 /// allocate()/deallocate() are reached from operator compute() paths, including
@@ -98,6 +116,16 @@ struct ComputeContext {
     /// output last; the backend owns the device, queue and pipelines.
     const void* metal_buffers = nullptr;
     int metal_buffers_count = 0;
+
+    // ---- Hexagon backend fields ----
+    /// Opaque nnops::hexagon::Session pointer (created by the host helper).
+    void* hexagon_session = nullptr;
+
+    /// Shared-memory buffers, inputs first, output last (same ordering as the
+    /// Vulkan buffer list). The backend submits only these buffers to the DSP.
+    const HexagonBuffer* hexagon_buffers = nullptr;
+
+    int hexagon_buffers_count = 0;
 };
 
 }  // namespace nnops

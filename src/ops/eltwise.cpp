@@ -13,6 +13,7 @@ NNOPS_DECLARE_CPU(EltwiseAttributes, eltwise_cpu)
 NNOPS_DECLARE_CUDA(EltwiseAttributes, eltwise_cuda)
 NNOPS_DECLARE_VULKAN(EltwiseAttributes, eltwise_vulkan)
 NNOPS_DECLARE_METAL(EltwiseAttributes, eltwise_metal)
+NNOPS_DECLARE_HEXAGON(EltwiseAttributes, eltwise_hexagon)
 
 Status eltwise_output_desc(const EltwiseAttributes& attrs, const TensorDesc& a_desc,
                            const TensorDesc& b_desc, TensorDesc& out)
@@ -80,6 +81,10 @@ Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, Te
 #if defined(NNOPS_HAS_METAL)
     case Backend::Metal:
         return backend::metal::eltwise_metal(attrs, out, ins, ctx);
+#endif
+#if defined(NNOPS_HAS_HEXAGON)
+    case Backend::Hexagon:
+        return backend::hexagon::eltwise_hexagon(attrs, out, ins, ctx);
 #endif
     default:
         return Status::unsupported;

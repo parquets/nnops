@@ -139,6 +139,14 @@ if(NNOPS_BUILD_VULKAN)
     endforeach()
 endif()
 
+# ---- Hexagon tests (only when the Hexagon backend is enabled; run on device) ----
+if(NNOPS_BUILD_HEXAGON)
+    add_executable(test_eltwise_hexagon test_eltwise_hexagon.cpp common/test_harness.cpp)
+    target_link_libraries(test_eltwise_hexagon PRIVATE nnops_cpu)
+    target_include_directories(test_eltwise_hexagon PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+endif()
+
 # ---- Benchmarks (optional) ----
 # One standalone benchmark executable per file, mirroring the test layout above:
 # each links against `common/bench_harness.cpp` (which supplies main) and against

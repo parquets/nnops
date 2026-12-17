@@ -15,6 +15,7 @@ enum class Backend : uint8_t {
     CUDA   = 1,  ///< NVIDIA CUDA GPU backend
     Vulkan = 2,  ///< Vulkan GPU backend
     Metal  = 3,  ///< Apple Metal GPU backend (unary and eltwise so far)
+    Hexagon = 4, ///< Qualcomm Hexagon DSP backend (HVX/HMX over FastRPC + dspqueue)
 };
 
 }  // namespace nnops

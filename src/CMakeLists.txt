@@ -486,6 +486,107 @@ if(NNOPS_BUILD_METAL)
     target_link_libraries(nnops_cpu PUBLIC nnops_metal)
 endif()
 
+# ---- Hexagon backend (optional, Android aarch64 + Hexagon SDK) ----
+if(NNOPS_BUILD_HEXAGON)
+    set(HEXAGON_TOOLS_ROOT "${HEXAGON_SDK_ROOT}/tools/HEXAGON_Tools/19.0.04")
+    if(NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
+        message(FATAL_ERROR "Hexagon tools not found under ${HEXAGON_TOOLS_ROOT}")
+    endif()
+    find_program(HEXAGON_QAIC
+        NAMES qaic
+        HINTS "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/Ubuntu"
+              "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/Ubuntu20_deprecated"
+        REQUIRED)
+    set(HEXAGON_HCC "${HEXAGON_TOOLS_ROOT}/Tools/bin/hexagon-clang")
+    if(NOT EXISTS "${HEXAGON_HCC}")
+        message(FATAL_ERROR "hexagon-clang not found at ${HEXAGON_HCC}")
+    endif()
+
+    set(HEXAGON_ARCHS "v81" CACHE STRING "Hexagon DSP architectures to build (semicolon list)")
+    set(HEXAGON_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/hexagon_gen")
+    file(MAKE_DIRECTORY "${HEXAGON_GEN_DIR}")
+
+    set(HEXAGON_IDL "${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/dsp/nnops_htp.idl")
+    set(HEXAGON_GEN_HDR "${HEXAGON_GEN_DIR}/nnops_htp.h")
+    set(HEXAGON_GEN_STUB "${HEXAGON_GEN_DIR}/nnops_htp_stub.c")
+    set(HEXAGON_GEN_SKEL "${HEXAGON_GEN_DIR}/nnops_htp_skel.c")
+    # Single stamp output: with the Makefile generator a multi-OUTPUT custom
+    # command can run once per output in parallel, clobbering qaic's files.
+    set(HEXAGON_IDL_STAMP "${HEXAGON_GEN_DIR}/nnops_htp_idl.stamp")
+
+    add_custom_command(
+        OUTPUT ${HEXAGON_IDL_STAMP}
+        COMMAND ${HEXAGON_QAIC} -mdll
+                -I ${HEXAGON_SDK_ROOT}/incs
+                -I ${HEXAGON_SDK_ROOT}/incs/stddef
+                ${HEXAGON_IDL} -o ${HEXAGON_GEN_DIR}
+        COMMAND ${CMAKE_COMMAND} -E touch ${HEXAGON_IDL_STAMP}
+        BYPRODUCTS ${HEXAGON_GEN_HDR} ${HEXAGON_GEN_STUB} ${HEXAGON_GEN_SKEL}
+        DEPENDS ${HEXAGON_IDL}
+        COMMENT "Generating FastRPC stub/skel from nnops_htp.idl")
+    add_custom_target(nnops_hexagon_idl DEPENDS ${HEXAGON_IDL_STAMP})
+
+    set(NNOPS_HEXAGON_DSP_LIBS "")
+    foreach(ARCH ${HEXAGON_ARCHS})
+        set(ARCH_DIR "${HEXAGON_SDK_ROOT}/rtos/qurt/compute${ARCH}")
+        if(NOT IS_DIRECTORY "${ARCH_DIR}")
+            message(FATAL_ERROR "Hexagon QURT headers not found for ${ARCH}: ${ARCH_DIR}")
+        endif()
+        set(DSP_LIB "${CMAKE_CURRENT_BINARY_DIR}/libnnops-htp-${ARCH}.so")
+        add_custom_command(
+            OUTPUT ${DSP_LIB}
+            COMMAND ${HEXAGON_HCC}
+                    -m${ARCH} -O2 -G0 -fPIC -shared -mhvx -mhvx-length=128B -mhmx
+                    -I ${HEXAGON_SDK_ROOT}/incs
+                    -I ${HEXAGON_SDK_ROOT}/incs/stddef
+                    -I ${ARCH_DIR}/include
+                    -I ${ARCH_DIR}/include/qurt
+                    -I ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon
+                    -I ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/dsp
+                    -I ${HEXAGON_GEN_DIR}
+                    ${HEXAGON_GEN_SKEL}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/dsp/nnops_htp_dsp.c
+                    -o ${DSP_LIB}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/hexagon_protocol.h
+                    ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/dsp/nnops_htp_dsp.c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/backend/hexagon/dsp/hvx_eltwise.h
+            COMMENT "Building Hexagon DSP library for ${ARCH}")
+        list(APPEND NNOPS_HEXAGON_DSP_LIBS ${DSP_LIB})
+    endforeach()
+    add_custom_target(nnops_hexagon_dsp ALL DEPENDS ${NNOPS_HEXAGON_DSP_LIBS})
+    add_dependencies(nnops_hexagon_dsp nnops_hexagon_idl)
+
+    set(NNOPS_HEXAGON_SOURCES
+        backend/hexagon/hexagon_common.cpp
+        backend/hexagon/eltwise_hexagon.cpp
+        ${HEXAGON_GEN_STUB}
+    )
+    add_library(nnops_hexagon STATIC ${NNOPS_HEXAGON_SOURCES})
+    add_dependencies(nnops_hexagon nnops_hexagon_idl nnops_hexagon_dsp)
+    target_compile_definitions(nnops_hexagon PUBLIC NNOPS_HAS_HEXAGON)
+    target_include_directories(nnops_hexagon PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/include
+        ${HEXAGON_GEN_DIR}
+        ${HEXAGON_SDK_ROOT}/incs
+        ${HEXAGON_SDK_ROOT}/incs/stddef
+        ${HEXAGON_SDK_ROOT}/ipc/fastrpc/rpcmem/inc
+        ${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs
+    )
+    target_link_libraries(nnops_hexagon PUBLIC
+        nnops
+        ${HEXAGON_SDK_ROOT}/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.so
+        ${HEXAGON_SDK_ROOT}/ipc/fastrpc/rpcmem/prebuilt/android_aarch64/rpcmem.a
+    )
+    target_link_libraries(nnops_cpu PUBLIC nnops_hexagon)
+    # The CPU kernels' NEON fp16 paths need fullfp16, which the NDK's default
+    # arm64-v8a target does not enable. Devices with a CDSP are ARMv8.2+.
+    target_compile_options(nnops_cpu PUBLIC
+        $<$<COMPILE_LANGUAGE:CXX>:-march=armv8.2-a+fp16+dotprod+bf16>)
+
+    install(FILES ${NNOPS_HEXAGON_DSP_LIBS} DESTINATION lib)
+endif()
+
 # ---- Alias targets for unified consumption ----
 add_library(nnops::nnops ALIAS nnops)
 add_library(nnops::cpu   ALIAS nnops_cpu)

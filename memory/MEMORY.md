@@ -7,3 +7,4 @@
 - [x86 CPU Assumptions](x86-cpu-assumptions.md) — x86_64 baseline ISA (F16C, SSE4.1, AVX2, FMA3 all guaranteed)
 - [CUDA Infrastructure](cuda-infrastructure.md) — CUDA backend architecture, kernel patterns, build integration, operator coverage
 - [Pitch Design](pitch-design.md) — pitch-based row stride model replacing multi-dimensional strides (2026-07-22)
+- [Hexagon Backend](hexagon-backend.md) — Hexagon DSP backend: host FastRPC/dspqueue session + DSP HVX skel, build, wire protocol

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(nnops
     VERSION 0.1.0
     DESCRIPTION "Multi-backend operator library for neural networks"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 # ---- Options ----
@@ -12,6 +12,7 @@ option(NNOPS_BUILD_MODELS     "Build the end-to-end model tests" ON)
 option(NNOPS_BUILD_CUDA       "Build CUDA backend"         OFF)
 option(NNOPS_BUILD_VULKAN     "Build Vulkan backend"       OFF)
 option(NNOPS_BUILD_METAL      "Build Metal backend (Apple only)" OFF)
+option(NNOPS_BUILD_HEXAGON    "Build Hexagon DSP backend (Android aarch64 + Hexagon SDK)" OFF)
 option(NNOPS_OPENMP           "Build the OpenMP CpuBackend adapter" OFF)
 # AArch64 SME kernels (matmul's outer-product route). Header-only like the NEON
 # kernels: each function carries its own target("+sme2") attribute, so no
@@ -88,6 +89,23 @@ if(NNOPS_BUILD_METAL)
     enable_language(OBJCXX)
 endif()
 
+if(NNOPS_BUILD_HEXAGON)
+    if(NOT ANDROID)
+        message(FATAL_ERROR "NNOPS_BUILD_HEXAGON requires an Android aarch64 cross build "
+                            "(configure with the Android NDK toolchain and ANDROID_ABI=arm64-v8a)")
+    endif()
+    if(NOT DEFINED HEXAGON_SDK_ROOT OR HEXAGON_SDK_ROOT STREQUAL "")
+        if(DEFINED ENV{HEXAGON_SDK_ROOT})
+            set(HEXAGON_SDK_ROOT "$ENV{HEXAGON_SDK_ROOT}")
+        endif()
+    endif()
+    file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}" HEXAGON_SDK_ROOT)
+    if(NOT IS_DIRECTORY "${HEXAGON_SDK_ROOT}")
+        message(FATAL_ERROR "NNOPS_BUILD_HEXAGON requires HEXAGON_SDK_ROOT "
+                            "(pass -DHEXAGON_SDK_ROOT=... or export it)")
+    endif()
+endif()
+
 # ---- C++ Standard ----
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -157,6 +175,9 @@ if(NNOPS_BUILD_VULKAN)
 endif()
 if(NNOPS_BUILD_METAL)
     list(APPEND NNOPS_INSTALL_TARGETS nnops_metal)
+endif()
+if(NNOPS_BUILD_HEXAGON)
+    list(APPEND NNOPS_INSTALL_TARGETS nnops_hexagon)
 endif()
 install(TARGETS ${NNOPS_INSTALL_TARGETS} EXPORT nnopsTargets)
 install(EXPORT nnopsTargets
