@@ -39,6 +39,7 @@
 #include "backend/cuda/common/device.hpp"
 #include "quant_elementwise.cuh"
 #include "matmul/matmul_epilogue.cuh"
+#include "matmul/gemm_common.cuh"
 #include "nnops/ops/norm.hpp"
 #include "nnops/detail/axis_walk.hpp"
 
@@ -47,8 +48,8 @@
 namespace nnops::backend::cuda {
 namespace {
 
-using detail::AxisGroup;
-using detail::axis_group_offset;
+using nnops::detail::AxisGroup;
+using nnops::detail::axis_group_offset;
 
 // ============================================================
 // Geometry
@@ -81,9 +82,9 @@ inline AxisGroup make_head_group(const TensorView& v, int64_t ax)
 {
     AxisGroup g;
     if (ax > 0) {
-        detail::axis_fill_group(g, v, 0, ax, v.stride_elems(ax - 1));
+        nnops::detail::axis_fill_group(g, v, 0, ax, v.stride_elems(ax - 1));
     } else {
-        detail::axis_fill_group(g, v, 0, 0, 0);
+        nnops::detail::axis_fill_group(g, v, 0, 0, 0);
     }
     return g;
 }
@@ -104,11 +105,11 @@ inline RowWalk make_row_walk(const TensorView& x, const TensorView& y, int64_t a
 
     w.pre = make_head_group(x, ax);
     w.out_pre = make_head_group(y, ax);
-    detail::axis_fill_group_unit(w.post, x, ax, rank);
-    detail::axis_fill_group_unit(w.out_post, y, ax, y.rank());
+    nnops::detail::axis_fill_group_unit(w.post, x, ax, rank);
+    nnops::detail::axis_fill_group_unit(w.out_post, y, ax, y.rank());
     if (res != nullptr) {
         w.res_pre = make_head_group(*res, ax);
-        detail::axis_fill_group_unit(w.res_post, *res, ax, res->rank());
+        nnops::detail::axis_fill_group_unit(w.res_post, *res, ax, res->rank());
     }
     return w;
 }
@@ -121,8 +122,8 @@ inline SpatWalk make_spat_walk(const TensorView& x, const TensorView& y)
     w.c_step = (rank >= 2) ? x.stride_elems(rank - 1) : 0;
     w.out_n_step = y.stride_elems(0);
     w.out_c_step = (rank >= 2) ? y.stride_elems(rank - 1) : 0;
-    detail::axis_fill_group_unit(w.sp, x, 1, rank - 1);
-    detail::axis_fill_group_unit(w.out_sp, y, 1, y.rank() - 1);
+    nnops::detail::axis_fill_group_unit(w.sp, x, 1, rank - 1);
+    nnops::detail::axis_fill_group_unit(w.out_sp, y, 1, y.rank() - 1);
     return w;
 }
 
@@ -585,7 +586,9 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
                                               const T* __restrict__ bias,
                                               const T* __restrict__ mean, const T* __restrict__ var,
                                               T* __restrict__ y, int64_t rows, int64_t channels,
-                                              int64_t plane, SpatWalk w, float eps, bool add_to)
+                                              int64_t plane, SpatWalk w, float eps, bool add_to,
+                                              EpilogueActivateType act, float act_alpha,
+                                              float act_beta)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
     const bool flat =
@@ -608,7 +611,7 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
             load_channels<T, VEC>(&x_plane[p], v);
 #pragma unroll
             for (int k = 0; k < VEC; ++k) {
-                v[k] = v[k] * ns + nb;
+                v[k] = gemm_apply_epilogue(act, act_alpha, act_beta, v[k] * ns + nb);
             }
             if (add_to) {
                 float o[VEC];
@@ -622,7 +625,8 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
         }
 
         for (int64_t p = vec_end + threadIdx.x; p < plane; p += blockDim.x) {
-            const float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
+            float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
+            v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
             const int64_t oe = yb + axis_group_offset(p, w.out_sp);
             s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
         }
@@ -636,7 +640,8 @@ __global__ void
 batch_norm_plane_thread_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                const T* __restrict__ bias, const T* __restrict__ mean,
                                const T* __restrict__ var, T* __restrict__ y, int64_t rows,
-                               int64_t channels, int64_t plane, SpatWalk w, float eps, bool add_to)
+                               int64_t channels, int64_t plane, SpatWalk w, float eps, bool add_to,
+                               EpilogueActivateType act, float act_alpha, float act_beta)
 {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows; row += step) {
@@ -648,7 +653,8 @@ batch_norm_plane_thread_kernel(const T* __restrict__ x, const T* __restrict__ sc
         const int64_t yb = n * w.out_n_step + c * w.out_c_step;
 
         for (int64_t p = 0; p < plane; ++p) {
-            const float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
+            float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
+            v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
             const int64_t oe = yb + axis_group_offset(p, w.out_sp);
             s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
         }
@@ -661,13 +667,15 @@ template <class T>
 __global__ void batch_norm_element_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                           const T* __restrict__ bias, const T* __restrict__ mean,
                                           const T* __restrict__ var, T* __restrict__ y, int64_t n,
-                                          float eps, bool add_to)
+                                          float eps, bool add_to, EpilogueActivateType act,
+                                          float act_alpha, float act_beta)
 {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
         const float ns = s_load(&scale[i]) * rsqrtf(s_load(&var[i]) + eps);
         const float nb = s_load(&bias[i]) - s_load(&mean[i]) * ns;
-        const float v = s_load(&x[i]) * ns + nb;
+        float v = s_load(&x[i]) * ns + nb;
+        v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
         s_store(&y[i], add_to ? s_load(&y[i]) + v : v);
     }
 }
@@ -879,7 +887,8 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
         const unsigned grid = static_cast<unsigned>(
             std::min<int64_t>(ceil_div(total, int64_t(kCudaBlockSize)), 65535));
         batch_norm_element_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
-            x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), total, attrs.epsilon, attrs.add_to);
+            x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), total, attrs.epsilon, attrs.add_to,
+            attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
         return Status::ok;
     }
 
@@ -902,12 +911,12 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
             std::min<int64_t>(ceil_div(rows, int64_t(kCudaBlockSize)), 65535));
         batch_norm_plane_thread_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), rows, C, plane, w, attrs.epsilon,
-            attrs.add_to);
+            attrs.add_to, attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
     } else {
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>(rows, 65535));
         batch_norm_plane_block_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), rows, C, plane, w, attrs.epsilon,
-            attrs.add_to);
+            attrs.add_to, attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
     }
     return Status::ok;
 }

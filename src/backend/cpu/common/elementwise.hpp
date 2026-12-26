@@ -82,11 +82,53 @@ inline RowGeometry rowwise_geometry(const TensorView& input, const TensorView& o
 /// ran at single-core speed however many threads the caller installed.
 constexpr int64_t kColTile = 4096;
 
+/// Tile grid for a row-wise elementwise pass. The old fixed 32-row tile left
+/// small spatial planes with one or two tasks however wide their rows were
+/// (a 56x56x96 NHWC tensor had 2x2 tiles with a 4096-column split and a 24-row
+/// straggler, so 4T ran the activation at 1T speed). Size the grid from the
+/// element count and the team instead: aim for a few tasks per participant,
+/// keep each tile worth at least ~2k elements, and balance both axes evenly so
+/// the last tile is not a short straggler.
+struct ElementwiseTileGrid {
+    int64_t tile_rows = 1;
+    int64_t tile_cols = 1;
+    int64_t row_tiles = 1;
+    int64_t col_tiles = 1;
+};
+
+inline ElementwiseTileGrid elementwise_tile_grid(int64_t num_rows, int64_t last_dim,
+                                                 const ComputeContext& ctx)
+{
+    ElementwiseTileGrid grid;
+    if (num_rows <= 0 || last_dim <= 0) {
+        grid.tile_rows = std::max<int64_t>(num_rows, 1);
+        grid.tile_cols = std::max<int64_t>(last_dim, 1);
+        return grid;
+    }
+    const int64_t numel = num_rows * last_dim;
+    constexpr int64_t kMinTaskElems = 2048;
+    const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
+    const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
+    const int64_t target = std::min<int64_t>({num_rows * last_dim, max_tasks, workers * 2});
+    int64_t row_tiles = std::min<int64_t>(num_rows, target);
+    int64_t tile_rows = (num_rows + row_tiles - 1) / row_tiles;
+    row_tiles = (num_rows + tile_rows - 1) / tile_rows;
+    int64_t col_tiles = std::max<int64_t>(1, (target + row_tiles - 1) / row_tiles);
+    col_tiles = std::min<int64_t>(col_tiles, last_dim);
+    int64_t tile_cols = (last_dim + col_tiles - 1) / col_tiles;
+    col_tiles = (last_dim + tile_cols - 1) / tile_cols;
+    grid.tile_rows = tile_rows;
+    grid.tile_cols = tile_cols;
+    grid.row_tiles = row_tiles;
+    grid.col_tiles = col_tiles;
+    return grid;
+}
+
 /// Row-tiled unary float transform: `apply` gets a tile's base pointers and row
 /// strides, and runs the op over it.
 template <typename T, typename ApplyFn>
 void tiled_float_transform(const TensorView& input, TensorView& output, const ComputeContext& ctx,
-                           ApplyFn&& apply, int64_t tile_m = 32)
+                           ApplyFn&& apply, int64_t /*tile_m*/ = 32)
 {
     const int64_t total = input.numel();
     if (total == 0) {
@@ -98,25 +140,24 @@ void tiled_float_transform(const TensorView& input, TensorView& output, const Co
     const T* in = input.ptr<T>();
     T* out = output.ptr<T>();
 
-    const int64_t row_tiles = (g.num_rows + tile_m - 1) / tile_m;
-    const int64_t col_tiles = (g.last_dim + kColTile - 1) / kColTile;
+    const ElementwiseTileGrid grid = elementwise_tile_grid(g.num_rows, g.last_dim, ctx);
     auto body = [&](int64_t t) {
-        const int64_t ti = t / col_tiles;
-        const int64_t tj = t % col_tiles;
-        const int64_t r = ti * tile_m;
-        const int64_t c = tj * kColTile;
-        const int64_t m = std::min(tile_m, g.num_rows - r);
-        const int64_t n = std::min(kColTile, g.last_dim - c);
+        const int64_t ti = t / grid.col_tiles;
+        const int64_t tj = t % grid.col_tiles;
+        const int64_t r = ti * grid.tile_rows;
+        const int64_t c = tj * grid.tile_cols;
+        const int64_t m = std::min(grid.tile_rows, g.num_rows - r);
+        const int64_t n = std::min(grid.tile_cols, g.last_dim - c);
         apply(in + r * g.in_stride + c, out + r * g.out_stride + c, m, n, g.in_stride,
               g.out_stride);
     };
-    run_parallel(ctx, row_tiles * col_tiles, body);
+    run_parallel(ctx, grid.row_tiles * grid.col_tiles, body);
 }
 
 /// Row-tiled binary float transform (two inputs, independent strides).
 template <typename T, typename ApplyFn>
 void tiled_float_transform2(const TensorView& a, const TensorView& b, TensorView& out,
-                            const ComputeContext& ctx, ApplyFn&& apply, int64_t tile_m = 32)
+                            const ComputeContext& ctx, ApplyFn&& apply, int64_t /*tile_m*/ = 32)
 {
     const int64_t total = a.numel();
     if (total == 0) {
@@ -131,19 +172,18 @@ void tiled_float_transform2(const TensorView& a, const TensorView& b, TensorView
     const T* bp = b.ptr<T>();
     T* op = out.ptr<T>();
 
-    const int64_t row_tiles = (g.num_rows + tile_m - 1) / tile_m;
-    const int64_t col_tiles = (g.last_dim + kColTile - 1) / kColTile;
+    const ElementwiseTileGrid grid = elementwise_tile_grid(g.num_rows, g.last_dim, ctx);
     auto body = [&](int64_t t) {
-        const int64_t ti = t / col_tiles;
-        const int64_t tj = t % col_tiles;
-        const int64_t r = ti * tile_m;
-        const int64_t c = tj * kColTile;
-        const int64_t m = std::min(tile_m, g.num_rows - r);
-        const int64_t n = std::min(kColTile, g.last_dim - c);
+        const int64_t ti = t / grid.col_tiles;
+        const int64_t tj = t % grid.col_tiles;
+        const int64_t r = ti * grid.tile_rows;
+        const int64_t c = tj * grid.tile_cols;
+        const int64_t m = std::min(grid.tile_rows, g.num_rows - r);
+        const int64_t n = std::min(grid.tile_cols, g.last_dim - c);
         apply(ap + r * g.in_stride + c, bp + r * b_stride + c, op + r * g.out_stride + c, m, n,
               g.in_stride, b_stride, g.out_stride);
     };
-    run_parallel(ctx, row_tiles * col_tiles, body);
+    run_parallel(ctx, grid.row_tiles * grid.col_tiles, body);
 }
 
 /// Fill per-row scale/zero arrays for a ≤TILE_H-row tile of a quantized tensor.

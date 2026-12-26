@@ -23,6 +23,12 @@
 #include <algorithm>
 #include <cstdint>
 
+#if defined(NNOPS_ARCH_X86_64)
+#include <immintrin.h>
+#elif defined(NNOPS_ARCH_AARCH64)
+#include <arm_neon.h>
+#endif
+
 namespace nnops::backend::cpu {
 
 namespace {
@@ -194,7 +200,92 @@ Status activation_quant_impl(const ActivationAttributes& attrs, TensorView& outp
         return Status::unsupported;
     }
 
-    quantized_unary_transform(inputs[0], output, ctx, [&](float* scratch, int h, int w) {
+    // QDQ Relu keeps the tensor's quantization parameters, so the whole
+    // dequantize -> relu -> requantize round trip is the identity above the
+    // zero point and clamps to the zero point below it: y = max(q, zp). Skip
+    // the f32 staging (and its two extra passes) for that overwhelmingly common
+    // case. Signed and unsigned storage share the integer compare.
+    const TensorView& x = inputs[0];
+    const DataType dt = x.data_type();
+    const DataType odt = output.data_type();
+    const QuantParams& xq = x.quant_params();
+    const QuantParams& oq = output.quant_params();
+    if (attrs.type == ActivationType::Relu && dt == odt &&
+        (dt == DataType::s8 || dt == DataType::u8) &&
+        xq.granularity == QuantGranularity::PerTensor &&
+        oq.granularity == QuantGranularity::PerTensor &&
+        xq.scale_data == nullptr && oq.scale_data == nullptr &&
+        xq.scale == oq.scale && xq.scale > 0.0f &&
+        xq.zero_point == oq.zero_point) {
+        const int64_t numel = x.numel();
+        if (numel == 0) {
+            return Status::ok();
+        }
+        const int32_t zp = xq.zero_point;
+        const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
+        const int64_t tasks =
+            std::min<int64_t>({numel, std::max<int64_t>(1, numel / 16384), workers * 4});
+        if (dt == DataType::u8) {
+            const uint8_t* src = x.ptr<uint8_t>();
+            uint8_t* dst = output.ptr<uint8_t>();
+            const int32_t lo = zp < 0 ? 0 : (zp > 255 ? 255 : zp);
+            ctx.cpu.run(0, tasks, [&](int64_t ti) {
+                const int64_t b = ti * numel / tasks;
+                const int64_t e = (ti + 1) * numel / tasks;
+                const uint8_t lo8 = static_cast<uint8_t>(lo);
+                int64_t i = b;
+#if defined(NNOPS_ARCH_X86_64)
+                const __m256i vlo = _mm256_set1_epi8(static_cast<char>(lo8));
+                for (; i + 32 <= e; i += 32) {
+                    const __m256i v = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(src + i));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                                        _mm256_max_epu8(v, vlo));
+                }
+#elif defined(NNOPS_ARCH_AARCH64)
+                const uint8x16_t vlo = vdupq_n_u8(lo8);
+                for (; i + 16 <= e; i += 16) {
+                    const uint8x16_t v = vld1q_u8(src + i);
+                    vst1q_u8(dst + i, vmaxq_u8(v, vlo));
+                }
+#endif
+                for (; i < e; ++i) {
+                    dst[i] = src[i] < lo8 ? lo8 : src[i];
+                }
+            });
+        } else {
+            const int8_t* src = x.ptr<int8_t>();
+            int8_t* dst = output.ptr<int8_t>();
+            const int32_t lo = zp < -128 ? -128 : (zp > 127 ? 127 : zp);
+            ctx.cpu.run(0, tasks, [&](int64_t ti) {
+                const int64_t b = ti * numel / tasks;
+                const int64_t e = (ti + 1) * numel / tasks;
+                const int8_t lo8 = static_cast<int8_t>(lo);
+                int64_t i = b;
+#if defined(NNOPS_ARCH_X86_64)
+                const __m256i vlo = _mm256_set1_epi8(static_cast<char>(lo8));
+                for (; i + 32 <= e; i += 32) {
+                    const __m256i v = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(src + i));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                                        _mm256_max_epi8(v, vlo));
+                }
+#elif defined(NNOPS_ARCH_AARCH64)
+                const int8x16_t vlo = vdupq_n_s8(lo8);
+                for (; i + 16 <= e; i += 16) {
+                    const int8x16_t v = vld1q_s8(src + i);
+                    vst1q_s8(dst + i, vmaxq_s8(v, vlo));
+                }
+#endif
+                for (; i < e; ++i) {
+                    dst[i] = src[i] < lo8 ? lo8 : src[i];
+                }
+            });
+        }
+        return Status::ok;
+    }
+
+    quantized_unary_transform(x, output, ctx, [&](float* scratch, int h, int w) {
         apply_activation_flt<float>(attrs.type, scratch, scratch, h, w, w, w, false, attrs.alpha,
                                     attrs.beta);
     });

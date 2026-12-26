@@ -225,6 +225,20 @@ Status norm_validate(const NormAttributes& attrs, const NormInputsDesc& in,
         return true;
     };
 
+    // The fused output activation is the BatchNorm + epilogue form. Only the
+    // activation stage is accepted: clips, QDQ and the quantize stage belong to
+    // the standalone operators, and quantized activations keep their own route.
+    if (epilogue_is_active(attrs.epilogue)) {
+        if (attrs.type != NormType::BatchNorm ||
+            attrs.epilogue.quant != EpilogueQuantType::None ||
+            attrs.epilogue.qdq_scale > 0.0f ||
+            attrs.epilogue.min_clip > -std::numeric_limits<float>::infinity() ||
+            attrs.epilogue.max_clip < std::numeric_limits<float>::infinity() ||
+            is_quantized_dtype(x.dtype)) {
+            return Status::unsupported;
+        }
+    }
+
     // The gate is the trailing slot, after the optional residual. It is one
     // element per normalized element, so it needs the same contiguous-tail
     // shape the residual does.

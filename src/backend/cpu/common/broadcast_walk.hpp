@@ -48,12 +48,17 @@ inline void broadcast_walk(const TensorView& out, const TensorView* ins, const C
         }
     }
 
-    constexpr int64_t kChunk = 1 << 16;
-    const int64_t chunks = (numel + kChunk - 1) / kChunk;
+    // Balanced tasks sized from the team rather than a fixed 64k-element
+    // chunk: small graphs (a 28x28 SE scale, a 14x14 bias add) otherwise ran
+    // the whole op in one task while the pool sat idle.
+    constexpr int64_t kMinTaskElems = 2048;
+    const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
+    const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
+    const int64_t tasks = std::min<int64_t>(max_tasks, workers * 2);
 
-    ctx.cpu.run(0, chunks, [&](int64_t ci) {
-        const int64_t begin = ci * kChunk;
-        const int64_t end = std::min(begin + kChunk, numel);
+    ctx.cpu.run(0, tasks, [&](int64_t ci) {
+        const int64_t begin = ci * numel / tasks;
+        const int64_t end = (ci + 1) * numel / tasks;
 
         int64_t idx[8] = {};
         int64_t rem = begin;
@@ -136,13 +141,17 @@ inline void broadcast_walk_run(const TensorView& out, const TensorView* ins,
         istep[k] = tail_unit ? istr[k][rank - 1] : 0;
     }
 
-    // One task per ~64k elements of the run walk (at least one run).
-    const int64_t rows_per_task = std::max<int64_t>(1, std::min<int64_t>(256, (1 << 16) / run));
-    const int64_t tasks = (num_outer + rows_per_task - 1) / rows_per_task;
+    // Balanced run ranges: target a few tasks per participant, bounded by a
+    // minimum work per task, split evenly so the last range is not a tiny
+    // straggler that leaves workers idle in the final wave.
+    constexpr int64_t kMinTaskElems = 2048;
+    const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
+    const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
+    const int64_t tasks = std::min<int64_t>({num_outer, max_tasks, workers * 2});
 
     ctx.cpu.run(0, tasks, [&](int64_t ti) {
-        const int64_t begin = ti * rows_per_task;
-        const int64_t end = std::min(begin + rows_per_task, num_outer);
+        const int64_t begin = ti * num_outer / tasks;
+        const int64_t end = (ti + 1) * num_outer / tasks;
 
         int64_t idx[8] = {};
         int64_t rem = begin;

@@ -544,8 +544,8 @@ NNOPS_TEST(conv2d_fp_matches_ref) {
         {{{1, 40, 12, 12},  24, 3, 3, 1, 1, 1, 1, 1, 1, 1, true}, 7},
         // IC 48 = 3 × 16 exactly: no tail, three full blocks.
         {{{1, 48, 10, 10},  16, 3, 3, 1, 1, 1, 1, 1, 1, 1, false}, 8},
-        // wide OC (256 > ocn_block 128): two filter blocks, two panel sets.
-        {{{1, 16, 14, 14},  256, 3, 3, 2, 2, 1, 1, 1, 1, 1, false}, 9},
+        // wide OC (600 > ocn_block 512): two balanced filter blocks, two panel sets.
+        {{{1, 16, 14, 14},  600, 3, 3, 2, 2, 1, 1, 1, 1, 1, false}, 9},
         // OW 29 with m_block 24: the flat 435-pixel plane ends on a 3-pixel tail.
         {{{1, 8, 15, 29},   12, 3, 3, 1, 1, 1, 1, 1, 1, 1, true}, 10},
 
@@ -1669,7 +1669,7 @@ NNOPS_TEST(conv2d_plan_blocks) {
         NNOPS_EXPECT_TRUE(plan.icn_block >= 1 && plan.icn_block <= c.wshape[1]);
         // A raw filter's plan geometry is the NEON panel set even when the ZA
         // route runs, so the oc tile is not rounded to 32 here.
-        NNOPS_EXPECT_EQ(plan.ocn_block, std::min<int64_t>(128, c.wshape[0]));
+        NNOPS_EXPECT_EQ(plan.ocn_block, std::min<int64_t>(512, c.wshape[0]));
         // 1x1: A is the input row, no gather buffer and no tap-major staging.
         if (c.wshape[2] == 1) {
             NNOPS_EXPECT_TRUE(plan.pointwise);
@@ -3182,7 +3182,7 @@ NNOPS_TEST(conv2d_fp_shape_sweep_matches_ref) {
                         int64_t{129}, int64_t{143}, int64_t{144}, int64_t{145},
                         int64_t{191}, int64_t{192}, int64_t{193}, int64_t{199},
                         int64_t{200}, int64_t{255}, int64_t{256}, int64_t{257},
-                        int64_t{300}}) {
+                        int64_t{300}, int64_t{600}, int64_t{1024}}) {
         add(1, 8, 7, 7, ocg, 3, 3, 1, 1, 1, 1);
     }
 
@@ -3338,7 +3338,8 @@ NNOPS_TEST(conv2d_f16_shape_sweep_matches_ref) {
     }
     for (int64_t ocg : {int64_t{1}, int64_t{15}, int64_t{16}, int64_t{17}, int64_t{127},
                         int64_t{128}, int64_t{129}, int64_t{191}, int64_t{192},
-                        int64_t{193}, int64_t{255}, int64_t{256}, int64_t{300}}) {
+                        int64_t{193}, int64_t{255}, int64_t{256}, int64_t{300},
+                        int64_t{600}, int64_t{1024}}) {
         add(1, 8, 7, 7, ocg, 3, 3, 1, 1, 1, 1);
     }
     add(2, 16, 9, 7, 34, 3, 3, 1, 1, 1, 1, 1, 1, 2);
@@ -3495,7 +3496,7 @@ NNOPS_TEST(conv2d_i8_shape_sweep_matches_ref) {
                         int64_t{129}, int64_t{143}, int64_t{144}, int64_t{145},
                         int64_t{191}, int64_t{192}, int64_t{193}, int64_t{199},
                         int64_t{200}, int64_t{255}, int64_t{256}, int64_t{257},
-                        int64_t{300}}) {
+                        int64_t{300}, int64_t{600}, int64_t{1024}}) {
         QCase c = make(1, 16, 7, 7, ocg, 3, 3);
         c.ph = c.pw = 1;
         if (ocg % 5 == 0) {

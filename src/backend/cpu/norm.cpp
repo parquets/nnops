@@ -31,6 +31,7 @@
 #include "nnops/core/parallel_for.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "simd_kernel/simd_norm.hpp"
+#include "simd_kernel/simd_epilogue.hpp"
 #include "common/gate_combine.hpp"
 #include "common/index.hpp"
 #include "common/dtype_dispatch.hpp"
@@ -360,6 +361,9 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
         // vector load each and the whole pixel normalizes 8 lanes at a time.
         // The math stays f32 for every storage dtype (v_load_f32 widens, and
         // rounds once on the store), as the scalar form did.
+        const Epilogue ep = attrs.epilogue;
+        const bool has_epi = epilogue_is_active(ep);
+        const float* const tag = nullptr;
         const auto process_row = [&](int64_t r) {
             const T* xr = x_ptr + r * x_rs;
             T* yr = y_ptr + r * y_rs;
@@ -369,7 +373,12 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
                 for (; c + 8 <= C; c += 8) {
                     const auto ns = v_load(ns_f.data() + c);
                     const auto nb = v_load(nb_f.data() + c);
-                    const auto rv = v_add(v_mul(simd::v_load_f32(xr + base + c), ns), nb);
+                    auto rv = v_add(v_mul(simd::v_load_f32(xr + base + c), ns), nb);
+                    if (has_epi) {
+                        // The spatial kernel always holds f32 lanes (f16 widens on
+                        // load and rounds on store), so apply the epilogue here.
+                        rv = apply_epilogue_vec<float>(ep, tag, rv);
+                    }
                     if (attrs.add_to) {
                         v_store_f32(yr + base + c, v_add(simd::v_load_f32(yr + base + c), rv));
                     } else {
@@ -378,8 +387,11 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
                 }
                 for (; c < C; ++c) {
                     const int64_t idx = base + c;
-                    const float v = s_load(&xr[idx]) * ns_f[static_cast<size_t>(c)] +
-                                    nb_f[static_cast<size_t>(c)];
+                    float v = s_load(&xr[idx]) * ns_f[static_cast<size_t>(c)] +
+                              nb_f[static_cast<size_t>(c)];
+                    if (has_epi) {
+                        v = apply_epilogue(ep, v);
+                    }
                     s_store_add(&yr[idx], v, attrs.add_to);
                 }
             }
@@ -389,7 +401,8 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
     } else {
         const int64_t total = X.numel();
         kernel::batch_norm_process_nonspatial_block<T>(x_ptr, y_ptr, s_ptr, b_ptr, m_ptr, v_ptr, 0,
-                                                       total, epsilon, attrs.add_to);
+                                                       total, epsilon, attrs.add_to,
+                                                       attrs.epilogue);
     }
 }
 

@@ -136,13 +136,17 @@ void concat_impl(const ConcatAttributes& attrs, TensorView& output,
 
     // Lines are independent, so the copy fills the pool; a task keeps a running
     // odometer instead of re-deriving every line's offset from its coordinates.
-    const int64_t lines_per_task =
-        std::max<int64_t>(1, std::min<int64_t>(256, (int64_t{1} << 16) / line_len));
-    const int64_t tasks = (num_lines + lines_per_task - 1) / lines_per_task;
+    // Split into balanced ranges sized for the team: the old fixed 256-line /
+    // 64k-element cap left small NHWC concat planes on four uneven tasks.
+    constexpr int64_t kMinTaskElems = 2048;
+    const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
+    const int64_t numel = num_lines * line_len;
+    const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
+    const int64_t tasks = std::min<int64_t>({num_lines, max_tasks, workers * 2});
 
     ctx.cpu.run(0, tasks, [&](int64_t ti) {
-        const int64_t begin = ti * lines_per_task;
-        const int64_t end = std::min(begin + lines_per_task, num_lines);
+        const int64_t begin = ti * num_lines / tasks;
+        const int64_t end = (ti + 1) * num_lines / tasks;
 
         int64_t idx[8] = {};
         int64_t rem = begin;

@@ -109,6 +109,12 @@ struct NormAttributes {
     /// geometry has no gated consumer, and the quantized path rejects it).
     EpilogueActivateType gate_activation = EpilogueActivateType::None;
 
+    /// Output activation fused into the same write-back pass: BatchNorm only,
+    /// floating-point inputs, the activation stage alone (no clip / QDQ /
+    /// quantize). Graph form: BatchNorm -> Activation / Clip(0,6) becomes one
+    /// Norm node, removing the second read+write pass over the activation.
+    Epilogue epilogue{};
+
     /// Adaptive normalization (DiT's AdaLN / AdaLN-Zero, Diffusion Policy's
     /// FiLM): the normalized row is re-scaled and re-shifted by conditioning
     /// tensors supplied as inputs, in the same row pass:

@@ -18,6 +18,7 @@
 
 #include "nnops/detail/simd/simd.hpp"
 #include "simd_reduce_primitive.hpp"
+#include "simd_epilogue.hpp"
 
 #include <cmath>
 #include <type_traits>
@@ -296,12 +297,14 @@ inline void norm_apply_row_add_post_dispatch(const T* x, const T* r, T* y, int64
 template <typename T>
 inline void batch_norm_process_nonspatial_block(const T* x, T* y, const T* scale, const T* bias,
                                                 const T* mean, const T* var, int64_t i_begin,
-                                                int64_t i_end, float epsilon, bool add_to)
+                                                int64_t i_end, float epsilon, bool add_to,
+                                                const Epilogue& ep = Epilogue{})
 {
     constexpr int L = simd_lane_for<T>;
     int64_t i = i_begin;
     const auto eps8 = v_set1(x, epsilon);
     const auto one8 = v_set1(x, 1.0f);
+    const bool has_epi = epilogue_is_active(ep);
 
     for (; i + 4 * L <= i_end; i += 4 * L) {
         for (int k = 0; k < 4; ++k) {
@@ -314,7 +317,11 @@ inline void batch_norm_process_nonspatial_block(const T* x, T* y, const T* scale
             auto inv = v_div(one8, v_sqrt(v_add(vv, eps8)));
             auto ns = v_mul(inv, sv);
             auto nb = v_sub(bv, v_mul(mv, ns));
-            v_store_add(y + off, v_fmadd(ns, xv, nb), add_to);
+            auto rv = v_fmadd(ns, xv, nb);
+            if (has_epi) {
+                rv = backend::cpu::apply_epilogue_vec<T>(ep, x, rv);
+            }
+            v_store_add(y + off, rv, add_to);
         }
     }
     for (; i + L <= i_end; i += L) {
@@ -327,6 +334,9 @@ inline void batch_norm_process_nonspatial_block(const T* x, T* y, const T* scale
         const auto ns = v_mul(inv_std, s8);
         const auto nb = v_sub(b8, v_mul(m8, ns));
         auto rv = v_fmadd(ns, x8, nb);
+        if (has_epi) {
+            rv = backend::cpu::apply_epilogue_vec<T>(ep, x, rv);
+        }
         v_store_add(y + i, rv, add_to);
     }
     for (; i < i_end; ++i) {
@@ -334,6 +344,9 @@ inline void batch_norm_process_nonspatial_block(const T* x, T* y, const T* scale
         float ns = inv_std_val * s_load(&scale[i]);
         float nb_val = s_load(&bias[i]) - s_load(&mean[i]) * ns;
         float rv = s_load(&x[i]) * ns + nb_val;
+        if (has_epi) {
+            rv = apply_epilogue(ep, rv);
+        }
         s_store_add(&y[i], rv, add_to);
     }
 }

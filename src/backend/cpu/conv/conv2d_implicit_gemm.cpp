@@ -953,6 +953,146 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
     }
 }
 
+// ---- grouped 3x3 direct path ----------------------------------------------
+//
+// A grouped convolution whose group is at most one SIMD width (regnet's 8->8
+// groups, 3x3) has nothing to gain from writing the im2col tile to scratch and
+// reading it straight back: the A tile's gather traffic is a large share of a
+// K=72 GEMM, and ORT's NCHWc grouped route reads the NHWC pixels straight in.
+// This path keeps the same prepacked B panels (row k = tap-major ic, the 8
+// live output columns) and multiplies two/four pixels per weight load with the
+// input read in place. Everything outside the narrow grouped shape falls back
+// to the general implicit-GEMM grid above.
+
+bool grouped_direct_ok(const Conv2DAttributes& attrs, const FpConvCtx<float>& c) noexcept
+{
+    if (c.karea != 9 || c.KH != 3 || c.KW != 3) {
+        return false;
+    }
+    if (c.DH != 1 || c.DW != 1 || c.SH < 1 || c.SH > 2 || c.SW < 1 || c.SW > 2) {
+        return false;
+    }
+    if (c.ic_per_group != 8 || c.oc_per_group < 1 || c.oc_per_group > 8) {
+        return false;
+    }
+    if (c.panels == nullptr || c.oc_chunks != 1 || c.use_sme || c.sme_blob ||
+        c.pointwise || c.keep_orig) {
+        return false;
+    }
+    if (c.pg.nfull_ic != 1 || c.pg.tail_ic != 0 || c.pg.nr < 8) {
+        return false;
+    }
+    if (attrs.add_to) {
+        return false;
+    }
+    if (attrs.epilogue.quant != EpilogueQuantType::None ||
+        attrs.epilogue.qdq_scale > 0.0f) {
+        return false;
+    }
+    if (pad_begin(attrs, 0) != pad_end(attrs, 0) ||
+        pad_begin(attrs, 1) != pad_end(attrs, 1)) {
+        return false;
+    }
+    return true;
+}
+
+void grouped_direct_f32(const Conv2DAttributes& attrs, const FpConvCtx<float>& c,
+                        const ComputeContext& ctx)
+{
+    using namespace nnops::simd;
+    constexpr int MR = 8;
+    const int64_t icg = c.ic_per_group;
+    const int64_t ocg = c.oc_per_group;
+    const int64_t w_row = c.pg.nr;
+    const int64_t ow = c.OW, ohh = c.OH;
+    const int64_t IH = c.IH, IW = c.IW, IC = c.IC, OC = c.OC;
+    const int64_t in_rs = c.in_row_stride, out_rs = c.out_row_stride;
+    const int64_t ib = c.ib_step, ob = c.ob_step;
+    const int SH = c.SH, SW = c.SW, PH = c.PH, PW = c.PW;
+    const Epilogue ep = attrs.epilogue;
+    const bool has_epi = epilogue_is_active(ep);
+    const float* const tag = nullptr;
+    const float zeros[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool has_bias = c.b_ptr != nullptr;
+    const float* const in_base = c.in_ptr;
+    float* const out_base = c.out_ptr;
+    const float* const panels = c.panels;
+    const int64_t tasks = c.N * c.G * c.oh_chunks;
+
+    ctx.cpu.run(0, tasks, [&](int64_t t) {
+        const int64_t ng = t / c.oh_chunks;
+        const int64_t chunk = t % c.oh_chunks;
+        const int64_t n = ng / c.G;
+        const int64_t g = ng % c.G;
+        const int64_t r0 = chunk * ohh / c.oh_chunks;
+        const int64_t r1 = (chunk + 1) * ohh / c.oh_chunks;
+        const float* const in_g = in_base + n * ib + g * icg;
+        float* const out_g = out_base + n * ob + g * ocg;
+        const float* const wpanel = panels + c.pg.offset(g, 0, 0);
+
+        float bias8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (has_bias) {
+            const float* const bp = c.b_ptr + g * ocg;
+            for (int64_t i = 0; i < ocg; ++i) {
+                bias8[i] = bp[i];
+            }
+        }
+        const v_f32x8 vbias = v_load(bias8);
+
+        const int64_t p_begin = r0 * ow;
+        const int64_t p_end = r1 * ow;
+        for (int64_t pbase = p_begin; pbase < p_end; pbase += MR) {
+            const int M = static_cast<int>(std::min<int64_t>(MR, p_end - pbase));
+            int64_t ohs[MR];
+            int64_t ows[MR];
+            v_f32x8 acc[MR];
+            for (int m = 0; m < MR; ++m) {
+                const int64_t pm = std::min(pbase + m, p_end - 1);
+                const int64_t oh = pm / ow;
+                const int64_t owm = pm - oh * ow;
+                ohs[m] = oh;
+                ows[m] = owm;
+                acc[m] = vbias;
+            }
+            for (int kh = 0; kh < 3; ++kh) {
+                for (int kw = 0; kw < 3; ++kw) {
+                    const float* pin[MR];
+                    for (int m = 0; m < MR; ++m) {
+                        const int64_t ih = ohs[m] * SH - PH + kh;
+                        const int64_t iw = ows[m] * SW - PW + kw;
+                        pin[m] = (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
+                                     ? in_g + ih * in_rs + iw * IC
+                                     : zeros;
+                    }
+                    const int64_t kbase = (kh * 3 + kw) * icg;
+                    for (int64_t ic = 0; ic < icg; ++ic) {
+                        const v_f32x8 wv = v_load(wpanel + (kbase + ic) * w_row);
+                        for (int m = 0; m < MR; ++m) {
+                            const v_f32x8 av = v_set1(tag, pin[m][ic]);
+                            acc[m] = v_fmadd(wv, av, acc[m]);
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (has_epi) {
+                    acc[m] = apply_epilogue_vec<float>(ep, tag, acc[m]);
+                }
+                float* const dst = out_g + ohs[m] * out_rs + ows[m] * OC;
+                if (ocg == 8) {
+                    v_store(dst, acc[m]);
+                } else {
+                    alignas(32) float tmp[8];
+                    v_store(tmp, acc[m]);
+                    for (int64_t i = 0; i < ocg; ++i) {
+                        dst[i] = tmp[i];
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ---- main kernel ----------------------------------------------------------
 
 template <class T>
@@ -963,6 +1103,12 @@ void conv2d_impl(const Conv2DAttributes& attrs, TensorView& output,
     FpConvCtx<T> c;
     if (!init_fp_ctx(c, attrs, output, inputs, ctx, plan, scratch)) {
         return;
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        if (grouped_direct_ok(attrs, c)) {
+            grouped_direct_f32(attrs, c, ctx);
+            return;
+        }
     }
     ctx.cpu.run(0, c.total, [&](int64_t t) { run_fp_task(c, t); });
 }
@@ -1124,14 +1270,32 @@ Conv2DGemmPlan make_plan(const Conv2DAttributes& attrs, std::span<const TensorDe
     //
     // A row chunk must still be worth a micro-kernel tile: split a 7x7 plane to
     // one row and each task is seven pixels against a 24-row tile. The cap is
-    // therefore on *pixels* per chunk, not rows — `kTaskMinPixels / OW` rows
-    // rounded up, which for a 14x14 plane allows exactly the four chunks that
-    // fill four threads and for a 7x7 plane allows one.
+    // therefore on *pixels* per chunk, not rows.
+    //
+    // Choose the row split by makespan, not just by "fill the pool": grouped
+    // convs make their parallelism on the group axis (regnet: G = 6/13/26), so
+    // NG tasks on 4 workers ran 6 as 2 waves, 13 as 4 and 26 as 7. Splitting
+    // each group's rows until NG*oh is a multiple of the team balances the
+    // waves (G=6 -> oh=2, G=13 -> oh=4, G=26 -> oh=2); the split only repeats
+    // a task's own im2col gather, never the shared weight pack.
     const int64_t plane_pixels = std::max<int64_t>(OH, 1) * std::max<int64_t>(OW, 1);
     const int64_t max_row_chunks = std::max<int64_t>(1, plane_pixels / kTaskMinPixels);
-    const int64_t rows_wanted = std::clamp<int64_t>((nt + NG - 1) / NG, 1,
-                                                    std::max<int64_t>(OH, 1));
-    plan.oh_chunks = std::min(rows_wanted, max_row_chunks);
+    const int64_t max_oh = std::min<int64_t>(
+        std::min<int64_t>(max_row_chunks, std::max<int64_t>(OH, 1)),
+        std::max<int64_t>(nt, 1));
+    int64_t best_oh = 1;
+    // waves / tasks: 1/nt is the balanced optimum; ties keep the smaller split.
+    double best_ratio = 1e30;
+    for (int64_t oh = 1; oh <= max_oh; ++oh) {
+        const int64_t tasks = std::max<int64_t>(NG * oh, 1);
+        const int64_t waves = (tasks + nt - 1) / nt;
+        const double ratio = static_cast<double>(waves) / static_cast<double>(tasks);
+        if (ratio + 1e-12 < best_ratio) {
+            best_ratio = ratio;
+            best_oh = oh;
+        }
+    }
+    plan.oh_chunks = best_oh;
     const int64_t plane_tasks = NG * plan.oh_chunks;
     // The ZA routes keep one whole group on the weight axis: their task tile is
     // the group's whole oc width, so a chunk would start mid-tile and re-gather
@@ -1491,6 +1655,18 @@ ConvPackedWeight conv_packed_weight(const Conv2DAttributes& attrs, int64_t ic_pe
                    std::min<int64_t>(std::max<int64_t>(
                                          impl::get_ic_block(karea, ic_per_group), kSmeIcMin),
                                      ic_per_group);
+    // A huge multi-tap quantized group (the ASPP 2048->256 dilated 3x3s, kdim
+    // 18432) streams a multi-megabyte B panel per pixel tile; split its K so a
+    // panel set stays near L2 while the output partials are re-read (much less
+    // traffic than re-streaming the weights).
+    if (quant && !unit_1x1 && karea > 1 &&
+        ic_per_group * karea > int64_t{6144} && g.icn_block > 64) {
+        const int64_t max_ic = std::max<int64_t>(64, int64_t{2304} / karea);
+        if (g.icn_block > max_ic) {
+            const int64_t blocks = (ic_per_group + max_ic - 1) / max_ic;
+            g.icn_block = ((ic_per_group + blocks - 1) / blocks + 15) & ~int64_t{15};
+        }
+    }
     // Balance the oc blocks rather than taking kOcnBlock and leaving a sliver:
     // 144 is 80 + 64, not 128 + 16 (an eighth-full block paying every per-block
     // cost: accumulator fill, A pack, epilogue).
