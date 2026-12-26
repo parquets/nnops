@@ -42,6 +42,10 @@ enum class ActivationType : uint8_t {
     Mish,        ///< x * tanh(softplus(x))
     GeluExact,   ///< 0.5x(1 + erf(x/√2)) — the exact form, slower than Gelu
     QuickGelu,   ///< x * sigmoid(alpha * x); PyTorch's default alpha is 1.702
+    CELU,        ///< x > 0 ? x : alpha * (exp(x / alpha) - 1); `alpha` is the CELU parameter (default 1)
+    Shrink,      ///< x < -beta ? x + alpha : x > beta ? x - alpha : 0; `alpha` = bias, `beta` = lambda (ONNX defaults 0 / 0.5)
+    Threshold,   ///< x > alpha ? 1 : 0; `alpha` is the threshold (default 0)
+    BNLL,        ///< ln(1 + exp(x)) (binomial normal log likelihood; numerically stable softplus)
 };
 
 /// Attributes for the Activation operator.
@@ -49,11 +53,14 @@ struct ActivationAttributes {
     ActivationType type = ActivationType::Relu;
     /// alpha and beta default to the neutral (0 / 1) values LeakyRelu and Elu
     /// expect. A type with a published non-neutral default — HardSigmoid's
-    /// (0.2, 0.5), Selu's (1.6732632, 1.0507010), QuickGelu's 1.702 — gets it
-    /// from the caller; nothing here can tell "unset" from an explicit 0.
+    /// (0.2, 0.5), Selu's (1.6732632, 1.0507010), QuickGelu's 1.702, CELU's 1,
+    /// Shrink's lambda 0.5 — gets it from the caller; nothing here can tell
+    /// "unset" from an explicit 0.
     float alpha = 0.0f;  ///< Slope for LeakyRelu / Elu, the slope of the linear term
-                         ///< in HardSigmoid, QuickGelu and Selu
-    float beta  = 1.0f;  ///< HardSwish scale, HardSigmoid offset, Softplus input scale, Selu scale
+                         ///< in HardSigmoid, QuickGelu and Selu; CELU alpha;
+                         ///< Shrink bias; Threshold cutoff
+    float beta  = 1.0f;  ///< HardSwish scale, HardSigmoid offset, Softplus input scale, Selu scale;
+                         ///< Shrink lambda
 
     /// If true, add result to existing output buffer instead of overwriting.
     bool add_to = false;

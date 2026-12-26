@@ -56,6 +56,21 @@ void apply_eltwise_flt(EltwiseType type, const T* a, const T* b, T* out, int64_t
     case EltwiseType::Pow:
         kernel::pow<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
         break;
+    case EltwiseType::Atan2:
+        kernel::atan2<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
+        break;
+    case EltwiseType::Fmod:
+        kernel::fmod<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
+        break;
+    case EltwiseType::LogAddExp:
+        kernel::logaddexp<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
+        break;
+    case EltwiseType::FloorDivide:
+        kernel::floor_divide<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
+        break;
+    case EltwiseType::Remainder:
+        kernel::remainder<T>(a, b, out, M, N, a_stride, b_stride, out_stride, add_to);
+        break;
     }
 }
 
@@ -120,6 +135,34 @@ void broadcast_loop(const TensorView& a, const TensorView& b, TensorView& out,
     });
 }
 
+/// The scalar-only twin of broadcast_loop for ops with no vector intrinsic
+/// (Atan2, Fmod, FloorDivide, Remainder).
+template <typename T, typename ScalarK>
+void broadcast_loop_scalar(const TensorView& a, const TensorView& b, TensorView& out,
+                           const ComputeContext& ctx, ScalarK&& scalar_op, bool add_to)
+{
+    using namespace simd;
+    const T* ap = a.ptr<T>();
+    const T* bp = b.ptr<T>();
+    T* op_ptr = out.ptr<T>();
+    const TensorView ins[2] = {a, b};
+
+    broadcast_walk_run<2>(out, ins, ctx, [&](int64_t oo, const int64_t* off, const int64_t* step,
+                                             int64_t run) {
+        const T* a_row = ap + off[0];
+        const T* b_row = bp + off[1];
+        T* o_row = op_ptr + oo;
+        const float a_bcast = (step[0] == 0) ? s_load(a_row) : 0.0f;
+        const float b_bcast = (step[1] == 0) ? s_load(b_row) : 0.0f;
+
+        for (int64_t i = 0; i < run; ++i) {
+            const float va = (step[0] == 0) ? a_bcast : s_load(a_row + i * step[0]);
+            const float vb = (step[1] == 0) ? b_bcast : s_load(b_row + i * step[1]);
+            s_store_add(&o_row[i], scalar_op(va, vb), add_to);
+        }
+    });
+}
+
 } // anonymous namespace
 
 template <typename T>
@@ -179,6 +222,44 @@ void eltwise_impl(const EltwiseAttributes& attrs, TensorView& output,
             inputs[0], inputs[1], output, ctx,
             [](auto x, auto y) { return simd::v_pow(x, y); },
             [](float x, float y) { return std::pow(x, y); }, add_to);
+        break;
+    case EltwiseType::Atan2:
+        broadcast_loop_scalar<T>(
+            inputs[0], inputs[1], output, ctx,
+            [](float x, float y) { return std::atan2(x, y); }, add_to);
+        break;
+    case EltwiseType::Fmod:
+        broadcast_loop_scalar<T>(
+            inputs[0], inputs[1], output, ctx,
+            [](float x, float y) { return std::fmod(x, y); }, add_to);
+        break;
+    case EltwiseType::LogAddExp: {
+        const T* one_ptr = inputs[0].ptr<T>();
+        broadcast_loop<T>(
+            inputs[0], inputs[1], output, ctx,
+            [one_ptr](auto x, auto y) {
+                const auto one = simd::v_set1(one_ptr, 1.0f);
+                const auto hi = simd::v_max(x, y);
+                const auto lo = simd::v_min(x, y);
+                return simd::v_add(hi, simd::v_log(simd::v_add(one, simd::v_exp(simd::v_sub(lo, hi)))));
+            },
+            [](float x, float y) {
+                const float hi = x > y ? x : y;
+                const float lo = x > y ? y : x;
+                return hi + std::log1p(std::exp(lo - hi));
+            },
+            add_to);
+        break;
+    }
+    case EltwiseType::FloorDivide:
+        broadcast_loop_scalar<T>(
+            inputs[0], inputs[1], output, ctx,
+            [](float x, float y) { return std::floor(x / y); }, add_to);
+        break;
+    case EltwiseType::Remainder:
+        broadcast_loop_scalar<T>(
+            inputs[0], inputs[1], output, ctx,
+            [](float x, float y) { return std::remainder(x, y); }, add_to);
         break;
     }
 }

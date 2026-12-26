@@ -26,6 +26,13 @@ enum class EltwiseType : uint8_t {
     Min,   ///< C = element-wise min(A, B)
     Max,   ///< C = element-wise max(A, B)
     Pow,   ///< C = A ^ B  (pow(A, B))
+
+    // ---- graph-support set ----
+    Atan2,       ///< C = atan2(A, B)
+    Fmod,        ///< C = fmod(A, B) — truncated remainder, sign of A
+    LogAddExp,   ///< C = ln(exp(A) + exp(B)), computed stably
+    FloorDivide, ///< C = floor(A / B)
+    Remainder,   ///< C = remainder(A, B) — IEEE remainder, quotient to nearest even
 };
 
 struct EltwiseAttributes {

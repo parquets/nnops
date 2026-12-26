@@ -1007,13 +1007,107 @@ NNOPS_TEST(eltwise_rank0_layout_follows_first) {
     NNOPS_EXPECT_EQ(desc0.rank, 4);
     NNOPS_EXPECT_TRUE(desc0.layout == TensorLayout::NHWC);
 }
+
+NNOPS_TEST(eltwise_graph_support_ops) {
+    const int64_t shape[] = {6};
+    float a_data[] = {0.5f, -1.25f, 2.0f, -3.5f, 0.0f, 7.5f};
+    float b_data[] = {1.5f, 0.75f, -2.0f, 2.0f, -1.0f, 2.5f};
+    TensorView a(shape, DataType::f32, a_data);
+    TensorView b(shape, DataType::f32, b_data);
+
+    const EltwiseType types[] = {
+        EltwiseType::Atan2, EltwiseType::Fmod, EltwiseType::LogAddExp,
+        EltwiseType::FloorDivide, EltwiseType::Remainder,
+    };
+    const auto ref = [](EltwiseType t, float x, float y) {
+        switch (t) {
+        case EltwiseType::Atan2: return std::atan2(x, y);
+        case EltwiseType::Fmod: return std::fmod(x, y);
+        case EltwiseType::LogAddExp: {
+            const float hi = x > y ? x : y;
+            const float lo = x > y ? y : x;
+            return hi + std::log1p(std::exp(lo - hi));
+        }
+        case EltwiseType::FloorDivide: return std::floor(x / y);
+        case EltwiseType::Remainder: return std::remainder(x, y);
+        default: return 0.0f;
+        }
+    };
+
+    for (const EltwiseType type : types) {
+        EltwiseAttributes attrs;
+        attrs.type = type;
+        const TensorDesc desc_arr[] = {a.desc(), b.desc()};
+        TensorDesc desc0;
+        eltwise_output_desc(attrs, desc_arr, desc0);
+        NNOPS_EXPECT_EQ(desc0.rank, 1);
+        NNOPS_EXPECT_EQ(desc0.dims[0], 6);
+
+        float out_buf[6] = {};
+        auto output = test::make_channel_first(desc0, out_buf);
+        NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, output, a, b)));
+
+        for (int i = 0; i < 6; ++i) {
+            NNOPS_EXPECT_NEAR(out_buf[i], ref(type, a_data[i], b_data[i]), 1e-5f);
+        }
+    }
+}
+
+NNOPS_TEST(eltwise_graph_support_broadcast) {
+    const int64_t a_shape[] = {2, 3};
+    const int64_t b_shape[] = {1};
+    float a_data[] = {0.5f, -1.25f, 2.0f, -3.5f, 1.5f, 7.5f};
+    float b_data[] = {2.0f};
+    TensorView a(a_shape, DataType::f32, a_data);
+    TensorView b(b_shape, DataType::f32, b_data);
+
+    // Scalar-only ops go through broadcast_loop_scalar; LogAddExp through the
+    // vector broadcast loop.
+    const EltwiseType types[] = {
+        EltwiseType::Atan2, EltwiseType::Fmod, EltwiseType::LogAddExp,
+        EltwiseType::FloorDivide, EltwiseType::Remainder,
+    };
+    for (const EltwiseType type : types) {
+        EltwiseAttributes attrs;
+        attrs.type = type;
+        const TensorDesc desc_arr[] = {a.desc(), b.desc()};
+        TensorDesc desc0;
+        eltwise_output_desc(attrs, desc_arr, desc0);
+        NNOPS_EXPECT_EQ(desc0.rank, 2);
+        NNOPS_EXPECT_EQ(desc0.dims[0], 2);
+        NNOPS_EXPECT_EQ(desc0.dims[1], 3);
+
+        float out_buf[6] = {};
+        auto output = test::make_channel_first(desc0, out_buf);
+        NNOPS_EXPECT_TRUE(is_ok(eltwise(attrs, output, a, b)));
+
+        for (int i = 0; i < 6; ++i) {
+            const float x = a_data[i];
+            const float y = b_data[0];
+            float expected = 0.0f;
+            switch (type) {
+            case EltwiseType::Atan2: expected = std::atan2(x, y); break;
+            case EltwiseType::Fmod: expected = std::fmod(x, y); break;
+            case EltwiseType::LogAddExp: {
+                const float hi = x > y ? x : y;
+                const float lo = x > y ? y : x;
+                expected = hi + std::log1p(std::exp(lo - hi));
+                break;
+            }
+            case EltwiseType::FloorDivide: expected = std::floor(x / y); break;
+            case EltwiseType::Remainder: expected = std::remainder(x, y); break;
+            default: break;
+            }
+            NNOPS_EXPECT_NEAR(out_buf[i], expected, 1e-5f);
+        }
+    }
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_elem_test_eltwise_cpp {
 using namespace nnops;
 using namespace nnops::test;
 using namespace nnops::test::ce;
-
-
 
 NNOPS_TEST(cuda_eltwise_broadcast) {
     // The operator broadcasts under the NumPy rules (eltwise's contract says

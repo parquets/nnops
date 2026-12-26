@@ -17,6 +17,14 @@ enum class ReduceType : uint8_t {
     Min,
     Max,
     Mean,  ///< arithmetic mean (sum / count)
+
+    // ---- graph-support set ----
+    Prod,      ///< product of all reduced elements
+    L1,        ///< sum of |x| (ONNX ReduceL1 / ncnn L1)
+    L2,        ///< sqrt(sum of x²) (ONNX ReduceL2 / ncnn L2)
+    SumSq,     ///< sum of x² (ONNX ReduceSumSquare / ncnn SUMSQ)
+    LogSum,    ///< ln(sum x) (ONNX ReduceLogSum / ncnn LogSum)
+    LogSumExp, ///< ln(sum exp(x)), max-shifted (ONNX ReduceLogSumExp / ncnn LogSumExp)
 };
 
 struct ReduceAttributes {
@@ -33,6 +41,12 @@ struct ReduceAttributes {
     /// ONNX opset-18 semantics: with an empty `axes`, pass the input through
     /// unchanged instead of reducing every axis.
     bool noop_with_empty_axes = false;
+
+    /// Multiplier applied to the final reduced value (ncnn Reduction's `coeff`).
+    /// Applied after the type's own post-step: Mean scales by coeff / count,
+    /// L2 by sqrt(sumsq) * coeff, LogSum by log(sum) * coeff, LogSumExp by
+    /// (max + log(sum exp(x - max))) * coeff.
+    float coeff = 1.0f;
 };
 
 /// ---- functional API -------------------------------------------------------

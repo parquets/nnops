@@ -11,8 +11,8 @@
 /// Every kernel supports `add_to`: true accumulates onto the output
 /// (out[i] += fn(in[i])), false overwrites it (out[i] = fn(in[i])).
 ///
-/// Ops without SIMD intrinsics (Erf, Round, Ceil, Floor, Sign) run through the
-/// scalar-only loop instead.
+/// Ops without SIMD intrinsics (Erf, Round, Ceil, Floor, Sign, Trunc, Expm1,
+/// Log1p, ...) run through the scalar-only loop instead.
 
 #include "nnops/detail/simd/simd.hpp"
 #include "tiled_map.hpp"
@@ -300,6 +300,59 @@ inline void erfc(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, in
 {
     tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
                        [](float v) { return std::erfc(v); });
+}
+
+// ============================================================
+// graph-support additions: Square/Rsqrt vectorize directly; Trunc, Expm1
+// and Log1p have no vector form in the abstraction and run scalar (Expm1 and
+// Log1p must use the libm forms to keep their cancellation-free behavior near
+// zero).
+// ============================================================
+
+template <typename T>
+inline void square(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
+                   int64_t out_pitch, bool add_to = false)
+{
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to, [](auto x) { return v_mul(x, x); },
+        [](float v) { return v * v; });
+}
+
+template <typename T>
+inline void rsqrt(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                  bool add_to = false)
+{
+    // v_rsqrt is the AVX approximate reciprocal (~2^-12), so it is not used
+    // here: 1/sqrt gives the correctly rounded result the scalar tail expects.
+    auto vone = v_set1(in, 1.0f);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vone](auto x) { return v_div(vone, v_sqrt(x)); },
+        [](float v) { return 1.0f / std::sqrt(v); });
+}
+
+template <typename T>
+inline void trunc(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                  bool add_to = false)
+{
+    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
+                       [](float v) { return std::trunc(v); });
+}
+
+template <typename T>
+inline void expm1(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                  bool add_to = false)
+{
+    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
+                       [](float v) { return std::expm1(v); });
+}
+
+template <typename T>
+inline void log1p(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                  bool add_to = false)
+{
+    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
+                       [](float v) { return std::log1p(v); });
 }
 
 } // namespace nnops::kernel

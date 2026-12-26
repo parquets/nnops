@@ -18,6 +18,7 @@
 
 #include "nnops/detail/simd/simd.hpp"
 
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -57,6 +58,54 @@ struct ReduceMin {
     template <typename V> static float horizontal(V v) { return v_reduce_min(v); }
     static float scalar_identity() { return std::numeric_limits<float>::infinity(); }
     static float combine_scalar(float a, float b) { return a < b ? a : b; }
+};
+
+/// Lane product for the horizontal step of ReduceProd; the abstraction has no
+/// vector reduce-product, so the eight lanes are multiplied in scalar code.
+inline float v_reduce_prod(const v_f32x8& v)
+{
+    float lanes[8];
+    v_store(lanes, v);
+    float p = 1.0f;
+    for (int i = 0; i < 8; ++i) {
+        p *= lanes[i];
+    }
+    return p;
+}
+
+inline float v_reduce_prod(const v_f16x8& v)
+{
+    half lanes[8];
+    v_store(lanes, v);
+    float p = 1.0f;
+    for (int i = 0; i < 8; ++i) {
+        p *= s_load(&lanes[i]);
+    }
+    return p;
+}
+
+struct ReduceProd {
+    template <typename P> static auto vec_identity(const P* p) { return v_set1(p, 1.0f); }
+    template <typename V> static V combine(V a, V b) { return v_mul(a, b); }
+    template <typename V> static float horizontal(V v) { return v_reduce_prod(v); }
+    static float scalar_identity() { return 1.0f; }
+    static float combine_scalar(float a, float b) { return a * b; }
+};
+
+struct ReduceSumSq {
+    template <typename P> static auto vec_identity(const P* p) { return v_zero(p); }
+    template <typename V> static V combine(V a, V b) { return v_fmadd(b, b, a); }
+    template <typename V> static float horizontal(V v) { return v_reduce_sum(v); }
+    static float scalar_identity() { return 0.0f; }
+    static float combine_scalar(float a, float b) { return a + b * b; }
+};
+
+struct ReduceL1 {
+    template <typename P> static auto vec_identity(const P* p) { return v_zero(p); }
+    template <typename V> static V combine(V a, V b) { return v_add(a, v_abs(b)); }
+    template <typename V> static float horizontal(V v) { return v_reduce_sum(v); }
+    static float scalar_identity() { return 0.0f; }
+    static float combine_scalar(float a, float b) { return a + std::fabs(b); }
 };
 
 // ============================================================

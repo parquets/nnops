@@ -111,6 +111,21 @@ void apply_unary_flt(UnaryType type, const T* in, T* out, int64_t M, int64_t N, 
     case UnaryType::Erfc:
         kernel::erfc<T>(in, out, M, N, in_stride, out_stride, add_to);
         break;
+    case UnaryType::Square:
+        kernel::square<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
+    case UnaryType::Rsqrt:
+        kernel::rsqrt<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
+    case UnaryType::Trunc:
+        kernel::trunc<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
+    case UnaryType::Expm1:
+        kernel::expm1<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
+    case UnaryType::Log1p:
+        kernel::log1p<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
     }
 }
 
@@ -165,9 +180,9 @@ Status unary_cpu(const UnaryAttributes& attrs, TensorView& output,
         return Status::invalid_argument;
     }
 
-    // Round/Ceil/Floor have no quantized meaning; refuse rather than fall through.
+    // Round/Ceil/Floor/Trunc have no quantized meaning; refuse rather than fall through.
     if (attrs.type == UnaryType::Round || attrs.type == UnaryType::Ceil ||
-        attrs.type == UnaryType::Floor) {
+        attrs.type == UnaryType::Floor || attrs.type == UnaryType::Trunc) {
         return Status::unsupported;
     }
 

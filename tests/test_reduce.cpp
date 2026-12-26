@@ -24,6 +24,7 @@
 #include "common/random_tensor.hpp"
 #include "common/channel_last.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <span>
@@ -1167,6 +1168,256 @@ NNOPS_TEST(reduce_multi_invalid_axes) {
         NNOPS_EXPECT_EQ(reduce_run(attrs, output, ins), Status::invalid_argument);
     }
 }
+
+// ============================================================
+// Graph-support reduce types (Prod / L1 / L2 / SumSq / LogSum / LogSumExp)
+// and the `coeff` multiplier.
+// ============================================================
+
+namespace {
+
+/// Scalar reference for a drop-keepdims reduce, collecting each output's
+/// values so LogSumExp and the log/sqrt post-steps match the operator's rule.
+std::vector<float> reduce_reference_pos(const std::vector<int64_t>& shape,
+                                        const std::vector<float>& in,
+                                        const std::vector<int64_t>& axes,
+                                        ReduceType type, float coeff)
+{
+    const int64_t rank = static_cast<int64_t>(shape.size());
+    bool reduced[8] = {};
+    for (int64_t a : axes) {
+        reduced[a < 0 ? a + rank : a] = true;
+    }
+    std::vector<int64_t> out_shape;
+    for (int64_t d = 0; d < rank; ++d) {
+        if (!reduced[d]) {
+            out_shape.push_back(shape[static_cast<size_t>(d)]);
+        }
+    }
+    int64_t out_n = 1;
+    for (int64_t v : out_shape) {
+        out_n *= v;
+    }
+    std::vector<std::vector<float>> groups(static_cast<size_t>(out_n));
+
+    int64_t total = 1;
+    for (int64_t v : shape) {
+        total *= v;
+    }
+    std::vector<int64_t> idx(static_cast<size_t>(rank), 0);
+    for (int64_t flat = 0; flat < total; ++flat) {
+        int64_t out_flat = 0;
+        int64_t stride = 1;
+        int64_t od = static_cast<int64_t>(out_shape.size()) - 1;
+        for (int64_t d = rank - 1; d >= 0; --d) {
+            if (reduced[d]) {
+                continue;
+            }
+            out_flat += idx[static_cast<size_t>(d)] * stride;
+            stride *= out_shape[static_cast<size_t>(od--)];
+        }
+        groups[static_cast<size_t>(out_flat)].push_back(in[static_cast<size_t>(flat)]);
+        for (int64_t d = rank - 1; d >= 0; --d) {
+            if (++idx[static_cast<size_t>(d)] < shape[static_cast<size_t>(d)]) {
+                break;
+            }
+            idx[static_cast<size_t>(d)] = 0;
+        }
+    }
+
+    std::vector<float> out(static_cast<size_t>(out_n), 0.0f);
+    for (int64_t i = 0; i < out_n; ++i) {
+        const auto& g = groups[static_cast<size_t>(i)];
+        const float n = static_cast<float>(g.size());
+        float r = 0.0f;
+        switch (type) {
+        case ReduceType::Sum: {
+            float s = 0.0f;
+            for (float v : g) { s += v; }
+            r = s;
+            break;
+        }
+        case ReduceType::Mean: {
+            float s = 0.0f;
+            for (float v : g) { s += v; }
+            r = s / n;
+            break;
+        }
+        case ReduceType::Max: {
+            float m = g.empty() ? 0.0f : g[0];
+            for (float v : g) { if (v > m) { m = v; } }
+            r = m;
+            break;
+        }
+        case ReduceType::Min: {
+            float m = g.empty() ? 0.0f : g[0];
+            for (float v : g) { if (v < m) { m = v; } }
+            r = m;
+            break;
+        }
+        case ReduceType::Prod: {
+            float p = 1.0f;
+            for (float v : g) { p *= v; }
+            r = p;
+            break;
+        }
+        case ReduceType::L1: {
+            float s = 0.0f;
+            for (float v : g) { s += std::fabs(v); }
+            r = s;
+            break;
+        }
+        case ReduceType::SumSq: {
+            float s = 0.0f;
+            for (float v : g) { s += v * v; }
+            r = s;
+            break;
+        }
+        case ReduceType::L2: {
+            float s = 0.0f;
+            for (float v : g) { s += v * v; }
+            r = std::sqrt(s);
+            break;
+        }
+        case ReduceType::LogSum: {
+            float s = 0.0f;
+            for (float v : g) { s += v; }
+            r = std::log(s);
+            break;
+        }
+        case ReduceType::LogSumExp: {
+            float m = g.empty() ? 0.0f : g[0];
+            for (float v : g) { if (v > m) { m = v; } }
+            float s = 0.0f;
+            for (float v : g) { s += std::exp(v - m); }
+            r = m + std::log(s);
+            break;
+        }
+        }
+        out[static_cast<size_t>(i)] = (coeff != 1.0f) ? r * coeff : r;
+    }
+    return out;
+}
+
+void check_reduce_new(const std::vector<int64_t>& shape, const std::vector<int64_t>& axes,
+                      ReduceType type, float coeff = 1.0f)
+{
+    const uint64_t seed = 7000 + static_cast<int>(type) * 13 + axes.size() * 7 + shape.size();
+    auto [in_vec, input] = test::make_random_tensor(shape, 0.3f, 1.8f, seed);
+
+    ReduceAttributes attrs;
+    attrs.type = type;
+    attrs.axes = std::span<const int64_t>(axes.data(), axes.size());
+    attrs.coeff = coeff;
+
+    const TensorDesc arr[] = {input.desc()};
+    auto descs = reduce_desc(attrs, arr);
+    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+    auto output = test::make_channel_first(descs[0], out_buf.data());
+    const TensorView ins[] = {input};
+    NNOPS_EXPECT_TRUE(is_ok(reduce_run(attrs, output, ins)));
+
+    const auto ref = reduce_reference_pos(shape, in_vec, axes, type, coeff);
+    NNOPS_EXPECT_EQ(ref.size(), out_buf.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref[i]));
+        NNOPS_EXPECT_NEAR(out_buf[i], ref[i], tol);
+    }
+}
+
+}  // anonymous namespace
+
+NNOPS_TEST(reduce_graph_support_types) {
+    const ReduceType types[] = {
+        ReduceType::Prod, ReduceType::L1, ReduceType::L2,
+        ReduceType::SumSq, ReduceType::LogSum, ReduceType::LogSumExp,
+    };
+    for (const ReduceType type : types) {
+        check_reduce_new({5}, {0}, type);          // 1D all axes
+        check_reduce_new({3, 4}, {1}, type);       // last axis, contiguous row
+        check_reduce_new({3, 4}, {0}, type);       // strided / inner-contiguous
+        check_reduce_new({2, 3, 4}, {1}, type);    // middle axis, inner-contiguous
+        check_reduce_new({2, 3, 4}, {0, 2}, type); // multi-axis, odometer
+        check_reduce_new({2, 3, 4}, {1, 2}, type); // dense run + kept tail
+        check_reduce_new({2, 3, 4}, {0, 1}, type); // dense run, kept tail after
+    }
+}
+
+NNOPS_TEST(reduce_coeff) {
+    const ReduceType types[] = {
+        ReduceType::Sum, ReduceType::Mean, ReduceType::Max, ReduceType::Min,
+        ReduceType::Prod, ReduceType::L1, ReduceType::L2, ReduceType::LogSum,
+        ReduceType::LogSumExp,
+    };
+    for (const ReduceType type : types) {
+        check_reduce_new({3, 4}, {1}, type, 2.5f);
+        check_reduce_new({2, 3, 4}, {0, 2}, type, 0.5f);
+    }
+}
+
+NNOPS_TEST(reduce_graph_support_nhwc) {
+    // Positive NHWC plane -> reduce over C (the last axis, contiguous).
+    const int64_t N = 1, C = 3, H = 2, W = 2;
+    std::vector<float> dense(static_cast<size_t>(N * C * H * W));
+    for (size_t i = 0; i < dense.size(); ++i) {
+        dense[i] = 0.25f + 0.1f * static_cast<float>(i);
+    }
+    const int64_t shape[] = {N, C, H, W};
+    TensorView cf(shape, DataType::f32, dense.data());
+    std::vector<float> cl_buf;
+    auto cl = to_layout(cf, TensorLayout::NHWC, cl_buf);
+    const int64_t cl_shape[] = {N, H, W, C};
+
+    for (const ReduceType type : {ReduceType::Prod, ReduceType::L2,
+                                  ReduceType::SumSq, ReduceType::LogSumExp}) {
+        ReduceAttributes attrs;
+        attrs.type = type;
+        attrs.axes = {3};
+        const TensorDesc in_desc[] = {cl.desc()};
+        auto descs = reduce_desc(attrs, in_desc);
+        std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()));
+        auto output = test::make_channel_first(descs[0], out_buf.data());
+        const TensorView ins[] = {cl};
+        NNOPS_EXPECT_TRUE(is_ok(reduce_run(attrs, output, ins)));
+
+        const std::vector<int64_t> ref_shape(cl_shape, cl_shape + 4);
+        const auto ref = reduce_reference_pos(ref_shape, cl_buf, {3}, type, 1.0f);
+        NNOPS_EXPECT_EQ(ref.size(), out_buf.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            NNOPS_EXPECT_NEAR(out_buf[i], ref[i], 1e-4f * std::max(1.0f, std::fabs(ref[i])));
+        }
+    }
+}
+
+NNOPS_TEST(reduce_graph_support_f16) {
+    auto [f32_vec, _f32] = test::make_random_tensor({5, 10}, 0.2f, 1.8f, 888);
+    auto f16_vec = test::f32_to_f16(f32_vec);
+
+    const int64_t shape[] = {5, 10};
+    TensorView input(shape, DataType::f16, f16_vec.data());
+
+    for (const ReduceType type : {ReduceType::Prod, ReduceType::L2,
+                                  ReduceType::LogSumExp}) {
+        ReduceAttributes attrs;
+        attrs.type = type;
+        attrs.axes = {1};
+
+        const TensorDesc arr[] = {input.desc()};
+        auto descs = reduce_desc(attrs, arr);
+        std::vector<nnops::backend::cpu::half> out_buf(
+            static_cast<size_t>(descs[0].numel()));
+        auto output = test::make_channel_first(descs[0], out_buf.data());
+        const TensorView ins[] = {input};
+        NNOPS_EXPECT_TRUE(is_ok(reduce_run(attrs, output, ins)));
+
+        const auto ref = reduce_reference_pos({5, 10}, f32_vec, {1}, type, 1.0f);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float tol = 5e-2f * std::max(1.0f, std::fabs(ref[i]));
+            NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), ref[i], tol);
+        }
+    }
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_general_test_reduce_cpp {
 using namespace nnops;

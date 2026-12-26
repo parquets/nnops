@@ -20,6 +20,8 @@
 ///   selu        scale * (max(x, 0) + alpha * (exp(min(x, 0)) - 1))
 ///   mish        x * tanh(softplus(x))
 ///   quick_gelu  x * sigmoid(alpha*x)
+///   celu        max(x, 0) + alpha * (exp(min(x, 0) / alpha) - 1)
+///   bnll        softplus(x) = log(1 + exp(x))
 ///
 /// LeakyRelu and Elu use min/max decomposition, not compare+blend, so the same
 /// code works across v_f32x8, v_f16x8 and every backend (AVX2, SSE, NEON,
@@ -99,6 +101,13 @@ template <typename V> inline V v_quick_gelu(V x, V vone, V valpha)
 {
     auto ax = v_mul(valpha, x);
     return v_div(v_mul(x, vone), v_add(vone, v_exp(v_neg(ax))));
+}
+
+/// max(x, 0) + alpha · (exp(min(x, 0) / alpha) - 1).
+template <typename V> inline V v_celu(V x, V vzero, V vone, V valpha, V vinv_alpha)
+{
+    auto neg = v_mul(valpha, v_sub(v_exp(v_mul(v_min(x, vzero), vinv_alpha)), vone));
+    return v_add(v_max(x, vzero), neg);
 }
 
 } // namespace nnops::kernel

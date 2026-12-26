@@ -619,6 +619,22 @@ NNOPS_TEST(unary_erfc) {
                     [](float x) { return std::erfc(x); });
 }
 
+NNOPS_TEST(unary_square_rsqrt) {
+    check_unary_f32(UnaryType::Square, {-3.0f, -0.5f, 0.0f, 0.25f, 2.0f, 7.5f},
+                    [](float x) { return x * x; });
+    check_unary_f32(UnaryType::Rsqrt, {0.25f, 1.0f, 2.0f, 4.0f, 9.0f, 100.0f},
+                    [](float x) { return 1.0f / std::sqrt(x); });
+}
+
+NNOPS_TEST(unary_trunc_expm1_log1p) {
+    check_unary_f32(UnaryType::Trunc, {-2.7f, -2.0f, -0.5f, 0.0f, 0.5f, 2.0f, 2.7f},
+                    [](float x) { return std::trunc(x); });
+    check_unary_f32(UnaryType::Expm1, {-1.0f, -0.1f, 0.0f, 1e-4f, 1e-2f, 1.0f, 2.0f},
+                    [](float x) { return std::expm1(x); }, 1e-5f);
+    check_unary_f32(UnaryType::Log1p, {-0.9f, -0.5f, -1e-4f, 0.0f, 1e-4f, 0.5f, 2.0f},
+                    [](float x) { return std::log1p(x); }, 1e-6f);
+}
+
 NNOPS_TEST(unary_erf_denormal_band) {
     // erf feeds the exact-GELU epilogue. Around |x| = 13.2-14.4 the erfc
     // approximation's exp() argument (p - u²) falls in the f32 denormal range;
@@ -647,6 +663,26 @@ NNOPS_TEST(unary_new_types_random_sweep) {
     }
     check_unary_f32(UnaryType::Atanh, unit, [](float x) { return std::atanh(x); }, 1e-4f);
     check_unary_f32(UnaryType::Erfc,  unit, [](float x) { return std::erfc(x); }, 1e-4f);
+
+    std::vector<float> wide(257);
+    for (size_t i = 0; i < wide.size(); ++i) {
+        wide[i] = -4.0f + 8.0f * static_cast<float>(i) / 256.0f;
+    }
+    // Exact up to f32 rounding of the libm call; Trunc/Expm1/Log1p run scalar,
+    // Square/Rsqrt vectorize.
+    check_unary_f32(UnaryType::Square, wide, [](float x) { return x * x; }, 1e-4f);
+    check_unary_f32(UnaryType::Trunc, wide, [](float x) { return std::trunc(x); }, 0.0f);
+    check_unary_f32(UnaryType::Expm1, wide, [](float x) { return std::expm1(x); }, 1e-4f);
+    std::vector<float> tiny(257);
+    for (size_t i = 0; i < tiny.size(); ++i) {
+        tiny[i] = -0.99f + 1.98f * static_cast<float>(i) / 256.0f;
+    }
+    check_unary_f32(UnaryType::Log1p, tiny, [](float x) { return std::log1p(x); }, 1e-5f);
+    std::vector<float> pos_rsqrt(257);
+    for (size_t i = 0; i < pos_rsqrt.size(); ++i) {
+        pos_rsqrt[i] = 0.01f + 5.0f * static_cast<float>(i) / 256.0f;
+    }
+    check_unary_f32(UnaryType::Rsqrt, pos_rsqrt, [](float x) { return 1.0f / std::sqrt(x); }, 1e-5f);
 }
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_elem_test_unary_cpp {

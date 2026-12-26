@@ -109,4 +109,60 @@ inline void pow(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_
         [](float fa, float fb) { return std::pow(fa, fb); });
 }
 
+// ============================================================
+// graph-support additions: LogAddExp vectorizes via max-shifted exp/log; the
+// rest have no vector intrinsic in the abstraction and take the scalar loop.
+// ============================================================
+
+template <typename T>
+inline void logaddexp(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
+                      int64_t b_pitch, int64_t out_pitch, bool add_to = false)
+{
+    auto vone = v_set1(a, 1.0f);
+    tiled_eltwise_simd(
+        a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
+        [vone](auto va, auto vb) {
+            auto hi = v_max(va, vb);
+            auto lo = v_min(va, vb);
+            return v_add(hi, v_log(v_add(vone, v_exp(v_sub(lo, hi)))));
+        },
+        [](float fa, float fb) {
+            const float hi = fa > fb ? fa : fb;
+            const float lo = fa > fb ? fb : fa;
+            return hi + std::log1p(std::exp(lo - hi));
+        });
+}
+
+template <typename T>
+inline void atan2(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
+                  int64_t b_pitch, int64_t out_pitch, bool add_to = false)
+{
+    tiled_eltwise_scalar(a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
+                         [](float fa, float fb) { return std::atan2(fa, fb); });
+}
+
+template <typename T>
+inline void fmod(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
+                 int64_t b_pitch, int64_t out_pitch, bool add_to = false)
+{
+    tiled_eltwise_scalar(a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
+                         [](float fa, float fb) { return std::fmod(fa, fb); });
+}
+
+template <typename T>
+inline void floor_divide(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
+                         int64_t b_pitch, int64_t out_pitch, bool add_to = false)
+{
+    tiled_eltwise_scalar(a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
+                         [](float fa, float fb) { return std::floor(fa / fb); });
+}
+
+template <typename T>
+inline void remainder(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
+                      int64_t b_pitch, int64_t out_pitch, bool add_to = false)
+{
+    tiled_eltwise_scalar(a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
+                         [](float fa, float fb) { return std::remainder(fa, fb); });
+}
+
 } // namespace nnops::kernel

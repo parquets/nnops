@@ -5,7 +5,7 @@
 /// output[i] = f(input[i]) with f from UnaryType; shape, rank and layout are
 /// preserved. Quantized s8/u8 → s8/u8 runs through a fused
 /// dequantize/apply/requantize path (both sides quantized, PerTensor/PerToken
-/// only); Round/Ceil/Floor are float-meaning ops and reject quantized data.
+/// only); Round/Ceil/Floor/Trunc are float-meaning ops and reject quantized data.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -46,6 +46,11 @@ enum class UnaryType : uint8_t {
     Acosh,  ///< f(x) = acosh(x)
     Atanh,  ///< f(x) = atanh(x)
     Erfc,   ///< f(x) = erfc(x) = 1 - erf(x)
+    Square, ///< f(x) = x * x
+    Rsqrt,  ///< f(x) = 1 / sqrt(x)
+    Trunc,  ///< f(x) = trunc(x) (round toward zero)
+    Expm1,  ///< f(x) = exp(x) - 1, accurate near 0
+    Log1p,  ///< f(x) = ln(1 + x), accurate near 0
 };
 
 struct UnaryAttributes {

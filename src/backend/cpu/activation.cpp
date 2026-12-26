@@ -78,6 +78,18 @@ void apply_activation_flt(ActivationType type, const T* in, T* out, int64_t M, i
     case ActivationType::GeluExact:
         kernel::gelu_exact<T>(in, out, M, N, in_stride, out_stride, add_to);
         break;
+    case ActivationType::CELU:
+        kernel::celu<T>(in, out, M, N, in_stride, out_stride, add_to, alpha);
+        break;
+    case ActivationType::Shrink:
+        kernel::shrink<T>(in, out, M, N, in_stride, out_stride, add_to, alpha, beta);
+        break;
+    case ActivationType::Threshold:
+        kernel::threshold<T>(in, out, M, N, in_stride, out_stride, add_to, alpha);
+        break;
+    case ActivationType::BNLL:
+        kernel::bnll<T>(in, out, M, N, in_stride, out_stride, add_to);
+        break;
     case ActivationType::PRelu:
         break; // channel-mixing; see prelu_impl
     }

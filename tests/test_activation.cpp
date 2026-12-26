@@ -457,6 +457,42 @@ NNOPS_TEST(activation_quick_gelu) {
     });
 }
 
+NNOPS_TEST(activation_celu) {
+    ActivationAttributes attrs;
+    attrs.type  = ActivationType::CELU;
+    attrs.alpha = 1.5f;
+    check_activation_f32({257}, attrs, [](float x) {
+        return x < 0.0f ? 1.5f * (std::exp(x / 1.5f) - 1.0f) : x;
+    });
+}
+
+NNOPS_TEST(activation_shrink) {
+    ActivationAttributes attrs;
+    attrs.type  = ActivationType::Shrink;
+    attrs.alpha = 0.25f;  // bias
+    attrs.beta  = 1.0f;   // lambda
+    check_activation_f32({257}, attrs, [](float x) {
+        return x < -1.0f ? x + 0.25f : (x > 1.0f ? x - 0.25f : 0.0f);
+    });
+}
+
+NNOPS_TEST(activation_threshold) {
+    ActivationAttributes attrs;
+    attrs.type  = ActivationType::Threshold;
+    attrs.alpha = 0.25f;
+    check_activation_f32({257}, attrs, [](float x) {
+        return x > 0.25f ? 1.0f : 0.0f;
+    });
+}
+
+NNOPS_TEST(activation_bnll) {
+    ActivationAttributes attrs;
+    attrs.type = ActivationType::BNLL;
+    check_activation_f32({257}, attrs, [](float x) {
+        return std::max(x, 0.0f) + std::log1p(std::exp(-std::fabs(x)));
+    });
+}
+
 // ============================================================
 // PRelu — the slope is a second input, one per logical channel (the last dim)
 // ============================================================

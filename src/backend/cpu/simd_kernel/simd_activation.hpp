@@ -215,4 +215,58 @@ inline void gelu_exact(const T* in, T* out, int64_t m, int64_t n, int64_t in_pit
     }
 }
 
+// ============================================================
+// graph-support additions. CELU and BNLL vectorize from existing primitives;
+// Shrink and Threshold are piecewise with no select/blend in the abstraction,
+// so they run the scalar-only loop.
+// ============================================================
+
+template <typename T>
+inline void celu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                 bool add_to, float alpha)
+{
+    auto vzero = v_zero(in);
+    auto vone = v_set1(in, 1.0f);
+    auto valpha = v_set1(in, alpha);
+    auto vinv = v_set1(in, 1.0f / alpha);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vzero, vone, valpha, vinv](auto x) { return v_celu(x, vzero, vone, valpha, vinv); },
+        [alpha](float x) {
+            return x < 0.0f ? alpha * (std::exp(x / alpha) - 1.0f) : x;
+        });
+}
+
+template <typename T>
+inline void bnll(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                 bool add_to = false)
+{
+    auto vzero = v_zero(in);
+    auto vone = v_set1(in, 1.0f);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vzero, vone](auto x) { return v_softplus(x, vzero, vone); },
+        [](float x) {
+            return std::max(x, 0.0f) + std::log1p(std::exp(-std::fabs(x)));
+        });
+}
+
+template <typename T>
+inline void shrink(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
+                   bool add_to, float bias, float lambda)
+{
+    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
+                       [bias, lambda](float v) {
+                           return v < -lambda ? v + bias : (v > lambda ? v - bias : 0.0f);
+                       });
+}
+
+template <typename T>
+inline void threshold(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
+                      int64_t out_pitch, bool add_to, float cutoff)
+{
+    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
+                       [cutoff](float v) { return v > cutoff ? 1.0f : 0.0f; });
+}
+
 } // namespace nnops::kernel
