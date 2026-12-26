@@ -67,6 +67,70 @@ inline int64_t gridsample_clamp_idx(int64_t idx, int64_t size)
     return std::max<int64_t>(0, std::min(idx, size - 1));
 }
 
+// ---- cubic (Keys, a = -0.75) ---------------------------------------------
+//
+// The four-segment weights for the taps floor(p)-1 .. floor(p)+2, with
+// x = |p - floor(p)| in [0, 1). Written in the onnxruntime expansion so the
+// coefficients match its CPU reference to rounding.
+inline void gridsample_cubic_coeffs(float x, float coeffs[4])
+{
+    constexpr float A = -0.75f;
+    x = std::fabs(x);
+    coeffs[0] = ((A * (x + 1.0f) - 5.0f * A) * (x + 1.0f) + 8.0f * A) * (x + 1.0f) - 4.0f * A;
+    coeffs[1] = ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
+    coeffs[2] = ((A + 2.0f) * (1.0f - x) - (A + 3.0f)) * (1.0f - x) * (1.0f - x) + 1.0f;
+    coeffs[3] = ((A * (2.0f - x) - 5.0f * A) * (2.0f - x) + 8.0f * A) * (2.0f - x) - 4.0f * A;
+}
+
+/// Reflect a continuous coordinate into [x_min, x_max] (onnxruntime's GsReflect,
+/// folding one period per bounce).
+inline float gridsample_reflect_ort(float x, float x_min, float x_max)
+{
+    if (!std::isfinite(x)) {
+        return x_min;
+    }
+    const float range = x_max - x_min;
+    if (!(range > 0.0f)) {
+        return x_min;
+    }
+    if (x < x_min) {
+        const float dx = x_min - x;
+        const int64_t n = static_cast<int64_t>(dx / range);
+        const float r = dx - static_cast<float>(n) * range;
+        return (n % 2 == 0) ? (x_min + r) : (x_max - r);
+    }
+    if (x > x_max) {
+        const float dx = x - x_max;
+        const int64_t n = static_cast<int64_t>(dx / range);
+        const float r = dx - static_cast<float>(n) * range;
+        return (n % 2 == 0) ? (x_max - r) : (x_min + r);
+    }
+    return x;
+}
+
+/// Map one cubic tap index into [0, size-1]; returns -1 for a zeros-padded tap
+/// that falls outside the image (that tap contributes nothing).
+inline int64_t gridsample_cubic_tap(int64_t idx, int64_t size, bool align_corners,
+                                    GridSamplePaddingMode padding)
+{
+    switch (padding) {
+    case GridSamplePaddingMode::Border:
+        return gridsample_clamp_idx(idx, size);
+    case GridSamplePaddingMode::Reflection: {
+        const float x_min = align_corners ? 0.0f : -0.5f;
+        const float x_max = align_corners ? static_cast<float>(size - 1)
+                                          : static_cast<float>(size) - 0.5f;
+        const float r = gridsample_reflect_ort(static_cast<float>(idx), x_min, x_max);
+        int64_t i = static_cast<int64_t>(r);
+        i = std::max<int64_t>(0, std::min(i, size - 1));
+        return i;
+    }
+    case GridSamplePaddingMode::Zeros:
+    default:
+        return (idx >= 0 && idx < size) ? idx : -1;
+    }
+}
+
 /// Check if all 4 corners of a bilinear region are in bounds.
 inline bool gridsample_bilinear_bounds_ok(float py, float pz, int64_t IH, int64_t IW)
 {
@@ -308,6 +372,89 @@ void gridsample_last_3d(T* output, const T* input, const float* grid_n, int64_t 
                     const float s1 = wy0 * r10 + wy * r11;
                     s_store_add(&dst[c], wx0 * s0 + wx * s1, add_to);
                 }
+            }
+        }
+    }
+}
+
+template <typename T>
+void gridsample_cubic_last_2d(T* output, const T* input, const float* grid_n, int64_t C,
+                              int64_t IH, int64_t IW, int64_t OH, int64_t OW,
+                              int64_t in_row_stride, int64_t out_row_stride,
+                              int64_t grid_row_stride, int64_t grid_pix_stride,
+                              bool align_corners, GridSamplePaddingMode padding, bool add_to)
+{
+    constexpr int L = simd_lane_for<T>;
+    const float safe_min = align_corners ? 0.0f : -0.5f;
+
+    for (int64_t oh = 0; oh < OH; ++oh) {
+        const float* g_row = grid_n + oh * grid_row_stride;
+        T* orow = output + oh * out_row_stride;
+
+        for (int64_t ow = 0; ow < OW; ++ow) {
+            const float* g_pos = g_row + ow * grid_pix_stride;
+            float py = gridsample_grid_to_pixel(g_pos[0], IH, align_corners);
+            float pz = gridsample_grid_to_pixel(g_pos[1], IW, align_corners);
+            // Guard non-finite / int64-overflowing coordinates like ORT: snap
+            // them to the padding lower edge, which zeros then maps to 0.
+            if (!std::isfinite(py) || std::fabs(py) >= 4.6e18f) {
+                py = safe_min;
+            }
+            if (!std::isfinite(pz) || std::fabs(pz) >= 4.6e18f) {
+                pz = safe_min;
+            }
+
+            const float fy = std::floor(py);
+            const float fx = std::floor(pz);
+            const int64_t y_base = static_cast<int64_t>(fy);
+            const int64_t x_base = static_cast<int64_t>(fx);
+
+            float wy[4];
+            float wx[4];
+            gridsample_cubic_coeffs(py - fy, wy);
+            gridsample_cubic_coeffs(pz - fx, wx);
+
+            const T* tap_ptr[16];
+            float tap_w[16];
+            int n_taps = 0;
+            for (int iy = 0; iy < 4; ++iy) {
+                const int64_t yy =
+                    gridsample_cubic_tap(y_base - 1 + iy, IH, align_corners, padding);
+                if (yy < 0) {
+                    continue;
+                }
+                for (int ix = 0; ix < 4; ++ix) {
+                    const int64_t xx =
+                        gridsample_cubic_tap(x_base - 1 + ix, IW, align_corners, padding);
+                    if (xx < 0) {
+                        continue;
+                    }
+                    tap_ptr[n_taps] = input + yy * in_row_stride + xx * C;
+                    tap_w[n_taps] = wy[iy] * wx[ix];
+                    ++n_taps;
+                }
+            }
+
+            T* dst = orow + ow * C;
+            if (n_taps == 0) {
+                gridsample_zero_pixel<T>(dst, C, add_to);
+                continue;
+            }
+
+            int64_t c = 0;
+            for (; c + L <= C; c += L) {
+                auto acc = v_zero(dst);
+                for (int t = 0; t < n_taps; ++t) {
+                    acc = v_fmadd(v_set1(dst, tap_w[t]), v_load(tap_ptr[t] + c), acc);
+                }
+                v_store_add(dst + c, acc, add_to);
+            }
+            for (; c < C; ++c) {
+                float acc = 0.0f;
+                for (int t = 0; t < n_taps; ++t) {
+                    acc += tap_w[t] * s_load(&tap_ptr[t][c]);
+                }
+                s_store_add(&dst[c], acc, add_to);
             }
         }
     }

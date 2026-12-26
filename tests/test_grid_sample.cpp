@@ -847,6 +847,316 @@ NNOPS_TEST(grid_sample_partial_channels) {
         }
     }
 }
+
+// ============================================================
+// 2D Bicubic tests
+// ============================================================
+
+namespace {
+
+void bicubic_ref_coeffs(float x, float c[4])
+{
+    constexpr float A = -0.75f;
+    x = std::fabs(x);
+    c[0] = ((A * (x + 1.0f) - 5.0f * A) * (x + 1.0f) + 8.0f * A) * (x + 1.0f) - 4.0f * A;
+    c[1] = ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
+    c[2] = ((A + 2.0f) * (1.0f - x) - (A + 3.0f)) * (1.0f - x) * (1.0f - x) + 1.0f;
+    c[3] = ((A * (2.0f - x) - 5.0f * A) * (2.0f - x) + 8.0f * A) * (2.0f - x) - 4.0f * A;
+}
+
+float bicubic_ref_reflect(float x, float lo, float hi)
+{
+    const float range = hi - lo;
+    if (!(range > 0.0f)) { return lo; }
+    if (x < lo) {
+        const float d = lo - x;
+        const int64_t n = static_cast<int64_t>(d / range);
+        const float r = d - static_cast<float>(n) * range;
+        return (n % 2 == 0) ? (lo + r) : (hi - r);
+    }
+    if (x > hi) {
+        const float d = x - hi;
+        const int64_t n = static_cast<int64_t>(d / range);
+        const float r = d - static_cast<float>(n) * range;
+        return (n % 2 == 0) ? (hi - r) : (lo + r);
+    }
+    return x;
+}
+
+int64_t bicubic_ref_tap(int64_t i, int64_t size, bool align, GridSamplePaddingMode pad)
+{
+    switch (pad) {
+    case GridSamplePaddingMode::Border:
+        return std::max<int64_t>(0, std::min(i, size - 1));
+    case GridSamplePaddingMode::Reflection: {
+        const float lo = align ? 0.0f : -0.5f;
+        const float hi = align ? static_cast<float>(size - 1) : static_cast<float>(size) - 0.5f;
+        const float r = bicubic_ref_reflect(static_cast<float>(i), lo, hi);
+        return std::max<int64_t>(0, std::min(static_cast<int64_t>(r), size - 1));
+    }
+    case GridSamplePaddingMode::Zeros:
+    default:
+        return (i >= 0 && i < size) ? i : -1;
+    }
+}
+
+/// Scalar reference for 2D bicubic over NHWC data, with the same coordinate
+/// order as the kernels (grid[0] -> height, grid[1] -> width).
+std::vector<float> bicubic_reference(const std::vector<float>& cl, int64_t N, int64_t IH,
+                                     int64_t IW, int64_t C, const std::vector<float>& grid,
+                                     int64_t OH, int64_t OW, bool align,
+                                     GridSamplePaddingMode pad)
+{
+    auto pix = [&](float c, int64_t size) {
+        return align ? (c + 1.0f) * static_cast<float>(size - 1) * 0.5f
+                     : ((c + 1.0f) * static_cast<float>(size) - 1.0f) * 0.5f;
+    };
+    std::vector<float> out(static_cast<size_t>(N * OH * OW * C), 0.0f);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t oh = 0; oh < OH; ++oh) {
+            for (int64_t ow = 0; ow < OW; ++ow) {
+                const float* gp = &grid[static_cast<size_t>(((n * OH + oh) * OW + ow) * 2)];
+                const float py = pix(gp[0], IH);
+                const float pz = pix(gp[1], IW);
+                const float fy = std::floor(py);
+                const float fx = std::floor(pz);
+                const int64_t yb = static_cast<int64_t>(fy);
+                const int64_t xb = static_cast<int64_t>(fx);
+                float wy[4], wx[4];
+                bicubic_ref_coeffs(py - fy, wy);
+                bicubic_ref_coeffs(pz - fx, wx);
+                for (int64_t c = 0; c < C; ++c) {
+                    float acc = 0.0f;
+                    for (int iy = 0; iy < 4; ++iy) {
+                        const int64_t yy = bicubic_ref_tap(yb - 1 + iy, IH, align, pad);
+                        if (yy < 0) { continue; }
+                        for (int ix = 0; ix < 4; ++ix) {
+                            const int64_t xx = bicubic_ref_tap(xb - 1 + ix, IW, align, pad);
+                            if (xx < 0) { continue; }
+                            const float v = cl[static_cast<size_t>(
+                                ((n * IH + yy) * IW + xx) * C + c)];
+                            acc += wy[iy] * wx[ix] * v;
+                        }
+                    }
+                    out[static_cast<size_t>(((n * OH + oh) * OW + ow) * C + c)] = acc;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+NNOPS_TEST(grid_sample_cubic_identity_pixel_centers) {
+    // Sampling exactly at pixel centers (fractional part 0) selects the center
+    // tap alone: cubic weights are [0, 1, 0, 0]. C = 9 exercises the 8-lane body
+    // and the scalar tail.
+    auto [in_vec, in_cf] = test::make_random_tensor({1, 9, 4, 5});
+    std::vector<float> cl_buf = to_channel_last_data(in_cf);
+    const std::vector<int64_t> in_cl_dims = cl_dims_of(in_cf);
+
+    for (const bool align : {false, true}) {
+        std::vector<float> grid_buf(1 * 4 * 5 * 2);
+        for (int64_t oh = 0; oh < 4; ++oh) {
+            for (int64_t ow = 0; ow < 5; ++ow) {
+                float gy, gx;
+                if (align) {
+                    gy = 2.0f * static_cast<float>(oh) / 3.0f - 1.0f;
+                    gx = 2.0f * static_cast<float>(ow) / 4.0f - 1.0f;
+                } else {
+                    gy = (2.0f * (static_cast<float>(oh) + 0.5f)) / 4.0f - 1.0f;
+                    gx = (2.0f * (static_cast<float>(ow) + 0.5f)) / 5.0f - 1.0f;
+                }
+                const size_t idx = static_cast<size_t>((oh * 5 + ow) * 2);
+                grid_buf[idx] = gy;
+                grid_buf[idx + 1] = gx;
+            }
+        }
+        const int64_t gshape[] = {1, 4, 5, 2};
+        TensorView grid(gshape, DataType::f32, grid_buf.data(), TensorLayout::Dense);
+        TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
+
+        GridSampleAttributes attrs;
+        attrs.mode = GridSampleMode::Cubic;
+        attrs.align_corners = align;
+        const TensorDesc gs_in_arr[] = {in_cl.desc(), grid.desc()};
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
+        NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
+        NNOPS_EXPECT_EQ(gs_descs[0].layout, TensorLayout::NHWC);
+        NNOPS_EXPECT_EQ(gs_descs[0].dims[1], 4);
+        NNOPS_EXPECT_EQ(gs_descs[0].dims[2], 5);
+        NNOPS_EXPECT_EQ(gs_descs[0].dims[3], 9);
+
+        std::vector<float> gs_buf(static_cast<size_t>(gs_descs[0].numel()));
+        TensorView out_cl(
+            std::span<const int64_t>(gs_descs[0].dims.data(),
+                                     static_cast<size_t>(gs_descs[0].rank)),
+            DataType::f32, gs_buf.data(), gs_descs[0].layout);
+        const TensorView gs_ins[] = {in_cl, grid};
+        NNOPS_EXPECT_TRUE(is_ok(grid_sample_run(attrs, out_cl, gs_ins)));
+
+        NNOPS_EXPECT_EQ(gs_buf.size(), cl_buf.size());
+        for (size_t i = 0; i < cl_buf.size(); ++i) {
+            NNOPS_EXPECT_NEAR(gs_buf[i], cl_buf[i], 1e-5f);
+        }
+    }
+}
+
+NNOPS_TEST(grid_sample_cubic_padding_constants) {
+    // Constant ones, align_corners=true, sampling at (row 1.5, col 0.5).
+    // Height taps 0..3 are all in bounds (sum 1). Width taps 1..4 with tap 4
+    // out of bounds: the weights at frac 0.5 are [-0.09375, 0.59375, 0.59375,
+    // -0.09375], so zeros drops -0.09375 (result 1.09375), border clamps tap 4
+    // to 3 (sum stays 1), reflection maps it in bounds (sum stays 1).
+    const int64_t ishape[] = {1, 1, 4, 4};
+    float in_data[16];
+    for (float& v : in_data) { v = 1.0f; }
+    TensorView in_cf(ishape, DataType::f32, in_data);
+    std::vector<float> cl_buf = to_channel_last_data(in_cf);
+    const std::vector<int64_t> in_cl_dims = cl_dims_of(in_cf);
+    TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
+
+    // pixel 1.5 -> norm 0; pixel 0.5 -> norm 2*0.5/3 - 1 = -2/3.
+    const int64_t gshape[] = {1, 1, 1, 2};
+    float grid_data[2] = {0.0f, -2.0f / 3.0f};
+    TensorView grid(gshape, DataType::f32, grid_data, TensorLayout::Dense);
+
+    const struct { GridSamplePaddingMode pad; float expected; } cases[] = {
+        {GridSamplePaddingMode::Zeros, 1.09375f},
+        {GridSamplePaddingMode::Border, 1.0f},
+        {GridSamplePaddingMode::Reflection, 1.0f},
+    };
+    for (const auto& tc : cases) {
+        GridSampleAttributes attrs;
+        attrs.mode = GridSampleMode::Cubic;
+        attrs.align_corners = true;
+        attrs.padding_mode = tc.pad;
+        const TensorDesc gs_in_arr[] = {in_cl.desc(), grid.desc()};
+        auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
+        NNOPS_EXPECT_EQ(gs_descs[0].rank, 4);
+        std::vector<float> gs_buf(static_cast<size_t>(gs_descs[0].numel()));
+        TensorView out_cl(
+            std::span<const int64_t>(gs_descs[0].dims.data(),
+                                     static_cast<size_t>(gs_descs[0].rank)),
+            DataType::f32, gs_buf.data(), gs_descs[0].layout);
+        const TensorView gs_ins[] = {in_cl, grid};
+        NNOPS_EXPECT_TRUE(is_ok(grid_sample_run(attrs, out_cl, gs_ins)));
+        NNOPS_EXPECT_NEAR(gs_buf[0], tc.expected, 1e-5f);
+    }
+}
+
+NNOPS_TEST(grid_sample_cubic_matches_reference) {
+    auto [in_vec, in_cf] = test::make_random_tensor({1, 3, 5, 6});
+    std::vector<float> cl_buf = to_channel_last_data(in_cf);
+    const std::vector<int64_t> in_cl_dims = cl_dims_of(in_cf);
+
+    const int64_t OH = 4, OW = 4;
+    std::vector<float> grid_buf(static_cast<size_t>(OH * OW * 2));
+    for (int64_t oh = 0; oh < OH; ++oh) {
+        for (int64_t ow = 0; ow < OW; ++ow) {
+            // Range about [-1.4, 1.4] to hit in-bounds, boundary and padding
+            // regions, with distinct row/column patterns on a non-square plane.
+            const size_t idx = static_cast<size_t>((oh * OW + ow) * 2);
+            grid_buf[idx] = -1.4f + 2.8f * static_cast<float>((oh * 7 + ow * 3) % 17) / 16.0f;
+            grid_buf[idx + 1] = -1.4f + 2.8f * static_cast<float>((oh * 5 + ow * 11) % 17) / 16.0f;
+        }
+    }
+    const int64_t gshape[] = {1, OH, OW, 2};
+    TensorView grid(gshape, DataType::f32, grid_buf.data(), TensorLayout::Dense);
+    TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
+
+    const GridSamplePaddingMode pads[] = {
+        GridSamplePaddingMode::Zeros, GridSamplePaddingMode::Border,
+        GridSamplePaddingMode::Reflection,
+    };
+    for (const bool align : {false, true}) {
+        for (const GridSamplePaddingMode pad : pads) {
+            GridSampleAttributes attrs;
+            attrs.mode = GridSampleMode::Cubic;
+            attrs.align_corners = align;
+            attrs.padding_mode = pad;
+            const TensorDesc gs_in_arr[] = {in_cl.desc(), grid.desc()};
+            auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
+            std::vector<float> gs_buf(static_cast<size_t>(gs_descs[0].numel()));
+            TensorView out_cl(
+                std::span<const int64_t>(gs_descs[0].dims.data(),
+                                         static_cast<size_t>(gs_descs[0].rank)),
+                DataType::f32, gs_buf.data(), gs_descs[0].layout);
+            const TensorView gs_ins[] = {in_cl, grid};
+            NNOPS_EXPECT_TRUE(is_ok(grid_sample_run(attrs, out_cl, gs_ins)));
+
+            const auto ref = bicubic_reference(cl_buf, 1, 5, 6, 3, grid_buf, OH, OW, align, pad);
+            NNOPS_EXPECT_EQ(ref.size(), gs_buf.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                NNOPS_EXPECT_NEAR(gs_buf[i], ref[i], 1e-4f);
+            }
+        }
+    }
+}
+
+NNOPS_TEST(grid_sample_cubic_f16_identity) {
+    auto [in_vec, in_cf] = test::make_random_tensor({1, 3, 4, 4});
+    std::vector<float> cl_f32 = to_channel_last_data(in_cf);
+    auto cl_f16 = test::f32_to_f16(cl_f32);
+    const std::vector<int64_t> in_cl_dims = cl_dims_of(in_cf);
+
+    std::vector<float> grid_buf(1 * 4 * 4 * 2);
+    for (int64_t oh = 0; oh < 4; ++oh) {
+        for (int64_t ow = 0; ow < 4; ++ow) {
+            const size_t idx = static_cast<size_t>((oh * 4 + ow) * 2);
+            grid_buf[idx] = (2.0f * (static_cast<float>(oh) + 0.5f)) / 4.0f - 1.0f;
+            grid_buf[idx + 1] = (2.0f * (static_cast<float>(ow) + 0.5f)) / 4.0f - 1.0f;
+        }
+    }
+    const int64_t gshape[] = {1, 4, 4, 2};
+    TensorView grid(gshape, DataType::f32, grid_buf.data(), TensorLayout::Dense);
+    TensorView in_cl(in_cl_dims, DataType::f16, cl_f16.data(), TensorLayout::NHWC);
+
+    GridSampleAttributes attrs;
+    attrs.mode = GridSampleMode::Cubic;
+    const TensorDesc gs_in_arr[] = {in_cl.desc(), grid.desc()};
+    auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
+    NNOPS_EXPECT_EQ(gs_descs[0].dtype, DataType::f16);
+    std::vector<nnops::backend::cpu::half> out_buf(
+        static_cast<size_t>(gs_descs[0].numel()));
+    TensorView out_cl(
+        std::span<const int64_t>(gs_descs[0].dims.data(),
+                                 static_cast<size_t>(gs_descs[0].rank)),
+        DataType::f16, out_buf.data(), gs_descs[0].layout);
+    const TensorView gs_ins[] = {in_cl, grid};
+    NNOPS_EXPECT_TRUE(is_ok(grid_sample_run(attrs, out_cl, gs_ins)));
+
+    for (size_t i = 0; i < cl_f16.size(); ++i) {
+        NNOPS_EXPECT_NEAR(simd::s_load(&out_buf[i]), cl_f32[i], 2e-2f);
+    }
+}
+
+NNOPS_TEST(grid_sample_cubic_rejects_3d) {
+    const int64_t ishape[] = {1, 2, 2, 2, 2};  // dense NCDHW -> NDHWC
+    std::vector<float> in_buf(16, 1.0f);
+    TensorView in_cf(ishape, DataType::f32, in_buf.data());
+    std::vector<float> cl_buf = to_channel_last_data(in_cf);
+    const std::vector<int64_t> in_cl_dims = cl_dims_of(in_cf);
+    TensorView in_cl(in_cl_dims, DataType::f32, cl_buf.data(), TensorLayout::NDHWC);
+
+    const int64_t gshape[] = {1, 2, 2, 2, 3};
+    std::vector<float> grid_buf(1 * 2 * 2 * 2 * 3, 0.0f);
+    TensorView grid(gshape, DataType::f32, grid_buf.data(), TensorLayout::Dense);
+
+    GridSampleAttributes attrs;
+    attrs.mode = GridSampleMode::Cubic;
+    const TensorDesc gs_in_arr[] = {in_cl.desc(), grid.desc()};
+    auto gs_descs = grid_sample_desc(attrs, gs_in_arr);
+    NNOPS_EXPECT_EQ(gs_descs[0].rank, 5);
+    std::vector<float> gs_buf(static_cast<size_t>(gs_descs[0].numel()));
+    TensorView out_cl(
+        std::span<const int64_t>(gs_descs[0].dims.data(),
+                                 static_cast<size_t>(gs_descs[0].rank)),
+        DataType::f32, gs_buf.data(), gs_descs[0].layout);
+    const TensorView gs_ins[] = {in_cl, grid};
+    NNOPS_EXPECT_EQ(grid_sample_run(attrs, out_cl, gs_ins), Status::unsupported);
+}
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_general_test_grid_sample_cpp {
 using namespace nnops;

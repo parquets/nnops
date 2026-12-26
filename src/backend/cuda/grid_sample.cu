@@ -384,6 +384,9 @@ Status grid_sample_entry(const GridSampleAttributes& attrs, TensorView& output,
     const int64_t pixels = srank == 3 ? N * OD * OH * OW : N * OH * OW;
     const unsigned blocks = static_cast<unsigned>(std::min<int64_t>(pixels, int64_t{1} << 20));
     const int pad = padding_code(attrs.padding_mode);
+    if (attrs.mode == GridSampleMode::Cubic) {
+        return Status::unsupported;
+    }
     const bool nearest = attrs.mode == GridSampleMode::Nearest;
 
     const int64_t vec = sizeof(T) == 2 ? 8 : 4;

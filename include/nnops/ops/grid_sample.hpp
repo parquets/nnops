@@ -10,6 +10,9 @@
 /// 2D: Input [N, IH, IW, C], Grid [N, OH, OW, 2] → Output [N, OH, OW, C]
 /// 3D: Input [N, ID, IH, IW, C], Grid [N, OD, OH, OW, 3] → Output [N, OD, OH, OW, C]
 ///
+/// Cubic sampling is 2D-only (ONNX's 4-D case), with the Keys cubic kernel
+/// a = -0.75 and per-tap border/reflection/zeros mapping like ONNX Runtime.
+///
 /// Reference: ONNX GridSample operator (since opset 16).
 
 #include "nnops/core/status.hpp"
@@ -22,8 +25,9 @@
 namespace nnops {
 
 enum class GridSampleMode : uint8_t {
-    Bilinear,   ///< Bilinear (2D) interpolation
+    Bilinear,   ///< Bilinear (2D) / trilinear (3D) interpolation
     Nearest,    ///< Nearest-neighbor interpolation
+    Cubic,      ///< Bicubic (2D only), Keys kernel with a = -0.75 (ONNX "cubic")
 };
 
 enum class GridSamplePaddingMode : uint8_t {

@@ -47,6 +47,10 @@ Status grid_sample_validate(const GridSampleAttributes& attrs, const TensorDesc&
     if (inputs[1].dtype != DataType::f32) {
         return Status::invalid_argument;
     }
+    // ONNX defines cubic sampling only for the 4-D (2D spatial) case.
+    if (attrs.mode == GridSampleMode::Cubic && (inputs[0].rank != 4 || inputs[1].rank != 4)) {
+        return Status::unsupported;
+    }
     return detail::require(
         is_layout_supported(inputs[0].layout, LayoutSupport::ChannelLastOnly));
 }

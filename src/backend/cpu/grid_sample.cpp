@@ -67,6 +67,7 @@ void grid_sample_impl(const GridSampleAttributes& attrs, TensorView& output,
     const bool align = attrs.align_corners;
     const bool add_to = attrs.add_to;
     const bool nearest = (mode == GridSampleMode::Nearest);
+    const bool cubic = (mode == GridSampleMode::Cubic);
 
     const int64_t in_n_stride = input.stride_elems(0);
     const int64_t out_n_stride = output.stride_elems(0);
@@ -110,6 +111,10 @@ void grid_sample_impl(const GridSampleAttributes& attrs, TensorView& output,
                 k::gridsample_nearest_last_2d<T>(out_row, in_base, grid_row, C, IH, IW, pn, OW,
                                                  in_row_stride, out_row_stride, grid_row_stride,
                                                  grid_pix_stride, align, padding_mode, add_to);
+            } else if (cubic) {
+                k::gridsample_cubic_last_2d<T>(out_row, in_base, grid_row, C, IH, IW, pn, OW,
+                                               in_row_stride, out_row_stride, grid_row_stride,
+                                               grid_pix_stride, align, padding_mode, add_to);
             } else {
                 k::gridsample_last_2d<T>(out_row, in_base, grid_row, C, IH, IW, pn, OW,
                                          in_row_stride, out_row_stride, grid_row_stride,
