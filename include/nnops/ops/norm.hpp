@@ -109,10 +109,17 @@ struct NormAttributes {
     /// geometry has no gated consumer, and the quantized path rejects it).
     EpilogueActivateType gate_activation = EpilogueActivateType::None;
 
-    /// Output activation fused into the same write-back pass: BatchNorm only,
-    /// floating-point inputs, the activation stage alone (no clip / QDQ /
-    /// quantize). Graph form: BatchNorm -> Activation / Clip(0,6) becomes one
-    /// Norm node, removing the second read+write pass over the activation.
+    /// Output epilogue fused into the same write-back pass. Every norm type
+    /// accepts the full Epilogue chain: `activate(clamp(qdq(x), min_clip,
+    /// max_clip))` followed by the per-channel quantization stage, applied
+    /// after normalization/modulation/gating and before `add_to`. Graph form:
+    /// Norm -> Activation / Clip becomes one Norm node, removing the second
+    /// read+write pass over the activation.
+    ///
+    /// The quantization stage's channel index is the output channel for
+    /// BatchNorm and GroupNorm, the position within the normalized row for
+    /// LayerNorm / RMSNorm / L2Norm, and the last-dimension position for
+    /// non-spatial BatchNorm. CPU and CUDA apply the same chain.
     Epilogue epilogue{};
 
     /// Adaptive normalization (DiT's AdaLN / AdaLN-Zero, Diffusion Policy's

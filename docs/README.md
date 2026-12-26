@@ -82,23 +82,29 @@ Operators never allocate their outputs and never own a thread pool.
 
 ### 1.4 Epilogue and accumulation
 
-`Epilogue` is applied during output write-back on Conv/MatMul/Linear and the
-depthwise routes:
+`Epilogue` is applied during output write-back on Conv/MatMul/Linear, the
+depthwise routes and every Norm type (BatchNorm, LayerNorm, RMSNorm, GroupNorm,
+L2Norm; CPU and CUDA share the same semantics):
 
 ```
-y = activate(clamp(x, min_clip, max_clip))
+y = quantize(activate(clamp(qdq(x), min_clip, max_clip)))
 ```
 
 with `EpilogueActivateType` covering None, Relu, Gelu (tanh approximation),
-Sigmoid, Tanh, LeakyRelu, Silu, HardSwish, Elu and Relu6. The clamp bounds are
-part of the contract for every operator — a pure Clip is
-`Epilogue{min_clip, max_clip}`.
+Sigmoid, Tanh, LeakyRelu, Silu, HardSwish, Elu, Relu6 and GeluExact. The clamp
+bounds are part of the contract for every operator — a pure Clip is
+`Epilogue{min_clip, max_clip}`. For Norm the epilogue runs after the
+normalization, modulation and gate, and before `add_to`; a quantized-input Norm
+applies it in f32 before the output store or requantize.
 
 The optional quantization stage (`EpilogueQuantType::Requantize` /
-`Dequantize`, per output row) is read by the int8 output pass: a QDQ graph can
-carry `(scale, zero_point)` in the attributes instead of on the tensor. The
-per-row table is `quant_scales` / `quant_zero_points` with
-`quant_param_count` entries; count 0 or 1 is per-tensor.
+`Dequantize`, per output row) is read by the int8 output pass and by Norm: a
+QDQ graph can carry `(scale, zero_point)` in the attributes instead of on the
+tensor. The per-row table is `quant_scales` / `quant_zero_points` with
+`quant_param_count` entries; count 0 or 1 is per-tensor. Norm indexes that table
+by output channel for BatchNorm and GroupNorm, by position within the normalized
+row for LayerNorm / RMSNorm / L2Norm, and by last-dimension position for
+non-spatial BatchNorm.
 
 A QDQ graph's QuantizeLinear→DequantizeLinear pair folds into the same
 write-back: `qdq_scale` / `qdq_zero_point` / `qdq_min` / `qdq_max` carry the
@@ -963,7 +969,7 @@ separate activation pass nor a separate residual add.
 
 | Seam | Where | Effect |
 |---|---|---|
-| `epilogue` | Conv / MatMul / Linear / depthwise | `activate(clamp(x))` during write-back. |
+| `epilogue` | Conv / MatMul / Linear / depthwise / Norm | `activate(clamp(qdq(x)))` (+ optional quantize stage) during write-back. |
 | `add_to` | Conv / Linear / depthwise / transpose | Residual without a separate add kernel. |
 | `residual_pre_activation` | fp CPU routes | `relu(conv + shortcut)` in one pass. |
 | Epilogue quantization stage | int8 output pass | QDQ output parameters in the attributes or on the view. |

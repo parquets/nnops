@@ -85,10 +85,12 @@ inline int64_t outer_base(const TensorView& t, int64_t row, int64_t axis)
 /// the hidden is written once: the unfused form stored the row, then read it
 /// back to scale it and stored it again.
 template <EpilogueActivateType Act, typename T> struct GatePost {
+    static constexpr bool kVectorPost = true;
     const T* gate;
     template <class V> V vec(const V& v, int64_t i) const
     {
-        return v_mul(v, gate_act_vec<Act>(v_load(gate + i), gate, 1.0f));
+        return v_mul(v, gate_act_vec<Act>(v_load_f32(gate + i),
+                                          static_cast<const float*>(nullptr), 1.0f));
     }
     float scalar(float v, int64_t i) const
     {
@@ -96,32 +98,80 @@ template <EpilogueActivateType Act, typename T> struct GatePost {
     }
 };
 
+/// A row kernel post step that applies the operator epilogue: the round trip,
+/// clip and activation run on SIMD lanes, while the per-channel quantization
+/// stage takes the scalar lane path (its table is indexed per element).
+template <typename T, bool ScalarOnly> struct NormEpiloguePost {
+    static constexpr bool kVectorPost = !ScalarOnly;
+    Epilogue ep;
+    template <class V> V vec(const V& v, int64_t) const
+    {
+        return apply_epilogue_vec(ep, static_cast<const float*>(nullptr), v);
+    }
+    float scalar(float v, int64_t i) const
+    {
+        return nnops::apply_epilogue(ep, v, i);
+    }
+};
+
+/// Two post steps in order: the first sees the norm's affine result, the second
+/// its output (for example RMSNormGated's gate then the operator epilogue).
+template <class A, class B> struct ChainPost {
+    static constexpr bool kVectorPost = A::kVectorPost && B::kVectorPost;
+    A first;
+    B second;
+    template <class V> V vec(const V& v, int64_t i) const
+    {
+        return second.vec(first.vec(v, i), i);
+    }
+    float scalar(float v, int64_t i) const
+    {
+        return second.scalar(first.scalar(v, i), i);
+    }
+};
+
+/// Pick the row post step: no epilogue keeps the identity, fp stages use SIMD,
+/// and a quantizing epilogue falls back to the scalar lane loop.
+template <typename T, class Fn>
+inline void with_norm_epilogue_post(const Epilogue& ep, Fn&& fn)
+{
+    if (!epilogue_is_active(ep)) {
+        fn(kernel::IdentityPost{});
+    } else if (ep.quant != EpilogueQuantType::None) {
+        fn(NormEpiloguePost<T, true>{ep});
+    } else {
+        fn(NormEpiloguePost<T, false>{ep});
+    }
+}
+
 /// Runtime activation -> the compile-time row kernel. RMSNormGated is the only
 /// gated form (validation), so the shape is fixed: no mean, a scale, no bias.
 template <typename T, bool WithResidual, EpilogueActivateType Act>
 inline void rms_norm_apply_gated_act(const T* x, const T* r, const T* g, T* y, int64_t n,
                                      float inv_rms, const T* scale, bool scale_is_scalar,
-                                     bool add_to, bool one_plus)
+                                     bool add_to, bool one_plus, const Epilogue& ep)
 {
-    GatePost<Act, T> post{g};
-    if constexpr (WithResidual) {
-        kernel::norm_apply_row_add_post_dispatch<T, false, true, false>(
-            x, r, y, n, 0.0f, inv_rms, scale, nullptr, scale_is_scalar, add_to, one_plus, post);
-    } else {
-        kernel::norm_apply_row_post_dispatch<T, false, true, false>(
-            x, y, n, 0.0f, inv_rms, scale, nullptr, scale_is_scalar, add_to, one_plus, post);
-    }
+    with_norm_epilogue_post<T>(ep, [&](auto epi_post) {
+        ChainPost<GatePost<Act, T>, decltype(epi_post)> post{GatePost<Act, T>{g}, epi_post};
+        if constexpr (WithResidual) {
+            kernel::norm_apply_row_add_post_dispatch<T, false, true, false>(
+                x, r, y, n, 0.0f, inv_rms, scale, nullptr, scale_is_scalar, add_to, one_plus, post);
+        } else {
+            kernel::norm_apply_row_post_dispatch<T, false, true, false>(
+                x, y, n, 0.0f, inv_rms, scale, nullptr, scale_is_scalar, add_to, one_plus, post);
+        }
+    });
 }
 
 template <typename T, bool WithResidual>
 inline void rms_norm_apply_gated(EpilogueActivateType act, const T* x, const T* r, const T* g, T* y,
                                  int64_t n, float inv_rms, const T* scale, bool scale_is_scalar,
-                                 bool add_to, bool one_plus)
+                                 bool add_to, bool one_plus, const Epilogue& ep)
 {
 #define NNOPS_NORM_GATE_CASE(name)                                             \
     case EpilogueActivateType::name:                                           \
         rms_norm_apply_gated_act<T, WithResidual, EpilogueActivateType::name>( \
-            x, r, g, y, n, inv_rms, scale, scale_is_scalar, add_to, one_plus); \
+            x, r, g, y, n, inv_rms, scale, scale_is_scalar, add_to, one_plus, ep); \
         return
     switch (act) {
         NNOPS_NORM_GATE_CASE(Silu);
@@ -131,7 +181,7 @@ inline void rms_norm_apply_gated(EpilogueActivateType act, const T* x, const T* 
         NNOPS_NORM_GATE_CASE(Tanh);
     default:
         rms_norm_apply_gated_act<T, WithResidual, EpilogueActivateType::None>(
-            x, r, g, y, n, inv_rms, scale, scale_is_scalar, add_to, one_plus);
+            x, r, g, y, n, inv_rms, scale, scale_is_scalar, add_to, one_plus, ep);
         return;
     }
 #undef NNOPS_NORM_GATE_CASE
@@ -147,18 +197,24 @@ inline void rms_norm_apply_gated(EpilogueActivateType act, const T* x, const T* 
 /// so DiT's re-scaling, FiLM's shift and AdaLN-Zero's gate cost no extra pass
 /// over the hidden — the unfused form stored the row, read it back, and stored
 /// it again once per conditioning term.
-template <typename T, bool WithGate> struct ModulationPost {
+template <typename T, bool WithGate, bool ScalarOnly = false> struct ModulationPost {
+    static constexpr bool kVectorPost = !ScalarOnly;
     const T* scale;
     const T* shift;
     const T* gate;  ///< WithGate only
     float offset;
+    Epilogue ep;
+    bool has_epilogue;
 
     template <class V> V vec(const V& v, int64_t i) const
     {
-        const auto vs = v_add(v_load(scale + i), v_set1(scale, offset));
-        auto rv = v_fmadd(v, vs, v_load(shift + i));
+        const auto vs = v_add(v_load_f32(scale + i), v_set1_f32x8(offset));
+        auto rv = v_fmadd(v, vs, v_load_f32(shift + i));
         if constexpr (WithGate) {
-            rv = v_mul(rv, v_load(gate + i));
+            rv = v_mul(rv, v_load_f32(gate + i));
+        }
+        if (has_epilogue) {
+            rv = apply_epilogue_vec(ep, static_cast<const float*>(nullptr), rv);
         }
         return rv;
     }
@@ -168,20 +224,24 @@ template <typename T, bool WithGate> struct ModulationPost {
         if constexpr (WithGate) {
             rv *= s_load(&gate[i]);
         }
+        if (has_epilogue) {
+            rv = nnops::apply_epilogue(ep, rv, i);
+        }
         return rv;
     }
 };
 
 /// One modulated row. HasMean is the norm type; scale and bias are runtime
 /// (AdaLN's LayerNorm has neither), the residual and the gate compile-time.
-template <typename T, bool HasMean, bool WithResidual, bool WithGate>
+template <typename T, bool HasMean, bool WithResidual, bool WithGate, bool ScalarOnly = false>
 inline void norm_apply_modulated_gate(const T* x, const T* r, T* y, int64_t n, float mean_val,
                                       float inv, const T* scale, const T* bias, bool has_scale,
                                       bool has_bias, bool scale_is_scalar, bool add_to,
                                       bool one_plus, const T* mod_scale, const T* mod_shift,
-                                      const T* gate, float offset)
+                                      const T* gate, float offset, const Epilogue& ep)
 {
-    ModulationPost<T, WithGate> post{mod_scale, mod_shift, gate, offset};
+    ModulationPost<T, WithGate, ScalarOnly> post{
+        mod_scale, mod_shift, gate, offset, ep, epilogue_is_active(ep)};
     if (has_scale) {
         if (has_bias) {
             if constexpr (WithResidual) {
@@ -214,35 +274,55 @@ inline void norm_apply_modulated_gate(const T* x, const T* r, T* y, int64_t n, f
     }
 }
 
-/// Runtime dispatch over the residual / gate shape.
+/// Runtime dispatch over the residual / gate shape and the epilogue's vector
+/// path (a per-channel quantization stage takes the scalar lane loop).
+template <typename T, bool HasMean, bool ScalarOnly>
+inline void norm_apply_modulated_row_impl(const T* x, const T* r, T* y, int64_t n, float mean_val,
+                                          float inv, const T* scale, const T* bias, bool has_scale,
+                                          bool has_bias, bool scale_is_scalar, bool add_to,
+                                          bool one_plus, const T* mod_scale, const T* mod_shift,
+                                          const T* gate, float offset, bool with_gate,
+                                          bool with_residual, const Epilogue& ep)
+{
+    if (with_residual) {
+        if (with_gate) {
+            norm_apply_modulated_gate<T, HasMean, true, true, ScalarOnly>(
+                x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
+                add_to, one_plus, mod_scale, mod_shift, gate, offset, ep);
+        } else {
+            norm_apply_modulated_gate<T, HasMean, true, false, ScalarOnly>(
+                x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
+                add_to, one_plus, mod_scale, mod_shift, nullptr, offset, ep);
+        }
+    } else {
+        if (with_gate) {
+            norm_apply_modulated_gate<T, HasMean, false, true, ScalarOnly>(
+                x, nullptr, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
+                add_to, one_plus, mod_scale, mod_shift, gate, offset, ep);
+        } else {
+            norm_apply_modulated_gate<T, HasMean, false, false, ScalarOnly>(
+                x, nullptr, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
+                add_to, one_plus, mod_scale, mod_shift, nullptr, offset, ep);
+        }
+    }
+}
+
 template <typename T, bool HasMean>
 inline void norm_apply_modulated_row(const T* x, const T* r, T* y, int64_t n, float mean_val,
                                      float inv, const T* scale, const T* bias, bool has_scale,
                                      bool has_bias, bool scale_is_scalar, bool add_to,
                                      bool one_plus, const T* mod_scale, const T* mod_shift,
                                      const T* gate, float offset, bool with_gate,
-                                     bool with_residual)
+                                     bool with_residual, const Epilogue& ep)
 {
-    if (with_residual) {
-        if (with_gate) {
-            norm_apply_modulated_gate<T, HasMean, true, true>(
-                x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
-                add_to, one_plus, mod_scale, mod_shift, gate, offset);
-        } else {
-            norm_apply_modulated_gate<T, HasMean, true, false>(
-                x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
-                add_to, one_plus, mod_scale, mod_shift, nullptr, offset);
-        }
+    if (ep.quant != EpilogueQuantType::None) {
+        norm_apply_modulated_row_impl<T, HasMean, true>(
+            x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar, add_to,
+            one_plus, mod_scale, mod_shift, gate, offset, with_gate, with_residual, ep);
     } else {
-        if (with_gate) {
-            norm_apply_modulated_gate<T, HasMean, false, true>(
-                x, nullptr, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
-                add_to, one_plus, mod_scale, mod_shift, gate, offset);
-        } else {
-            norm_apply_modulated_gate<T, HasMean, false, false>(
-                x, nullptr, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar,
-                add_to, one_plus, mod_scale, mod_shift, nullptr, offset);
-        }
+        norm_apply_modulated_row_impl<T, HasMean, false>(
+            x, r, y, n, mean_val, inv, scale, bias, has_scale, has_bias, scale_is_scalar, add_to,
+            one_plus, mod_scale, mod_shift, gate, offset, with_gate, with_residual, ep);
     }
 }
 
@@ -363,6 +443,10 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
         // rounds once on the store), as the scalar form did.
         const Epilogue ep = attrs.epilogue;
         const bool has_epi = epilogue_is_active(ep);
+        // The quantization stage is per channel; keep it on the scalar path,
+        // which has the channel index (the SIMD vector form covers the fp
+        // stages: round trip, clip, activation).
+        const bool epi_scalar = ep.quant != EpilogueQuantType::None;
         const float* const tag = nullptr;
         const auto process_row = [&](int64_t r) {
             const T* xr = x_ptr + r * x_rs;
@@ -370,19 +454,21 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
             for (int64_t p = 0; p < pixels; ++p) {
                 const int64_t base = p * C;
                 int64_t c = 0;
-                for (; c + 8 <= C; c += 8) {
-                    const auto ns = v_load(ns_f.data() + c);
-                    const auto nb = v_load(nb_f.data() + c);
-                    auto rv = v_add(v_mul(simd::v_load_f32(xr + base + c), ns), nb);
-                    if (has_epi) {
-                        // The spatial kernel always holds f32 lanes (f16 widens on
-                        // load and rounds on store), so apply the epilogue here.
-                        rv = apply_epilogue_vec<float>(ep, tag, rv);
-                    }
-                    if (attrs.add_to) {
-                        v_store_f32(yr + base + c, v_add(simd::v_load_f32(yr + base + c), rv));
-                    } else {
-                        v_store_f32(yr + base + c, rv);
+                if (!epi_scalar) {
+                    for (; c + 8 <= C; c += 8) {
+                        const auto ns = v_load(ns_f.data() + c);
+                        const auto nb = v_load(nb_f.data() + c);
+                        auto rv = v_add(v_mul(simd::v_load_f32(xr + base + c), ns), nb);
+                        if (has_epi) {
+                            // The spatial kernel always holds f32 lanes (f16 widens on
+                            // load and rounds on store), so apply the epilogue here.
+                            rv = apply_epilogue_vec<float>(ep, tag, rv);
+                        }
+                        if (attrs.add_to) {
+                            v_store_f32(yr + base + c, v_add(simd::v_load_f32(yr + base + c), rv));
+                        } else {
+                            v_store_f32(yr + base + c, rv);
+                        }
                     }
                 }
                 for (; c < C; ++c) {
@@ -390,7 +476,7 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
                     float v = s_load(&xr[idx]) * ns_f[static_cast<size_t>(c)] +
                               nb_f[static_cast<size_t>(c)];
                     if (has_epi) {
-                        v = apply_epilogue(ep, v);
+                        v = nnops::apply_epilogue(ep, v, c);
                     }
                     s_store_add(&yr[idx], v, attrs.add_to);
                 }
@@ -400,9 +486,10 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
         ctx.cpu.run(0, num_rows, process_row);
     } else {
         const int64_t total = X.numel();
+        const int64_t channel_mod = X.shape(rank - 1);
         kernel::batch_norm_process_nonspatial_block<T>(x_ptr, y_ptr, s_ptr, b_ptr, m_ptr, v_ptr, 0,
                                                        total, epsilon, attrs.add_to,
-                                                       attrs.epilogue);
+                                                       attrs.epilogue, channel_mod);
     }
 }
 
@@ -415,7 +502,7 @@ void layer_norm_general_scalar(const T* x_ptr, const T* s_ptr, const T* b_ptr, T
                                int64_t num_rows, int64_t norm_size, int64_t axis,
                                const TensorView& X, const TensorView& Y, const TensorView& scale,
                                float epsilon, bool add_to, bool has_bias, bool one_plus,
-                               const ComputeContext& ctx)
+                               const Epilogue& ep, const ComputeContext& ctx)
 {
     const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
     const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
@@ -444,6 +531,9 @@ void layer_norm_general_scalar(const T* x_ptr, const T* s_ptr, const T* b_ptr, T
             float s = s_load(&s_ptr[s_idx]) + (one_plus ? 1.0f : 0.0f);
             float b = (has_bias && b_ptr) ? s_load(&b_ptr[s_idx]) : 0.0f;
             float val = (s_load(&x_ptr[x_off]) - mean_val) * inv_std * s + b;
+            if (epilogue_is_active(ep)) {
+                val = nnops::apply_epilogue(ep, val, i);
+            }
             s_store_add(&y_ptr[y_off], val, add_to);
         }
     };
@@ -490,7 +580,7 @@ void layer_norm_impl(const NormAttributes& attrs, TensorView& output,
         NNOPS_ASSERT(!has_res && "norm residual needs the contiguous tail");
         layer_norm_general_scalar<T>(x_ptr, s_ptr, b_ptr, y_ptr, dims.num_rows, dims.norm_size,
                                      dims.axis, X, output, inputs[1], epsilon, add_to, has_bias,
-                                     attrs.one_plus_weight, ctx);
+                                     attrs.one_plus_weight, attrs.epilogue, ctx);
         return;
     }
 
@@ -527,29 +617,32 @@ void layer_norm_impl(const NormAttributes& attrs, TensorView& output,
                 x_ptr + x_off, has_res ? r_ptr + r_off : nullptr, y_ptr + y_off, dims.norm_size,
                 mean_val, inv_std, s_ptr, b_ptr, has_scale, has_bias, scale_is_scalar, add_to,
                 one_plus, mod_scale->ptr<T>() + ms_off, mod_shift->ptr<T>() + mt_off,
-                mod_gate ? mod_gate_v->ptr<T>() + mg_off : nullptr, offset, mod_gate, has_res);
+                mod_gate ? mod_gate_v->ptr<T>() + mg_off : nullptr, offset, mod_gate, has_res,
+                attrs.epilogue);
             return;
         }
 
-        if (has_res) {
-            if (b_ptr) {
-                kernel::norm_apply_row_add_dispatch<T, true, true, true>(
-                    x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std,
-                    s_ptr, b_ptr, scale_is_scalar, add_to, one_plus);
+        with_norm_epilogue_post<T>(attrs.epilogue, [&](auto post) {
+            if (has_res) {
+                if (b_ptr) {
+                    kernel::norm_apply_row_add_post_dispatch<T, true, true, true>(
+                        x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, mean_val,
+                        inv_std, s_ptr, b_ptr, scale_is_scalar, add_to, one_plus, post);
+                } else {
+                    kernel::norm_apply_row_add_post_dispatch<T, true, true, false>(
+                        x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, mean_val,
+                        inv_std, s_ptr, nullptr, scale_is_scalar, add_to, one_plus, post);
+                }
+            } else if (b_ptr) {
+                kernel::norm_apply_row_post_dispatch<T, true, true, true>(
+                    x_ptr + x_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std, s_ptr, b_ptr,
+                    scale_is_scalar, add_to, one_plus, post);
             } else {
-                kernel::norm_apply_row_add_dispatch<T, true, true, false>(
-                    x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std,
-                    s_ptr, nullptr, scale_is_scalar, add_to, one_plus);
+                kernel::norm_apply_row_post_dispatch<T, true, true, false>(
+                    x_ptr + x_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std, s_ptr,
+                    nullptr, scale_is_scalar, add_to, one_plus, post);
             }
-        } else if (b_ptr) {
-            kernel::norm_apply_row_dispatch<T, true, true, true>(
-                x_ptr + x_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std, s_ptr, b_ptr,
-                scale_is_scalar, add_to, one_plus);
-        } else {
-            kernel::norm_apply_row_dispatch<T, true, true, false>(
-                x_ptr + x_off, y_ptr + y_off, dims.norm_size, mean_val, inv_std, s_ptr, nullptr,
-                scale_is_scalar, add_to, one_plus);
-        }
+        });
     };
 
     ctx.cpu.run(0, dims.num_rows, process_row);
@@ -563,7 +656,8 @@ template <typename T>
 void rms_norm_general_scalar(const T* x_ptr, const T* s_ptr, T* y_ptr, int64_t num_rows,
                              int64_t norm_size, int64_t axis, const TensorView& X,
                              const TensorView& Y, const TensorView& scale, float epsilon,
-                             bool add_to, bool one_plus, const ComputeContext& ctx)
+                             bool add_to, bool one_plus, const Epilogue& ep,
+                             const ComputeContext& ctx)
 {
     const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
     const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
@@ -588,6 +682,9 @@ void rms_norm_general_scalar(const T* x_ptr, const T* s_ptr, T* y_ptr, int64_t n
             int64_t s_idx = scale_is_scalar ? 0 : i;
             float s = s_load(&s_ptr[s_idx]) + (one_plus ? 1.0f : 0.0f);
             float val = s_load(&x_ptr[x_off]) * inv_rms * s;
+            if (epilogue_is_active(ep)) {
+                val = nnops::apply_epilogue(ep, val, i);
+            }
             s_store_add(&y_ptr[y_off], val, add_to);
         }
     };
@@ -634,7 +731,8 @@ void rms_norm_impl(const NormAttributes& attrs, TensorView& output,
     if (!dims.is_contiguous_tail) {
         NNOPS_ASSERT(!has_res && "norm residual needs the contiguous tail");
         rms_norm_general_scalar<T>(x_ptr, s_ptr, y_ptr, dims.num_rows, dims.norm_size, dims.axis, X,
-                                   output, inputs[1], epsilon, add_to, attrs.one_plus_weight, ctx);
+                                   output, inputs[1], epsilon, add_to, attrs.one_plus_weight,
+                                   attrs.epilogue, ctx);
         return;
     }
 
@@ -668,7 +766,8 @@ void rms_norm_impl(const NormAttributes& attrs, TensorView& output,
                 x_ptr + x_off, has_res ? r_ptr + r_off : nullptr, y_ptr + y_off, dims.norm_size,
                 0.0f, inv_rms, s_ptr, nullptr, has_scale, false, scale_is_scalar, add_to, one_plus,
                 mod_scale->ptr<T>() + ms_off, mod_shift->ptr<T>() + mt_off,
-                mod_gate ? mod_gate_v->ptr<T>() + mg_off : nullptr, offset, mod_gate, has_res);
+                mod_gate ? mod_gate_v->ptr<T>() + mg_off : nullptr, offset, mod_gate, has_res,
+                attrs.epilogue);
             return;
         }
         if (has_gate) {
@@ -677,23 +776,25 @@ void rms_norm_impl(const NormAttributes& attrs, TensorView& output,
             if (has_res) {
                 rms_norm_apply_gated<T, true>(gate_act, x_ptr + x_off, r_ptr + r_off, g_row,
                                               y_ptr + y_off, dims.norm_size, inv_rms, s_ptr,
-                                              scale_is_scalar, add_to, one_plus);
+                                              scale_is_scalar, add_to, one_plus, attrs.epilogue);
             } else {
                 rms_norm_apply_gated<T, false>(gate_act, x_ptr + x_off, nullptr, g_row,
                                                y_ptr + y_off, dims.norm_size, inv_rms, s_ptr,
-                                               scale_is_scalar, add_to, one_plus);
+                                               scale_is_scalar, add_to, one_plus, attrs.epilogue);
             }
             return;
         }
-        if (has_res) {
-            kernel::norm_apply_row_add_dispatch<T, false, true, false>(
-                x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_rms, s_ptr,
-                nullptr, scale_is_scalar, add_to, one_plus);
-        } else {
-            kernel::norm_apply_row_dispatch<T, false, true, false>(
-                x_ptr + x_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_rms, s_ptr, nullptr,
-                scale_is_scalar, add_to, one_plus);
-        }
+        with_norm_epilogue_post<T>(attrs.epilogue, [&](auto post) {
+            if (has_res) {
+                kernel::norm_apply_row_add_post_dispatch<T, false, true, false>(
+                    x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_rms,
+                    s_ptr, nullptr, scale_is_scalar, add_to, one_plus, post);
+            } else {
+                kernel::norm_apply_row_post_dispatch<T, false, true, false>(
+                    x_ptr + x_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_rms, s_ptr, nullptr,
+                    scale_is_scalar, add_to, one_plus, post);
+            }
+        });
     };
 
     ctx.cpu.run(0, dims.num_rows, process_row);
@@ -706,7 +807,7 @@ void rms_norm_impl(const NormAttributes& attrs, TensorView& output,
 template <typename T>
 void l2_norm_general_scalar(const T* x_ptr, T* y_ptr, int64_t num_rows, int64_t norm_size,
                             int64_t axis, const TensorView& X, const TensorView& Y, float epsilon,
-                            bool add_to, const ComputeContext& ctx)
+                            bool add_to, const Epilogue& ep, const ComputeContext& ctx)
 {
     const auto inner_offsets = compute_inner_offsets(ctx, X, axis, norm_size);
     const auto y_inner_offsets = compute_inner_offsets(ctx, Y, axis, norm_size);
@@ -728,6 +829,9 @@ void l2_norm_general_scalar(const T* x_ptr, T* y_ptr, int64_t num_rows, int64_t 
             const int64_t x_off = x_base + inner_offsets[static_cast<size_t>(i)];
             const int64_t y_off = y_base + y_inner_offsets[static_cast<size_t>(i)];
             float val = s_load(&x_ptr[x_off]) * inv_norm;
+            if (epilogue_is_active(ep)) {
+                val = nnops::apply_epilogue(ep, val, i);
+            }
             s_store_add(&y_ptr[y_off], val, add_to);
         }
     };
@@ -765,7 +869,7 @@ void l2_norm_impl(const NormAttributes& attrs, TensorView& output,
     if (!dims.is_contiguous_tail) {
         NNOPS_ASSERT(!has_res && "norm residual needs the contiguous tail");
         l2_norm_general_scalar<T>(x_ptr, y_ptr, dims.num_rows, dims.norm_size, dims.axis, X, output,
-                                  epsilon, add_to, ctx);
+                                  epsilon, add_to, attrs.epilogue, ctx);
         return;
     }
 
@@ -793,18 +897,20 @@ void l2_norm_impl(const NormAttributes& attrs, TensorView& output,
                 0.0f, inv_norm, nullptr, nullptr, false, false, false, add_to, false,
                 mod_scale->ptr<T>() + ms_off, mod_shift->ptr<T>() + mt_off,
                 mod_gate ? mod_gate_v->ptr<T>() + mg_off : nullptr, attrs.modulation_scale_offset,
-                mod_gate, has_res);
+                mod_gate, has_res, attrs.epilogue);
             return;
         }
-        if (has_res) {
-            kernel::norm_apply_row_add<T, false, false, false>(
-                x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_norm,
-                nullptr, nullptr, false, add_to);
-        } else {
-            kernel::norm_apply_row<T, false, false, false>(x_ptr + x_off, y_ptr + y_off,
-                                                           dims.norm_size, 0.0f, inv_norm, nullptr,
-                                                           nullptr, false, add_to);
-        }
+        with_norm_epilogue_post<T>(attrs.epilogue, [&](auto post) {
+            if (has_res) {
+                kernel::norm_apply_row_add_post_dispatch<T, false, false, false>(
+                    x_ptr + x_off, r_ptr + r_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_norm,
+                    nullptr, nullptr, false, add_to, false, post);
+            } else {
+                kernel::norm_apply_row_post_dispatch<T, false, false, false>(
+                    x_ptr + x_off, y_ptr + y_off, dims.norm_size, 0.0f, inv_norm, nullptr, nullptr,
+                    false, add_to, false, post);
+            }
+        });
     };
 
     ctx.cpu.run(0, dims.num_rows, process_row);
@@ -877,6 +983,18 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
     const int64_t x_n = X.stride_elems(0);
     const int64_t y_n = output.stride_elems(0);
 
+    // Channels are the dense innermost axis of the channel-last layout, so a
+    // group is `channels_per_group` contiguous elements at every pixel. The
+    // unmodulated, non-quantizing-epilogue path runs the reduction and the
+    // affine pass in f32 SIMD lanes; modulation and a per-channel epilogue
+    // quantization stage keep the scalar channel walk.
+    const bool channels_dense =
+        X.stride_elems(rank - 1) == 1 && output.stride_elems(rank - 1) == 1;
+    const bool vector_group = !modulate && channels_dense &&
+                              attrs.epilogue.quant == EpilogueQuantType::None;
+    const bool has_epi = epilogue_is_active(attrs.epilogue);
+    const float* const epi_tag = nullptr;
+
     const auto process_group = [&](int64_t ng) {
         const int64_t n = ng / G;
         const int64_t g = ng % G;
@@ -884,6 +1002,106 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
 
         float sum = 0.0f;
         float sum_sq = 0.0f;
+        float inv_std;
+        if (vector_group) {
+            constexpr int L = simd_lane_for<T>;
+            // Narrow groups (4 channels is GroupNorm's common diffusion shape)
+            // still take a 128-bit lane on f32 when the epilogue is the plain
+            // fp form; f16 has no 4-lane widen without over-reading the pixel.
+            const bool lane4 = std::is_same_v<T, float> && !has_epi &&
+                               channels_per_group >= 4;
+            auto v_sum = v_set1_f32x8(0.0f);
+            auto v_sq = v_set1_f32x8(0.0f);
+            v_f32x4 v_sum4 = v_set1_f32x4(0.0f);
+            v_f32x4 v_sq4 = v_set1_f32x4(0.0f);
+            float tail_sum = 0.0f;
+            float tail_sq = 0.0f;
+            for (int64_t p = 0; p < spatial_size; ++p) {
+                const int64_t base = x_n * n + x_sp[static_cast<size_t>(p)] + c_start;
+                int64_t k = 0;
+                for (; k + L <= channels_per_group; k += L) {
+                    const auto v = v_load_f32(x_ptr + base + k);
+                    v_sum = v_add(v_sum, v);
+                    v_sq = v_fmadd(v, v, v_sq);
+                }
+                if constexpr (std::is_same_v<T, float>) {
+                    if (lane4) {
+                        for (; k + 4 <= channels_per_group; k += 4) {
+                            const v_f32x4 v = v_load_f32x4(x_ptr + base + k);
+                            v_sum4 = v_add(v_sum4, v);
+                            v_sq4 = v_fmadd(v, v, v_sq4);
+                        }
+                    }
+                }
+                for (; k < channels_per_group; ++k) {
+                    const float v = s_load(&x_ptr[base + k]);
+                    tail_sum += v;
+                    tail_sq += v * v;
+                }
+            }
+            sum = v_reduce_sum(v_sum) + v_reduce_sum(v_sum4) + tail_sum;
+            sum_sq = v_reduce_sum(v_sq) + v_reduce_sum(v_sq4) + tail_sq;
+
+            const float mean_val = sum * inv_norm;
+            float var_val = sum_sq * inv_norm - mean_val * mean_val;
+            if (var_val < 0.0f) {
+                var_val = 0.0f;
+            }
+            inv_std = 1.0f / std::sqrt(var_val + epsilon);
+
+            const auto v_mean = v_set1_f32x8(mean_val);
+            const auto v_inv = v_set1_f32x8(inv_std);
+            const v_f32x4 v_mean4 = v_set1_f32x4(mean_val);
+            const v_f32x4 v_inv4 = v_set1_f32x4(inv_std);
+            for (int64_t p = 0; p < spatial_size; ++p) {
+                const int64_t xo = x_n * n + x_sp[static_cast<size_t>(p)] + c_start;
+                const int64_t yo = y_n * n + y_sp[static_cast<size_t>(p)] + c_start;
+                int64_t k = 0;
+                for (; k + L <= channels_per_group; k += L) {
+                    const int64_t c_global = c_start + k;
+                    auto rv = v_mul(v_sub(v_load_f32(x_ptr + xo + k), v_mean), v_inv);
+                    rv = v_mul(rv, v_load_f32(s_ptr + c_global));
+                    if (has_bias && b_ptr) {
+                        rv = v_add(rv, v_load_f32(b_ptr + c_global));
+                    }
+                    if (has_epi) {
+                        rv = apply_epilogue_vec<float>(attrs.epilogue, epi_tag, rv);
+                    }
+                    if (add_to) {
+                        rv = v_add(rv, v_load_f32(y_ptr + yo + k));
+                    }
+                    v_store_f32(y_ptr + yo + k, rv);
+                }
+                if constexpr (std::is_same_v<T, float>) {
+                    if (lane4) {
+                        for (; k + 4 <= channels_per_group; k += 4) {
+                            const int64_t c_global = c_start + k;
+                            auto rv = v_mul(v_sub(v_load_f32x4(x_ptr + xo + k), v_mean4), v_inv4);
+                            rv = v_mul(rv, v_load_f32x4(s_ptr + c_global));
+                            if (has_bias && b_ptr) {
+                                rv = v_add(rv, v_load_f32x4(b_ptr + c_global));
+                            }
+                            if (add_to) {
+                                rv = v_add(rv, v_load_f32x4(y_ptr + yo + k));
+                            }
+                            v_store(y_ptr + yo + k, rv);
+                        }
+                    }
+                }
+                for (; k < channels_per_group; ++k) {
+                    const int64_t c_global = c_start + k;
+                    const float s = s_load(&s_ptr[c_global]);
+                    const float b = (has_bias && b_ptr) ? s_load(&b_ptr[c_global]) : 0.0f;
+                    float val = (s_load(&x_ptr[xo + k]) - mean_val) * inv_std * s + b;
+                    if (has_epi) {
+                        val = nnops::apply_epilogue(attrs.epilogue, val, c_global);
+                    }
+                    s_store_add(&y_ptr[yo + k], val, add_to);
+                }
+            }
+            return;
+        }
+
         for (int64_t p = 0; p < spatial_size; ++p) {
             const int64_t base = x_n * n + x_sp[static_cast<size_t>(p)] + c_start;
             for (int64_t k = 0; k < channels_per_group; ++k) {
@@ -898,7 +1116,7 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
         if (var_val < 0.0f) {
             var_val = 0.0f;
         }
-        const float inv_std = 1.0f / std::sqrt(var_val + epsilon);
+        inv_std = 1.0f / std::sqrt(var_val + epsilon);
 
         for (int64_t p = 0; p < spatial_size; ++p) {
             const int64_t xo = x_n * n + x_sp[static_cast<size_t>(p)] + c_start;
@@ -916,6 +1134,9 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
                     if (mod_gate) {
                         val *= s_load(&mg_ptr[mg_n * n + mo]);
                     }
+                }
+                if (has_epi) {
+                    val = nnops::apply_epilogue(attrs.epilogue, val, c_global);
                 }
                 s_store_add(&y_ptr[yo + k], val, add_to);
             }
@@ -1039,6 +1260,12 @@ void norm_quant_rows(const NormAttributes& attrs, TensorView& output,
         } else {
             kernel::norm_apply_row<float, HasMean, false, false>(
                 rowbuf, rowbuf, n, mean_val, inv_norm, nullptr, nullptr, false, false);
+        }
+
+        if (epilogue_is_active(attrs.epilogue)) {
+            for (int64_t i = 0; i < n; ++i) {
+                rowbuf[i] = nnops::apply_epilogue(attrs.epilogue, rowbuf[i], i);
+            }
         }
 
         if (out_is_f32) {

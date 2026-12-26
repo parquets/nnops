@@ -2210,6 +2210,258 @@ NNOPS_TEST(norm_modulation_rejects) {
     }
 }
 
+// ============================================================
+// Output epilogue — full chain on every norm type
+// ============================================================
+
+namespace {
+
+Epilogue epilogue_clip_only(float lo, float hi)
+{
+    Epilogue ep;
+    ep.min_clip = lo;
+    ep.max_clip = hi;
+    return ep;
+}
+
+Epilogue epilogue_act(EpilogueActivateType type, float alpha = 0.0f, float beta = 1.0f)
+{
+    Epilogue ep;
+    ep.type = type;
+    ep.alpha = alpha;
+    ep.beta = beta;
+    return ep;
+}
+
+}  // namespace
+
+NNOPS_TEST(norm_epilogue_row_types_all_stages) {
+    auto [x_buf, x] = test::make_random_tensor({3, 16}, -1.5f, 1.5f, 1001);
+    auto [w_buf, w] = test::make_random_tensor({16}, 0.5f, 1.5f, 1002);
+    auto [b_buf, b] = test::make_random_tensor({16}, -0.3f, 0.3f, 1003);
+    (void)x_buf; (void)w_buf; (void)b_buf;
+
+    std::vector<Epilogue> stages;
+    stages.push_back(epilogue_clip_only(-0.4f, 0.4f));
+    stages.push_back(epilogue_act(EpilogueActivateType::Relu));
+    Epilogue relu6 = epilogue_act(EpilogueActivateType::Relu6);
+    relu6.min_clip = -0.2f;
+    relu6.max_clip = 3.0f;
+    stages.push_back(relu6);
+    stages.push_back(epilogue_act(EpilogueActivateType::LeakyRelu, 0.2f));
+    stages.push_back(epilogue_act(EpilogueActivateType::Silu));
+    stages.push_back(epilogue_act(EpilogueActivateType::Gelu));
+    stages.push_back(epilogue_act(EpilogueActivateType::GeluExact));
+    stages.push_back(epilogue_act(EpilogueActivateType::Sigmoid));
+    stages.push_back(epilogue_act(EpilogueActivateType::Tanh));
+    stages.push_back(epilogue_act(EpilogueActivateType::HardSwish, 0.0f, 2.0f));
+    stages.push_back(epilogue_act(EpilogueActivateType::Elu, 0.5f));
+
+    // The full chain: round trip, clip, activation, then a per-channel
+    // quantization table (one entry per normalized position).
+    float q_scale[16];
+    int32_t q_zero[16];
+    for (int i = 0; i < 16; ++i) {
+        q_scale[i] = 0.04f + 0.002f * static_cast<float>(i);
+        q_zero[i] = i - 8;
+    }
+    Epilogue full = epilogue_act(EpilogueActivateType::HardSwish, 0.0f, 1.5f);
+    full.qdq_scale = 0.05f;
+    full.qdq_zero_point = -7;
+    full.min_clip = -0.5f;
+    full.max_clip = 1.0f;
+    full.quant = EpilogueQuantType::Requantize;
+    full.quant_scales = q_scale;
+    full.quant_zero_points = q_zero;
+    full.quant_param_count = 16;
+    stages.push_back(full);
+
+    Epilogue deq = epilogue_act(EpilogueActivateType::Relu);
+    deq.quant = EpilogueQuantType::Dequantize;
+    deq.quant_scales = q_scale;
+    deq.quant_zero_points = q_zero;
+    deq.quant_param_count = 16;
+    stages.push_back(deq);
+
+    for (NormType type : {NormType::LayerNorm, NormType::RMSNorm, NormType::L2Norm}) {
+        for (const Epilogue& ep : stages) {
+            NormAttributes attrs;
+            attrs.type = type;
+            attrs.epilogue = ep;
+            if (type == NormType::LayerNorm) {
+                const TensorView ins[] = {x, w, b};
+                const TensorDesc descs[] = {x.desc(), w.desc(), b.desc()};
+                expect_norm_matches_reference(attrs, ins, descs, 5e-4f);
+            } else if (type == NormType::RMSNorm) {
+                // The reference output starts zero, so add_to's old value is
+                // zero on both sides; it still exercises the add_to store.
+                attrs.add_to = true;
+                const TensorView ins[] = {x, w};
+                const TensorDesc descs[] = {x.desc(), w.desc()};
+                expect_norm_matches_reference(attrs, ins, descs, 5e-4f);
+            } else {
+                const TensorView ins[] = {x};
+                const TensorDesc descs[] = {x.desc()};
+                expect_norm_matches_reference(attrs, ins, descs, 5e-4f);
+            }
+        }
+    }
+}
+
+NNOPS_TEST(norm_epilogue_groupnorm_and_batchnorm) {
+    const int64_t N = 2, C = 8, H = 2, W = 3;
+    auto [x_vec, x_dense] = test::make_random_tensor({N, C, H, W}, -1.5f, 1.5f, 1010);
+    auto [s_buf, s] = test::make_random_tensor({C}, 0.5f, 1.5f, 1011);
+    auto [b_buf, b] = test::make_random_tensor({C}, -0.3f, 0.3f, 1012);
+    auto [m_buf, m] = test::make_random_tensor({C}, -0.3f, 0.3f, 1013);
+    auto [v_buf, v] = test::make_random_tensor({C}, 0.5f, 1.5f, 1014);
+    (void)s_buf; (void)b_buf; (void)m_buf; (void)v_buf;
+
+    float q_scale[C];
+    int32_t q_zero[C];
+    for (int64_t c = 0; c < C; ++c) {
+        q_scale[c] = 0.05f + 0.005f * static_cast<float>(c);
+        q_zero[c] = static_cast<int32_t>(c) - 4;
+    }
+    Epilogue ep = epilogue_act(EpilogueActivateType::LeakyRelu, 0.25f);
+    ep.min_clip = -0.6f;
+    ep.max_clip = 0.9f;
+    ep.qdq_scale = 0.1f;
+    ep.qdq_zero_point = 3;
+    ep.qdq_min = -128;
+    ep.qdq_max = 127;
+    ep.quant = EpilogueQuantType::Requantize;
+    ep.quant_scales = q_scale;
+    ep.quant_zero_points = q_zero;
+    ep.quant_param_count = C;
+
+    // Helper: reference on the dense input, operator on the NHWC view.
+    const auto check_nhwc = [&](const NormAttributes& attrs, size_t n_aux) {
+        const TensorView ref_ins_full[] = {x_dense, s, b, m, v};
+        std::vector<TensorView> ref_ins(ref_ins_full, ref_ins_full + n_aux);
+        std::vector<TensorDesc> ref_descs;
+        for (const auto& t : ref_ins) { ref_descs.push_back(t.desc()); }
+        auto outs = norm_desc(attrs, ref_descs);
+        std::vector<float> want(static_cast<size_t>(outs[0].numel()));
+        auto ref_out = test::make_channel_first(outs[0], want.data());
+        {
+            ComputeContext ctx;
+            backend::cpu::reference::norm_ref(attrs, ref_out, ref_ins, ctx);
+        }
+        std::vector<float> cl_buf = test::to_channel_last(
+            std::span<const float>(x_vec.data(), x_vec.size()), N, C, H * W);
+        const int64_t shp[] = {N, H, W, C};
+        TensorView x_cl(shp, DataType::f32, cl_buf.data(), TensorLayout::NHWC);
+        const TensorView op_ins_full[] = {x_cl, s, b, m, v};
+        std::vector<TensorView> op_ins(op_ins_full, op_ins_full + n_aux);
+        std::vector<TensorDesc> op_descs;
+        for (const auto& t : op_ins) { op_descs.push_back(t.desc()); }
+        auto op_outs = norm_desc(attrs, op_descs);
+        std::vector<float> got(static_cast<size_t>(op_outs[0].numel()));
+        TensorView out_cl(std::span<const int64_t>(op_outs[0].dims.data(),
+                                                   static_cast<size_t>(op_outs[0].rank)),
+                          op_outs[0].dtype, got.data(), TensorLayout::NHWC);
+        TensorView outs_v[] = {out_cl};
+        NNOPS_EXPECT_TRUE(norm_run(attrs, outs_v, op_ins) == Status::ok);
+        std::vector<float> got_dense = test::to_channel_first(
+            std::span<const float>(got.data(), got.size()), N, C, H * W);
+        for (size_t i = 0; i < got_dense.size(); ++i) {
+            NNOPS_EXPECT_NEAR(got_dense[i], want[i], 5e-4f);
+        }
+    };
+
+    NormAttributes gn;
+    gn.type = NormType::GroupNorm;
+    gn.num_groups = 2;
+    gn.epilogue = ep;
+    check_nhwc(gn, 3);
+
+    NormAttributes bn;
+    bn.type = NormType::BatchNorm;
+    bn.spatial = true;
+    bn.epilogue = ep;
+    check_nhwc(bn, 5);
+
+    // Non-spatial BatchNorm: the quantization table indexes the last dim.
+    auto [nx, x_nd] = test::make_random_tensor({2, 3, 4}, -1.5f, 1.5f, 1015);
+    auto [ns_buf, ns] = test::make_random_tensor({2, 3, 4}, 0.5f, 1.5f, 1016);
+    auto [nb_buf, nb] = test::make_random_tensor({2, 3, 4}, -0.3f, 0.3f, 1017);
+    auto [nm_buf, nm] = test::make_random_tensor({2, 3, 4}, -0.3f, 0.3f, 1018);
+    auto [nv_buf, nv] = test::make_random_tensor({2, 3, 4}, 0.5f, 1.5f, 1019);
+    (void)nx; (void)ns_buf; (void)nb_buf; (void)nm_buf; (void)nv_buf;
+    NormAttributes bnd;
+    bnd.type = NormType::BatchNorm;
+    bnd.spatial = false;
+    bnd.epilogue = ep;
+    bnd.add_to = true;
+    const TensorView nd_ins[] = {x_nd, ns, nb, nm, nv};
+    const TensorDesc nd_descs[] = {x_nd.desc(), ns.desc(), nb.desc(), nm.desc(), nv.desc()};
+    expect_norm_matches_reference(bnd, nd_ins, nd_descs, 5e-4f);
+}
+
+NNOPS_TEST(norm_epilogue_gated_and_modulated) {
+    // RMSNormGated + epilogue.
+    auto [x_buf, x] = test::make_random_tensor({2, 8}, -1.5f, 1.5f, 1020);
+    auto [w_buf, w] = test::make_random_tensor({8}, 0.5f, 1.5f, 1021);
+    auto [g_buf, g] = test::make_random_tensor({2, 8}, -2.0f, 2.0f, 1022);
+    (void)x_buf; (void)w_buf; (void)g_buf;
+    NormAttributes gated;
+    gated.type = NormType::RMSNorm;
+    gated.gate_activation = EpilogueActivateType::Silu;
+    gated.epilogue = epilogue_act(EpilogueActivateType::HardSwish, 0.0f, 2.0f);
+    gated.epilogue.min_clip = -0.8f;
+    gated.epilogue.max_clip = 0.8f;
+    const TensorView gins[] = {x, w, g};
+    const TensorDesc gdescs[] = {x.desc(), w.desc(), g.desc()};
+    expect_norm_matches_reference(gated, gins, gdescs, 5e-4f);
+
+    // Modulated LayerNorm + epilogue with a quantizing stage (scalar path).
+    auto [mx_buf, mx] = test::make_random_tensor({2, 3, 4}, -1.5f, 1.5f, 1023);
+    auto [ms_buf, ms] = test::make_random_tensor({2, 1, 4}, -0.5f, 0.5f, 1024);
+    auto [mt_buf, mt] = test::make_random_tensor({2, 1, 4}, -0.5f, 0.5f, 1025);
+    (void)mx_buf; (void)ms_buf; (void)mt_buf;
+    float qs[4] = {0.03f, 0.035f, 0.04f, 0.045f};
+    int32_t qz[4] = {1, -2, 3, -1};
+    NormAttributes mod;
+    mod.type = NormType::LayerNorm;
+    mod.modulate = true;
+    mod.epilogue = epilogue_act(EpilogueActivateType::Silu);
+    mod.epilogue.quant = EpilogueQuantType::Requantize;
+    mod.epilogue.quant_scales = qs;
+    mod.epilogue.quant_zero_points = qz;
+    mod.epilogue.quant_param_count = 4;
+    TensorView empty;
+    const TensorView mins[] = {mx, empty, ms, mt};
+    const TensorDesc mdescs[] = {mx.desc(), empty.desc(), ms.desc(), mt.desc()};
+    expect_norm_matches_reference(mod, mins, mdescs, 5e-4f);
+}
+
+NNOPS_TEST(norm_quant_input_epilogue) {
+    // The quantized-input row route applies the same epilogue before its
+    // dequantized / requantized store.
+    constexpr int64_t kRows = 3;
+    constexpr int64_t kDim = 12;
+    auto [x_data, _x] = test::make_random_tensor({kRows, kDim}, -1.0f, 1.0f, 1030);
+    auto [s_data, s_view] = test::make_random_tensor({kDim}, 0.5f, 1.5f, 1031);
+    auto [b_data, b_view] = test::make_random_tensor({kDim}, -0.5f, 0.5f, 1032);
+    (void)_x; (void)s_data; (void)b_data;
+    const QuantParams x_qp = per_tensor(1.0f / 127.0f, 0);
+    std::vector<uint8_t> x_bytes = quantize_rows(x_data.data(), kRows, kDim, x_qp, DataType::s8);
+    const int64_t qshape[] = {kRows, kDim};
+    TensorView x_q = make_q(qshape, DataType::s8, x_bytes.data(), x_qp);
+
+    NormAttributes attrs;
+    attrs.type = NormType::LayerNorm;
+    attrs.output_dtype = DataType::f32;
+    attrs.epilogue = epilogue_act(EpilogueActivateType::Relu);
+    attrs.epilogue.min_clip = -0.5f;
+    attrs.epilogue.max_clip = 0.5f;
+
+    const TensorView extras[] = {s_view, b_view};
+    expect_quant_norm(attrs, x_q, std::span<const TensorView>(extras, 2), QuantParams{},
+                      kRows, 2e-3f);
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_merged_norm {
 
@@ -2307,6 +2559,7 @@ struct NormCase {
     /// Force a dense view: the non-spatial BatchNorm map reads a
     /// flat range, which only means anything when the rows have no padding.
     bool dense = false;
+    Epilogue epilogue{};
 };
 
 /// Two f32 reductions of the same row (the CPU's and the block's) round
@@ -2326,6 +2579,7 @@ void run_case(const NormCase& c, const char* what)
     attrs.spatial = c.spatial;
     attrs.add_to = c.add_to;
     attrs.add_residual = c.residual;
+    attrs.epilogue = c.epilogue;
 
     const int64_t rank = static_cast<int64_t>(c.shape.size());
     const bool padded = !c.dense && !is_channel_last(c.layout);
@@ -2646,6 +2900,9 @@ NNOPS_TEST(cuda_group_norm_group_shapes) {
     c.shape = {3, 7, 6};     // [N, L, C]
     c.groups = 3;
     run_case(c, "cuda_group_norm_rank3");
+    c.shape = {2, 4, 3, 8};
+    c.groups = 2;            // channels_per_group = 4
+    run_case(c, "cuda_group_norm cpg4");
 }
 
 NNOPS_TEST(cuda_group_norm_and_f16) {
@@ -2878,5 +3135,162 @@ NNOPS_TEST(cuda_l2_norm_quant) {
                  std::span<const HostTensor* const>(owners, 1), QuantParams{}, 1e-4f,
                  "l2_norm quant");
 }
+// ============================================================
+// Output epilogue — CPU/CUDA parity
+// ============================================================
+
+NNOPS_TEST(cuda_norm_epilogue_chain) {
+    Epilogue ep;
+    ep.qdq_scale = 0.1f;
+    ep.qdq_zero_point = -3;
+    ep.qdq_min = -128;
+    ep.qdq_max = 127;
+    ep.min_clip = -0.5f;
+    ep.max_clip = 1.0f;
+    ep.type = EpilogueActivateType::LeakyRelu;
+    ep.alpha = 0.2f;
+
+    NormCase c;
+    c.epilogue = ep;
+    c.type = NormType::LayerNorm;
+    c.shape = {2, 4, 8};
+    c.bias = true;
+    run_case(c, "cuda_layer_norm epilogue chain");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::RMSNorm;
+    c.shape = {3, 16};
+    run_case(c, "cuda_rms_norm epilogue chain");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::L2Norm;
+    c.shape = {2, 4, 8};
+    run_case(c, "cuda_l2_norm epilogue chain");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::GroupNorm;
+    c.shape = {2, 4, 3, 6};
+    c.layout = TensorLayout::NHWC;
+    c.groups = 2;
+    run_case(c, "cuda_group_norm epilogue chain");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::BatchNorm;
+    c.shape = {2, 3, 4, 8};
+    c.layout = TensorLayout::NHWC;
+    run_case(c, "cuda_batch_norm spatial epilogue chain");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::BatchNorm;
+    c.shape = {2, 3, 4, 8};
+    c.spatial = false;
+    c.dense = true;
+    c.add_to = true;
+    run_case(c, "cuda_batch_norm nonspatial epilogue chain");
+}
+
+NNOPS_TEST(cuda_norm_epilogue_quant_stage) {
+    float scales[8];
+    int32_t zeros[8];
+    for (int i = 0; i < 8; ++i) {
+        scales[i] = 0.05f + 0.004f * static_cast<float>(i);
+        zeros[i] = i - 4;
+    }
+    Epilogue ep;
+    ep.type = EpilogueActivateType::Silu;
+    ep.min_clip = -0.8f;
+    ep.max_clip = 0.8f;
+    ep.quant = EpilogueQuantType::Requantize;
+    ep.quant_scales = scales;
+    ep.quant_zero_points = zeros;
+    ep.quant_param_count = 8;
+
+    NormCase c;
+    c.epilogue = ep;
+    c.type = NormType::LayerNorm;
+    c.shape = {2, 8};
+    c.bias = true;
+    run_case(c, "cuda_layer_norm epilogue quant stage");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::BatchNorm;
+    c.shape = {2, 3, 4, 8};
+    c.layout = TensorLayout::NHWC;
+    run_case(c, "cuda_batch_norm epilogue quant stage");
+
+    c = NormCase{};
+    c.epilogue = ep;
+    c.type = NormType::GroupNorm;
+    c.shape = {2, 3, 4, 8};
+    c.layout = TensorLayout::NHWC;
+    c.groups = 4;
+    run_case(c, "cuda_group_norm epilogue quant stage");
+
+    // Dequantize stage, per-tensor fallback via count 1.
+    Epilogue deq = ep;
+    deq.quant = EpilogueQuantType::Dequantize;
+    deq.quant_param_count = 1;
+    deq.type = EpilogueActivateType::Relu;
+    c = NormCase{};
+    c.epilogue = deq;
+    c.type = NormType::RMSNorm;
+    c.shape = {3, 8};
+    c.scalar_scale = true;
+    run_case(c, "cuda_rms_norm epilogue dequantize stage");
+}
+
+NNOPS_TEST(cuda_norm_gated_modulated_epilogue) {
+    // RMSNormGated + epilogue, compared CPU vs CUDA through the shared op path.
+    const std::vector<int64_t> shape{1, 4, 8};
+    NormAttributes attrs;
+    attrs.type = NormType::RMSNorm;
+    attrs.axis = -1;
+    attrs.gate_activation = EpilogueActivateType::Silu;
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    attrs.epilogue.min_clip = -0.5f;
+    attrs.epilogue.max_clip = 0.5f;
+    attrs.epilogue.qdq_scale = 0.1f;
+    attrs.epilogue.qdq_zero_point = 1;
+
+    HostTensor x = make_host_random(shape, DataType::f32, false, 61, -1.0f, 1.0f);
+    HostTensor w = make_host_random(std::vector<int64_t>{8}, DataType::f32, false, 62, -1.0f,
+                                    1.0f);
+    HostTensor g = make_host_random(shape, DataType::f32, false, 63, -2.0f, 2.0f);
+    const HostTensor ins[] = {x, w, g};
+    run_op_close(norm_op(attrs), ins, 2e-4f, 2e-4f, "cuda_rms_norm gated epilogue");
+}
+
+NNOPS_TEST(cuda_norm_quant_input_epilogue) {
+    std::vector<HostTensor> own;
+    own.push_back(make_host_int(std::vector<int64_t>{4, 32}, DataType::s8, 571, -128, 127));
+    own.push_back(make_host_random(std::vector<int64_t>{32}, DataType::f32, false, 572, -1.0f,
+                                   1.0f));
+    own.push_back(make_host_random(std::vector<int64_t>{32}, DataType::f32, false, 573, -1.0f,
+                                   1.0f));
+
+    const QuantParams xq = qtensor(0.02f, -3);
+    const QuantParams yq = qtensor(0.01f, 7);
+    const TensorView ins[] = {with_quant_params(own[0].view, xq), own[1].view, own[2].view};
+    const HostTensor* owners[] = {&own[0], &own[1], &own[2]};
+
+    NormAttributes attrs;
+    attrs.type = NormType::LayerNorm;
+    attrs.axis = -1;
+    attrs.output_dtype = DataType::f32;
+    attrs.epilogue.type = EpilogueActivateType::HardSwish;
+    attrs.epilogue.min_clip = -0.5f;
+    attrs.epilogue.max_clip = 0.5f;
+    run_quant_op(norm_op(attrs),
+                 std::span<const TensorView>(ins, 3),
+                 std::span<const HostTensor* const>(owners, 3), QuantParams{}, 2e-3f,
+                 "layer_norm quant epilogue");
+}
+
 }  // namespace cuda_merged_merged_norm
 #endif  // NNOPS_HAS_CUDA

@@ -140,7 +140,7 @@ The convolution, GEMM/linear and attention families have a detailed API referenc
 
 ### Fusion and accumulation
 
-- **Epilogue** — Conv/MatMul/Linear accept an `Epilogue` (ReLU, GELU, SiLU, …) applied during output write-back, fusing the activation into the kernel with no extra launch.
+- **Epilogue** — Conv/MatMul/Linear and every Norm type accept an `Epilogue` (clip, QDQ round trip, ReLU, GELU, SiLU, … and the quantization stage) applied during output write-back, fusing the activation into the kernel with no extra launch.
 - **`add_to`** — most operators take `add_to{false}`; when `true`, the result is *added* to the existing output buffer instead of overwriting it, so residual/skip connections need no separate add kernel.
 
 ## Error handling

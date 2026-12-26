@@ -10,6 +10,7 @@
 #include "nnops/ops/norm.hpp"
 #include "nnops/detail/assert.hpp"
 #include "nnops/core/parallel_for.hpp"
+#include "simd_kernel/simd_epilogue.hpp"
 
 #include <cmath>
 #include <vector>
@@ -98,11 +99,14 @@ void batch_norm_ref_impl(const NormAttributes& attrs,
 
     if (!attrs.spatial) {
         const int64_t total = X.numel();
+        const int64_t channel_mod = X.shape(rank - 1);
         const auto body = [&](int64_t i) {
             float inv_std = 1.0f / std::sqrt(v_ptr[i] + epsilon);
             float ns = inv_std * s_ptr[i];
             float nb = b_ptr[i] - m_ptr[i] * ns;
             float val = x_ptr[i] * ns + nb;
+            val = nnops::apply_epilogue(attrs.epilogue, val,
+                                        channel_mod > 0 ? i % channel_mod : i);
             y_ptr[i] = attrs.add_to ? y_ptr[i] + val : val;
         };
         ctx.cpu.run(0, total, body);
@@ -129,6 +133,7 @@ void batch_norm_ref_impl(const NormAttributes& attrs,
         const float ns = ns_f[static_cast<size_t>(c)];
         const float nb = nb_f[static_cast<size_t>(c)];
         float val = x_ptr[x_off] * ns + nb;
+        val = nnops::apply_epilogue(attrs.epilogue, val, c);
         y_ptr[y_off] = attrs.add_to ? y_ptr[y_off] + val : val;
     };
 
@@ -220,6 +225,7 @@ void layer_norm_ref_impl(const NormAttributes& attrs,
                 val = val * (ms_ptr[i] + mod_offset) + mt_ptr[i];
                 if (mod_gate) { val *= mg_ptr[i]; }
             }
+            val = nnops::apply_epilogue(attrs.epilogue, val, i);
             y_ptr[yi] = attrs.add_to ? y_ptr[yi] + val : val;
         }
     };
@@ -322,6 +328,7 @@ void rms_norm_ref_impl(const NormAttributes& attrs,
                 val = val * (ms_ptr[i] + mod_offset) + mt_ptr[i];
                 if (mod_gate) { val *= mg_ptr[i]; }
             }
+            val = nnops::apply_epilogue(attrs.epilogue, val, i);
             y_ptr[yi] = attrs.add_to ? y_ptr[yi] + val : val;
         }
     };
@@ -401,6 +408,7 @@ void l2_norm_ref_impl(const NormAttributes& attrs,
                 val = val * (ms_ptr[i] + mod_offset) + mt_ptr[i];
                 if (mod_gate) { val *= mg_ptr[i]; }
             }
+            val = nnops::apply_epilogue(attrs.epilogue, val, i);
             y_ptr[yi] = attrs.add_to ? y_ptr[yi] + val : val;
         }
     };
@@ -520,6 +528,7 @@ void group_norm_ref_impl(const NormAttributes& attrs,
                           mt_ptr[mt_n * n + c_global];
                     if (mod_gate) { val *= mg_ptr[mg_n * n + c_global]; }
                 }
+                val = nnops::apply_epilogue(attrs.epilogue, val, c_global);
                 if (attrs.add_to) {
                     y_ptr[yi] += val;
                 } else {

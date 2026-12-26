@@ -262,6 +262,79 @@ void run_gated_shape(const Shape& s, DataType dt, const std::vector<int>& thread
     std::printf("\n");
 }
 
+// ---------------------------------------------------------------------------
+// GroupNorm: the channel-last group pass (SIMD channel loop).
+// ---------------------------------------------------------------------------
+
+void run_group_shape(int64_t N, int64_t H, int64_t W, int64_t C, int64_t G,
+                     DataType dt, const std::vector<int>& threads)
+{
+    const int64_t elems = N * H * W * C;
+    auto [xb, _x] = test::make_random_tensor({N, H, W, C}, -1.0f, 1.0f, 51);
+    auto [sb, _s] = test::make_random_tensor({C}, 0.5f, 1.5f, 52);
+    auto [bb, _b] = test::make_random_tensor({C}, -0.3f, 0.3f, 53);
+    (void)_x; (void)_s; (void)_b;
+
+    std::vector<nnops::backend::cpu::half> xh, sh, bh;
+    if (dt == DataType::f16) {
+        xh = test::f32_to_f16(xb);
+        sh = test::f32_to_f16(sb);
+        bh = test::f32_to_f16(bb);
+    }
+    void* xp = dt == DataType::f16 ? static_cast<void*>(xh.data()) : xb.data();
+    void* sp = dt == DataType::f16 ? static_cast<void*>(sh.data()) : sb.data();
+    void* bp = dt == DataType::f16 ? static_cast<void*>(bh.data()) : bb.data();
+
+    std::vector<float> ob(static_cast<size_t>(elems));
+    std::vector<nnops::backend::cpu::half> oh(static_cast<size_t>(elems));
+    void* op = dt == DataType::f16 ? static_cast<void*>(oh.data()) : ob.data();
+
+    const int64_t shape[] = {N, H, W, C};
+    const int64_t cshape[] = {C};
+    TensorView x(std::span<const int64_t>(shape, 4), dt, xp, TensorLayout::NHWC);
+    TensorView s(std::span<const int64_t>(cshape, 1), dt, sp);
+    TensorView b(std::span<const int64_t>(cshape, 1), dt, bp);
+    TensorView out(std::span<const int64_t>(shape, 4), dt, op, TensorLayout::NHWC);
+
+    NormAttributes attrs;
+    attrs.type = NormType::GroupNorm;
+    attrs.num_groups = G;
+    NormInputs in;
+    in.input = x;
+    in.scale = s;
+    in.bias = b;
+
+    const int iters = elems <= (int64_t{1} << 16) ? 50
+                    : elems <= (int64_t{1} << 20) ? 10 : 3;
+    std::printf("    [%lld,%lld,%lld,%lld] G=%lld %s |", (long long)N, (long long)H,
+                (long long)W, (long long)C, (long long)G,
+                dt == DataType::f16 ? "f16" : "f32");
+    for (int nt : threads) {
+        BenchPool pool(nt);
+        ComputeContext ctx = nnops::test::bench_context();
+        ctx.cpu = pool.cpu;
+        const ComputeContext& use_ctx = (nt > 1) ? ctx : nnops::test::bench_context();
+        std::vector<double> v;
+        for (int round = 0; round < 3; ++round) {
+            v.push_back(time_ms([&] { norm(attrs, out, in, use_ctx); }, iters));
+        }
+        const double ms = median_of(v);
+        const double bytes = static_cast<double>(elems) * 3.0 *
+                             (dt == DataType::f16 ? 2.0 : 4.0);
+        std::printf("  %2dT %8.3f ms %7.1f GB/s |", nt, ms, bytes / (ms * 1.0e6));
+    }
+    std::printf("\n");
+}
+
+NNOPS_BENCH(norm_group_norm) {
+    std::printf("--- GroupNorm channel-last ---\n");
+    const std::vector<int> threads = bench_threads({1, 2, 4}, 5);
+    run_group_shape(1, 64, 64, 128, 32, DataType::f32, threads);
+    run_group_shape(1, 32, 32, 256, 32, DataType::f32, threads);
+    run_group_shape(1, 64, 64, 128, 32, DataType::f16, threads);
+    run_group_shape(1, 32, 32, 256, 32, DataType::f16, threads);
+}
+
 NNOPS_BENCH(norm_gated) {
     std::printf("  RMSNormGated fused against RMSNorm -> Silu -> Mul\n");
     const std::vector<int> threads = bench_threads({1, 2, 4}, 5);

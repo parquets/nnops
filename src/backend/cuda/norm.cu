@@ -52,6 +52,89 @@ using nnops::detail::AxisGroup;
 using nnops::detail::axis_group_offset;
 
 // ============================================================
+// Epilogue — the same chain as the CPU's apply_epilogue()
+// ============================================================
+
+/// The norm write-back epilogue, by value in every kernel. The per-channel
+/// quantization table is staged to the device when it has more than one entry;
+/// the per-tensor form rides in the scalar fields.
+struct NormEpilogue {
+    QdqStage qdq;
+    EpilogueActivateType type = EpilogueActivateType::None;
+    float alpha = 0.0f;
+    float beta = 1.0f;
+    float min_clip = -std::numeric_limits<float>::infinity();
+    float max_clip = std::numeric_limits<float>::infinity();
+    EpilogueQuantType quant = EpilogueQuantType::None;
+    float quant_scale = 1.0f;
+    int32_t quant_zero = 0;
+    const float* quant_scale_rows = nullptr;
+    const int32_t* quant_zero_rows = nullptr;
+};
+
+/// activate(clamp(qdq(x), min_clip, max_clip)) followed by the per-channel
+/// quantization stage. `idx` is the channel / normalized-row position.
+__device__ __forceinline__ float norm_epilogue_apply(const NormEpilogue& e, float x, int64_t idx)
+{
+    x = gemm_apply_qdq(e.qdq, x);
+    x = fminf(fmaxf(x, e.min_clip), e.max_clip);
+    x = gemm_apply_epilogue(e.type, e.alpha, e.beta, x);
+    switch (e.quant) {
+    case EpilogueQuantType::None:
+        return x;
+    case EpilogueQuantType::Requantize: {
+        const float scale = e.quant_scale_rows != nullptr ? e.quant_scale_rows[idx] : e.quant_scale;
+        const int32_t zero = e.quant_zero_rows != nullptr ? e.quant_zero_rows[idx] : e.quant_zero;
+        return roundf(x / scale) + static_cast<float>(zero);
+    }
+    case EpilogueQuantType::Dequantize: {
+        const float scale = e.quant_scale_rows != nullptr ? e.quant_scale_rows[idx] : e.quant_scale;
+        const int32_t zero = e.quant_zero_rows != nullptr ? e.quant_zero_rows[idx] : e.quant_zero;
+        return (x - static_cast<float>(zero)) * scale;
+    }
+    }
+    return x;
+}
+
+/// Build the device-side epilogue, staging a multi-entry quantization table.
+inline Status stage_norm_epilogue(const Epilogue& ep, cudaStream_t stream,
+                                  DeviceScratch& scale_stage, DeviceScratch& zp_stage,
+                                  NormEpilogue& out)
+{
+    out = NormEpilogue{};
+    out.qdq = make_qdq_stage(ep);
+    out.type = ep.type;
+    out.alpha = ep.alpha;
+    out.beta = ep.beta;
+    out.min_clip = ep.min_clip;
+    out.max_clip = ep.max_clip;
+    out.quant = ep.quant;
+    if (ep.quant == EpilogueQuantType::None) {
+        return Status::ok;
+    }
+    const int64_t count = ep.quant_param_count;
+    if (ep.quant_scales != nullptr && count > 1) {
+        if (!scale_stage.stage(ep.quant_scales, count * static_cast<int64_t>(sizeof(float)),
+                               stream)) {
+            return Status::internal;
+        }
+        out.quant_scale_rows = static_cast<const float*>(scale_stage.ptr);
+    } else {
+        out.quant_scale = ep.quant_scales != nullptr ? ep.quant_scales[0] : 1.0f;
+    }
+    if (ep.quant_zero_points != nullptr && count > 1) {
+        if (!zp_stage.stage(ep.quant_zero_points, count * static_cast<int64_t>(sizeof(int32_t)),
+                            stream)) {
+            return Status::internal;
+        }
+        out.quant_zero_rows = static_cast<const int32_t*>(zp_stage.ptr);
+    } else {
+        out.quant_zero = ep.quant_zero_points != nullptr ? ep.quant_zero_points[0] : 0;
+    }
+    return Status::ok;
+}
+
+// ============================================================
 // Geometry
 // ============================================================
 
@@ -186,7 +269,7 @@ __global__ void norm_row_kernel(const T* __restrict__ x, const T* __restrict__ s
                                 const T* __restrict__ bias, const T* __restrict__ res,
                                 const T* __restrict__ gate, T* __restrict__ y, RowWalk w, float eps,
                                 EpilogueActivateType gate_act, bool scale_scalar, bool one_plus,
-                                bool add_to, bool row_resident)
+                                bool add_to, bool row_resident, NormEpilogue ep)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
     /// Gemma's 1-centered norm: the stored weight is the offset from one, so
@@ -354,6 +437,10 @@ __global__ void norm_row_kernel(const T* __restrict__ x, const T* __restrict__ s
                     v[k] *= gemm_apply_activation(gate_act, 1.0f, 1.0f, g[k]);
                 }
             }
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                v[k] = norm_epilogue_apply(ep, v[k], i + k);
+            }
             if (add_to) {
                 float o[VEC];
                 load_channels<T, VEC>(&y_row[i], o);
@@ -383,6 +470,7 @@ __global__ void norm_row_kernel(const T* __restrict__ x, const T* __restrict__ s
                 val *= gemm_apply_activation(
                     gate_act, 1.0f, 1.0f, s_load(&gate[xb + axis_group_offset(i, w.post)]));
             }
+            val = norm_epilogue_apply(ep, val, i);
 
             const int64_t oe = yb + axis_group_offset(i, w.out_post);
             if (add_to) {
@@ -418,7 +506,7 @@ template <class T, bool HasMean, bool HasScale, bool HasBias, bool HasRes>
 __global__ void norm_warp_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                  const T* __restrict__ bias, const T* __restrict__ res,
                                  T* __restrict__ y, RowWalk w, float eps, bool scale_scalar,
-                                 bool one_plus, bool add_to, int rows_per_block)
+                                 bool one_plus, bool add_to, int rows_per_block, NormEpilogue ep)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
     const float one = one_plus ? 1.0f : 0.0f;
@@ -547,6 +635,10 @@ __global__ void norm_warp_kernel(const T* __restrict__ x, const T* __restrict__ 
                 }
             }
         }
+#pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            v[k] = norm_epilogue_apply(ep, v[k], i + k);
+        }
         if (add_to) {
             float o[VEC];
             load_channels<T, VEC>(&y_row[i], o);
@@ -566,6 +658,7 @@ __global__ void norm_warp_kernel(const T* __restrict__ x, const T* __restrict__ 
         if (HasBias) {
             val += s_load(&bias[si]);
         }
+        val = norm_epilogue_apply(ep, val, i);
         if (add_to) {
             s_store(&y_row[i], s_load(&y_row[i]) + val);
         } else {
@@ -587,8 +680,7 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
                                               const T* __restrict__ mean, const T* __restrict__ var,
                                               T* __restrict__ y, int64_t rows, int64_t channels,
                                               int64_t plane, SpatWalk w, float eps, bool add_to,
-                                              EpilogueActivateType act, float act_alpha,
-                                              float act_beta)
+                                              NormEpilogue ep)
 {
     constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
     const bool flat =
@@ -611,7 +703,7 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
             load_channels<T, VEC>(&x_plane[p], v);
 #pragma unroll
             for (int k = 0; k < VEC; ++k) {
-                v[k] = gemm_apply_epilogue(act, act_alpha, act_beta, v[k] * ns + nb);
+                v[k] = norm_epilogue_apply(ep, v[k] * ns + nb, c);
             }
             if (add_to) {
                 float o[VEC];
@@ -626,7 +718,7 @@ __global__ void batch_norm_plane_block_kernel(const T* __restrict__ x, const T* 
 
         for (int64_t p = vec_end + threadIdx.x; p < plane; p += blockDim.x) {
             float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
-            v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
+            v = norm_epilogue_apply(ep, v, c);
             const int64_t oe = yb + axis_group_offset(p, w.out_sp);
             s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
         }
@@ -641,7 +733,7 @@ batch_norm_plane_thread_kernel(const T* __restrict__ x, const T* __restrict__ sc
                                const T* __restrict__ bias, const T* __restrict__ mean,
                                const T* __restrict__ var, T* __restrict__ y, int64_t rows,
                                int64_t channels, int64_t plane, SpatWalk w, float eps, bool add_to,
-                               EpilogueActivateType act, float act_alpha, float act_beta)
+                               NormEpilogue ep)
 {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows; row += step) {
@@ -654,7 +746,7 @@ batch_norm_plane_thread_kernel(const T* __restrict__ x, const T* __restrict__ sc
 
         for (int64_t p = 0; p < plane; ++p) {
             float v = s_load(&x[xb + axis_group_offset(p, w.sp)]) * ns + nb;
-            v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
+            v = norm_epilogue_apply(ep, v, c);
             const int64_t oe = yb + axis_group_offset(p, w.out_sp);
             s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
         }
@@ -667,15 +759,15 @@ template <class T>
 __global__ void batch_norm_element_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                           const T* __restrict__ bias, const T* __restrict__ mean,
                                           const T* __restrict__ var, T* __restrict__ y, int64_t n,
-                                          float eps, bool add_to, EpilogueActivateType act,
-                                          float act_alpha, float act_beta)
+                                          float eps, bool add_to, NormEpilogue ep,
+                                          int64_t channel_mod)
 {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
         const float ns = s_load(&scale[i]) * rsqrtf(s_load(&var[i]) + eps);
         const float nb = s_load(&bias[i]) - s_load(&mean[i]) * ns;
         float v = s_load(&x[i]) * ns + nb;
-        v = gemm_apply_epilogue(act, act_alpha, act_beta, v);
+        v = norm_epilogue_apply(ep, v, channel_mod > 0 ? (i % channel_mod) : i);
         s_store(&y[i], add_to ? s_load(&y[i]) + v : v);
     }
 }
@@ -688,7 +780,7 @@ template <class T, bool HasBias>
 __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                   const T* __restrict__ bias, T* __restrict__ y, int64_t ng,
                                   int64_t groups, int64_t cpg, int64_t spatial, SpatWalk w,
-                                  float eps, bool add_to)
+                                  float eps, bool add_to, NormEpilogue ep)
 {
     __shared__ float smem[2 * (kCudaBlockSize / kCudaWarpSize)];
 
@@ -730,7 +822,8 @@ __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__
             const float bias_c = HasBias ? s_load(&bias[c]) : 0.0f;
 
             const int64_t xe = xb + k * w.c_step + axis_group_offset(p, w.sp);
-            const float v = (s_load(&x[xe]) - mean) * inv_std * scale_c + bias_c;
+            float v = (s_load(&x[xe]) - mean) * inv_std * scale_c + bias_c;
+            v = norm_epilogue_apply(ep, v, c);
             const int64_t oe = yb + k * w.out_c_step + axis_group_offset(p, w.out_sp);
             s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
         }
@@ -753,7 +846,7 @@ inline int block_for(int64_t size)
 template <class T, bool HasMean, bool HasScale, bool HasBias, bool HasRes>
 void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const T* gate, T* y,
                  const RowWalk& w, float eps, EpilogueActivateType gate_act, bool scale_scalar,
-                 bool one_plus, bool add_to, cudaStream_t stream)
+                 bool one_plus, bool add_to, const NormEpilogue& ep, cudaStream_t stream)
 {
     // The warp row first: a dense row with no gate is one warp's work, and the
     // block-per-row kernel below is what a strided row or the gated form needs.
@@ -777,7 +870,7 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
             <<<wgrid, static_cast<int>(per_block) * 32,
                static_cast<size_t>(per_block * warp_row_bytes), stream>>>(
                 x, scale, bias, res, y, w, eps, scale_scalar, one_plus, add_to,
-                static_cast<int>(per_block));
+                static_cast<int>(per_block), ep);
         return;
     }
 
@@ -796,34 +889,34 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
     norm_row_kernel<T, HasMean, HasScale, HasBias, HasRes>
         <<<grid, block_size, shared_bytes, stream>>>(x, scale, bias, res, gate, y, w, eps, gate_act,
                                                      scale_scalar, one_plus, add_to,
-                                                     row_resident);
+                                                     row_resident, ep);
 }
 
 template <class T, bool HasMean, bool HasScale>
 void launch_rows_bias(const T* x, const T* scale, const T* bias, const T* res, const T* gate,
                       T* y, const RowWalk& w, float eps, EpilogueActivateType gate_act,
                       bool scale_scalar, bool one_plus, bool add_to, bool has_bias, bool has_res,
-                      cudaStream_t stream)
+                      const NormEpilogue& ep, cudaStream_t stream)
 {
     if (has_bias) {
         if (has_res) {
             launch_rows<T, HasMean, HasScale, true, true>(x, scale, bias, res, gate, y, w, eps,
                                                           gate_act, scale_scalar, one_plus, add_to,
-                                                          stream);
+                                                          ep, stream);
         } else {
             launch_rows<T, HasMean, HasScale, true, false>(x, scale, bias, nullptr, gate, y, w, eps,
                                                            gate_act, scale_scalar, one_plus, add_to,
-                                                           stream);
+                                                           ep, stream);
         }
     } else {
         if (has_res) {
             launch_rows<T, HasMean, HasScale, false, true>(x, scale, nullptr, res, gate, y, w, eps,
                                                            gate_act, scale_scalar, one_plus, add_to,
-                                                           stream);
+                                                           ep, stream);
         } else {
             launch_rows<T, HasMean, HasScale, false, false>(x, scale, nullptr, nullptr, gate, y, w,
                                                             eps, gate_act, scale_scalar, one_plus,
-                                                            add_to, stream);
+                                                            add_to, ep, stream);
         }
     }
 }
@@ -853,14 +946,23 @@ Status run_row_norm(const NormAttributes& attrs, TensorView& output,
         return Status::ok;
     }
 
+    DeviceScratch scale_s, zp_s;
+    NormEpilogue ep;
+    Status st = stage_norm_epilogue(attrs.epilogue, stream, scale_s, zp_s, ep);
+    if (!is_ok(st)) {
+        return st;
+    }
     launch_rows_bias<T, HasMean, HasScale>(x.ptr<T>(), scale ? scale->ptr<T>() : nullptr,
                                            has_bias ? inputs[bias_slot].ptr<T>() : nullptr,
                                            has_res ? inputs[res_slot].ptr<T>() : nullptr,
                                            has_gate ? inputs[gate_slot].ptr<T>() : nullptr,
                                            y.ptr<T>(), w, attrs.epsilon, attrs.gate_activation,
                                            scale_scalar, attrs.one_plus_weight, attrs.add_to,
-                                           has_bias, has_res, stream);
-    return Status::ok;
+                                           has_bias, has_res, ep, stream);
+    st = cuda_launch_status();
+    scale_s.release(stream);
+    zp_s.release(stream);
+    return st;
 }
 
 template <class T>
@@ -879,6 +981,13 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
     const T* m_ptr = inputs[3].ptr<T>();
     const T* v_ptr = inputs[4].ptr<T>();
 
+    DeviceScratch scale_s, zp_s;
+    NormEpilogue ep;
+    Status st = stage_norm_epilogue(attrs.epilogue, stream, scale_s, zp_s, ep);
+    if (!is_ok(st)) {
+        return st;
+    }
+
     if (!attrs.spatial) {
         const int64_t total = x.numel();
         if (total == 0) {
@@ -888,8 +997,11 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
             std::min<int64_t>(ceil_div(total, int64_t(kCudaBlockSize)), 65535));
         batch_norm_element_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), total, attrs.epsilon, attrs.add_to,
-            attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
-        return Status::ok;
+            ep, x.shape(rank - 1));
+        st = cuda_launch_status();
+        scale_s.release(stream);
+        zp_s.release(stream);
+        return st;
     }
 
     const int64_t N = x.shape(0);
@@ -902,6 +1014,8 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
     // last dim: both leave one element per (sample, channel) plane.
     const int64_t rows = N * C;
     if (rows == 0 || plane == 0) {
+        scale_s.release(stream);
+        zp_s.release(stream);
         return Status::ok;
     }
 
@@ -911,14 +1025,17 @@ Status batch_norm_launch(const NormAttributes& attrs, TensorView& output,
             std::min<int64_t>(ceil_div(rows, int64_t(kCudaBlockSize)), 65535));
         batch_norm_plane_thread_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), rows, C, plane, w, attrs.epsilon,
-            attrs.add_to, attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
+            attrs.add_to, ep);
     } else {
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>(rows, 65535));
         batch_norm_plane_block_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), s_ptr, b_ptr, m_ptr, v_ptr, y.ptr<T>(), rows, C, plane, w, attrs.epsilon,
-            attrs.add_to, attrs.epilogue.type, attrs.epilogue.alpha, attrs.epilogue.beta);
+            attrs.add_to, ep);
     }
-    return Status::ok;
+    st = cuda_launch_status();
+    scale_s.release(stream);
+    zp_s.release(stream);
+    return st;
 }
 
 template <class T>
@@ -948,6 +1065,13 @@ Status group_norm_launch(const NormAttributes& attrs, TensorView& output,
         return Status::ok;
     }
 
+    DeviceScratch scale_s, zp_s;
+    NormEpilogue ep;
+    Status st = stage_norm_epilogue(attrs.epilogue, stream, scale_s, zp_s, ep);
+    if (!is_ok(st)) {
+        return st;
+    }
+
     const bool has_bias = inputs.size() >= 3 && !inputs[2].is_empty();
     const SpatWalk w = make_spat_walk(x, y);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(N * G, 65535));
@@ -955,13 +1079,16 @@ Status group_norm_launch(const NormAttributes& attrs, TensorView& output,
     if (has_bias) {
         group_norm_kernel<T, true><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), inputs[1].ptr<T>(), inputs[2].ptr<T>(), y.ptr<T>(), N * G, G, cpg, spatial,
-            w, attrs.epsilon, attrs.add_to);
+            w, attrs.epsilon, attrs.add_to, ep);
     } else {
         group_norm_kernel<T, false><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), inputs[1].ptr<T>(), nullptr, y.ptr<T>(), N * G, G, cpg, spatial, w,
-            attrs.epsilon, attrs.add_to);
+            attrs.epsilon, attrs.add_to, ep);
     }
-    return Status::ok;
+    st = cuda_launch_status();
+    scale_s.release(stream);
+    zp_s.release(stream);
+    return st;
 }
 
 template <class T>
@@ -1008,7 +1135,7 @@ __global__ void norm_quant_kernel(const InT* __restrict__ x, const float* __rest
                                   int64_t rows, int64_t n, int64_t x_row_stride,
                                   int64_t y_row_stride, qelem::ParamRef qin,
                                   qelem::ParamRef qout, float eps, bool scale_scalar,
-                                  bool one_plus)
+                                  bool one_plus, NormEpilogue ep)
 {
     extern __shared__ float smem[];
     const float one = one_plus ? 1.0f : 0.0f;
@@ -1053,6 +1180,7 @@ __global__ void norm_quant_kernel(const InT* __restrict__ x, const float* __rest
             if (HasBias) {
                 v += s_load(&bias[si]);
             }
+            v = norm_epilogue_apply(ep, v, i);
             qelem::store_elem(&y_row[i], v, pout);
         }
     }
@@ -1062,7 +1190,8 @@ template <class InT, class OutT, bool HasMean, bool HasScale>
 Status launch_norm_quant(const NormAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const TensorView* scale,
                          const TensorView* bias, int64_t rows, int64_t n, bool scale_scalar,
-                         qelem::ParamRef qin, qelem::ParamRef qout, cudaStream_t stream)
+                         qelem::ParamRef qin, qelem::ParamRef qout, const NormEpilogue& ep,
+                         cudaStream_t stream)
 {
     constexpr int kScratch = 2 * (kCudaBlockSize / kCudaWarpSize) * int(sizeof(float));
     // The same floor the float row route uses: a warp is the reduction's unit,
@@ -1080,13 +1209,13 @@ Status launch_norm_quant(const NormAttributes& attrs, TensorView& output,
     if (b_ptr != nullptr) {
         norm_quant_kernel<InT, OutT, HasMean, HasScale, true><<<grid, block_size, kScratch, stream>>>(
             inputs[0].ptr<InT>(), s_ptr, b_ptr, output.ptr<OutT>(), rows, n, x_stride, y_stride,
-            qin, qout, attrs.epsilon, scale_scalar, attrs.one_plus_weight);
+            qin, qout, attrs.epsilon, scale_scalar, attrs.one_plus_weight, ep);
     } else {
         norm_quant_kernel<InT, OutT, HasMean, HasScale, false>
             <<<grid, block_size, kScratch, stream>>>(inputs[0].ptr<InT>(), s_ptr, nullptr,
                                                      output.ptr<OutT>(), rows, n, x_stride,
                                                      y_stride, qin, qout, attrs.epsilon,
-                                                     scale_scalar, attrs.one_plus_weight);
+                                                     scale_scalar, attrs.one_plus_weight, ep);
     }
     return cuda_launch_status();
 }
@@ -1094,7 +1223,7 @@ Status launch_norm_quant(const NormAttributes& attrs, TensorView& output,
 template <class InT, class OutT, bool HasMean, bool HasScale>
 Status dispatch_norm_quant(const NormAttributes& attrs, TensorView& output,
                            std::span<const TensorView> inputs, qelem::ParamRef qin,
-                           qelem::ParamRef qout, cudaStream_t stream)
+                           qelem::ParamRef qout, const NormEpilogue& ep, cudaStream_t stream)
 {
     const auto& x = inputs[0];
     const int64_t rank = x.rank();
@@ -1119,23 +1248,24 @@ Status dispatch_norm_quant(const NormAttributes& attrs, TensorView& output,
     }
     const bool scale_scalar = scale != nullptr && scale->numel() == 1;
     return launch_norm_quant<InT, OutT, HasMean, HasScale>(attrs, output, inputs, scale, bias,
-                                                           rows, n, scale_scalar, qin, qout,
+                                                           rows, n, scale_scalar, qin, qout, ep,
                                                            stream);
 }
 
 template <class InT, class OutT>
 Status norm_quant_out(const NormAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, qelem::ParamRef qin,
-                      qelem::ParamRef qout, cudaStream_t stream)
+                      qelem::ParamRef qout, const NormEpilogue& ep, cudaStream_t stream)
 {
     switch (attrs.type) {
     case NormType::LayerNorm:
-        return dispatch_norm_quant<InT, OutT, true, true>(attrs, output, inputs, qin, qout, stream);
+        return dispatch_norm_quant<InT, OutT, true, true>(attrs, output, inputs, qin, qout, ep,
+                                                          stream);
     case NormType::RMSNorm:
-        return dispatch_norm_quant<InT, OutT, false, true>(attrs, output, inputs, qin, qout,
+        return dispatch_norm_quant<InT, OutT, false, true>(attrs, output, inputs, qin, qout, ep,
                                                            stream);
     case NormType::L2Norm:
-        return dispatch_norm_quant<InT, OutT, false, false>(attrs, output, inputs, qin, qout,
+        return dispatch_norm_quant<InT, OutT, false, false>(attrs, output, inputs, qin, qout, ep,
                                                             stream);
     default:
         return Status::unsupported;
@@ -1145,19 +1275,19 @@ Status norm_quant_out(const NormAttributes& attrs, TensorView& output,
 template <class InT>
 Status norm_quant_in(const NormAttributes& attrs, TensorView& output,
                      std::span<const TensorView> inputs, qelem::ParamRef qin,
-                     qelem::ParamRef qout, cudaStream_t stream)
+                     qelem::ParamRef qout, const NormEpilogue& ep, cudaStream_t stream)
 {
     switch (output.data_type()) {
     case DataType::f32:
-        return norm_quant_out<InT, float>(attrs, output, inputs, qin, qout, stream);
+        return norm_quant_out<InT, float>(attrs, output, inputs, qin, qout, ep, stream);
     case DataType::f16:
-        return norm_quant_out<InT, __half>(attrs, output, inputs, qin, qout, stream);
+        return norm_quant_out<InT, __half>(attrs, output, inputs, qin, qout, ep, stream);
     case DataType::bf16:
-        return norm_quant_out<InT, __nv_bfloat16>(attrs, output, inputs, qin, qout, stream);
+        return norm_quant_out<InT, __nv_bfloat16>(attrs, output, inputs, qin, qout, ep, stream);
     case DataType::s8:
-        return norm_quant_out<InT, int8_t>(attrs, output, inputs, qin, qout, stream);
+        return norm_quant_out<InT, int8_t>(attrs, output, inputs, qin, qout, ep, stream);
     case DataType::u8:
-        return norm_quant_out<InT, uint8_t>(attrs, output, inputs, qin, qout, stream);
+        return norm_quant_out<InT, uint8_t>(attrs, output, inputs, qin, qout, ep, stream);
     default:
         return Status::unsupported;
     }
@@ -1234,8 +1364,13 @@ Status norm_quant_cuda(const NormAttributes& attrs, TensorView& output,
     }
 
     qelem::Stage in_scale_s, in_zp_s, out_scale_s, out_zp_s;
+    DeviceScratch ep_scale_s, ep_zp_s;
+    NormEpilogue ep;
     qelem::ParamRef qin, qout;
-    Status st = qelem::stage_qparams(x_qp, rows, stream, in_scale_s, in_zp_s, qin);
+    Status st = stage_norm_epilogue(attrs.epilogue, stream, ep_scale_s, ep_zp_s, ep);
+    if (is_ok(st)) {
+        st = qelem::stage_qparams(x_qp, rows, stream, in_scale_s, in_zp_s, qin);
+    }
     if (is_ok(st)) {
         // A float destination has no output parameters to read.
         st = y_int ? qelem::stage_qparams(output.quant_params(), rows, stream, out_scale_s,
@@ -1244,15 +1379,17 @@ Status norm_quant_cuda(const NormAttributes& attrs, TensorView& output,
     }
     if (is_ok(st)) {
         if (X.data_type() == DataType::s8) {
-            st = norm_quant_in<int8_t>(attrs, output, inputs, qin, qout, stream);
+            st = norm_quant_in<int8_t>(attrs, output, inputs, qin, qout, ep, stream);
         } else {
-            st = norm_quant_in<uint8_t>(attrs, output, inputs, qin, qout, stream);
+            st = norm_quant_in<uint8_t>(attrs, output, inputs, qin, qout, ep, stream);
         }
     }
     in_scale_s.release(stream);
     in_zp_s.release(stream);
     out_scale_s.release(stream);
     out_zp_s.release(stream);
+    ep_scale_s.release(stream);
+    ep_zp_s.release(stream);
     return st;
 }
 
