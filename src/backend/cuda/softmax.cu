@@ -379,6 +379,98 @@ __global__ void softmax_general_kernel(const T* __restrict__ input, T* __restric
 }
 
 // ============================================================
+// Inner-axis softmax — compact [outer][D][inner] layouts
+//
+// The general kernel parallelizes across the softmax axis inside one block,
+// one thread per group, so a warp reads D addresses one axis stride apart: for
+// an NHWC tensor with the norm axis in front of the channel axis that is one
+// 4-byte element per 256-byte line and a fifth of the bandwidth. When both
+// views are compact the layout is exactly [outer][D][inner], so this kernel
+// puts a warp's lanes on adjacent inner columns and splits D across the
+// block's thread.y axis. Every global access is then a contiguous run, the
+// per-column max and sum fold across thread.y through a tiny shared array, and
+// an online (running max, rescaled sum) pass leaves only two reads of the
+// input and one write of the output.
+// ============================================================
+
+template <typename T>
+__global__ void softmax_inner_kernel(const T* __restrict__ input, T* __restrict__ output,
+                                     int64_t outer, int64_t inner, int64_t D,
+                                     bool log_softmax, float inv_t)
+{
+    constexpr int kCols = 32;
+    constexpr int kMaxSplit = 8;
+    __shared__ float sm_m[kMaxSplit][kCols];
+    __shared__ float sm_s[kMaxSplit][kCols];
+
+    const int tx = int(threadIdx.x);
+    const int ty = int(threadIdx.y);
+    const int ny = int(blockDim.y);
+    const int64_t col_tiles = (inner + kCols - 1) / kCols;
+    const int64_t total = outer * col_tiles;
+    const int64_t group_stride = D * inner;
+
+    for (int64_t g = int64_t(blockIdx.x); g < total; g += int64_t(gridDim.x)) {
+        const int64_t o = g / col_tiles;
+        const int64_t ct = g - o * col_tiles;
+        const int64_t c = ct * kCols + tx;
+        const bool valid = c < inner;
+        const T* xbase = input + o * group_stride + c;
+        T* ybase = output + o * group_stride + c;
+
+        float m = -std::numeric_limits<float>::infinity();
+        float s = 0.0f;
+        if (valid) {
+            for (int64_t k = ty; k < D; k += ny) {
+                const float x = s_load(&xbase[k * inner]);
+                if (x > m) {
+                    s = s * expf((m - x) * inv_t) + 1.0f;
+                    m = x;
+                } else {
+                    s += expf((x - m) * inv_t);
+                }
+            }
+        }
+        sm_m[ty][tx] = m;
+        sm_s[ty][tx] = s;
+        __syncthreads();
+
+        if (ty == 0 && valid) {
+            float mt = sm_m[0][tx];
+            float st = sm_s[0][tx];
+            for (int r = 1; r < ny; ++r) {
+                const float sr = sm_s[r][tx];
+                if (sr == 0.0f) {
+                    continue;
+                }
+                const float mr = sm_m[r][tx];
+                if (mr > mt) {
+                    st = st * expf((mt - mr) * inv_t) + sr;
+                    mt = mr;
+                } else {
+                    st += sr * expf((mr - mt) * inv_t);
+                }
+            }
+            sm_m[0][tx] = mt;
+            sm_s[0][tx] = log_softmax ? logf(st) : (1.0f / st);
+        }
+        __syncthreads();
+
+        if (valid) {
+            const float mt = sm_m[0][tx];
+            const float scale = sm_s[0][tx];
+            for (int64_t k = ty; k < D; k += ny) {
+                const float x = s_load(&xbase[k * inner]);
+                const float shifted = (x - mt) * inv_t;
+                s_store(&ybase[k * inner],
+                        log_softmax ? (shifted - scale) : (expf(shifted) * scale));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================
 // Host-side kernel launcher (templated on T)
 // ============================================================
 
@@ -489,6 +581,23 @@ void softmax_cuda_impl(const SoftmaxAttributes& attrs, TensorView& output,
         const int64_t out_axis_stride = output.stride_elems(axis);
 
         const int64_t groups = outer_size * inner_total;
+
+        // A compact [outer][D][inner] layout reads coalesced when the lanes
+        // span the inner axis; only the single-column case has nothing to
+        // spread across the warp and keeps the general kernel.
+        if (inner_total > 1 && X.stride_elems(axis) == inner_total &&
+            detail::view_is_compact(X) && detail::view_is_compact(output)) {
+            const int64_t col_tiles = (inner_total + 31) / 32;
+            const int64_t total = outer_size * col_tiles;
+            const int by = static_cast<int>(std::min<int64_t>(8, std::max<int64_t>(1, D)));
+            const dim3 block(32, by);
+            const int64_t grid = std::min<int64_t>(total, 2147483647LL);
+            softmax_inner_kernel<T><<<static_cast<unsigned>(grid), block, 0, stream>>>(
+                x_ptr, y_ptr, outer_size, inner_total, D, log_softmax,
+                1.0f / attrs.temperature);
+            return;
+        }
+
         const int block_size = static_cast<int>(std::min(D, int64_t(kCudaBlockSize)));
         const int64_t row_bytes = D * static_cast<int64_t>(sizeof(float));
         const bool row_resident = row_resident_worth(

@@ -459,6 +459,22 @@ NNOPS_BENCH(cuda_general_reduce_select) {
                              return softmax(at, o[0], i[0], c);
                          }),
                  {&a}, a.bytes.size() * 3.0);
+        SoftmaxAttributes s_log = s0;
+        s_log.log_softmax = true;
+        bench_op("softmax NHWC ax1 log f32", "64x4096x64",
+                 free_op(s_log, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
+                         [](auto& at, auto o, auto i, auto& c) {
+                             return softmax(at, o[0], i[0], c);
+                         }),
+                 {&a}, a.bytes.size() * 3.0);
+        HostTensor h = make_host_random(sh({64, 4096, 64}), DataType::f16, false, 129,
+                                        -4.0f, 4.0f, TensorLayout::NHWC);
+        bench_op("softmax NHWC ax1 f16", "64x4096x64",
+                 free_op(s0, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return softmax_output_desc(at, d, o); },
+                         [](auto& at, auto o, auto i, auto& c) {
+                             return softmax(at, o[0], i[0], c);
+                         }),
+                 {&h}, h.bytes.size() * 3.0);
     }
 }
 

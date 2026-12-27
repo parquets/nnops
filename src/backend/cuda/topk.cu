@@ -271,6 +271,106 @@ __global__ void topk_reg_kernel(const T* __restrict__ x, T* __restrict__ v_out,
 }
 
 // ============================================================
+// Route 1b — per-warp register lists for many rows
+// ============================================================
+
+/// One warp owns one row. The register-list scan is the same one pass, but the
+/// k-way merge now costs five shuffles a pass instead of a shared-memory block
+/// reduction with two barriers and a serial warp fold. At the 4096x32000 shape
+/// the block-per-row route pays that fold on every one of the k passes while a
+/// 1024-thread block also drops occupancy; the warp route keeps the same total
+/// element work and makes the selection itself nearly free beside the read.
+template <class T, bool IsMax, int K>
+__global__ void topk_reg_warp_kernel(const T* __restrict__ x, T* __restrict__ v_out,
+                                     int64_t* __restrict__ i_out, TopKWalk w)
+{
+    const int lane = int(threadIdx.x) & 31;
+    const int wid = int(threadIdx.x) >> 5;
+    const int warps = int(blockDim.x) >> 5;
+    const int64_t row_step = int64_t(gridDim.x) * warps;
+
+    for (int64_t row = int64_t(blockIdx.x) * warps + wid; row < w.rows; row += row_step) {
+        const int64_t o = row / w.inner;
+        const int64_t i = row - o * w.inner;
+        const T* p = x + axis_group_offset(o, w.pre) + axis_group_offset(i, w.post);
+
+        float tv[K];
+        int32_t ti[K];
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+            tv[q] = 0.0f;
+            ti[q] = -1;
+        }
+
+        Cand worst{0.0f, -1};
+        int worst_slot = 0;
+        int count = 0;
+        for (int64_t t = lane; t < w.axis_dim; t += 32) {
+            const Cand c{s_load(&p[t * w.axis_stride]), t};
+            if (count == K && !cand_beats<IsMax>(c, worst)) {
+                continue;
+            }
+            const int slot = (count < K) ? count : worst_slot;
+            if (count < K) {
+                ++count;
+            }
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+                if (q == slot) {
+                    tv[q] = c.val;
+                    ti[q] = static_cast<int32_t>(c.idx);
+                }
+            }
+            Cand wt{tv[0], ti[0]};
+            int ws = 0;
+#pragma unroll
+            for (int q = 1; q < K; ++q) {
+                if (cand_beats<IsMax>(wt, Cand{tv[q], ti[q]})) {
+                    wt = Cand{tv[q], ti[q]};
+                    ws = q;
+                }
+            }
+            worst = wt;
+            worst_slot = ws;
+        }
+
+        const int64_t out_base = topk_out_base(row, w.inner, K);
+        const int64_t out_step = w.inner;
+        T* vrow = v_out + out_base;
+        int64_t* irow = i_out + out_base;
+
+        for (int j = 0; j < K; ++j) {
+            Cand best{0.0f, -1};
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+                const Cand s{tv[q], ti[q]};
+                if (cand_beats<IsMax>(s, best)) {
+                    best = s;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const Cand other{__shfl_xor_sync(0xffffffffu, best.val, off),
+                                 __shfl_xor_sync(0xffffffffu, best.idx, off)};
+                if (cand_beats<IsMax>(other, best)) {
+                    best = other;
+                }
+            }
+            if (lane == 0) {
+                s_store(&vrow[int64_t(j) * out_step], best.val);
+                irow[int64_t(j) * out_step] = best.idx;
+            }
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+                if (ti[q] >= 0 && ti[q] == best.idx) {
+                    ti[q] = -1;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
 // Route 2 — chunks for the few-row (decode) shape
 // ============================================================
 
@@ -498,9 +598,23 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
                 }
             }
         }
-        const unsigned grid = static_cast<unsigned>(std::min<int64_t>(w.rows, 65535));
 #define NNOPS_TOPK_REG(K)                                                                     \
     do {                                                                                      \
+        if ((K) > 1 && w.rows > kFewRows) {                                                   \
+            constexpr int kWarpsPerBlock = 4;                                                 \
+            const int64_t blocks = (w.rows + kWarpsPerBlock - 1) / kWarpsPerBlock;            \
+            const unsigned warpgrid =                                                         \
+                static_cast<unsigned>(std::min<int64_t>(blocks, 2147483647LL));               \
+            if (want_max) {                                                                   \
+                topk_reg_warp_kernel<T, true, K>                                              \
+                    <<<warpgrid, kWarpsPerBlock * kCudaWarpSize, 0, stream>>>(xp, vp, ip, w);  \
+            } else {                                                                          \
+                topk_reg_warp_kernel<T, false, K>                                             \
+                    <<<warpgrid, kWarpsPerBlock * kCudaWarpSize, 0, stream>>>(xp, vp, ip, w);  \
+            }                                                                                 \
+            return Status::ok;                                                                \
+        }                                                                                     \
+        const unsigned grid = static_cast<unsigned>(std::min<int64_t>(w.rows, 65535));        \
         if (want_max) {                                                                       \
             topk_reg_kernel<T, true, K><<<grid, threads, 0, stream>>>(xp, vp, ip, w);         \
         } else {                                                                              \
