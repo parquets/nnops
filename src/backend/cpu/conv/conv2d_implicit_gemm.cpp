@@ -212,13 +212,27 @@ void stem_conv_plane(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T*
                      const T* NNOPS_RESTRICT bias, int64_t N, int64_t IH, int64_t IW, int64_t OW,
                      int64_t OC, int64_t in_rs, int64_t out_rs, int64_t ib_step, int64_t ob_step,
                      int64_t OH, int SH, int SW, int PH, int PW, int DH, int DW, bool clamp,
-                     float lo, float hi, const ComputeContext& ctx)
+                     float lo, float hi, const Epilogue* epilogue, const ComputeContext& ctx)
 {
     ctx.cpu.run(0, N * OH, [&](int64_t t) {
         const int64_t n = t / OH;
-        k::stem_conv_row<T, IC, K>(out + n * ob_step, in + n * ib_step, w, bias, IH, IW, OW, OC,
+        T* const orow = out + n * ob_step;
+        k::stem_conv_row<T, IC, K>(orow, in + n * ib_step, w, bias, IH, IW, OW, OC,
                                    in_rs, out_rs, t - n * OH, SH, SW, PH, PW, DH, DW, clamp, lo,
                                    hi);
+        if (epilogue != nullptr) {
+            T* const row = orow + (t - n * OH) * out_rs;
+            if (out_rs == OW * OC) {
+                epilogue_inplace<T>(1, static_cast<int>(OW * OC), row,
+                                    static_cast<int>(OW * OC), nullptr, *epilogue, nullptr,
+                                    false);
+            } else {
+                for (int64_t ow = 0; ow < OW; ++ow) {
+                    epilogue_inplace<T>(1, static_cast<int>(OC), row + ow * OC,
+                                        static_cast<int>(OC), nullptr, *epilogue, nullptr, false);
+                }
+            }
+        }
     });
 }
 
@@ -363,14 +377,22 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
 template <class T> bool try_stem(const FpConvCtx<T>& c)
 {
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+        const bool oc_ok =
+            (std::is_same_v<T, half> && k::kStemF16Native)
+                ? (c.oc_per_group >= 16 && c.oc_per_group % 8 == 0)
+                : (c.oc_per_group % 16 == 0);
+        const bool ep_ok =
+            c.attrs->epilogue.quant == EpilogueQuantType::None &&
+            c.attrs->epilogue.qdq_scale <= 0.0f;
         if (!c.use_sme && c.G == 1 && !c.prepacked &&
-            c.ic_per_group <= 4 && c.oc_per_group % 16 == 0 &&
+            c.ic_per_group <= 4 && oc_ok &&
             c.KH == c.KW && c.KH >= 3 && c.KH <= 7 && (c.KH & 1) && !c.attrs->add_to &&
-            !c.epi_pass) {
+            ep_ok) {
             constexpr float kInf = std::numeric_limits<float>::infinity();
             const bool clamp = c.clamp_lo != -kInf || c.clamp_hi != kInf;
             const float lo = clamp ? c.clamp_lo : -kInf;
             const float hi = clamp ? c.clamp_hi : kInf;
+            const Epilogue* const epilogue = c.epi_pass ? &c.attrs->epilogue : nullptr;
             const auto run = [&](auto kk) {
                 constexpr int K = decltype(kk)::value;
                 switch (c.ic_per_group) {
@@ -378,25 +400,25 @@ template <class T> bool try_stem(const FpConvCtx<T>& c)
                     stem_conv_plane<T, 1, K>(c.out_ptr, c.in_ptr, c.w_ptr, c.b_ptr, c.N, c.IH,
                                              c.IW, c.OW, c.OC, c.in_row_stride, c.out_row_stride,
                                              c.ib_step, c.ob_step, c.OH, c.SH, c.SW, c.PH, c.PW,
-                                             c.DH, c.DW, clamp, lo, hi, *c.ctx);
+                                             c.DH, c.DW, clamp, lo, hi, epilogue, *c.ctx);
                     return;
                 case 2:
                     stem_conv_plane<T, 2, K>(c.out_ptr, c.in_ptr, c.w_ptr, c.b_ptr, c.N, c.IH,
                                              c.IW, c.OW, c.OC, c.in_row_stride, c.out_row_stride,
                                              c.ib_step, c.ob_step, c.OH, c.SH, c.SW, c.PH, c.PW,
-                                             c.DH, c.DW, clamp, lo, hi, *c.ctx);
+                                             c.DH, c.DW, clamp, lo, hi, epilogue, *c.ctx);
                     return;
                 case 3:
                     stem_conv_plane<T, 3, K>(c.out_ptr, c.in_ptr, c.w_ptr, c.b_ptr, c.N, c.IH,
                                              c.IW, c.OW, c.OC, c.in_row_stride, c.out_row_stride,
                                              c.ib_step, c.ob_step, c.OH, c.SH, c.SW, c.PH, c.PW,
-                                             c.DH, c.DW, clamp, lo, hi, *c.ctx);
+                                             c.DH, c.DW, clamp, lo, hi, epilogue, *c.ctx);
                     return;
                 default:
                     stem_conv_plane<T, 4, K>(c.out_ptr, c.in_ptr, c.w_ptr, c.b_ptr, c.N, c.IH,
                                              c.IW, c.OW, c.OC, c.in_row_stride, c.out_row_stride,
                                              c.ib_step, c.ob_step, c.OH, c.SH, c.SW, c.PH, c.PW,
-                                             c.DH, c.DW, clamp, lo, hi, *c.ctx);
+                                             c.DH, c.DW, clamp, lo, hi, epilogue, *c.ctx);
                     return;
                 }
             };

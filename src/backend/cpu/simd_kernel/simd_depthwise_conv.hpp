@@ -509,6 +509,12 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const InT* in_img, const T* w_tap0
             const V v6 = v_set1(out_rows, 6.0f);                                                     \
             v_store(dst, v_min(v_max(a##R##0, v0), v6));                                           \
             v_store(dst + kL, v_min(v_max(a##R##1, v0), v6));                                      \
+        } else if constexpr (ACT == kStoreHardSwish) {                                             \
+            v_store(dst, v_hard_swish(a##R##0, hs_zero, hs_three, hs_six, hs_scale));              \
+            v_store(dst + kL, v_hard_swish(a##R##1, hs_zero, hs_three, hs_six, hs_scale));         \
+        } else if constexpr (ACT == kStoreSilu) {                                                  \
+            v_store(dst, v_silu(a##R##0, silu_one));                                               \
+            v_store(dst + kL, v_silu(a##R##1, silu_one));                                          \
         } else {                                                                                   \
             V x0 = a##R##0;                                                                        \
             V x1 = a##R##1;                                                                        \
@@ -530,10 +536,12 @@ inline void dwconv_3x3_2v_masked(T* out_rows, const InT* in_img, const T* w_tap0
 /// generic epilogue needs enough registers of its own that the allocator spills
 /// them, which is why it is a separate instantiation.
 enum DwStore : int {
-    kStorePlain = 0,    ///< store the accumulator as it stands
-    kStoreRelu = 1,     ///< fold a plain Relu into the store
-    kStoreRelu6 = 2,    ///< fold a plain Relu6 into the store
-    kStoreEpilogue = 3, ///< generic epilogue (and add_to / pre_act)
+    kStorePlain = 0,     ///< store the accumulator as it stands
+    kStoreRelu = 1,      ///< fold a plain Relu into the store
+    kStoreRelu6 = 2,     ///< fold a plain Relu6 into the store
+    kStoreHardSwish = 3, ///< fold HardSwish with hoisted constants
+    kStoreSilu = 4,      ///< fold SiLU with hoisted constants
+    kStoreEpilogue = 5,  ///< generic epilogue (and add_to / pre_act)
 };
 
 /// The two-vector 3x3 at four rows, straight-line: the nine taps of a column are
@@ -566,6 +574,11 @@ inline void dwconv_3x3_2v_4row(T* out_rows, const InT* in_img, const T* w_tap0,
 
     const V vb0 = bias_vec ? v_load(bias_vec) : v_zero(out_rows);
     const V vb1 = bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows);
+    [[maybe_unused]] const V hs_zero = v_zero(out_rows);
+    [[maybe_unused]] const V hs_three = v_set1(out_rows, 3.0f);
+    [[maybe_unused]] const V hs_six = v_set1(out_rows, 6.0f);
+    [[maybe_unused]] const V hs_scale = v_set1(out_rows, epilogue.beta / 6.0f);
+    [[maybe_unused]] const V silu_one = v_set1(out_rows, 1.0f);
 
     const InT* row[kRows];
     for (int64_t i = 0; i < kRows; ++i) {
@@ -788,6 +801,12 @@ inline void dwconv_3x3_2v_masked_topbot(bool top_ok, bool bot_ok, T* out_rows, c
             const V v6 = v_set1(out_rows, 6.0f);                                             \
             v_store(dst, v_min(v_max(a##R##0, v0), v6));                                     \
             v_store(dst + kL, v_min(v_max(a##R##1, v0), v6));                                \
+        } else if constexpr (ACT == kStoreHardSwish) {                                       \
+            v_store(dst, v_hard_swish(a##R##0, hs_zero, hs_three, hs_six, hs_scale));        \
+            v_store(dst + kL, v_hard_swish(a##R##1, hs_zero, hs_three, hs_six, hs_scale));   \
+        } else if constexpr (ACT == kStoreSilu) {                                            \
+            v_store(dst, v_silu(a##R##0, silu_one));                                         \
+            v_store(dst + kL, v_silu(a##R##1, silu_one));                                    \
         } else {                                                                             \
             V x0 = a##R##0;                                                                  \
             V x1 = a##R##1;                                                                  \
@@ -825,6 +844,11 @@ inline void dwconv_5x5_2v_4row(T* out_rows, const T* in_img, const T* w_tap0,
 
     const V vb0 = bias_vec ? v_load(bias_vec) : v_zero(out_rows);
     const V vb1 = bias_vec ? v_load(bias_vec + kL) : v_zero(out_rows);
+    [[maybe_unused]] const V hs_zero = v_zero(out_rows);
+    [[maybe_unused]] const V hs_three = v_set1(out_rows, 3.0f);
+    [[maybe_unused]] const V hs_six = v_set1(out_rows, 6.0f);
+    [[maybe_unused]] const V hs_scale = v_set1(out_rows, epilogue.beta / 6.0f);
+    [[maybe_unused]] const V silu_one = v_set1(out_rows, 1.0f);
 
     const InT* row[kRows];
     const int64_t ih_base = p.oh * SH - p.PH;
@@ -1027,10 +1051,12 @@ inline bool dwconv_5x5_2v(T* out_rows, const T* in_img, const T* w_tap0, const T
             epilogue.min_clip == -std::numeric_limits<float>::infinity() &&
             epilogue.max_clip == std::numeric_limits<float>::infinity();
         const DwStore act =
-            !nnops::epilogue_is_active(epilogue)                   ? kStorePlain :
-            (plain && epilogue.type == EpilogueActivateType::Relu)  ? kStoreRelu :
-            (plain && epilogue.type == EpilogueActivateType::Relu6) ? kStoreRelu6 :
-                                                                      kStoreEpilogue;
+            !nnops::epilogue_is_active(epilogue)                        ? kStorePlain :
+            (plain && epilogue.type == EpilogueActivateType::Relu)      ? kStoreRelu :
+            (plain && epilogue.type == EpilogueActivateType::Relu6)     ? kStoreRelu6 :
+            (plain && epilogue.type == EpilogueActivateType::HardSwish) ? kStoreHardSwish :
+            (plain && epilogue.type == EpilogueActivateType::Silu)      ? kStoreSilu :
+                                                                          kStoreEpilogue;
         const int ti = static_cast<int>(top);
         const int bi = static_cast<int>(bot);
         switch (act) {
@@ -1045,6 +1071,15 @@ inline bool dwconv_5x5_2v(T* out_rows, const T* in_img, const T* w_tap0, const T
         case kStoreRelu6:
             dwconv_5x5_2v_4row_dispatch<SH, kStoreRelu6>(ti, bi, out_rows, in_img, w_tap0,
                                                          bias_vec, p, epilogue, add_to, pre_act);
+            break;
+        case kStoreHardSwish:
+            dwconv_5x5_2v_4row_dispatch<SH, kStoreHardSwish>(ti, bi, out_rows, in_img, w_tap0,
+                                                             bias_vec, p, epilogue, add_to,
+                                                             pre_act);
+            break;
+        case kStoreSilu:
+            dwconv_5x5_2v_4row_dispatch<SH, kStoreSilu>(ti, bi, out_rows, in_img, w_tap0,
+                                                        bias_vec, p, epilogue, add_to, pre_act);
             break;
         default:
             dwconv_5x5_2v_4row_dispatch<SH, kStoreEpilogue>(ti, bi, out_rows, in_img, w_tap0,
@@ -1079,10 +1114,12 @@ inline void dwconv_3x3_2v(T* out_rows, const InT* in_img, const T* w_tap0,
                                epilogue.min_clip == -std::numeric_limits<float>::infinity() &&
                                epilogue.max_clip == std::numeric_limits<float>::infinity();
             const DwStore act =
-                !nnops::epilogue_is_active(epilogue)                    ? kStorePlain :
-                (plain && epilogue.type == EpilogueActivateType::Relu)  ? kStoreRelu :
-                (plain && epilogue.type == EpilogueActivateType::Relu6) ? kStoreRelu6 :
-                                                                          kStoreEpilogue;
+                !nnops::epilogue_is_active(epilogue)                         ? kStorePlain :
+                (plain && epilogue.type == EpilogueActivateType::Relu)       ? kStoreRelu :
+                (plain && epilogue.type == EpilogueActivateType::Relu6)      ? kStoreRelu6 :
+                (plain && epilogue.type == EpilogueActivateType::HardSwish)  ? kStoreHardSwish :
+                (plain && epilogue.type == EpilogueActivateType::Silu)       ? kStoreSilu :
+                                                                               kStoreEpilogue;
             switch (act) {
             case kStorePlain:
                 dwconv_3x3_2v_4row_topbot<SH, kStorePlain>(top_ok, bot_ok, out_rows, in_img,
@@ -1098,6 +1135,16 @@ inline void dwconv_3x3_2v(T* out_rows, const InT* in_img, const T* w_tap0,
                 dwconv_3x3_2v_4row_topbot<SH, kStoreRelu6>(top_ok, bot_ok, out_rows, in_img,
                                                            w_tap0, bias_vec, p, epilogue, add_to,
                                                            pre_act);
+                break;
+            case kStoreHardSwish:
+                dwconv_3x3_2v_4row_topbot<SH, kStoreHardSwish>(top_ok, bot_ok, out_rows, in_img,
+                                                               w_tap0, bias_vec, p, epilogue,
+                                                               add_to, pre_act);
+                break;
+            case kStoreSilu:
+                dwconv_3x3_2v_4row_topbot<SH, kStoreSilu>(top_ok, bot_ok, out_rows, in_img,
+                                                          w_tap0, bias_vec, p, epilogue, add_to,
+                                                          pre_act);
                 break;
             default:
                 dwconv_3x3_2v_4row_topbot<SH, kStoreEpilogue>(top_ok, bot_ok, out_rows, in_img,

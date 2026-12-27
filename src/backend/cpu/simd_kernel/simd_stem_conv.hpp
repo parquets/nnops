@@ -450,7 +450,7 @@ void stem_conv_row(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T* N
                                                 DW, IW, fast, clamp, hlo, hhi);
                 }
             }
-            for (; oc0 < OC; oc0 += 16) {
+            for (; oc0 + 16 <= OC; oc0 += 16) {
                 if constexpr (IC == 4) {
                     stem_pass_h<T, IC, K, 2, 8>(orow, rows, w, bias, OC, oc0, ow0, px, SW, PW,
                                                 DW, IW, fast, clamp, hlo, hhi);
@@ -459,8 +459,18 @@ void stem_conv_row(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T* N
                                                 DW, IW, fast, clamp, hlo, hhi);
                 }
             }
+            if (oc0 < OC) {
+                // The native f16 route admits an 8-channel tail (e.g. 24).
+                if constexpr (IC == 4) {
+                    stem_pass_h<T, IC, K, 1, 8>(orow, rows, w, bias, OC, oc0, ow0, px, SW, PW,
+                                                DW, IW, fast, clamp, hlo, hhi);
+                } else {
+                    stem_pass_h<T, IC, K, 1, 4>(orow, rows, w, bias, OC, oc0, ow0, px, SW, PW,
+                                                DW, IW, fast, clamp, hlo, hhi);
+                }
+            }
         } else {
-            for (int64_t oc0 = 0; oc0 < OC; oc0 += 2 * L) {
+            for (int64_t oc0 = 0; oc0 + 2 * L <= OC; oc0 += 2 * L) {
                 const simd::v_f32x8 b0 = bias ? stem_load_oc(bias + oc0) : simd::v_zero_f32x8();
                 const simd::v_f32x8 b1 = bias ? stem_load_oc(bias + oc0 + L) : simd::v_zero_f32x8();
                 simd::v_f32x8 acc[4][2] = {{b0, b1}, {b0, b1}, {b0, b1}, {b0, b1}};

@@ -638,15 +638,25 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         // an SME machine the same geometry runs the GEMM and still packs. The
         // int8 twin answers the same way.
         const int64_t ks = attrs.kernel_size[0];
-        const bool epi_pass =
-            attrs.epilogue.type != EpilogueActivateType::None &&
-            !(!attrs.add_to && (attrs.epilogue.type == EpilogueActivateType::Relu ||
-                                attrs.epilogue.type == EpilogueActivateType::Relu6));
+        // Any fp epilogue rides the row pass after the direct kernel; only the
+        // quantized round trip / clip stages are outside the fp stem contract.
+        const bool ep_ok =
+            attrs.epilogue.quant == EpilogueQuantType::None &&
+            attrs.epilogue.qdq_scale <= 0.0f;
+#if defined(NNOPS_ARCH_AARCH64)
+        // The native f16 arm carries an 8-channel tail; f32 and the staged f16
+        // path still write 16-channel blocks.
+        const bool oc_ok =
+            (weight.data_type() == DataType::f16) ? (weight.shape(3) >= 16 && weight.shape(3) % 8 == 0)
+                                                  : (weight.shape(3) % 16 == 0);
+#else
+        const bool oc_ok = weight.shape(3) % 16 == 0;
+#endif
         const bool stem_geo =
             is_channel_last_weight(weight.layout()) && attrs.groups == 1 &&
             (weight.data_type() == DataType::f32 || weight.data_type() == DataType::f16) &&
-            weight.shape(2) <= 4 && weight.shape(3) % 16 == 0 && ks == attrs.kernel_size[1] &&
-            ks >= 3 && ks <= 7 && (ks & 1) && !attrs.add_to && !epi_pass;
+            weight.shape(2) <= 4 && oc_ok && ks == attrs.kernel_size[1] &&
+            ks >= 3 && ks <= 7 && (ks & 1) && !attrs.add_to && ep_ok;
         const bool i8_stem_geo = backend::cpu::conv_i8_stem_geometry(attrs, weight);
 
         const TensorDesc d = backend::cpu::conv_packed_weight_desc(attrs, weight.desc());

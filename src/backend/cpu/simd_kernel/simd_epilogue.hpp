@@ -721,6 +721,46 @@ inline void apply_epilogue_row(T* dst, const T* src, int64_t n, const T* bias, i
     }
 }
 
+/// A specialized in-place activation pass for the two f16-heavy epilogues.
+/// Hoisting the constants and unrolling two vectors per iteration removes the
+/// per-vector switch/dispatch that dominated the f16 pass (the vector is only
+/// 8 lanes wide either way, so that overhead did not shrink with the dtype).
+template <class T, EpilogueActivateType ACT>
+inline void epilogue_inplace_fast(int M, int N, T* data, int ld,
+                                  const Epilogue& ep) noexcept
+{
+    constexpr int L = simd_lane_for<T>;
+    const T* const tag = data;
+    const auto vzero = v_zero(tag);
+    const auto v3 = v_set1(tag, 3.0f);
+    const auto v6 = v_set1(tag, 6.0f);
+    const auto vscale = v_set1(tag, ep.beta / 6.0f);
+    const auto vone = v_set1(tag, 1.0f);
+    const auto op = [&](auto x) {
+        if constexpr (ACT == EpilogueActivateType::HardSwish) {
+            return v_hard_swish(x, vzero, v3, v6, vscale);
+        } else {
+            return v_silu(x, vone);
+        }
+    };
+    for (int m = 0; m < M; ++m) {
+        T* row = data + m * ld;
+        int n = 0;
+        for (; n + 2 * L <= N; n += 2 * L) {
+            const auto a = v_load(row + n);
+            const auto b = v_load(row + n + L);
+            v_store(row + n, op(a));
+            v_store(row + n + L, op(b));
+        }
+        for (; n + L <= N; n += L) {
+            v_store(row + n, op(v_load(row + n)));
+        }
+        for (; n < N; ++n) {
+            s_store(&row[n], nnops::apply_epilogue(ep, s_load(&row[n])));
+        }
+    }
+}
+
 /// data = epilogue(data + bias) + add_src, in place over an M×N row-major tile.
 /// `add_src` is dense M×N (row stride N), added after the activation — how the
 /// Conv2D residual fuses into the same write-back pass.
@@ -729,6 +769,22 @@ void epilogue_inplace(int M, int N, T* data, int ld, const T* bias, const Epilog
                       const T* add_src = nullptr, bool add_to = false)
 {
     constexpr int L = simd_lane_for<T>;
+    {
+        constexpr float kInf = std::numeric_limits<float>::infinity();
+        if (bias == nullptr && add_src == nullptr && epilogue.qdq_scale <= 0.0f &&
+            epilogue.quant == nnops::EpilogueQuantType::None &&
+            epilogue.min_clip == -kInf && epilogue.max_clip == kInf) {
+            if (epilogue.type == EpilogueActivateType::HardSwish) {
+                epilogue_inplace_fast<T, EpilogueActivateType::HardSwish>(M, N, data, ld,
+                                                                          epilogue);
+                return;
+            }
+            if (epilogue.type == EpilogueActivateType::Silu) {
+                epilogue_inplace_fast<T, EpilogueActivateType::Silu>(M, N, data, ld, epilogue);
+                return;
+            }
+        }
+    }
 
     for (int m = 0; m < M; ++m) {
         T* row = data + m * ld;
