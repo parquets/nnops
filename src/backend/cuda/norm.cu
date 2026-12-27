@@ -795,15 +795,33 @@ __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__
         const int64_t yb = n * w.out_n_step + c_start * w.out_c_step;
 
         // A group is channels_per_group channel planes: the channel step and the
-        // spatial walk keep NHWC and Dense on the same two offsets.
+        // spatial walk keep NHWC and Dense on the same two offsets. The loop
+        // walks channel-within-group fastest so a NHWC group's channel entries
+        // (cpg contiguous elements per pixel) are coalesced across adjacent
+        // threads instead of striding by the full channel count.
+        const int64_t step = int64_t(blockDim.x);
+        const int64_t step_p = step / cpg;
+        const int64_t step_k = step - step_p * cpg;
+        int64_t p0 = int64_t(threadIdx.x) / cpg;
+        int64_t k0 = int64_t(threadIdx.x) - p0 * cpg;
+
         float sum = 0.0f;
         float sum_sq = 0.0f;
-        for (int64_t e = threadIdx.x; e < per_group; e += blockDim.x) {
-            const int64_t k = e / spatial;
-            const int64_t p = e - k * spatial;
-            const float v = s_load(&x[xb + k * w.c_step + axis_group_offset(p, w.sp)]);
-            sum += v;
-            sum_sq += v * v;
+        {
+            int64_t p = p0;
+            int64_t k = k0;
+            for (int64_t e = threadIdx.x; e < per_group; e += step) {
+                const float v =
+                    s_load(&x[xb + k * w.c_step + axis_group_offset(p, w.sp)]);
+                sum += v;
+                sum_sq += v * v;
+                p += step_p;
+                k += step_k;
+                if (k >= cpg) {
+                    k -= cpg;
+                    ++p;
+                }
+            }
         }
         block_sums2(sum, sum_sq, smem);
 
@@ -814,24 +832,33 @@ __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__
         }
         const float inv_std = rsqrtf(var + eps);
 
-        for (int64_t e = threadIdx.x; e < per_group; e += blockDim.x) {
-            const int64_t k = e / spatial;
-            const int64_t p = e - k * spatial;
-            const int64_t c = c_start + k;
-            float scale_c = 1.0f;
-            float bias_c = 0.0f;
-            if constexpr (HasAffine) {
-                scale_c = s_load(&scale[c]);
-            }
-            if constexpr (HasBias) {
-                bias_c = s_load(&bias[c]);
-            }
+        {
+            int64_t p = p0;
+            int64_t k = k0;
+            for (int64_t e = threadIdx.x; e < per_group; e += step) {
+                const int64_t c = c_start + k;
+                float scale_c = 1.0f;
+                float bias_c = 0.0f;
+                if constexpr (HasAffine) {
+                    scale_c = s_load(&scale[c]);
+                }
+                if constexpr (HasBias) {
+                    bias_c = s_load(&bias[c]);
+                }
 
-            const int64_t xe = xb + k * w.c_step + axis_group_offset(p, w.sp);
-            float v = (s_load(&x[xe]) - mean) * inv_std * scale_c + bias_c;
-            v = norm_epilogue_apply(ep, v, c);
-            const int64_t oe = yb + k * w.out_c_step + axis_group_offset(p, w.out_sp);
-            s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
+                const int64_t xe = xb + k * w.c_step + axis_group_offset(p, w.sp);
+                float v = (s_load(&x[xe]) - mean) * inv_std * scale_c + bias_c;
+                v = norm_epilogue_apply(ep, v, c);
+                const int64_t oe =
+                    yb + k * w.out_c_step + axis_group_offset(p, w.out_sp);
+                s_store(&y[oe], add_to ? s_load(&y[oe]) + v : v);
+                p += step_p;
+                k += step_k;
+                if (k >= cpg) {
+                    k -= cpg;
+                    ++p;
+                }
+            }
         }
     }
 }
