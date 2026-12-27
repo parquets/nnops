@@ -176,12 +176,14 @@ i8_store4q(TOut* dst, int32x4_t v, float32x4_t vscale, int32x4_t vbias, int32x4_
             k = vminq_s32(k, vdupq_n_s32(tail->qdq_max));
             f = vmulq_f32(vcvtq_f32_s32(vsubq_s32(k, z)), vdupq_n_f32(tail->qdq_scale));
         }
-        float32x4_t d = vaddq_f32(
+        // The final code is an integer: round the scaled value, add the
+        // destination zero point, then clamp to the folded clip/relu code
+        // range (out_lo/out_hi are already within the storage range).
+        q = vaddq_s32(
             vcvtnq_s32_f32(vmulq_f32(f, vdupq_n_f32(tail->inv_out_scale))),
-            vcvtq_f32_s32(vdupq_n_s32(tail->out_zp)));
-        d = vminq_f32(vmaxq_f32(d, vdupq_n_f32(static_cast<float>(tail->out_lo))),
-                      vdupq_n_f32(static_cast<float>(tail->out_hi)));
-        q = vcvtnq_s32_f32(d);
+            vdupq_n_s32(tail->out_zp));
+        q = vminq_s32(vmaxq_s32(q, vdupq_n_s32(tail->out_lo)),
+                      vdupq_n_s32(tail->out_hi));
     } else {
         q = vqaddq_s32(vcvtnq_s32_f32(f), vzp);
     }
@@ -225,12 +227,11 @@ i8_store4q_lanes(TOut* dst, int live, int32x4_t v, float32x4_t vscale, int32x4_t
             k = vminq_s32(k, vdupq_n_s32(tail->qdq_max));
             f = vmulq_f32(vcvtq_f32_s32(vsubq_s32(k, z)), vdupq_n_f32(tail->qdq_scale));
         }
-        float32x4_t d = vaddq_f32(
+        q = vaddq_s32(
             vcvtnq_s32_f32(vmulq_f32(f, vdupq_n_f32(tail->inv_out_scale))),
-            vcvtq_f32_s32(vdupq_n_s32(tail->out_zp)));
-        d = vminq_f32(vmaxq_f32(d, vdupq_n_f32(static_cast<float>(tail->out_lo))),
-                      vdupq_n_f32(static_cast<float>(tail->out_hi)));
-        q = vcvtnq_s32_f32(d);
+            vdupq_n_s32(tail->out_zp));
+        q = vminq_s32(vmaxq_s32(q, vdupq_n_s32(tail->out_lo)),
+                      vdupq_n_s32(tail->out_hi));
     } else {
         q = vqaddq_s32(vcvtnq_s32_f32(f), vzp);
     }
