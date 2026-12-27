@@ -223,7 +223,7 @@ Status activation_quant_impl(const ActivationAttributes& attrs, TensorView& outp
         xq.zero_point == oq.zero_point) {
         const int64_t numel = x.numel();
         if (numel == 0) {
-            return Status::ok();
+            return Status::ok;
         }
         const int32_t zp = xq.zero_point;
         const int64_t workers = std::max<int64_t>(1, ctx.cpu.thread_count());
