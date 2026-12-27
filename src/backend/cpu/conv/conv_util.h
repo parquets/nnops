@@ -164,6 +164,9 @@ inline int64_t conv_strip_cols(int64_t in_rows, int64_t channels, int64_t esz, i
         return ow;
     }
     const int64_t w = (cols - (kw - 1) * dw) / sw;
+    if (ow <= 16) {
+        return ow;
+    }
     return std::clamp<int64_t>(w & ~int64_t{15}, 16, ow);
 }
 
