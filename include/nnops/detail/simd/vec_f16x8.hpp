@@ -49,6 +49,7 @@
   using arch::neon::v_reduce_min;
   using arch::neon::v_f16x8x2_t;
   using arch::neon::v_deinterleave_f16x8;
+  using arch::neon::v_interleave_f16x8;
   using arch::neon::v_load_even_f16x8;
   using arch::neon::v_load_odd_f16x8;
   using arch::neon::v_load_stride2_even_f16x8;
@@ -106,6 +107,7 @@
   using arch::sse::v_reduce_min;
   using arch::sse::v_f16x8x2_t;
   using arch::sse::v_deinterleave_f16x8;
+  using arch::sse::v_interleave_f16x8;
   using arch::sse::v_load_even_f16x8;
   using arch::sse::v_load_odd_f16x8;
   using arch::sse::v_load_stride2_even_f16x8;
@@ -145,6 +147,7 @@
   using arch::scalar::v_reduce_min;
   using arch::scalar::v_f16x8x2_t;
   using arch::scalar::v_deinterleave_f16x8;
+  using arch::scalar::v_interleave_f16x8;
   using arch::scalar::v_load_even_f16x8;
   using arch::scalar::v_load_odd_f16x8;
   using arch::scalar::v_load_stride2_even_f16x8;

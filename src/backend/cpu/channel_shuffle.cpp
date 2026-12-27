@@ -165,9 +165,9 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
     }
 
     // Channel-last, two groups: the output interleaves two contiguous channel
-    // runs, which is a zip of the half vectors. Only f32 has the interleave
-    // primitive; other dtypes take the scalar walk below.
-    if constexpr (std::is_same_v<T, float>) {
+    // runs, which is a zip of the half vectors. f32 and f16 have the
+    // interleave primitive; other dtypes take the scalar walk below.
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
         if (attrs.groups == 2 && channels % 2 == 0) {
             const int64_t per = channels / 2;
             Segment a_seg;
@@ -210,7 +210,8 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
 
         // Four groups: output channel 4k+j reads group j at offset k, a 4x4
         // transpose per four offsets when each group's source range sits in one
-        // input segment.
+        // input segment. The 4x4 transpose is f32-only.
+        if constexpr (std::is_same_v<T, float>) {
         if (attrs.groups == 4 && channels % 4 == 0) {
             const int64_t per = channels / 4;
             Segment seg[4];
@@ -268,6 +269,7 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
                 });
                 return;
             }
+        }
         }
     }
 

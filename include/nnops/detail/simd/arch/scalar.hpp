@@ -618,6 +618,13 @@ inline v_f32x8x2_t v_deinterleave_f32x8(const float* src) {
                      src[9], src[11],src[13],src[15])};
 }
 
+inline v_f16x8x2_t v_interleave_f16x8(v_f16x8 a, v_f16x8 b) {
+    v_f16x8 lo(a.bits[0], b.bits[0], a.bits[1], b.bits[1],
+               a.bits[2], b.bits[2], a.bits[3], b.bits[3]);
+    v_f16x8 hi(a.bits[4], b.bits[4], a.bits[5], b.bits[5],
+               a.bits[6], b.bits[6], a.bits[7], b.bits[7]);
+    return {lo, hi};
+}
 inline v_f16x8x2_t v_deinterleave_f16x8(const uint16_t* src) {
     return {v_f16x8(src[0], src[2], src[4], src[6],
                      src[8], src[10],src[12],src[14]),

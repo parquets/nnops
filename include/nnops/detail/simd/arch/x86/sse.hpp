@@ -571,6 +571,10 @@ struct v_f16x8x2_t { v_f16x8 even; v_f16x8 odd; };
 
 /// @brief Load 16 contiguous f16s, return {h0,h2,...,h14}, {h1,h3,...,h15}.
 /// Widens to f32, deinterleaves with the UNPCK cascade, narrows back.
+inline v_f16x8x2_t v_interleave_f16x8(v_f16x8 a, v_f16x8 b) {
+    return {v_f16x8(_mm_unpacklo_epi16(a.val, b.val)),
+            v_f16x8(_mm_unpackhi_epi16(a.val, b.val))};
+}
 inline v_f16x8x2_t v_deinterleave_f16x8(const uint16_t* src) {
     __m256 flo = _mm256_cvtph_ps(
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
