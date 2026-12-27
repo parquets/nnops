@@ -39,6 +39,8 @@
 #include "backend/cuda/matmul/matmul_op.cuh"
 #include "backend/cuda/matmul/quant_rows.cuh"
 
+#include <cooperative_groups.h>
+
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -224,6 +226,472 @@ template <class T, PhaseKind Kind> __global__ void recurrent_step_kernel(StepPar
         s_store(hn_row + h, v);
         if (y_row != nullptr) {
             s_store(y_row + h, v);
+        }
+    }
+}
+
+// =========================================================================
+//  Fused persistent timeline
+// =========================================================================
+
+/// One block owns one batch row's whole recurrent timeline. The hidden (and
+/// cell) state lives in shared memory, every timestep's recurrent product is a
+/// warp-dot over the shared state and the caller's R rows, and the gate math
+/// updates the state in place. The old route launched a dense GEMM plus a step
+/// kernel per timestep (and twice that for GRU without linear_before_reset);
+/// for a 50-step bidirectional LSTM that is two hundred launches of tiny work.
+/// A fused timeline is one launch per direction (per projection chunk), so the
+/// sequential latency is the arithmetic and the R stream, not the launch floor.
+enum class FusedKind : uint8_t { Rnn, Lstm, GruLbr, GruBase };
+
+template <class T> struct FusedParams {
+    const T* proj = nullptr; ///< chunk base: [nrows][batch][gate_row]
+    const T* r = nullptr;    ///< this direction's [gate_row][r_ld]
+    int64_t r_ld = 0;
+    const T* wb = nullptr; ///< this direction's input bias, or null
+    const T* rb = nullptr; ///< this direction's recurrent bias, or null
+    const T* h_in = nullptr;
+    int64_t h_in_ld = 0;
+    const T* c_in = nullptr; ///< LSTM only
+    int64_t c_in_ld = 0;
+    T* h_out = nullptr; ///< dense [batch][hidden] scratch carrying state across chunks
+    T* c_out = nullptr;
+    const int32_t* seq_len = nullptr;
+    T* y = nullptr;
+    int64_t y_ld = 0;
+    int64_t batch = 0, hidden = 0, gate_row = 0;
+    int64_t directions = 1, dir = 0;
+    int64_t t0 = 0, nrows = 0;
+    int fwd = 1;
+    float clip = 0.0f;
+    int act_f = 0, act_g = 1, act_h = 1;
+    float alpha_f = 0.0f, alpha_g = 0.0f, alpha_h = 0.0f;
+    int input_forget = 0;
+};
+
+/// `rows` dot products of the shared vector `vec` against rows of `rbase`.
+/// One warp owns one row, so the R loads are contiguous across lanes and the
+/// shared vector is broadcast-free bank access; the result is rounded to T
+/// into `rec`, matching the dense GEMM's T output before the gate pass.
+template <class T>
+__device__ inline void fused_warp_dot_rows(const T* __restrict__ vec,
+                                           const T* __restrict__ rbase, int64_t r_ld,
+                                           int64_t rows, int64_t hidden, T* __restrict__ rec)
+{
+    const int64_t warp = int64_t(threadIdx.x) >> 5;
+    const int64_t lane = int64_t(threadIdx.x) & 31;
+    const int64_t nwarps = int64_t(blockDim.x) >> 5;
+    for (int64_t n = warp; n < rows; n += nwarps) {
+        const T* const row = rbase + n * r_ld;
+        float sum = 0.0f;
+        for (int64_t k = lane; k < hidden; k += 32) {
+            sum += s_load(vec + k) * s_load(row + k);
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            s_store(rec + n, sum);
+        }
+    }
+}
+
+template <class T, FusedKind Kind>
+__global__ void recurrent_fused_kernel(FusedParams<T> s)
+{
+    extern __shared__ unsigned char smem[];
+    const int64_t b = int64_t(blockIdx.x);
+    constexpr int64_t kGates = Kind == FusedKind::Rnn    ? 1
+                               : Kind == FusedKind::Lstm ? 4
+                                                         : 3;
+    const int64_t H = s.hidden;
+    T* const h_a = reinterpret_cast<T*>(smem);
+    T* const h_b = h_a + H;
+    int64_t off = 2 * H;
+    T* c_a = nullptr;
+    T* c_b = nullptr;
+    if constexpr (Kind == FusedKind::Lstm) {
+        c_a = reinterpret_cast<T*>(smem) + off;
+        c_b = c_a + H;
+        off += 2 * H;
+    }
+    T* const rec = reinterpret_cast<T*>(smem) + off;
+    off += kGates * H;
+    T* zb = nullptr;
+    T* aux = nullptr;
+    if constexpr (Kind == FusedKind::GruBase) {
+        zb = reinterpret_cast<T*>(smem) + off;
+        aux = zb + H;
+        off += 2 * H;
+    }
+    (void)off;
+
+    for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+        s_store(h_a + h, s.h_in != nullptr ? s_load(s.h_in + b * s.h_in_ld + h) : 0.0f);
+        if constexpr (Kind == FusedKind::Lstm) {
+            s_store(c_a + h, s.c_in != nullptr ? s_load(s.c_in + b * s.c_in_ld + h) : 0.0f);
+        }
+    }
+    __syncthreads();
+
+    T* hp = h_a;
+    T* hn = h_b;
+    T* cp = c_a;
+    T* cn = c_b;
+
+    for (int64_t i = 0; i < s.nrows; ++i) {
+        const int64_t t = s.fwd ? (s.t0 + i) : (s.t0 + s.nrows - 1 - i);
+        const bool active = s.seq_len == nullptr || t < s.seq_len[b];
+        T* const yrow =
+            s.y != nullptr ? s.y + ((t * s.directions + s.dir) * s.batch + b) * s.y_ld
+                           : nullptr;
+        if (!active) {
+            if (yrow != nullptr) {
+                for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                    s_store(yrow + h, 0.0f);
+                }
+            }
+            continue;
+        }
+        const int64_t local = t - s.t0;
+        const T* const proj = s.proj + (local * s.batch + b) * s.gate_row;
+
+        if constexpr (Kind == FusedKind::Rnn) {
+            fused_warp_dot_rows<T>(hp, s.r, s.r_ld, H, H, rec);
+            __syncthreads();
+            for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                const float pre =
+                    s_load(proj + h) + s_load(rec + h) +
+                    (s.wb != nullptr ? s_load(s.wb + h) : 0.0f) +
+                    (s.rb != nullptr ? s_load(s.rb + h) : 0.0f);
+                const float v =
+                    rnn_act(rnn_clip(pre, s.clip), s.act_g, s.alpha_g);
+                s_store(hn + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        } else if constexpr (Kind == FusedKind::Lstm) {
+            fused_warp_dot_rows<T>(hp, s.r, s.r_ld, 4 * H, H, rec);
+            __syncthreads();
+            for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                const auto pre = [&](int64_t g) {
+                    const int64_t at = g * H + h;
+                    return s_load(proj + at) + s_load(rec + at) +
+                           (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                           (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                };
+                const float vi =
+                    rnn_act(rnn_clip(pre(0), s.clip), s.act_f, s.alpha_f);
+                const float vo =
+                    rnn_act(rnn_clip(pre(1), s.clip), s.act_f, s.alpha_f);
+                const float vf =
+                    s.input_forget
+                        ? 1.0f - vi
+                        : rnn_act(rnn_clip(pre(2), s.clip), s.act_f, s.alpha_f);
+                const float vc =
+                    rnn_act(rnn_clip(pre(3), s.clip), s.act_g, s.alpha_g);
+                const float cell = vf * s_load(cp + h) + vi * vc;
+                s_store(cn + h, cell);
+                const float v = vo * rnn_act(cell, s.act_h, s.alpha_h);
+                s_store(hn + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        } else if constexpr (Kind == FusedKind::GruLbr) {
+            fused_warp_dot_rows<T>(hp, s.r, s.r_ld, 3 * H, H, rec);
+            __syncthreads();
+            for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                const auto pre = [&](int64_t g) {
+                    const int64_t at = g * H + h;
+                    return s_load(proj + at) + s_load(rec + at) +
+                           (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                           (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                };
+                const float z =
+                    rnn_act(rnn_clip(pre(0), s.clip), s.act_f, s.alpha_f);
+                const float r =
+                    rnn_act(rnn_clip(pre(1), s.clip), s.act_f, s.alpha_f);
+                const int64_t at = 2 * H + h;
+                const float ph =
+                    s_load(proj + at) + (s.wb != nullptr ? s_load(s.wb + at) : 0.0f);
+                const float rh =
+                    s_load(rec + at) + (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                const float vh =
+                    rnn_act(rnn_clip(ph + r * rh, s.clip), s.act_g, s.alpha_g);
+                const float v = z * s_load(hp + h) + (1.0f - z) * vh;
+                s_store(hn + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        } else {
+            fused_warp_dot_rows<T>(hp, s.r, s.r_ld, 2 * H, H, rec);
+            __syncthreads();
+            for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                const auto pre = [&](int64_t g) {
+                    const int64_t at = g * H + h;
+                    return s_load(proj + at) + s_load(rec + at) +
+                           (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                           (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                };
+                const float z =
+                    rnn_act(rnn_clip(pre(0), s.clip), s.act_f, s.alpha_f);
+                const float r =
+                    rnn_act(rnn_clip(pre(1), s.clip), s.act_f, s.alpha_f);
+                s_store(zb + h, z);
+                s_store(aux + h, r * s_load(hp + h));
+            }
+            __syncthreads();
+            fused_warp_dot_rows<T>(aux, s.r + 2 * H * s.r_ld, s.r_ld, H, H, rec);
+            __syncthreads();
+            for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+                const int64_t at = 2 * H + h;
+                const float pre =
+                    s_load(proj + at) + s_load(rec + h) +
+                    (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                    (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                const float vh =
+                    rnn_act(rnn_clip(pre, s.clip), s.act_g, s.alpha_g);
+                const float z = s_load(zb + h);
+                const float v = z * s_load(hp + h) + (1.0f - z) * vh;
+                s_store(hn + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        }
+        __syncthreads();
+        T* tmp = hp;
+        hp = hn;
+        hn = tmp;
+        if constexpr (Kind == FusedKind::Lstm) {
+            tmp = cp;
+            cp = cn;
+            cn = tmp;
+        }
+    }
+
+    for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+        if (s.h_out != nullptr) {
+            s_store(s.h_out + b * H + h, s_load(hp + h));
+        }
+        if constexpr (Kind == FusedKind::Lstm) {
+            if (s.c_out != nullptr) {
+                s_store(s.c_out + b * H + h, s_load(cp + h));
+            }
+        }
+    }
+}
+
+// =========================================================================
+//  Fused persistent timeline across several SMs
+// =========================================================================
+
+/// The one-block timeline is launch-bound for tiny hidden sizes, but a wide
+/// gate row (a 256-unit bidirectional LSTM is 4·256 × 256 per timestep) wants
+/// the whole card. This variant splits the hidden axis across a cooperative
+/// grid: every block owns a slice of the hidden units, keeps its cell slice
+/// resident, streams only its slice of R, and meets the other slices once per
+/// timestep at a grid barrier through the shared hidden buffer. Only the
+/// one-phase kinds use it; the reset-before GRU's second phase needs the whole
+/// reset vector before its product.
+template <class T> struct FusedGridParams {
+    const T* proj = nullptr;
+    const T* r = nullptr;
+    int64_t r_ld = 0;
+    const T* wb = nullptr;
+    const T* rb = nullptr;
+    const T* h_in = nullptr;
+    int64_t h_in_ld = 0;
+    const T* c_in = nullptr;
+    int64_t c_in_ld = 0;
+    T* h_out = nullptr; ///< dense [batch][hidden]: also the pong buffer and final state
+    T* h_alt = nullptr; ///< dense [batch][hidden]: ping buffer
+    T* c_out = nullptr;
+    const int32_t* seq_len = nullptr;
+    T* y = nullptr;
+    int64_t y_ld = 0;
+    int64_t batch = 0, hidden = 0, gate_row = 0, h_blocks = 1;
+    int64_t directions = 1, dir = 0;
+    int64_t t0 = 0, nrows = 0;
+    int fwd = 1;
+    float clip = 0.0f;
+    int act_f = 0, act_g = 1, act_h = 1;
+    float alpha_f = 0.0f, alpha_g = 0.0f, alpha_h = 0.0f;
+    int input_forget = 0;
+};
+
+template <class T, FusedKind Kind>
+__global__ void recurrent_grid_kernel(FusedGridParams<T> s)
+{
+    extern __shared__ unsigned char smem[];
+    namespace cg = cooperative_groups;
+    cg::grid_group grid = cg::this_grid();
+
+    constexpr int64_t kGates = Kind == FusedKind::Rnn    ? 1
+                               : Kind == FusedKind::Lstm ? 4
+                                                         : 3;
+    const int64_t h_blocks = s.h_blocks;
+    const int64_t b = int64_t(blockIdx.x) / h_blocks;
+    const int64_t bi = int64_t(blockIdx.x) - b * h_blocks;
+    const int64_t H = s.hidden;
+    const int64_t h_begin = (bi * H) / h_blocks;
+    const int64_t h_end = ((bi + 1) * H) / h_blocks;
+    const int64_t h_count = h_end - h_begin;
+
+    T* const h_shared = reinterpret_cast<T*>(smem);
+    T* const rec = h_shared + H;
+    T* c_shared = nullptr;
+    if constexpr (Kind == FusedKind::Lstm) {
+        c_shared = rec + kGates * h_count;
+        for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+            const int64_t h = h_begin + lh;
+            s_store(c_shared + lh,
+                    s.c_in != nullptr ? s_load(s.c_in + b * s.c_in_ld + h) : 0.0f);
+        }
+    }
+
+    const int64_t warp = int64_t(threadIdx.x) >> 5;
+    const int64_t lane = int64_t(threadIdx.x) & 31;
+    const int64_t nwarps = int64_t(blockDim.x) >> 5;
+
+    for (int64_t i = 0; i < s.nrows; ++i) {
+        const int64_t t = s.fwd ? (s.t0 + i) : (s.t0 + s.nrows - 1 - i);
+        const bool active = s.seq_len == nullptr || t < s.seq_len[b];
+        const bool src_init = i == 0;
+        const bool src_alt = !src_init && (((i - 1) & 1) == 0);
+        const T* const h_src = src_init ? s.h_in : (src_alt ? s.h_alt : s.h_out);
+        const int64_t h_src_ld = src_init ? s.h_in_ld : H;
+        T* const h_dst = ((i & 1) == 0) ? s.h_alt : s.h_out;
+
+        for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+            s_store(h_shared + k,
+                    h_src != nullptr ? s_load(h_src + b * h_src_ld + k) : 0.0f);
+        }
+        __syncthreads();
+
+        T* const yrow =
+            s.y != nullptr ? s.y + ((t * s.directions + s.dir) * s.batch + b) * s.y_ld
+                           : nullptr;
+        if (!active) {
+            for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+                const int64_t h = h_begin + lh;
+                if (yrow != nullptr) {
+                    s_store(yrow + h, 0.0f);
+                }
+                s_store(h_dst + b * H + h,
+                        h_src != nullptr ? s_load(h_src + b * h_src_ld + h) : 0.0f);
+            }
+            grid.sync();
+            continue;
+        }
+
+        const int64_t local = t - s.t0;
+        const T* const proj = s.proj + (local * s.batch + b) * s.gate_row;
+
+        const int64_t rows = kGates * h_count;
+        for (int64_t n = warp; n < rows; n += nwarps) {
+            const int64_t g = n / h_count;
+            const int64_t lh = n - g * h_count;
+            const int64_t h = h_begin + lh;
+            const T* const row = s.r + (g * H + h) * s.r_ld;
+            float sum = 0.0f;
+            for (int64_t k = lane; k < H; k += 32) {
+                sum += s_load(h_shared + k) * s_load(row + k);
+            }
+            sum = warp_reduce_sum(sum);
+            if (lane == 0) {
+                s_store(rec + n, sum);
+            }
+        }
+        __syncthreads();
+
+        if constexpr (Kind == FusedKind::Rnn) {
+            for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+                const int64_t h = h_begin + lh;
+                const float pre =
+                    s_load(proj + h) + s_load(rec + lh) +
+                    (s.wb != nullptr ? s_load(s.wb + h) : 0.0f) +
+                    (s.rb != nullptr ? s_load(s.rb + h) : 0.0f);
+                const float v =
+                    rnn_act(rnn_clip(pre, s.clip), s.act_g, s.alpha_g);
+                s_store(h_dst + b * H + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        } else if constexpr (Kind == FusedKind::Lstm) {
+            for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+                const int64_t h = h_begin + lh;
+                const auto pre = [&](int64_t g) {
+                    const int64_t at = g * H + h;
+                    return s_load(proj + at) + s_load(rec + g * h_count + lh) +
+                           (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                           (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                };
+                const float vi =
+                    rnn_act(rnn_clip(pre(0), s.clip), s.act_f, s.alpha_f);
+                const float vo =
+                    rnn_act(rnn_clip(pre(1), s.clip), s.act_f, s.alpha_f);
+                const float vf =
+                    s.input_forget
+                        ? 1.0f - vi
+                        : rnn_act(rnn_clip(pre(2), s.clip), s.act_f, s.alpha_f);
+                const float vc =
+                    rnn_act(rnn_clip(pre(3), s.clip), s.act_g, s.alpha_g);
+                const float cell = vf * s_load(c_shared + lh) + vi * vc;
+                s_store(c_shared + lh, cell);
+                const float v = vo * rnn_act(cell, s.act_h, s.alpha_h);
+                s_store(h_dst + b * H + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        } else { // GruLbr
+            for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+                const int64_t h = h_begin + lh;
+                const auto pre = [&](int64_t g) {
+                    const int64_t at = g * H + h;
+                    return s_load(proj + at) + s_load(rec + g * h_count + lh) +
+                           (s.wb != nullptr ? s_load(s.wb + at) : 0.0f) +
+                           (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                };
+                const float z =
+                    rnn_act(rnn_clip(pre(0), s.clip), s.act_f, s.alpha_f);
+                const float r =
+                    rnn_act(rnn_clip(pre(1), s.clip), s.act_f, s.alpha_f);
+                const int64_t at = 2 * H + h;
+                const float ph =
+                    s_load(proj + at) + (s.wb != nullptr ? s_load(s.wb + at) : 0.0f);
+                const float rh =
+                    s_load(rec + 2 * h_count + lh) +
+                    (s.rb != nullptr ? s_load(s.rb + at) : 0.0f);
+                const float vh =
+                    rnn_act(rnn_clip(ph + r * rh, s.clip), s.act_g, s.alpha_g);
+                const float v = z * s_load(h_shared + h) + (1.0f - z) * vh;
+                s_store(h_dst + b * H + h, v);
+                if (yrow != nullptr) {
+                    s_store(yrow + h, v);
+                }
+            }
+        }
+        grid.sync();
+    }
+
+    // The host expects the final state in h_out (the pong buffer); after an
+    // odd number of steps it sits in h_alt. The last loop iteration ended in a
+    // grid barrier, so the copy is safe.
+    T* const final_h = ((s.nrows - 1) & 1) == 0 ? s.h_alt : s.h_out;
+    if (final_h != s.h_out) {
+        for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+            const int64_t h = h_begin + lh;
+            s_store(s.h_out + b * H + h, s_load(final_h + b * H + h));
+        }
+    }
+    if constexpr (Kind == FusedKind::Lstm) {
+        for (int64_t lh = threadIdx.x; lh < h_count; lh += blockDim.x) {
+            const int64_t h = h_begin + lh;
+            s_store(s.c_out + b * H + h, s_load(c_shared + lh));
         }
     }
 }
@@ -647,6 +1115,50 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
     const bool grn = gru && !lbr; // the two-phase GRU
     const bool concurrent =
         D == 2 && nnops::detail::cuda_rnn_serial.load(std::memory_order_relaxed) == 0;
+    // One block keeps a batch row's state resident for the whole chunk; the
+    // shared-state floor only leaves the dense per-step route for very small
+    // batches and hidden widths that fit the shared-memory budget.
+    const int64_t fused_shared_elems =
+        H * (2 + (lstm ? 2 : 0) + G + (grn ? 2 : 0));
+    const int64_t fused_shared_bytes = fused_shared_elems * esz;
+    // Fusing is a launch-overhead win for a short timeline and a small batch.
+    // A wide hidden with several batch rows is better left to the dense step
+    // GEMM, which reads R once per step for every row of the batch instead of
+    // once per batch block.
+    const bool use_fused = !quant && Tn > 0 && B <= 16 &&
+                           fused_shared_bytes <= kCudaSmemBudget &&
+                           !(B > 1 && H >= 128);
+
+    // A wide timeline can split its hidden axis over several SMs with a
+    // cooperative grid barrier per timestep. Keep the grid within one block per
+    // SM so every block is resident, and leave the reset-before GRU on the
+    // single-block route (its second phase needs the whole reset vector).
+    bool use_grid = false;
+    int64_t grid_h_blocks = 1;
+    int64_t grid_shared_bytes = 0;
+    if (use_fused && !grn && H >= 128) {
+        int dev = 0;
+        int sm_count = 0;
+        int coop = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) ==
+                cudaSuccess &&
+            coop != 0 &&
+            cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) ==
+                cudaSuccess &&
+            sm_count > 0) {
+            const int64_t desired =
+                std::min<int64_t>(16, std::max<int64_t>(1, H / 16));
+            const int64_t max_by_sm = sm_count / std::max<int64_t>(B, 1);
+            grid_h_blocks = std::min(desired, max_by_sm);
+            if (grid_h_blocks >= 2 && H / grid_h_blocks >= 16) {
+                const int64_t max_h = (H + grid_h_blocks - 1) / grid_h_blocks;
+                grid_shared_bytes =
+                    (H + G * max_h + (lstm ? max_h : 0)) * esz;
+                use_grid = grid_shared_bytes <= kCudaSmemBudget;
+            }
+        }
+    }
 
     // The projection buffer follows the CPU's L3 budget: a chunk is however many
     // timesteps keep [chunk·B, G·H] under the cap, plus the quantized route's
@@ -755,16 +1267,18 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
         T* c_prev = bu.c_a;
         T* c_next = bu.c_b;
 
-        init_state_kernel<T><<<state_blocks, kCudaBlockSize, 0, s>>>(
-            h_prev, init_h_ptr != nullptr ? init_h_ptr + d * B * init_h_ld : nullptr,
-            init_h_ld, H, state_total);
-        if (lstm) {
+        if (!use_fused) {
             init_state_kernel<T><<<state_blocks, kCudaBlockSize, 0, s>>>(
-                c_prev, init_c_ptr != nullptr ? init_c_ptr + d * B * init_c_ld : nullptr,
-                init_c_ld, H, state_total);
-        }
-        if (cudaGetLastError() != cudaSuccess) {
-            return Status::internal;
+                h_prev, init_h_ptr != nullptr ? init_h_ptr + d * B * init_h_ld : nullptr,
+                init_h_ld, H, state_total);
+            if (lstm) {
+                init_state_kernel<T><<<state_blocks, kCudaBlockSize, 0, s>>>(
+                    c_prev, init_c_ptr != nullptr ? init_c_ptr + d * B * init_c_ld : nullptr,
+                    init_c_ld, H, state_total);
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                return Status::internal;
+            }
         }
 
         const bool fwd = (D > 1) ? (d == 0) : (p.direction != RnnDirection::Reverse);
@@ -811,6 +1325,145 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                 if (!is_ok(st)) {
                     return st;
                 }
+            }
+
+            if (use_fused) {
+                FusedParams<T> fp;
+                fp.proj = bu.proj;
+                fp.r = r_dir;
+                fp.r_ld = r_ld;
+                fp.wb = wb_dir;
+                fp.rb = rb_dir;
+                if (ch == 0) {
+                    fp.h_in = init_h_ptr != nullptr
+                                  ? init_h_ptr + d * B * init_h_ld
+                                  : nullptr;
+                    fp.h_in_ld = init_h_ld;
+                    fp.c_in = (lstm && init_c_ptr != nullptr)
+                                  ? init_c_ptr + d * B * init_c_ld
+                                  : nullptr;
+                    fp.c_in_ld = init_c_ld;
+                } else {
+                    fp.h_in = bu.h_a;
+                    fp.h_in_ld = H;
+                    fp.c_in = lstm ? bu.c_a : nullptr;
+                    fp.c_in_ld = H;
+                }
+                fp.h_out = bu.h_a;
+                fp.c_out = lstm ? bu.c_a : nullptr;
+                fp.seq_len = seq_len;
+                fp.y = y_base;
+                fp.y_ld = y_ld;
+                fp.batch = B;
+                fp.hidden = H;
+                fp.gate_row = gate_row;
+                fp.directions = D;
+                fp.dir = d;
+                fp.t0 = t0;
+                fp.nrows = nrows;
+                fp.fwd = fwd ? 1 : 0;
+                fp.clip = p.clip;
+                fp.act_f = static_cast<int>(p.act_f);
+                fp.act_g = static_cast<int>(p.act_g);
+                fp.act_h = static_cast<int>(p.act_h);
+                fp.alpha_f = p.alpha_f;
+                fp.alpha_g = p.alpha_g;
+                fp.alpha_h = p.alpha_h;
+                fp.input_forget = p.input_forget ? 1 : 0;
+                if (use_grid) {
+                    FusedGridParams<T> gp;
+                    gp.proj = bu.proj;
+                    gp.r = r_dir;
+                    gp.r_ld = r_ld;
+                    gp.wb = wb_dir;
+                    gp.rb = rb_dir;
+                    gp.h_in = fp.h_in;
+                    gp.h_in_ld = fp.h_in_ld;
+                    gp.c_in = fp.c_in;
+                    gp.c_in_ld = fp.c_in_ld;
+                    gp.h_out = bu.h_a;
+                    gp.h_alt = bu.h_b;
+                    gp.c_out = lstm ? bu.c_a : nullptr;
+                    gp.seq_len = seq_len;
+                    gp.y = y_base;
+                    gp.y_ld = y_ld;
+                    gp.batch = B;
+                    gp.hidden = H;
+                    gp.gate_row = gate_row;
+                    gp.h_blocks = grid_h_blocks;
+                    gp.directions = D;
+                    gp.dir = d;
+                    gp.t0 = t0;
+                    gp.nrows = nrows;
+                    gp.fwd = fwd ? 1 : 0;
+                    gp.clip = p.clip;
+                    gp.act_f = static_cast<int>(p.act_f);
+                    gp.act_g = static_cast<int>(p.act_g);
+                    gp.act_h = static_cast<int>(p.act_h);
+                    gp.alpha_f = p.alpha_f;
+                    gp.alpha_g = p.alpha_g;
+                    gp.alpha_h = p.alpha_h;
+                    gp.input_forget = p.input_forget ? 1 : 0;
+                    const int64_t max_h =
+                        (H + grid_h_blocks - 1) / grid_h_blocks;
+                    int threads = (G * max_h >= 64) ? 512 : 256;
+                    const dim3 grid(
+                        static_cast<unsigned>(B * grid_h_blocks));
+                    const dim3 block(static_cast<unsigned>(threads));
+                    const size_t smem =
+                        static_cast<size_t>(grid_shared_bytes);
+                    void* args[] = { &gp };
+                    cudaError_t err = cudaSuccess;
+                    if (p.mode == RecurrentMode::Rnn) {
+                        err = cudaLaunchCooperativeKernel(
+                            reinterpret_cast<void*>(
+                                recurrent_grid_kernel<T, FusedKind::Rnn>),
+                            grid, block, args, smem, s);
+                    } else if (lstm) {
+                        err = cudaLaunchCooperativeKernel(
+                            reinterpret_cast<void*>(
+                                recurrent_grid_kernel<T, FusedKind::Lstm>),
+                            grid, block, args, smem, s);
+                    } else {
+                        err = cudaLaunchCooperativeKernel(
+                            reinterpret_cast<void*>(
+                                recurrent_grid_kernel<T, FusedKind::GruLbr>),
+                            grid, block, args, smem, s);
+                    }
+                    if (err == cudaSuccess) {
+                        continue;
+                    }
+                    // A cooperative launch can be refused by the driver even
+                    // when the attribute is set; clear the error and finish
+                    // this chunk on the single-block timeline.
+                    cudaGetLastError();
+                }
+                const dim3 grid(static_cast<unsigned>(B));
+                const size_t smem = static_cast<size_t>(fused_shared_bytes);
+                // One batch row is one block; widen the block toward the gate
+                // row so the single-SM timeline has enough warps in flight to
+                // stream R (a 1024-wide LSTM gate row gets 32 warps).
+                int threads = kCudaBlockSize;
+                while (threads < 1024 && threads < gate_row) {
+                    threads <<= 1;
+                }
+                if (p.mode == RecurrentMode::Rnn) {
+                    recurrent_fused_kernel<T, FusedKind::Rnn>
+                        <<<grid, threads, smem, s>>>(fp);
+                } else if (lstm) {
+                    recurrent_fused_kernel<T, FusedKind::Lstm>
+                        <<<grid, threads, smem, s>>>(fp);
+                } else if (lbr) {
+                    recurrent_fused_kernel<T, FusedKind::GruLbr>
+                        <<<grid, threads, smem, s>>>(fp);
+                } else {
+                    recurrent_fused_kernel<T, FusedKind::GruBase>
+                        <<<grid, threads, smem, s>>>(fp);
+                }
+                if (cudaGetLastError() != cudaSuccess) {
+                    return Status::internal;
+                }
+                continue;
             }
 
             const int64_t t_step = fwd ? 1 : -1;

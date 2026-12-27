@@ -19,6 +19,54 @@
 namespace nnops::backend::cuda {
 namespace {
 
+/// Last-axis slices of a compact channel-last tensor are a pitched row copy:
+/// `rows` rows of `out_cols` elements, taken from an `in_cols`-wide source at
+/// `start`. The generic movement kernel gives each row its own block, so a
+/// 58-channel ShuffleNet slice leaves most of a 256-thread block idle (56
+/// elements was copied by 15 vector lanes). Here a block is a (column lane x
+/// row lane) tile over several rows, and the copy uses 16 B or 8 B words when
+/// every row pointer stays aligned.
+constexpr int kSliceRowLanesMax = 16;
+
+struct SliceLaunch {
+    dim3 grid;
+    dim3 block;
+};
+
+inline SliceLaunch slice_launch(int64_t cols, int64_t rows) noexcept
+{
+    int col_lanes = 1;
+    while (col_lanes < cols && col_lanes < kCudaBlockSize) {
+        col_lanes <<= 1;
+    }
+    const int row_lanes = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>({kCudaBlockSize / col_lanes, kSliceRowLanesMax, rows})));
+    const dim3 block(static_cast<unsigned>(col_lanes), static_cast<unsigned>(row_lanes));
+    const dim3 grid(
+        static_cast<unsigned>(std::max<int64_t>(1, ceil_div(cols, col_lanes))),
+        static_cast<unsigned>(std::max<int64_t>(
+            1, std::min<int64_t>(ceil_div(rows, row_lanes), 65535))));
+    return {grid, block};
+}
+
+template <class Word>
+__global__ void slice_last_rows_kernel(const Word* __restrict__ src, Word* __restrict__ dst,
+                                       int64_t rows, int64_t in_words, int64_t out_words,
+                                       int64_t start_words)
+{
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t col_stride = int64_t(gridDim.x) * blockDim.x;
+    const int64_t row0 = int64_t(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int64_t row_stride = int64_t(gridDim.y) * blockDim.y;
+    for (int64_t r = row0; r < rows; r += row_stride) {
+        const Word* const s = src + r * in_words + start_words;
+        Word* const d = dst + r * out_words;
+        for (int64_t c = col; c < out_words; c += col_stride) {
+            d[c] = s[c];
+        }
+    }
+}
+
 template <class T>
 Status slice_entry(const SliceAttributes& attrs, TensorView& output, const TensorView& input,
                    cudaStream_t stream)
@@ -62,6 +110,54 @@ Status slice_entry(const SliceAttributes& attrs, TensorView& output, const Tenso
                         cudaMemcpyDeviceToDevice, stream));
                 }
                 return Status::ok;
+            }
+            if (ax == rank - 1) {
+                const int64_t out_cols = output.shape(rank - 1);
+                const int64_t in_cols = input.shape(rank - 1);
+                const int64_t rows = total / out_cols;
+                const int64_t esz = static_cast<int64_t>(sizeof(T));
+                const auto aligned = [](const void* p, int64_t bytes) {
+                    return (reinterpret_cast<uintptr_t>(p) &
+                            static_cast<uintptr_t>(bytes - 1)) == 0;
+                };
+                int word = 0;
+                const int64_t candidates[2] = {16, 8};
+                for (const int64_t bytes : candidates) {
+                    if (((out_cols * esz) % bytes) == 0 &&
+                        ((in_cols * esz) % bytes) == 0 &&
+                        ((s * esz) % bytes) == 0 &&
+                        aligned(input.ptr<T>(), bytes) &&
+                        aligned(output.ptr<T>(), bytes)) {
+                        word = static_cast<int>(bytes);
+                        break;
+                    }
+                }
+                if (word == 16) {
+                    const int64_t in_words = in_cols * esz / 16;
+                    const int64_t out_words = out_cols * esz / 16;
+                    const int64_t start_words = s * esz / 16;
+                    const SliceLaunch l = slice_launch(out_words, rows);
+                    slice_last_rows_kernel<uint4><<<l.grid, l.block, 0, stream>>>(
+                        reinterpret_cast<const uint4*>(input.ptr<T>()),
+                        reinterpret_cast<uint4*>(output.ptr<T>()), rows, in_words, out_words,
+                        start_words);
+                    return cuda_launch_status();
+                }
+                if (word == 8) {
+                    const int64_t in_words = in_cols * esz / 8;
+                    const int64_t out_words = out_cols * esz / 8;
+                    const int64_t start_words = s * esz / 8;
+                    const SliceLaunch l = slice_launch(out_words, rows);
+                    slice_last_rows_kernel<uint2><<<l.grid, l.block, 0, stream>>>(
+                        reinterpret_cast<const uint2*>(input.ptr<T>()),
+                        reinterpret_cast<uint2*>(output.ptr<T>()), rows, in_words, out_words,
+                        start_words);
+                    return cuda_launch_status();
+                }
+                const SliceLaunch l = slice_launch(out_cols, rows);
+                slice_last_rows_kernel<T><<<l.grid, l.block, 0, stream>>>(
+                    input.ptr<T>(), output.ptr<T>(), rows, in_cols, out_cols, s);
+                return cuda_launch_status();
             }
         }
     }

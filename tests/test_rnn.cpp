@@ -2147,6 +2147,60 @@ NNOPS_TEST(cuda_lstm_hinted_split_f16) {
                                    "lstm hinted split f16");
 }
 
+/// A wide hidden with a single batch row takes the cooperative persistent
+/// timeline: the hidden axis is split over several blocks and the blocks meet
+/// at a grid barrier per timestep. Cover all three one-phase kinds plus f16.
+NNOPS_TEST(cuda_lstm_grid_timeline_f32) {
+    Geo g;
+    g.T = 4;
+    g.B = 1;
+    g.I = 64;
+    g.H = 256;
+    g.seq = true;
+    g.h0 = true;
+    g.c0 = true;
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
+                                   "lstm grid timeline f32");
+}
+
+NNOPS_TEST(cuda_lstm_grid_timeline_f16) {
+    Geo g;
+    g.T = 4;
+    g.B = 1;
+    g.I = 32;
+    g.H = 128;
+    g.dt = DataType::f16;
+    g.seq = true;
+    g.h0 = true;
+    g.c0 = true;
+    run_case(g, RecurrentMode::Lstm, lstm_attrs(g),
+                                   "lstm grid timeline f16");
+}
+
+NNOPS_TEST(cuda_gru_lbr_grid_timeline_f32) {
+    Geo g;
+    g.T = 3;
+    g.B = 1;
+    g.I = 32;
+    g.H = 128;
+    g.seq = true;
+    g.h0 = true;
+    run_case(g, RecurrentMode::Gru, gru_attrs(g, true),
+                                   "gru lbr grid timeline f32");
+}
+
+NNOPS_TEST(cuda_rnn_grid_timeline_f32) {
+    Geo g;
+    g.T = 3;
+    g.B = 1;
+    g.I = 32;
+    g.H = 128;
+    g.seq = true;
+    g.h0 = true;
+    run_case(g, RecurrentMode::Rnn, rnn_attrs(g),
+                                   "rnn grid timeline f32");
+}
+
 NNOPS_TEST(cuda_rnn_hinted_split_f32) {
     // RNN's gate row is H, so H = 512 puts both products on the narrowest grid.
     Geo g;

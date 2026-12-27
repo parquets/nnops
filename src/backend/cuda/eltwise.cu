@@ -185,30 +185,56 @@ __global__ void eltwise_flat_kernel(const T* __restrict__ a, const T* __restrict
 /// output is flat, each operand's offset for an output row comes from one
 /// mixed-radix decode on thread 0, and inside the row the operand advances by
 /// its last-axis step -- 0 when that axis was broadcast.
+///
+/// Thin rows (a channel-broadcast SE multiply is 16 channels wide) used to
+/// spend one 256-thread block per row, leaving almost every lane idle. The
+/// block is now a (column lane x row lane) tile: one block covers several
+/// rows, and each row lane decodes its operand bases once into shared memory.
+constexpr int kBcastRowLanesMax = 16;
+
 template <class T>
 __global__ void eltwise_bcast_kernel(const T* __restrict__ a, const T* __restrict__ b,
                                      T* __restrict__ out, int64_t rows, int64_t cols,
                                      int64_t o_row_stride, BcastOperand pa, BcastOperand pb,
                                      EltwiseType op_type, bool add_to)
 {
-    __shared__ int64_t s_off[2];
-    const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = int64_t(blockDim.x) * gridDim.x;
-    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
-        const int64_t base = r * cols;
-        bcast_prepare_row(base, s_off, pa, pb);
-        const T* const arow = a + bcast_row_base(pa, s_off[0], base);
-        const T* const brow = b + bcast_row_base(pb, s_off[1], base);
-        // The output is walked by its own pitch: a row shorter than the 32 B
-        // alignment is padded, and the flat index is not the address there.
-        T* const orow = out + r * o_row_stride;
-        for (int64_t i = tid; i < cols; i += stride) {
-            float rv =
-                eltwise_apply_f(op_type, s_load(arow + i * pa.step), s_load(brow + i * pb.step));
-            if (add_to) {
-                rv += s_load(orow + i);
+    __shared__ int64_t s_off[2][kBcastRowLanesMax];
+    const int64_t col_lane = int64_t(threadIdx.x);
+    const int64_t col_stride = int64_t(blockDim.x) * gridDim.x;
+    const int64_t row_base = int64_t(blockIdx.y) * blockDim.y;
+    const int64_t row_stride = int64_t(gridDim.y) * blockDim.y;
+    const bool all_linear = pa.linear && pb.linear;
+
+    for (int64_t r0 = row_base; r0 < rows; r0 += row_stride) {
+        const int64_t row = r0 + int64_t(threadIdx.y);
+        if (!all_linear) {
+            if (col_lane == 0 && row < rows) {
+                const int64_t base = row * cols;
+                s_off[0][threadIdx.y] = pa.linear ? base : bcast_offset(pa.layout, base);
+                s_off[1][threadIdx.y] = pb.linear ? base : bcast_offset(pb.layout, base);
             }
-            s_store(orow + i, rv);
+            __syncthreads();
+        }
+        if (row < rows) {
+            const int64_t base = row * cols;
+            const T* const arow = a + (all_linear ? base : s_off[0][threadIdx.y]);
+            const T* const brow = b + (all_linear ? base : s_off[1][threadIdx.y]);
+            // The output is walked by its own pitch: a row shorter than the
+            // 32 B alignment is padded, and the flat index is not the address
+            // there.
+            T* const orow = out + row * o_row_stride;
+            const int64_t i0 = int64_t(blockIdx.x) * blockDim.x + col_lane;
+            for (int64_t i = i0; i < cols; i += col_stride) {
+                float rv = eltwise_apply_f(op_type, s_load(arow + i * pa.step),
+                                           s_load(brow + i * pb.step));
+                if (add_to) {
+                    rv += s_load(orow + i);
+                }
+                s_store(orow + i, rv);
+            }
+        }
+        if (!all_linear) {
+            __syncthreads();
         }
     }
 }
@@ -244,8 +270,19 @@ Status eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
         }
         const int64_t o_row_stride =
             orank >= 2 ? output.stride_elems(orank - 2) : int64_t{1};
-        const dim3 grid = bcast_grid(cols, rows, 1);
-        eltwise_bcast_kernel<T><<<grid, kBcastThreads, 0, stream>>>(
+        int col_lanes = 1;
+        while (col_lanes < cols && col_lanes < kBcastThreads) {
+            col_lanes <<= 1;
+        }
+        const int row_lanes = static_cast<int>(std::max<int64_t>(
+            1, std::min<int64_t>({kBcastThreads / col_lanes, kBcastRowLanesMax, rows})));
+        const dim3 block(static_cast<unsigned>(col_lanes),
+                         static_cast<unsigned>(row_lanes));
+        const dim3 grid(
+            static_cast<unsigned>(std::max<int64_t>(1, ceil_div(cols, col_lanes))),
+            static_cast<unsigned>(std::max<int64_t>(
+                1, std::min<int64_t>(ceil_div(rows, row_lanes), 65535))));
+        eltwise_bcast_kernel<T><<<grid, block, 0, stream>>>(
             A.ptr<T>(), B.ptr<T>(), output.ptr<T>(), rows, cols, o_row_stride, pa, pb,
             attrs.type, attrs.add_to);
         return cuda_launch_status();
