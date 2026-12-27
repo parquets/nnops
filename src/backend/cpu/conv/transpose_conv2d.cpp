@@ -394,7 +394,7 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
         }
     };
 
-    ctx.cpu.run(0, N * OH, process);
+    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * IC_per_G * KH * KW, kMinParallelMacsPerThread, 0, N * OH, process);
 }
 
 } // anonymous namespace

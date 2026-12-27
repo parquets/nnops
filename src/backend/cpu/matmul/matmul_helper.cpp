@@ -826,7 +826,7 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
         int8_t* const blob = packed.ptr<int8_t>();
         const int64_t tasks =
             std::min<int64_t>(cells, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-        ctx.cpu.run(0, tasks, [&](int64_t t) {
+        ctx.cpu.run_with_work(K * N, kMinParallelElemsPerThread, 0, tasks, [&](int64_t t) {
             const int64_t c0 = t * cells / tasks;
             const int64_t c1 = (t + 1) * cells / tasks;
             for (int64_t c = c0; c < c1; ++c) {
@@ -852,7 +852,7 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
     const int64_t cells = nb * g.np;
     const int64_t tasks =
         std::min<int64_t>(cells, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-    ctx.cpu.run(0, tasks, [&](int64_t t) {
+    ctx.cpu.run_with_work(K * N, kMinParallelElemsPerThread, 0, tasks, [&](int64_t t) {
         const int64_t c0 = t * cells / tasks;
         const int64_t c1 = (t + 1) * cells / tasks;
         for (int64_t c = c0; c < c1; ++c) {

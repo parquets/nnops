@@ -148,7 +148,8 @@ void quantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& output
 
         if (g == QuantGranularity::PerTensor) {
             const int64_t chunks = (numel + kElemsPerTask - 1) / kElemsPerTask;
-            ctx.cpu.run(0, chunks, [&](int64_t c) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, chunks,
+                                  [&](int64_t c) {
                 const int64_t off = c * kElemsPerTask;
                 const int n = static_cast<int>(std::min<int64_t>(kElemsPerTask, numel - off));
                 quant_kernel::quantization<U>(1, n, dst + off, n, src_ptr + off, n, s_f32.data(),
@@ -161,7 +162,8 @@ void quantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& output
             const int64_t rows_per_task =
                 std::max<int64_t>(1, std::min<int64_t>(64, kElemsPerTask / std::max<int64_t>(1, N)));
             const int64_t tasks = (M + rows_per_task - 1) / rows_per_task;
-            ctx.cpu.run(0, tasks, [&](int64_t t) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                                  [&](int64_t t) {
                 const int64_t r0 = t * rows_per_task;
                 const int64_t rn = std::min(rows_per_task, M - r0);
                 quant_kernel::quantization<U>(static_cast<int>(rn), static_cast<int>(N),
@@ -178,7 +180,7 @@ void quantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& output
                                           src_ptr + o * dec.D * dec.inner,
                                           static_cast<int>(dec.inner), s_f32.data(), z_f32.data());
         };
-        ctx.cpu.run(0, dec.outer, process);
+        ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, dec.outer, process);
     };
 
     if (out_dtype == DataType::s8) {
@@ -257,7 +259,8 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
 
         if (g == QuantGranularity::PerTensor) {
             const int64_t chunks = (numel + kElemsPerTask - 1) / kElemsPerTask;
-            ctx.cpu.run(0, chunks, [&](int64_t c) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, chunks,
+                                  [&](int64_t c) {
                 const int64_t off = c * kElemsPerTask;
                 const int n = static_cast<int>(std::min<int64_t>(kElemsPerTask, numel - off));
                 quant_kernel::dequantization<U>(1, n, dst_f32 + off, n, src + off, n,
@@ -270,7 +273,8 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
             const int64_t rows_per_task =
                 std::max<int64_t>(1, std::min<int64_t>(64, kElemsPerTask / std::max<int64_t>(1, N)));
             const int64_t tasks = (M + rows_per_task - 1) / rows_per_task;
-            ctx.cpu.run(0, tasks, [&](int64_t t) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                                  [&](int64_t t) {
                 const int64_t r0 = t * rows_per_task;
                 const int64_t rn = std::min(rows_per_task, M - r0);
                 quant_kernel::dequantization<U>(static_cast<int>(rn), static_cast<int>(N),
@@ -288,7 +292,7 @@ void dequantize_linear_impl(const QuantLinearAttributes& attrs, TensorView& outp
                 src + o * dec.D * dec.inner, static_cast<int>(dec.inner), s_f32.data(),
                 z_f32.data());
         };
-        ctx.cpu.run(0, dec.outer, process);
+        ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, dec.outer, process);
     };
 
     if (in_dtype == DataType::s8) {

@@ -86,7 +86,8 @@ void argminmax_impl(const ArgMinMaxAttributes& attrs, TensorView& output,
     // One task per (outer, inner) position: an arg-max over the channel axis of
     // a feature map has inner == 1 and one position per pixel, which used to run
     // on a single thread.
-    ctx.cpu.run(0, w.outer * w.inner, [&](int64_t t) {
+    ctx.cpu.run_with_work(in.numel(), kMinParallelElemsPerThread, 0,
+                          w.outer * w.inner, [&](int64_t t) {
         const int64_t outer = t / w.inner;
         const int64_t inner = t % w.inner;
         const int64_t base = axis_group_offset(outer, w.pre) + axis_group_offset(inner, w.post);

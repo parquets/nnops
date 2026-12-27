@@ -156,7 +156,8 @@ void prelu_impl(const ActivationAttributes& attrs, TensorView& output,
         return v_load(lane_alpha);
     };
 
-    ctx.cpu.run(0, num_tiles, [&](int64_t ti) {
+    ctx.cpu.run_with_work(x.numel(), kMinParallelElemsPerThread, 0, num_tiles,
+                          [&](int64_t ti) {
         const int64_t r0 = ti * kTileRows;
         const int64_t m = std::min(kTileRows, rows_total - r0);
         for (int64_t j = 0; j < m; ++j) {
@@ -233,7 +234,8 @@ Status activation_quant_impl(const ActivationAttributes& attrs, TensorView& outp
             const uint8_t* src = x.ptr<uint8_t>();
             uint8_t* dst = output.ptr<uint8_t>();
             const int32_t lo = zp < 0 ? 0 : (zp > 255 ? 255 : zp);
-            ctx.cpu.run(0, tasks, [&](int64_t ti) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                                  [&](int64_t ti) {
                 const int64_t b = ti * numel / tasks;
                 const int64_t e = (ti + 1) * numel / tasks;
                 const uint8_t lo8 = static_cast<uint8_t>(lo);
@@ -261,7 +263,8 @@ Status activation_quant_impl(const ActivationAttributes& attrs, TensorView& outp
             const int8_t* src = x.ptr<int8_t>();
             int8_t* dst = output.ptr<int8_t>();
             const int32_t lo = zp < -128 ? -128 : (zp > 127 ? 127 : zp);
-            ctx.cpu.run(0, tasks, [&](int64_t ti) {
+            ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                                  [&](int64_t ti) {
                 const int64_t b = ti * numel / tasks;
                 const int64_t e = (ti + 1) * numel / tasks;
                 const int8_t lo8 = static_cast<int8_t>(lo);

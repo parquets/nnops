@@ -153,7 +153,8 @@ void softmax_strided_axis(const T* x_ptr, T* y_ptr, const TensorView& X, const T
 
     const int64_t lane_blocks = (nlanes + L - 1) / L;
 
-    ctx.cpu.run(0, pos.count * lane_blocks, [&](int64_t task) {
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0,
+                          pos.count * lane_blocks, [&](int64_t task) {
         const int64_t base = pos.offset_of(task / lane_blocks);
         const int64_t base_y = pos_y.offset_of(task / lane_blocks);
         const int64_t lane0 = (task % lane_blocks) * L;
@@ -182,7 +183,8 @@ void softmax_contiguous_axis(const T* x_ptr, T* y_ptr, const TensorView& X, int6
     const int64_t D = X.shape(axis);
     const int64_t units = (D > 0) ? X.numel() / D : 0;
 
-    ctx.cpu.run(0, units, [&](int64_t u) {
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, units,
+                          [&](int64_t u) {
         kernel::softmax_process_standard_row<T>(x_ptr + u * unit_stride, y_ptr + u * unit_stride_y,
                                                 D, log_softmax, inv_T);
     });

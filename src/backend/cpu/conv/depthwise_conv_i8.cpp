@@ -140,7 +140,9 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
     const bool tile_3x3 = p.KD == 1 && p.KH == 3 && p.KW == 3 && p.DH == 1 && p.DW == 1 &&
                           (p.SH == 1 || p.SH == 2) && p.ID == 1 && p.PD == 0;
 
-    ctx.cpu.run(0, groups * cchunks, [&](int64_t tid) {
+    ctx.cpu.run_with_work(output.numel() * attrs.kernel_size[0] * attrs.kernel_size[1] *
+                                  attrs.kernel_size[2],
+                          kMinParallelMacsPerThread, 0, groups * cchunks, [&](int64_t tid) {
         const ConvGridPos gp = conv_grid_pos(tid, strips, hgroups, OD, cchunks);
 
         k::DwConvParams pc = p;

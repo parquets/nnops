@@ -201,7 +201,8 @@ void cast_rows(const TensorView& in, TensorView& out, const ComputeContext& ctx)
     // leave a [1, N] or [N, 1] tensor with a single task.
     constexpr int64_t kCastTile = int64_t{1} << 15;
     const int64_t tiles_per_row = (g.last_dim + kCastTile - 1) / kCastTile;
-    ctx.cpu.run(0, g.num_rows * tiles_per_row, [&](int64_t t) {
+    ctx.cpu.run_with_work(in.numel(), kMinParallelElemsPerThread, 0,
+                          g.num_rows * tiles_per_row, [&](int64_t t) {
         const int64_t r = t / tiles_per_row;
         const int64_t off = (t % tiles_per_row) * kCastTile;
         const int64_t len = g.last_dim - off < kCastTile ? g.last_dim - off : kCastTile;

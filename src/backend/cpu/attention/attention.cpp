@@ -228,8 +228,10 @@ void output_gate_impl(const AttentionConfig& cfg, TensorView& output,
     T* y = output.ptr<T>();
     const T* gp = g.ptr<T>();
     const EpilogueActivateType act = cfg.output_gate;
-    ctx.cpu.run(0, rows,
-                [&](int64_t r) { gate_scale_row_dispatch(act, y + r * y_rs, gp + r * g_rs, n); });
+    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0, rows,
+                          [&](int64_t r) {
+                              gate_scale_row_dispatch(act, y + r * y_rs, gp + r * g_rs, n);
+                          });
 }
 
 Status apply_output_gate(const AttentionConfig& cfg, TensorView& output,

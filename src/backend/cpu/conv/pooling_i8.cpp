@@ -69,7 +69,8 @@ void pooling_quant_impl(const PoolingAttributes& attrs, TensorView& output,
     const int64_t cchunks = conv_channel_chunks(groups, nblocks, ctx.cpu.thread_count());
     const int64_t blocks_per = (nblocks + cchunks - 1) / cchunks;
 
-    ctx.cpu.run(0, groups * cchunks, [&](int64_t tid) {
+    ctx.cpu.run_with_work(output.numel() * p.KD * p.KH * p.KW,
+                          kMinParallelElemsPerThread, 0, groups * cchunks, [&](int64_t tid) {
         // No width strip in this family: the grid is (sample, depth, row group)
         // with the channel chunk on the fast axis.
         const ConvGridPos gp = conv_grid_pos(tid, 1, hgroups, OD, cchunks);

@@ -115,7 +115,7 @@ inline void qblock_fused_all(const MatMulAttributes& attrs, TensorView& output,
     const int nt = QBLOCK_FUSED_NTILE;
     const int64_t n_tiles = split_block_count(N, nt);
 
-    ctx.cpu.run(0, batch.total * n_tiles, [&](int64_t task) {
+    ctx.cpu.run_with_work(batch.total * static_cast<int64_t>(M) * N * K, kMinParallelMacsPerThread, 0, batch.total * n_tiles, [&](int64_t task) {
         const int64_t bi = task / n_tiles;
         const int64_t t = task % n_tiles;
         const int n_start = static_cast<int>(t) * nt;

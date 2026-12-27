@@ -143,7 +143,7 @@ Status dwtconv_i8_plane(const TensorView& in, bool act_u8, DwtI8Plane& pl,
     }
     const int64_t slab = (rows + nt - 1) / nt;
     const int64_t nslab = (rows + slab - 1) / slab;
-    ctx.cpu.run(0, nslab, [&](int64_t i) { run(i * slab, std::min(i * slab + slab, rows)); });
+    ctx.cpu.run_with_work(total, kMinParallelElemsPerThread, 0, nslab, [&](int64_t i) { run(i * slab, std::min(i * slab + slab, rows)); });
     return Status::ok;
 }
 
@@ -233,7 +233,7 @@ Status dwtconv_i8(const DwtConvGeom& gm, TensorView& output,
     }
     const int64_t nc = std::min(gm.SW, gm.OW);
 
-    ctx.cpu.run(0, rows * strips, [&](int64_t task) {
+    ctx.cpu.run_with_work(gm.N * gm.OH * gm.OW * C * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, rows * strips, [&](int64_t task) {
         const int64_t st = task % strips;
         const int64_t row = task / strips;
         const int64_t oh = row % gm.OH;

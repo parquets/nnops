@@ -72,7 +72,8 @@ void pack_weight_impl(const TensorView& weight, TensorView& dst, const ComputeCo
     T* out = dst.ptr<T>();
     const int64_t dst_g = dst.stride_elems(0);
     const int64_t dst_row = dst.stride_elems(1);
-    ctx.cpu.run(0, G * K, [&](int64_t r) {
+    ctx.cpu.run_with_work(static_cast<int64_t>(G) * K * OCG * sizeof(T),
+                          kMinParallelBytesPerThread, 0, G * K, [&](int64_t r) {
         const int64_t g = r / K;
         const int64_t k = r % K;
         const T* srow = src + k * OC + g * OCG;

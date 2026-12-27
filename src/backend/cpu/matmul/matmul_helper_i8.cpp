@@ -61,7 +61,7 @@ void matmul_packed_b_sme_i8_unpack(const TensorView& packed, int64_t K, int8_t* 
     const int64_t za = aarch64::sme_za_n;
     const int8_t* const blob = packed.ptr<int8_t>();
     const int64_t n_blocks = (N + nr - 1) / nr;
-    ctx.cpu.run(0, n_blocks, [&](int64_t nb) {
+    ctx.cpu.run_with_work(K * N, kMinParallelElemsPerThread, 0, n_blocks, [&](int64_t nb) {
         const int64_t n0 = nb * nr;
         const int64_t cols = std::min(nr, N - n0);
         const int8_t* const blk = blob + nb * kg * (4 * nr);
@@ -94,7 +94,7 @@ void matmul_packed_b_i8_col_sums(const TensorView& packed, int64_t K, int32_t* r
         const int64_t kg = (K + 3) / 4;
         const int8_t* const blob = packed.ptr<int8_t>();
         const int64_t n_blocks = (N + nr - 1) / nr;
-        ctx.cpu.run(0, n_blocks, [&](int64_t nb) {
+        ctx.cpu.run_with_work(K * N, kMinParallelElemsPerThread, 0, n_blocks, [&](int64_t nb) {
             const int64_t n0 = nb * nr;
             const int64_t cols = std::min(nr, N - n0);
             const int8_t* const blk = blob + nb * kg * (4 * nr);
@@ -122,7 +122,7 @@ void matmul_packed_b_i8_col_sums(const TensorView& packed, int64_t K, int32_t* r
     const int64_t nb = (K + g.seg - 1) / g.seg;
     const int8_t* const blob = packed.ptr<int8_t>();
     const int64_t tasks = std::min<int64_t>(g.np, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-    ctx.cpu.run(0, tasks, [&](int64_t t) {
+    ctx.cpu.run_with_work(K * N, kMinParallelElemsPerThread, 0, tasks, [&](int64_t t) {
         const int64_t p0 = t * g.np / tasks;
         const int64_t p1 = (t + 1) * g.np / tasks;
         for (int64_t p = p0; p < p1; ++p) {

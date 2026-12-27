@@ -232,7 +232,8 @@ void topk_impl_t(const TopKAttributes& attrs, TensorView& values_out, TensorView
         // Floor division keeps the last chunk at least as long as the others.
         const int64_t chunk_len = axis_dim / chunks;
 
-        ctx.cpu.run(0, units * chunks, [&](int64_t t) {
+        ctx.cpu.run_with_work(in.numel(), kMinParallelElemsPerThread, 0,
+                              units * chunks, [&](int64_t t) {
             const int64_t unit = t / chunks;
             const int64_t chunk = t % chunks;
             const int64_t m0 = chunk * chunk_len;
@@ -245,7 +246,8 @@ void topk_impl_t(const TopKAttributes& attrs, TensorView& values_out, TensorView
                                   partial.data() + (t)*k);
         });
 
-        ctx.cpu.run(0, units, [&](int64_t unit) {
+        ctx.cpu.run_with_work(in.numel(), kMinParallelElemsPerThread, 0, units,
+                              [&](int64_t unit) {
             Pair heap[kMaxMergeK];
             for (int64_t c = 0; c < chunks; ++c) {
                 const Pair* src = partial.data() + (unit * chunks + c) * k;
@@ -288,7 +290,8 @@ void topk_impl_t(const TopKAttributes& attrs, TensorView& values_out, TensorView
         }
     };
 
-    ctx.cpu.run(0, outer_dims, process_outer);
+    ctx.cpu.run_with_work(in.numel(), kMinParallelElemsPerThread, 0, outer_dims,
+                          process_outer);
 }
 
 template <typename T>

@@ -153,7 +153,7 @@ void build_activation_plane(const TensorView& in, int8_t* dst, float scale, int3
     }
     const int64_t slab = (total + nt - 1) / nt;
     const int64_t nslab = (total + slab - 1) / slab;
-    ctx.cpu.run(0, nslab, [&](int64_t i) { run_rows(i * slab, std::min(i * slab + slab, total)); });
+    ctx.cpu.run_with_work(total, kMinParallelElemsPerThread, 0, nslab, [&](int64_t i) { run_rows(i * slab, std::min(i * slab + slab, total)); });
 }
 
 /// The int32 col row, whether the GEMM wrote it or the depthwise FMA pass did.
@@ -412,7 +412,7 @@ bool tconv2d_int8_depthwise(const ConvChannels& gm, TensorView& output,
         const float* tag = nullptr;
         const vec_for<float> zvec = v_set1(tag, zx);
         const int64_t row_width = gm.IW * C;
-        ctx.cpu.run(0, gm.N * gm.IH, [&](int64_t r) {
+        ctx.cpu.run_with_work(gm.N * gm.IH * gm.IW * C, kMinParallelElemsPerThread, 0, gm.N * gm.IH, [&](int64_t r) {
             const int64_t nb = r / gm.IH;
             const int8_t* sp = src + nb * act.n_stride + (r % gm.IH) * row_width;
             float* dp = plane.data() + r * row_width;
@@ -431,7 +431,7 @@ bool tconv2d_int8_depthwise(const ConvChannels& gm, TensorView& output,
     const int64_t out_row_stride = output.row_stride_elems();
     const Tconv2dColGeom cg = gm.col_geom();
 
-    ctx.cpu.run(0, gm.N * gm.OH, [&](int64_t task) {
+    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, gm.N * gm.OH, [&](int64_t task) {
         const int64_t n = task / gm.OH;
         const int64_t oh = task % gm.OH;
         float* row = rows.data() + static_cast<int64_t>(ctx.cpu.current_thread_id()) * row_len;
@@ -596,7 +596,7 @@ bool tconv2d_int8(const ConvChannels& gm, TensorView& output,
                 const TensorView mins[] = {am, bm};
                 matmul_cpu(mm, cm, mins, ctx);
 
-                ctx.cpu.run(0, gm.OH, [&](int64_t oh) {
+                ctx.cpu.run_with_work(gm.OH * gm.OW * nc * gm.KH * gm.KW, kMinParallelElemsPerThread, 0, gm.OH, [&](int64_t oh) {
                     int32_t* row = rows.data() +
                                    static_cast<int64_t>(ctx.cpu.current_thread_id()) * (gm.OW * nc);
                     std::fill_n(row, gm.OW * nc, int32_t{0});
@@ -731,7 +731,7 @@ void tconv2d_int8_scalar(const ConvChannels& gm, TensorView& output, std::span<c
         }
     };
 
-    ctx.cpu.run(0, gm.N * gm.OC, process);
+    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * gm.IC_per_G * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, gm.N * gm.OC, process);
 }
 
 template <typename TOut>

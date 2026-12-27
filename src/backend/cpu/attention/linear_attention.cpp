@@ -991,7 +991,8 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
     }
 
     const int64_t NTasks = n_state * n_slabs;
-    ctx.cpu.run(0, NTasks, [&](int64_t task) {
+    ctx.cpu.run_with_work(B * Hq * S * Dk * Dv, kMinParallelMacsPerThread, 0, NTasks,
+                          [&](int64_t task) {
         const int64_t js = task % n_slabs;
         const int64_t hv = (task / n_slabs) % Hv;
         const int64_t b = task / (n_slabs * Hv);

@@ -53,7 +53,8 @@ void space_to_depth_b2_f32(const TensorView& input, TensorView& output,
     const int64_t ys1 = output.stride_elems(1);
     const int64_t ys2 = output.stride_elems(2);
 
-    ctx.cpu.run(0, N * Ho, [&](int64_t row) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(float)),
+                          kMinParallelBytesPerThread, 0, N * Ho, [&](int64_t row) {
         const int64_t n = row / Ho;
         const int64_t ho = row % Ho;
         float* y_row = y + n * ys0 + ho * ys1;
@@ -108,7 +109,8 @@ void pixel_shuffle_dcr_b2_f32(const TensorView& input, TensorView& output,
     const int64_t ys1 = output.stride_elems(1);
     const int64_t ys2 = output.stride_elems(2);
 
-    ctx.cpu.run(0, N * H, [&](int64_t row) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(float)),
+                          kMinParallelBytesPerThread, 0, N * H, [&](int64_t row) {
         const int64_t n = row / H;
         const int64_t h = row % H;
         for (int64_t w = 0; w < W; ++w) {
@@ -169,7 +171,8 @@ void space_to_depth_impl(const SpaceToDepthAttributes& attrs, TensorView& output
     const int64_t ys2 = output.stride_elems(2);
     const int64_t bb = b * b;
 
-    ctx.cpu.run(0, N * Ho, [&](int64_t row) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, N * Ho, [&](int64_t row) {
         const int64_t n = row / Ho;
         const int64_t ho = row % Ho;
         T* y_row = y + n * ys0 + ho * ys1;
@@ -219,7 +222,8 @@ void pixel_shuffle_impl(const PixelShuffleAttributes& attrs, TensorView& output,
     const int64_t ys2 = output.stride_elems(2);
     const int64_t bb = b * b;
 
-    ctx.cpu.run(0, N * H_out, [&](int64_t row) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, N * H_out, [&](int64_t row) {
         const int64_t n = row / H_out;
         const int64_t ho = row % H_out;
         const int64_t h = ho / b;

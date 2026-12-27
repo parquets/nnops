@@ -162,7 +162,8 @@ void gather_impl(const GatherAttributes& attrs, TensorView& output, const Tensor
         const int64_t dim = data.shape(axis);
         const size_t block_bytes = static_cast<size_t>(block) * sizeof(T);
 
-        ctx.cpu.run(0, tasks, [&](int64_t ti) {
+        ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                              kMinParallelBytesPerThread, 0, tasks, [&](int64_t ti) {
             const int64_t begin = ti * runs_per_task;
             const int64_t end = std::min(begin + runs_per_task, space);
 

@@ -142,7 +142,8 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
         const int64_t out_row = output.row_stride_elems();
         const int64_t out_outer = output.stride_elems(0);
         const int64_t out_plane = output.stride_elems(axis);
-        ctx.cpu.run(0, outer * channels, [&](int64_t task) {
+        ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                              kMinParallelBytesPerThread, 0, outer * channels, [&](int64_t task) {
             const int64_t o = task / channels;
             const int64_t c = task % channels;
             const ChannelSource cs = map.source[static_cast<size_t>(c)];
@@ -186,7 +187,8 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
                 const int64_t pixel_b = inputs[b_seg.input].shape(rank - 1);
                 const T* pa_ptr = in_ptr[a_seg.input];
                 const T* pb_ptr = in_ptr[b_seg.input];
-                ctx.cpu.run(0, rows * width, [&](int64_t p) {
+                ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                                      kMinParallelBytesPerThread, 0, rows * width, [&](int64_t p) {
                     const int64_t r = p / width;
                     const int64_t col = p % width;
                     const T* pa = pa_ptr + r * in_row_a + col * pixel_a + a_seg.start;
@@ -240,7 +242,8 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
                     seg_base[j] = in_ptr[seg[j].input];
                     seg_off[j] = seg[j].start;
                 }
-                ctx.cpu.run(0, rows * width, [&](int64_t p) {
+                ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                                      kMinParallelBytesPerThread, 0, rows * width, [&](int64_t p) {
                     const int64_t r = p / width;
                     const int64_t col = p % width;
                     const T* g0 = seg_base[0] + r * seg_row[0] + col * seg_pixel[0] + seg_off[0];
@@ -292,7 +295,8 @@ void channel_shuffle_impl(const ChannelShuffleAttributes& attrs, TensorView& out
         }
     }
     const ChannelSource* src_map = map.source.data();
-    ctx.cpu.run(0, spatial_rows * width, [&](int64_t p) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, spatial_rows * width, [&](int64_t p) {
         const int64_t r = p / width;
         const int64_t col = p % width;
         T* dst = out_ptr + r * out_row + col * channels;

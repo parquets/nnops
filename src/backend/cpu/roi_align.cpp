@@ -71,7 +71,8 @@ void roi_align_impl(const RoiAlignAttributes& attrs, TensorView& output,
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
-    ctx.cpu.run(0, R, [&](int64_t r) {
+    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0, R,
+                          [&](int64_t r) {
         int64_t b = 0;
         if (has_batch) {
             b = batch_s32 ? static_cast<int64_t>(b32[r]) : b64[r];

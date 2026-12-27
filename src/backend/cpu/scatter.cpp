@@ -52,7 +52,8 @@ void copy_logical(const TensorView& src, TensorView& dst, const ComputeContext& 
         const int64_t chunks = (total + kChunk - 1) / kChunk;
         const T* sp = src.ptr<T>();
         T* dp = dst.ptr<T>();
-        ctx.cpu.run(0, chunks, [&](int64_t c) {
+        ctx.cpu.run_with_work(total * static_cast<int64_t>(sizeof(T)),
+                              kMinParallelBytesPerThread, 0, chunks, [&](int64_t c) {
             const int64_t off = c * kChunk;
             const int64_t n = std::min(kChunk, total - off);
             std::memcpy(dp + off, sp + off, static_cast<size_t>(n) * sizeof(T));

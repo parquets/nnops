@@ -486,7 +486,7 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
             }
         };
 
-        ctx.cpu.run(0, num_rows, process_row);
+        ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, num_rows, process_row);
     } else {
         const int64_t total = X.numel();
         const int64_t channel_mod = X.shape(rank - 1);
@@ -541,7 +541,7 @@ void layer_norm_general_scalar(const T* x_ptr, const T* s_ptr, const T* b_ptr, T
         }
     };
 
-    ctx.cpu.run(0, num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, num_rows, process_row);
 }
 
 template <typename T>
@@ -648,7 +648,7 @@ void layer_norm_impl(const NormAttributes& attrs, TensorView& output,
         });
     };
 
-    ctx.cpu.run(0, dims.num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, dims.num_rows, process_row);
 }
 
 // ============================================================
@@ -692,7 +692,7 @@ void rms_norm_general_scalar(const T* x_ptr, const T* s_ptr, T* y_ptr, int64_t n
         }
     };
 
-    ctx.cpu.run(0, num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, num_rows, process_row);
 }
 
 template <typename T>
@@ -800,7 +800,7 @@ void rms_norm_impl(const NormAttributes& attrs, TensorView& output,
         });
     };
 
-    ctx.cpu.run(0, dims.num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, dims.num_rows, process_row);
 }
 
 // ============================================================
@@ -839,7 +839,7 @@ void l2_norm_general_scalar(const T* x_ptr, T* y_ptr, int64_t num_rows, int64_t 
         }
     };
 
-    ctx.cpu.run(0, num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, num_rows, process_row);
 }
 
 template <typename T>
@@ -916,7 +916,7 @@ void l2_norm_impl(const NormAttributes& attrs, TensorView& output,
         });
     };
 
-    ctx.cpu.run(0, dims.num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, dims.num_rows, process_row);
 }
 
 // ============================================================
@@ -1146,7 +1146,7 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run(0, N * G, process_group);
+    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0, N * G, process_group);
 }
 
 // ============================================================
@@ -1281,7 +1281,7 @@ void instance_norm_impl(const NormAttributes& attrs, TensorView& output,
     };
 
     // Pass 1: per-tile partial sums / sums of squares, channel vectorized.
-    ctx.cpu.run(0, tasks, [&](int64_t task) {
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, tasks, [&](int64_t task) {
         int64_t n, cb, ch;
         decode(task, n, cb, ch);
         const int64_t c0 = cb * Wc;
@@ -1312,7 +1312,7 @@ void instance_norm_impl(const NormAttributes& attrs, TensorView& output,
 
     // Pass 2: combine the chunk partials (fixed chunk order) into per-channel
     // mean / inv_std.
-    ctx.cpu.run(0, N * cblocks, [&](int64_t ncb) {
+    ctx.cpu.run_with_work(N * C * n_chunks, kMinParallelElemsPerThread, 0, N * cblocks, [&](int64_t ncb) {
         const int64_t n = ncb / cblocks;
         const int64_t cb = ncb - n * cblocks;
         const int64_t c0 = cb * Wc;
@@ -1338,7 +1338,7 @@ void instance_norm_impl(const NormAttributes& attrs, TensorView& output,
     });
 
     // Pass 3: normalize each tile with the combined statistics + epilogue.
-    ctx.cpu.run(0, tasks, [&](int64_t task) {
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, tasks, [&](int64_t task) {
         int64_t n, cb, ch;
         decode(task, n, cb, ch);
         const int64_t c0 = cb * Wc;
@@ -1523,7 +1523,7 @@ void norm_quant_rows(const NormAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run(0, dims.num_rows, process_row);
+    ctx.cpu.run_with_work(X.numel(), kMinParallelElemsPerThread, 0, dims.num_rows, process_row);
 }
 
 /// Dispatch the quantized path on the norm type; BatchNorm has no such form.

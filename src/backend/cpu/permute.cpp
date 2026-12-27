@@ -61,10 +61,6 @@ void permute_batched_transpose_impl(TensorView& output, std::span<const TensorVi
 
     // A slice smaller than this does not repay a second task.
     constexpr int64_t kMinSplitElems = int64_t(1) << 16;
-    // A whole call below this size stays on the caller: tiny transposes (a
-    // recurrent layer's [B,T,H] swap, a small head reshape) would otherwise
-    // wake workers for a few hundred elements.
-    constexpr int64_t kMinParallelBytes = 32 * 1024;
     const int64_t per_slice =
         (slice_elems >= kMinSplitElems && batch > 0)
             ? std::max<int64_t>(1, (int64_t(ctx.cpu.thread_count()) + batch - 1) / batch)
@@ -74,14 +70,8 @@ void permute_batched_transpose_impl(TensorView& output, std::span<const TensorVi
             kernel::tiled_transpose_2d<T>(in_ptr + b * slice_elems,
                                           out_ptr + b * slice_elems, M, K, K, M);
         };
-        if (batch <= 1 || batch * slice_elems * static_cast<int64_t>(sizeof(T)) <
-                              kMinParallelBytes) {
-            for (int64_t b = 0; b < batch; ++b) {
-                body(b);
-            }
-        } else {
-            ctx.cpu.run(0, batch, body);
-        }
+        ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                              kMinParallelBytesPerThread, 0, batch, body);
         return;
     }
 
@@ -106,7 +96,8 @@ void permute_batched_transpose_impl(TensorView& output, std::span<const TensorVi
                                           K, M);
         }
     };
-    ctx.cpu.run(0, batch * bands, body);
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, batch * bands, body);
 }
 
 template <typename T>
@@ -180,15 +171,8 @@ void permute_impl(const PermuteAttributes& attrs, TensorView& output,
         }
     };
 
-    constexpr int64_t kMinParallelBytes = 32 * 1024;
-    if (outer_total <= 1 ||
-        total * static_cast<int64_t>(sizeof(T)) < kMinParallelBytes) {
-        for (int64_t i = 0; i < outer_total; ++i) {
-            body(i);
-        }
-    } else {
-        ctx.cpu.run(0, outer_total, body);
-    }
+    ctx.cpu.run_with_work(total * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, outer_total, body);
 }
 
 Status permute_cpu(const PermuteAttributes& attrs, TensorView& output,

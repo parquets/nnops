@@ -83,7 +83,8 @@ void split_impl(const TensorView& input, std::span<TensorView> outputs,
         const int64_t steps_per_task = std::max<int64_t>(1, (int64_t{1} << 16) / run);
         const int64_t tasks = (steps + steps_per_task - 1) / steps_per_task;
 
-        ctx.cpu.run(0, tasks, [&](int64_t ti) {
+        ctx.cpu.run_with_work(out.numel() * static_cast<int64_t>(sizeof(T)),
+                              kMinParallelBytesPerThread, 0, tasks, [&](int64_t ti) {
             const int64_t begin = ti * steps_per_task;
             const int64_t end = std::min(begin + steps_per_task, steps);
 

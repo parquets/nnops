@@ -85,7 +85,8 @@ void pooling_impl(const PoolingAttributes& attrs, TensorView& output,
     const int64_t cchunks = conv_channel_chunks(groups, nblocks, ctx.cpu.thread_count());
     const int64_t blocks_per = (nblocks + cchunks - 1) / cchunks;
 
-    ctx.cpu.run(0, groups * cchunks, [&](int64_t tid) {
+    ctx.cpu.run_with_work(output.numel() * p.KD * p.KH * p.KW,
+                          kMinParallelElemsPerThread, 0, groups * cchunks, [&](int64_t tid) {
         const ConvGridPos gp = conv_grid_pos(tid, strips, hgroups, OD, cchunks);
 
         // Per-task copy: `p` is shared by every worker, so od/oh cannot live in it.
@@ -166,7 +167,8 @@ void pooling_global_impl(const PoolingAttributes& attrs, TensorView& output,
     const auto* in_ptr = input.ptr<T>();
     auto* out_ptr = output.ptr<T>();
 
-    ctx.cpu.run(0, N * blocks, [&](int64_t tid) {
+    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0, N * blocks,
+                          [&](int64_t tid) {
         const int64_t n = tid / blocks;
         const int64_t blk = tid % blocks;
 
@@ -243,7 +245,8 @@ void pooling_adaptive_impl(const PoolingAttributes& attrs, TensorView& output,
 
     // One task per output row: every output column re-walks a window of the
     // same rows, and the row's channels are the vector.
-    ctx.cpu.run(0, N * OD * OH, [&](int64_t tid) {
+    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0, N * OD * OH,
+                          [&](int64_t tid) {
         const int64_t n = tid / (OD * OH);
         const int64_t od = (tid / OH) % OD;
         const int64_t oh = tid % OH;

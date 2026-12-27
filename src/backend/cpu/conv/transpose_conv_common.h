@@ -137,7 +137,7 @@ void tconv_chunk(const TconvChunkCall<T, G>& c, Walk&& walk, const ComputeContex
         }
 
         const int64_t row_len = c.gm.OW * nc;
-        ctx.cpu.run(0, c.rows_per_n, [&](int64_t row_index) {
+        ctx.cpu.run_with_work(c.rows_per_n * c.gm.OW * nc * c.karea, kMinParallelElemsPerThread, 0, c.rows_per_n, [&](int64_t row_index) {
             T* row = c.rows + static_cast<int64_t>(ctx.cpu.current_thread_id()) * row_len;
             nnops::kernel::row_fill(row, row_len, 0.0f);
 
@@ -247,7 +247,7 @@ bool tconv_depthwise(const G& gm, TensorView& output, std::span<const TensorView
     const int64_t out_n_stride = output.stride_elems(0);
     const int64_t out_row_stride = output.row_stride_elems();
 
-    ctx.cpu.run(0, gm.N * rows_per_n, [&](int64_t task) {
+    ctx.cpu.run_with_work(gm.N * rows_per_n * row_len * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, gm.N * rows_per_n, [&](int64_t task) {
         const int64_t n = task / rows_per_n;
         const int64_t row_index = task % rows_per_n;
         T* row = rows.data() + static_cast<int64_t>(ctx.cpu.current_thread_id()) * row_len;

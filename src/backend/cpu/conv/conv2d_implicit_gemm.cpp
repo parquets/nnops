@@ -214,7 +214,8 @@ void stem_conv_plane(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T*
                      int64_t OH, int SH, int SW, int PH, int PW, int DH, int DW, bool clamp,
                      float lo, float hi, const Epilogue* epilogue, const ComputeContext& ctx)
 {
-    ctx.cpu.run(0, N * OH, [&](int64_t t) {
+    ctx.cpu.run_with_work(N * OH * OW * OC * IC * K * K, kMinParallelMacsPerThread,
+                          0, N * OH, [&](int64_t t) {
         const int64_t n = t / OH;
         T* const orow = out + n * ob_step;
         k::stem_conv_row<T, IC, K>(orow, in + n * ib_step, w, bias, IH, IW, OW, OC,
@@ -1041,7 +1042,8 @@ void grouped_direct_f32(const Conv2DAttributes& attrs, const FpConvCtx<float>& c
     const float* const panels = c.panels;
     const int64_t tasks = c.N * c.G * c.oh_chunks;
 
-    ctx.cpu.run(0, tasks, [&](int64_t t) {
+    ctx.cpu.run_with_work(c.N * c.OH * c.OW * c.OC * c.ic_per_group * c.karea,
+                          kMinParallelMacsPerThread, 0, tasks, [&](int64_t t) {
         const int64_t ng = t / c.oh_chunks;
         const int64_t chunk = t % c.oh_chunks;
         const int64_t n = ng / c.G;
@@ -1132,7 +1134,9 @@ void conv2d_impl(const Conv2DAttributes& attrs, TensorView& output,
             return;
         }
     }
-    ctx.cpu.run(0, c.total, [&](int64_t t) { run_fp_task(c, t); });
+    ctx.cpu.run_with_work(output.numel() * c.ic_per_group * c.karea,
+                          kMinParallelMacsPerThread, 0, c.total,
+                          [&](int64_t t) { run_fp_task(c, t); });
 }
 
 
@@ -1584,7 +1588,11 @@ Status conv2d_gemm_run(const Conv2DAttributes& attrs, TensorView& output,
         const std::array<int64_t, 2> gb = {pad_begin(attrs, 0), P};
         const std::array<int64_t, 2> ge = {pad_end(attrs, 0), pad_end(attrs, 1)};
         std::atomic<int> fail{0};
-        ctx.cpu.run(0, col_chunks, [&](int64_t c) {
+        ctx.cpu.run_with_work(output.numel() *
+                                  (inputs[0].shape(inputs[0].rank() - 1) /
+                                   std::max<int64_t>(attrs.groups, 1)) *
+                                  attrs.kernel_size[0] * attrs.kernel_size[1],
+                              kMinParallelMacsPerThread, 0, col_chunks, [&](int64_t c) {
             const int64_t o0 = c * OW / col_chunks;
             const int64_t o1 = (c + 1) * OW / col_chunks;
             const int64_t origin = std::max<int64_t>(0, o0 * S - P);

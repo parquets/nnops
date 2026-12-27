@@ -53,7 +53,8 @@ void flatten_impl(const FlattenAttributes& /*attrs*/, TensorView& output,
             constexpr int64_t kChunk = int64_t{1} << 16;
             const int64_t total = output.numel();
             const int64_t chunks = (total + kChunk - 1) / kChunk;
-            ctx.cpu.run(0, chunks, [&](int64_t c) {
+            ctx.cpu.run_with_work(total * static_cast<int64_t>(sizeof(T)),
+                                  kMinParallelBytesPerThread, 0, chunks, [&](int64_t c) {
                 const int64_t off = c * kChunk;
                 const int64_t n = std::min(kChunk, total - off);
                 std::memcpy(o_ptr + off, i_ptr + off, static_cast<size_t>(n) * sizeof(T));

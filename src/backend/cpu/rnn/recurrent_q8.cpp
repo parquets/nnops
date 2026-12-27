@@ -334,15 +334,8 @@ void run_phase_q8_kernel(const StepCtx<T>& s, const ComputeContext& ctx)
 
     // Keep tiny q8 recurrent layers on the caller for the same reason the fp
     // projection does: a region wake costs more than the whole step.
-    constexpr int64_t kMinParallelMacs = int64_t{1} << 16;
-    if (tasks <= 1 ||
-        s.batch * s.cols * s.hidden < ctx.cpu.thread_count() * kMinParallelMacs) {
-        for (int64_t task = 0; task < tasks; ++task) {
-            body(task);
-        }
-    } else {
-        ctx.cpu.run(0, tasks, body);
-    }
+    ctx.cpu.run_with_work(s.batch * s.cols * s.hidden, kMinParallelMacsPerThread,
+                          0, tasks, body);
 }
 
 } // namespace
@@ -424,9 +417,7 @@ void project_chunk_q8(const TensorView& x, int64_t x_row0, T* c, int64_t ldc,
     const int64_t n_blocks = (cols + nc - 1) / nc;
     const int64_t m_blocks = (rows + mc - 1) / mc;
     const int64_t tasks = m_blocks * n_blocks;
-    constexpr int64_t kMinParallelMacs = int64_t{1} << 16;
     const int64_t work = rows * cols * input;
-    const bool parallel = tasks > 1 && work >= ctx.cpu.thread_count() * kMinParallelMacs;
     const bool x_s8 = x.data_type() == DataType::s8;
     const int64_t x_ld = x.row_stride_elems();
     const bool a_biased = int8_a_pack_bias(DataType::s8) != 0;
@@ -530,13 +521,7 @@ void project_chunk_q8(const TensorView& x, int64_t x_row0, T* c, int64_t ldc,
         }
     };
 
-    if (!parallel) {
-        for (int64_t task = 0; task < tasks; ++task) {
-            body(task);
-        }
-    } else {
-        ctx.cpu.run(0, tasks, body);
-    }
+    ctx.cpu.run_with_work(work, kMinParallelMacsPerThread, 0, tasks, body);
 }
 
 template void project_chunk_q8<float>(const TensorView&, int64_t, float*, int64_t, const int8_t*,

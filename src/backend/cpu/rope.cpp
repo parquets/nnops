@@ -77,7 +77,8 @@ void compute_cos_sin_tables(ScratchArray<float>& cos_table, ScratchArray<float>&
 
     // One row per (batch, position), and each row is independent — so the
     // table builds across the pool like the rotation pass does.
-    ctx.cpu.run(0, rows, [&](int64_t i) {
+    ctx.cpu.run_with_work(rows * rotary_dim, kMinParallelElemsPerThread, 0, rows,
+                          [&](int64_t i) {
         const int64_t blk = i / seq_len;
         const int64_t r = i % seq_len;
         const float pos_f = static_cast<float>(starts[blk] + r);
@@ -265,7 +266,8 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
         }
     };
 
-    ctx.cpu.run(0, outer_count * pos_tiles, process_tile);
+    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0,
+                          outer_count * pos_tiles, process_tile);
 }
 
 Status rope_cpu(const RoPEAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,

@@ -56,7 +56,8 @@ inline void broadcast_walk(const TensorView& out, const TensorView* ins, const C
     const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
     const int64_t tasks = std::min<int64_t>(max_tasks, workers * 2);
 
-    ctx.cpu.run(0, tasks, [&](int64_t ci) {
+    ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                          [&](int64_t ci) {
         const int64_t begin = ci * numel / tasks;
         const int64_t end = (ci + 1) * numel / tasks;
 
@@ -149,7 +150,8 @@ inline void broadcast_walk_run(const TensorView& out, const TensorView* ins,
     const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
     const int64_t tasks = std::min<int64_t>({num_outer, max_tasks, workers * 2});
 
-    ctx.cpu.run(0, tasks, [&](int64_t ti) {
+    ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, tasks,
+                          [&](int64_t ti) {
         const int64_t begin = ti * num_outer / tasks;
         const int64_t end = (ti + 1) * num_outer / tasks;
 

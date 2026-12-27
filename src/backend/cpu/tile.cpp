@@ -63,7 +63,8 @@ void run_walk(const TensorView& input, TensorView& output, const ComputeContext&
     const int64_t runs_per_task = std::max<int64_t>(1, kElementsPerTask / run);
     const int64_t tasks = (num_runs + runs_per_task - 1) / runs_per_task;
 
-    ctx.cpu.run(0, tasks, [&](int64_t ti) {
+    ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
+                          kMinParallelBytesPerThread, 0, tasks, [&](int64_t ti) {
         const int64_t begin = ti * runs_per_task;
         const int64_t end = std::min(begin + runs_per_task, num_runs);
 
