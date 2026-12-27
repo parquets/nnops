@@ -398,15 +398,7 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
     // whole panel. With one N block the m narrowing below hands each worker
     // the full weight (4 workers read 4x the bytes); N first keeps the traffic
     // at one copy. A caller's `nc` is the cap, so a narrower width still wins.
-    int64_t threads = std::max<int64_t>(ctx.cpu.thread_count(), 1);
-    // A projection whose total work is below one tile per participant stays
-    // on the caller: a tiny recurrent layer otherwise wakes the pool for a
-    // few microseconds of MACs on every timestep.
-    constexpr int64_t kMinParallelMacs = int64_t{1} << 16;
-    const int64_t work = rows * cols * input;
-    if (work < threads * kMinParallelMacs) {
-        threads = 1;
-    }
+    const int64_t threads = std::max<int64_t>(ctx.cpu.thread_count(), 1);
     const int64_t w_block = std::max<int64_t>(w_nr, 1);
     const int64_t spread =
         std::min<int64_t>(threads, std::max<int64_t>(cols / (4 * w_block), 1));
@@ -496,10 +488,8 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
     };
 
     const int64_t tasks = m_blocks * n_blocks;
-    if (threads <= 1 || tasks <= 1) {
-        for (int64_t task = 0; task < tasks; ++task) {
-            body(task);
-        }
+    if (tasks <= 1) {
+        body(0);
     } else {
         ctx.cpu.run(0, tasks, body);
     }
