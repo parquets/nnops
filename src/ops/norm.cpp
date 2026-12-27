@@ -1,5 +1,6 @@
 /// @file norm.cpp
-/// @brief Normalization operator dispatch (BatchNorm/LayerNorm/RMSNorm/GroupNorm/L2Norm).
+/// @brief Normalization operator dispatch (BatchNorm/LayerNorm/RMSNorm/GroupNorm/
+///        InstanceNorm/L2Norm).
 
 #include "nnops/ops/norm.hpp"
 #include "nnops/detail/aliasing.hpp"
@@ -41,6 +42,9 @@ std::pair<int, int> norm_input_range(NormType type, bool add_residual, bool gate
         break;
     case NormType::GroupNorm:
         range = {2, 3};
+        break;
+    case NormType::InstanceNorm:
+        range = {1, 3};
         break;
     case NormType::L2Norm:
         range = add_residual ? std::pair<int, int>{2, 2} : std::pair<int, int>{1, 1};
@@ -85,6 +89,16 @@ size_t flatten(const NormAttributes& attrs, const NormInputsT<T>& in,
         break;
     case NormType::GroupNorm:
         slots[n++] = in.scale;
+        if (!detail::absent(in.bias)) {
+            slots[n++] = in.bias;
+        }
+        break;
+    case NormType::InstanceNorm:
+        // Affine is optional: no scale/bias is the ncnn affine=0 form. A
+        // bias without scale is rejected in validate().
+        if (!detail::absent(in.scale)) {
+            slots[n++] = in.scale;
+        }
         if (!detail::absent(in.bias)) {
             slots[n++] = in.bias;
         }
@@ -176,6 +190,13 @@ Status norm_validate(const NormAttributes& attrs, const NormInputsDesc& in,
         return Status::unsupported;
     }
 
+    // InstanceNorm is the per-channel-over-spatial form; the fused residual
+    // belongs to the contiguous row norms and is refused before the input
+    // count would see the extra trailing slot.
+    if (attrs.type == NormType::InstanceNorm && attrs.add_residual) {
+        return Status::unsupported;
+    }
+
     // RMSNormGated is the gated form's one model (GatedDeltaNet): the gate is a
     // per-element multiplier over the normalized row (`act(g)`, then `add_to`),
     // which only the RMSNorm row kernel has -- the CUDA one included.
@@ -190,7 +211,8 @@ Status norm_validate(const NormAttributes& attrs, const NormInputsDesc& in,
     if (attrs.modulation_gate && !modulate) {
         return Status::invalid_argument;
     }
-    if (modulate && (attrs.type == NormType::BatchNorm || gated)) {
+    if (modulate && (attrs.type == NormType::BatchNorm ||
+                     attrs.type == NormType::InstanceNorm || gated)) {
         return Status::unsupported;
     }
 
@@ -202,13 +224,52 @@ Status norm_validate(const NormAttributes& attrs, const NormInputsDesc& in,
         return Status::invalid_argument;
     }
     const TensorDesc& x = inputs[0];
-    // Spatial BatchNorm and GroupNorm walk the NHWC/NDHWC pixel order; a dense
-    // activation has no route.
+    // Spatial BatchNorm, GroupNorm and InstanceNorm walk the NHWC/NDHWC pixel
+    // order; a dense activation has no route.
     if ((attrs.type == NormType::BatchNorm && attrs.spatial) ||
-        attrs.type == NormType::GroupNorm) {
+        attrs.type == NormType::GroupNorm || attrs.type == NormType::InstanceNorm) {
         if (!is_channel_last(x.layout)) {
             return Status::unsupported;
         }
+    }
+    if (attrs.type == NormType::InstanceNorm) {
+        // Per-(sample, channel) over the spatial axes in channel-last order:
+        // no residual, gate, modulation or quantized route; the learned affine
+        // [C] is optional (bias requires scale), and the quantized-input path
+        // has no InstanceNorm form.
+        if (x.rank < 2 || is_quantized_dtype(x.dtype) || !is_channel_last(x.layout) ||
+            attrs.add_residual) {
+            return Status::unsupported;
+        }
+        const int64_t C = x.dims[static_cast<size_t>(x.rank - 1)];
+        if (C <= 0) {
+            return Status::invalid_argument;
+        }
+        if (detail::absent(in.scale) && !detail::absent(in.bias)) {
+            return Status::invalid_argument;
+        }
+        const auto check_affine = [&](const TensorDesc& t) {
+            if (t.rank != 1 || t.dims[0] != C || t.dtype != x.dtype) {
+                return Status::invalid_argument;
+            }
+            return Status::ok;
+        };
+        if (!detail::absent(in.scale)) {
+            NNOPS_TRY(check_affine(in.scale));
+        }
+        if (!detail::absent(in.bias)) {
+            NNOPS_TRY(check_affine(in.bias));
+        }
+        const TensorDesc& y = outputs[0];
+        if (y.rank != x.rank || y.dtype != x.dtype || y.layout != x.layout) {
+            return Status::invalid_argument;
+        }
+        for (int64_t d = 0; d < x.rank; ++d) {
+            if (y.dims[static_cast<size_t>(d)] != x.dims[static_cast<size_t>(d)]) {
+                return Status::invalid_argument;
+            }
+        }
+        return Status::ok;
     }
     const int64_t rank = x.rank;
     const int64_t axis = attrs.axis < 0 ? attrs.axis + rank : attrs.axis;

@@ -776,7 +776,7 @@ __global__ void batch_norm_element_kernel(const T* __restrict__ x, const T* __re
 // GroupNorm — one block per (sample, group)
 // ============================================================
 
-template <class T, bool HasBias>
+template <class T, bool HasAffine, bool HasBias>
 __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__ scale,
                                   const T* __restrict__ bias, T* __restrict__ y, int64_t ng,
                                   int64_t groups, int64_t cpg, int64_t spatial, SpatWalk w,
@@ -818,8 +818,14 @@ __global__ void group_norm_kernel(const T* __restrict__ x, const T* __restrict__
             const int64_t k = e / spatial;
             const int64_t p = e - k * spatial;
             const int64_t c = c_start + k;
-            const float scale_c = s_load(&scale[c]);
-            const float bias_c = HasBias ? s_load(&bias[c]) : 0.0f;
+            float scale_c = 1.0f;
+            float bias_c = 0.0f;
+            if constexpr (HasAffine) {
+                scale_c = s_load(&scale[c]);
+            }
+            if constexpr (HasBias) {
+                bias_c = s_load(&bias[c]);
+            }
 
             const int64_t xe = xb + k * w.c_step + axis_group_offset(p, w.sp);
             float v = (s_load(&x[xe]) - mean) * inv_std * scale_c + bias_c;
@@ -1077,13 +1083,66 @@ Status group_norm_launch(const NormAttributes& attrs, TensorView& output,
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(N * G, 65535));
 
     if (has_bias) {
-        group_norm_kernel<T, true><<<grid, kCudaBlockSize, 0, stream>>>(
+        group_norm_kernel<T, true, true><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), inputs[1].ptr<T>(), inputs[2].ptr<T>(), y.ptr<T>(), N * G, G, cpg, spatial,
             w, attrs.epsilon, attrs.add_to, ep);
     } else {
-        group_norm_kernel<T, false><<<grid, kCudaBlockSize, 0, stream>>>(
+        group_norm_kernel<T, true, false><<<grid, kCudaBlockSize, 0, stream>>>(
             x.ptr<T>(), inputs[1].ptr<T>(), nullptr, y.ptr<T>(), N * G, G, cpg, spatial, w,
             attrs.epsilon, attrs.add_to, ep);
+    }
+    st = cuda_launch_status();
+    scale_s.release(stream);
+    zp_s.release(stream);
+    return st;
+}
+
+template <class T>
+Status instance_norm_launch(const NormAttributes& attrs, TensorView& output,
+                            std::span<const TensorView> inputs, cudaStream_t stream)
+{
+    const auto& x = inputs[0];
+    auto& y = output;
+    const int64_t rank = x.rank();
+    if (rank < 2) {
+        return Status::invalid_argument;
+    }
+    const int64_t N = x.shape(0);
+    const int64_t C = x.shape(rank - 1);
+    int64_t spatial = 1;
+    for (int64_t d = 1; d < rank - 1; ++d) {
+        spatial *= x.shape(d);
+    }
+    if (N == 0 || C == 0 || spatial == 0) {
+        return Status::ok;
+    }
+
+    const bool has_scale = inputs.size() >= 2 && !inputs[1].is_empty();
+    const bool has_bias = inputs.size() >= 3 && !inputs[2].is_empty();
+
+    DeviceScratch scale_s, zp_s;
+    NormEpilogue ep;
+    Status st = stage_norm_epilogue(attrs.epilogue, stream, scale_s, zp_s, ep);
+    if (!is_ok(st)) {
+        return st;
+    }
+
+    const SpatWalk w = make_spat_walk(x, y);
+    const unsigned grid = static_cast<unsigned>(std::min<int64_t>(N * C, 65535));
+    if (has_scale) {
+        if (has_bias) {
+            group_norm_kernel<T, true, true><<<grid, kCudaBlockSize, 0, stream>>>(
+                x.ptr<T>(), inputs[1].ptr<T>(), inputs[2].ptr<T>(), y.ptr<T>(), N * C, C, 1,
+                spatial, w, attrs.epsilon, attrs.add_to, ep);
+        } else {
+            group_norm_kernel<T, true, false><<<grid, kCudaBlockSize, 0, stream>>>(
+                x.ptr<T>(), inputs[1].ptr<T>(), nullptr, y.ptr<T>(), N * C, C, 1, spatial, w,
+                attrs.epsilon, attrs.add_to, ep);
+        }
+    } else {
+        group_norm_kernel<T, false, false><<<grid, kCudaBlockSize, 0, stream>>>(
+            x.ptr<T>(), nullptr, nullptr, y.ptr<T>(), N * C, C, 1, spatial, w, attrs.epsilon,
+            attrs.add_to, ep);
     }
     st = cuda_launch_status();
     scale_s.release(stream);
@@ -1113,6 +1172,8 @@ Status norm_entry(const NormAttributes& attrs, TensorView& output,
             stream);
     case NormType::GroupNorm:
         return group_norm_launch<T>(attrs, output, inputs, stream);
+    case NormType::InstanceNorm:
+        return instance_norm_launch<T>(attrs, output, inputs, stream);
     case NormType::L2Norm:
         // [X, residual?]
         return run_row_norm<T, false, false>(attrs, output, inputs, -1, -1,

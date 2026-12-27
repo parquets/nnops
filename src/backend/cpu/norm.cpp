@@ -1,6 +1,6 @@
 /// @file norm.cpp
 /// @brief SIMD CPU normalization — BatchNorm, LayerNorm, RMSNorm, GroupNorm,
-///        L2Norm — dispatched on NormAttributes::type.
+///        InstanceNorm, L2Norm — dispatched on NormAttributes::type.
 ///
 /// f32 and f16 share one templated implementation per type, over the SIMD row
 /// kernels in simd_kernel/simd_norm.hpp. LayerNorm / RMSNorm / L2Norm run the
@@ -8,7 +8,9 @@
 /// tail (dense axis == rank-1) and otherwise walk precomputed offsets, so a
 /// logical axis means the same thing in dense and spatial layouts.
 /// BatchNorm walks rows and applies the per-channel factors pixel by pixel in
-/// NHWC/NDHWC; GroupNorm reduces one (sample, group) at a time.
+/// NHWC/NDHWC; GroupNorm reduces one (sample, group) at a time; InstanceNorm
+/// reduces each (sample, channel) over the spatial axes with the channel lane
+/// vectorized and spatial chunks split across the pool.
 ///
 /// s8/u8 input is supported for LayerNorm / RMSNorm / L2Norm over the trailing
 /// axis: each integer row is dequantized to f32 by the arch quant.hpp per-row
@@ -45,6 +47,7 @@
 #error "norm: unsupported architecture for quantization kernels"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -1147,6 +1150,234 @@ void group_norm_impl(const NormAttributes& attrs, TensorView& output,
 }
 
 // ============================================================
+// InstanceNorm
+// ============================================================
+
+template <typename T, int NV>
+inline void instance_chunk_stats(const T* x_np, const int64_t* x_sp, int64_t p0, int64_t p1,
+                                 int64_t c0, float* ps, float* pq)
+{
+    v_f32x8 v_sum[NV];
+    v_f32x8 v_sq[NV];
+    for (int j = 0; j < NV; ++j) {
+        v_sum[j] = v_zero_f32x8();
+        v_sq[j] = v_zero_f32x8();
+    }
+    for (int64_t p = p0; p < p1; ++p) {
+        const T* px = x_np + x_sp[static_cast<size_t>(p)] + c0;
+        for (int j = 0; j < NV; ++j) {
+            const auto xv = v_load_f32(px + 8 * j);
+            v_sum[j] = v_add(v_sum[j], xv);
+            v_sq[j] = v_fmadd(xv, xv, v_sq[j]);
+        }
+    }
+    for (int j = 0; j < NV; ++j) {
+        v_store(ps + 8 * j, v_sum[j]);
+        v_store(pq + 8 * j, v_sq[j]);
+    }
+}
+
+template <typename T, int NV>
+inline void instance_chunk_apply(const T* x_np, T* y_np, const int64_t* x_sp,
+                                 const int64_t* y_sp, int64_t p0, int64_t p1, int64_t c0,
+                                 const float* mean, const float* inv, const T* s_ptr,
+                                 const T* b_ptr, bool has_scale, bool has_bias, bool has_epi,
+                                 bool add_to, const Epilogue& ep)
+{
+    v_f32x8 v_mean[NV];
+    v_f32x8 v_inv[NV];
+    v_f32x8 v_scale[NV];
+    v_f32x8 v_bias[NV];
+    for (int j = 0; j < NV; ++j) {
+        v_mean[j] = v_load(mean + 8 * j);
+        v_inv[j] = v_load(inv + 8 * j);
+        v_scale[j] = has_scale ? v_load_f32(s_ptr + c0 + 8 * j) : v_set1_f32x8(1.0f);
+        v_bias[j] = has_bias ? v_load_f32(b_ptr + c0 + 8 * j) : v_zero_f32x8();
+    }
+    const auto* epi_tag = static_cast<const float*>(nullptr);
+    for (int64_t p = p0; p < p1; ++p) {
+        const size_t sp = static_cast<size_t>(p);
+        for (int j = 0; j < NV; ++j) {
+            const int64_t xo = x_sp[sp] + c0 + 8 * j;
+            const int64_t yo = y_sp[sp] + c0 + 8 * j;
+            auto rv = v_mul(v_mul(v_sub(v_load_f32(x_np + xo), v_mean[j]), v_inv[j]),
+                            v_scale[j]);
+            if (has_bias) {
+                rv = v_add(rv, v_bias[j]);
+            }
+            if (has_epi) {
+                rv = nnops::backend::cpu::apply_epilogue_vec<float>(ep, epi_tag, rv);
+            }
+            if (add_to) {
+                rv = v_add(rv, v_load_f32(y_np + yo));
+            }
+            v_store_f32(y_np + yo, rv);
+        }
+    }
+}
+
+template <typename T>
+void instance_norm_impl(const NormAttributes& attrs, TensorView& output,
+                        std::span<const TensorView> inputs, const ComputeContext& ctx)
+{
+    const auto& X = inputs[0];
+    const bool has_scale = inputs.size() >= 2 && !inputs[1].is_empty();
+    const bool has_bias = inputs.size() >= 3 && !inputs[2].is_empty();
+    const T* s_ptr = has_scale ? inputs[1].ptr<T>() : nullptr;
+    const T* b_ptr = has_bias ? inputs[2].ptr<T>() : nullptr;
+
+    const int64_t rank = X.rank();
+    NNOPS_ASSERT(rank >= 2);
+    const int64_t N = X.shape(0);
+    const int64_t C = X.shape(rank - 1);
+    int64_t spatial = 1;
+    for (int64_t d = 1; d < rank - 1; ++d) {
+        spatial *= X.shape(d);
+    }
+    if (N == 0 || C == 0 || spatial == 0) {
+        return;
+    }
+
+    const int64_t x_n = X.stride_elems(0);
+    const int64_t y_n = output.stride_elems(0);
+    const auto* x_ptr = X.ptr<T>();
+    auto* y_ptr = output.ptr<T>();
+    const auto x_sp = build_offsets(ctx, X, 1, rank - 2, spatial);
+    const auto y_sp = build_offsets(ctx, output, 1, rank - 2, spatial);
+    const int64_t* x_sp_p = x_sp.data();
+    const int64_t* y_sp_p = y_sp.data();
+
+    const float epsilon = attrs.epsilon;
+    const float inv_spatial = 1.0f / static_cast<float>(spatial);
+    const bool add_to = attrs.add_to;
+    const bool has_epi = epilogue_is_active(attrs.epilogue);
+    const bool scalar_epi = attrs.epilogue.quant != EpilogueQuantType::None;
+
+    // Tiles: (sample, 16-channel block, 512-pixel spatial chunk). The chunk
+    // size is fixed, not worker-derived, so the partial-sum combine order is
+    // the same for any team size and serial vs parallel are bit-identical.
+    constexpr int64_t Wc = 16;
+    constexpr int64_t kChunk = 512;
+    const int64_t cblocks = (C + Wc - 1) / Wc;
+    const int64_t n_chunks = (spatial + kChunk - 1) / kChunk;
+    const int64_t tasks = N * cblocks * n_chunks;
+
+    ScratchArray<float> partial_s(ctx);
+    ScratchArray<float> partial_q(ctx);
+    ScratchArray<float> mean_s(ctx);
+    ScratchArray<float> inv_s(ctx);
+    if (!partial_s.reset(static_cast<size_t>(tasks * Wc)) ||
+        !partial_q.reset(static_cast<size_t>(tasks * Wc)) ||
+        !mean_s.reset(static_cast<size_t>(N * C)) ||
+        !inv_s.reset(static_cast<size_t>(N * C))) {
+        return;
+    }
+
+    const auto decode = [&](int64_t task, int64_t& n, int64_t& cb, int64_t& ch) {
+        cb = task % cblocks;
+        const int64_t t = task / cblocks;
+        ch = t % n_chunks;
+        n = t / n_chunks;
+    };
+
+    // Pass 1: per-tile partial sums / sums of squares, channel vectorized.
+    ctx.cpu.run(0, tasks, [&](int64_t task) {
+        int64_t n, cb, ch;
+        decode(task, n, cb, ch);
+        const int64_t c0 = cb * Wc;
+        const int64_t width = std::min<int64_t>(Wc, C - c0);
+        const int64_t p0 = ch * kChunk;
+        const int64_t p1 = std::min(spatial, p0 + kChunk);
+        float* ps = partial_s.data() + task * Wc;
+        float* pq = partial_q.data() + task * Wc;
+        const T* x_np = x_ptr + n * x_n;
+        const int64_t nv = (width >= 16) ? 2 : (width >= 8 ? 1 : 0);
+        if (nv == 2) {
+            instance_chunk_stats<T, 2>(x_np, x_sp_p, p0, p1, c0, ps, pq);
+        } else if (nv == 1) {
+            instance_chunk_stats<T, 1>(x_np, x_sp_p, p0, p1, c0, ps, pq);
+        }
+        for (int64_t cl = nv * 8; cl < width; ++cl) {
+            float s = 0.0f;
+            float q = 0.0f;
+            for (int64_t p = p0; p < p1; ++p) {
+                const float xv = s_load(&x_np[x_sp_p[static_cast<size_t>(p)] + c0 + cl]);
+                s += xv;
+                q += xv * xv;
+            }
+            ps[cl] = s;
+            pq[cl] = q;
+        }
+    });
+
+    // Pass 2: combine the chunk partials (fixed chunk order) into per-channel
+    // mean / inv_std.
+    ctx.cpu.run(0, N * cblocks, [&](int64_t ncb) {
+        const int64_t n = ncb / cblocks;
+        const int64_t cb = ncb - n * cblocks;
+        const int64_t c0 = cb * Wc;
+        const int64_t width = std::min<int64_t>(Wc, C - c0);
+        float* mn = mean_s.data() + n * C + c0;
+        float* iv = inv_s.data() + n * C + c0;
+        for (int64_t cl = 0; cl < width; ++cl) {
+            float s = 0.0f;
+            float q = 0.0f;
+            for (int64_t ch = 0; ch < n_chunks; ++ch) {
+                const int64_t t = (n * n_chunks + ch) * cblocks + cb;
+                s += partial_s[static_cast<size_t>(t * Wc + cl)];
+                q += partial_q[static_cast<size_t>(t * Wc + cl)];
+            }
+            const float mean = s * inv_spatial;
+            float var = q * inv_spatial - mean * mean;
+            if (var < 0.0f) {
+                var = 0.0f;
+            }
+            mn[cl] = mean;
+            iv[cl] = 1.0f / std::sqrt(var + epsilon);
+        }
+    });
+
+    // Pass 3: normalize each tile with the combined statistics + epilogue.
+    ctx.cpu.run(0, tasks, [&](int64_t task) {
+        int64_t n, cb, ch;
+        decode(task, n, cb, ch);
+        const int64_t c0 = cb * Wc;
+        const int64_t width = std::min<int64_t>(Wc, C - c0);
+        const int64_t p0 = ch * kChunk;
+        const int64_t p1 = std::min(spatial, p0 + kChunk);
+        const T* x_np = x_ptr + n * x_n;
+        T* y_np = y_ptr + n * y_n;
+        const float* mn = mean_s.data() + n * C + c0;
+        const float* iv = inv_s.data() + n * C + c0;
+        const int64_t nv = scalar_epi ? 0 : ((width >= 16) ? 2 : (width >= 8 ? 1 : 0));
+        if (nv == 2) {
+            instance_chunk_apply<T, 2>(x_np, y_np, x_sp_p, y_sp_p, p0, p1, c0, mn, iv, s_ptr,
+                                       b_ptr, has_scale, has_bias, has_epi, add_to,
+                                       attrs.epilogue);
+        } else if (nv == 1) {
+            instance_chunk_apply<T, 1>(x_np, y_np, x_sp_p, y_sp_p, p0, p1, c0, mn, iv, s_ptr,
+                                       b_ptr, has_scale, has_bias, has_epi, add_to,
+                                       attrs.epilogue);
+        }
+        for (int64_t cl = nv * 8; cl < width; ++cl) {
+            const int64_t cg = c0 + cl;
+            const float mean = mn[cl];
+            const float inv = iv[cl];
+            const float s = has_scale ? s_load(&s_ptr[cg]) : 1.0f;
+            const float b = has_bias ? s_load(&b_ptr[cg]) : 0.0f;
+            for (int64_t p = p0; p < p1; ++p) {
+                const size_t sp = static_cast<size_t>(p);
+                float val = (s_load(&x_np[x_sp_p[sp] + cg]) - mean) * inv * s + b;
+                if (has_epi) {
+                    val = nnops::apply_epilogue(attrs.epilogue, val, cg);
+                }
+                s_store_add(&y_np[y_sp_p[sp] + cg], val, add_to);
+            }
+        }
+    });
+}
+
+// ============================================================
 // Quantized input (s8/u8): LayerNorm / RMSNorm / L2Norm
 // ============================================================
 
@@ -1401,6 +1632,9 @@ void norm_impl(const NormAttributes& attrs, TensorView& output, std::span<const 
         return;
     case NormType::GroupNorm:
         group_norm_impl<T>(attrs, output, inputs, ctx);
+        return;
+    case NormType::InstanceNorm:
+        instance_norm_impl<T>(attrs, output, inputs, ctx);
         return;
     case NormType::L2Norm:
         l2_norm_impl<T>(attrs, output, inputs, ctx);

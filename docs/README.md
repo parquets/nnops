@@ -84,6 +84,7 @@ Operators never allocate their outputs and never own a thread pool.
 
 `Epilogue` is applied during output write-back on Conv/MatMul/Linear, the
 depthwise routes and every Norm type (BatchNorm, LayerNorm, RMSNorm, GroupNorm,
+InstanceNorm,
 L2Norm; CPU and CUDA share the same semantics):
 
 ```
@@ -102,7 +103,7 @@ The optional quantization stage (`EpilogueQuantType::Requantize` /
 QDQ graph can carry `(scale, zero_point)` in the attributes instead of on the
 tensor. The per-row table is `quant_scales` / `quant_zero_points` with
 `quant_param_count` entries; count 0 or 1 is per-tensor. Norm indexes that table
-by output channel for BatchNorm and GroupNorm, by position within the normalized
+by output channel for BatchNorm, GroupNorm and InstanceNorm, by position within the normalized
 row for LayerNorm / RMSNorm / L2Norm, and by last-dimension position for
 non-spatial BatchNorm.
 

@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <vector>
 #include "common/cuda_test_helper.hpp"
@@ -63,6 +64,14 @@ NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> 
     case NormType::LayerNorm:
     case NormType::GroupNorm:
         n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::InstanceNorm:
+        if (base >= 2) {
+            n.scale = in[i++];
+        }
         if (base >= 3) {
             n.bias = in[i++];
         }
@@ -2462,6 +2471,284 @@ NNOPS_TEST(norm_quant_input_epilogue) {
                       kRows, 2e-3f);
 }
 
+// ============================================================
+// InstanceNorm
+// ============================================================
+
+namespace {
+
+TensorView make_view(const std::vector<int64_t>& shape, DataType dt, void* data,
+                     TensorLayout layout)
+{
+    return TensorView(std::span<const int64_t>(shape.data(), shape.size()), dt, data, layout);
+}
+
+std::vector<float> channel_last_data(const std::vector<int64_t>& shape, uint64_t seed,
+                                     float lo, float hi)
+{
+    auto [v, _] = test::make_random_tensor(shape, lo, hi, seed);
+    (void)_;
+    return v;
+}
+
+}  // anonymous namespace
+
+NNOPS_TEST(norm_instancenorm_hand) {
+    // [1, 2, 2, 1] NHWC: one channel, spatial values 1..4. Mean 2.5, biased
+    // variance 1.25; scale 2, bias 0.5, eps 1e-5.
+    const std::vector<int64_t> shape{1, 2, 2, 1};
+    std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<float> sc{2.0f};
+    std::vector<float> bi{0.5f};
+    TensorView xv = make_view(shape, DataType::f32, x.data(), TensorLayout::NHWC);
+    TensorView sv = make_view({1}, DataType::f32, sc.data(), TensorLayout::Dense);
+    TensorView bv = make_view({1}, DataType::f32, bi.data(), TensorLayout::Dense);
+
+    NormAttributes attrs;
+    attrs.type = NormType::InstanceNorm;
+    const TensorDesc descs[] = {xv.desc(), sv.desc(), bv.desc()};
+    auto outs = norm_desc(attrs, descs);
+    NNOPS_EXPECT_EQ(outs[0].rank, 4);
+    NNOPS_EXPECT_EQ(outs[0].layout, TensorLayout::NHWC);
+    NNOPS_EXPECT_EQ(outs[0].dtype, DataType::f32);
+
+    std::vector<float> out(4, 0.0f);
+    TensorView yv = make_view(shape, DataType::f32, out.data(), TensorLayout::NHWC);
+    const TensorView ins[] = {xv, sv, bv};
+    NNOPS_EXPECT_TRUE(norm_run(attrs, yv, ins) == Status::ok);
+
+    const float mean = 2.5f;
+    const float inv = 1.0f / std::sqrt(1.25f + attrs.epsilon);
+    const float xs[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    for (int i = 0; i < 4; ++i) {
+        const float want = (xs[i] - mean) * inv * 2.0f + 0.5f;
+        NNOPS_EXPECT_NEAR(out[static_cast<size_t>(i)], want, 1e-5f);
+    }
+}
+
+NNOPS_TEST(norm_instancenorm_matches_reference) {
+    // NHWC rank 3/4/5, with and without the learned affine.
+    const std::vector<std::vector<int64_t>> shapes = {
+        {1, 5, 4},        // [N, L, C]
+        {2, 3, 4, 5},     // [N, H, W, C]
+        {2, 2, 3, 4, 6},  // [N, D, H, W, C]
+    };
+    const TensorLayout layouts[] = {TensorLayout::NHWC, TensorLayout::NHWC,
+                                    TensorLayout::NDHWC};
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        const auto& shape = shapes[si];
+        const int64_t C = shape.back();
+        auto x_data = channel_last_data(shape, 501 + si, -1.0f, 1.0f);
+        auto s_data = channel_last_data({C}, 511 + si, 0.5f, 1.5f);
+        auto b_data = channel_last_data({C}, 521 + si, -0.5f, 0.5f);
+        TensorView xv = make_view(shape, DataType::f32, x_data.data(), layouts[si]);
+        TensorView sv = make_view({C}, DataType::f32, s_data.data(), TensorLayout::Dense);
+        TensorView bv = make_view({C}, DataType::f32, b_data.data(), TensorLayout::Dense);
+
+        for (int affine = 0; affine < 3; ++affine) {
+            NormAttributes attrs;
+            attrs.type = NormType::InstanceNorm;
+            std::vector<TensorView> views;
+            std::vector<TensorDesc> descs;
+            views.push_back(xv);
+            descs.push_back(xv.desc());
+            if (affine >= 1) {
+                views.push_back(sv);
+                descs.push_back(sv.desc());
+            }
+            if (affine == 2) {
+                views.push_back(bv);
+                descs.push_back(bv.desc());
+            }
+            expect_norm_matches_reference(attrs, views, descs);
+        }
+    }
+}
+
+NNOPS_TEST(norm_instancenorm_add_to_epilogue) {
+    const std::vector<int64_t> shape{2, 3, 4, 8};
+    auto x_data = channel_last_data(shape, 601, -1.0f, 1.0f);
+    auto s_data = channel_last_data({8}, 602, 0.5f, 1.5f);
+    auto b_data = channel_last_data({8}, 603, -0.5f, 0.5f);
+    TensorView xv = make_view(shape, DataType::f32, x_data.data(), TensorLayout::NHWC);
+    TensorView sv = make_view({8}, DataType::f32, s_data.data(), TensorLayout::Dense);
+    TensorView bv = make_view({8}, DataType::f32, b_data.data(), TensorLayout::Dense);
+
+    for (int ep = 0; ep < 2; ++ep) {
+        NormAttributes attrs;
+        attrs.type = NormType::InstanceNorm;
+        attrs.add_to = true;
+        if (ep == 1) {
+            attrs.epilogue = epilogue_act(EpilogueActivateType::Relu);
+            attrs.epilogue.min_clip = -1.5f;
+            attrs.epilogue.max_clip = 1.5f;
+        }
+        const TensorDesc descs[] = {xv.desc(), sv.desc(), bv.desc()};
+        auto outs = norm_desc(attrs, descs);
+        std::vector<float> got(static_cast<size_t>(outs[0].numel()));
+        std::vector<float> want = channel_last_data(shape, 604 + ep, -0.5f, 0.5f);
+        auto out = make_view(shape, DataType::f32, got.data(), TensorLayout::NHWC);
+        std::memcpy(got.data(), want.data(), got.size() * sizeof(float));
+        const TensorView ins[] = {xv, sv, bv};
+        NNOPS_EXPECT_TRUE(norm_run(attrs, out, ins) == Status::ok);
+
+        std::vector<float> ref = want;
+        auto ref_out = make_view(shape, DataType::f32, ref.data(), TensorLayout::NHWC);
+        {
+            ComputeContext ctx;
+            backend::cpu::reference::norm_ref(attrs, ref_out, ins, ctx);
+        }
+        for (size_t i = 0; i < got.size(); ++i) {
+            NNOPS_EXPECT_NEAR(got[i], ref[i], 2e-4f);
+        }
+    }
+}
+
+NNOPS_TEST(norm_instancenorm_f16) {
+    const std::vector<int64_t> shape{1, 4, 5, 6};
+    auto x_f32 = channel_last_data(shape, 701, -1.0f, 1.0f);
+    auto s_f32 = channel_last_data({6}, 702, 0.5f, 1.5f);
+    auto b_f32 = channel_last_data({6}, 703, -0.5f, 0.5f);
+    auto x16 = test::f32_to_f16(x_f32);
+    auto s16 = test::f32_to_f16(s_f32);
+    auto b16 = test::f32_to_f16(b_f32);
+    const auto xr = test::f16_to_f32(x16);
+    const auto sr = test::f16_to_f32(s16);
+    const auto br = test::f16_to_f32(b16);
+
+    TensorView xv = make_view(shape, DataType::f16, x16.data(), TensorLayout::NHWC);
+    TensorView sv = make_view({6}, DataType::f16, s16.data(), TensorLayout::Dense);
+    TensorView bv = make_view({6}, DataType::f16, b16.data(), TensorLayout::Dense);
+    NormAttributes attrs;
+    attrs.type = NormType::InstanceNorm;
+    const TensorDesc descs[] = {xv.desc(), sv.desc(), bv.desc()};
+    auto outs = norm_desc(attrs, descs);
+    NNOPS_EXPECT_EQ(outs[0].dtype, DataType::f16);
+    std::vector<nnops::backend::cpu::half> out16(static_cast<size_t>(outs[0].numel()));
+    auto yv = make_view(shape, DataType::f16, out16.data(), TensorLayout::NHWC);
+    const TensorView ins[] = {xv, sv, bv};
+    NNOPS_EXPECT_TRUE(norm_run(attrs, yv, ins) == Status::ok);
+
+    auto ref_x = channel_last_data(shape, 0, 0.0f, 0.0f);
+    ref_x = xr;
+    auto ref_s = sr;
+    auto ref_b = br;
+    TensorView rxv = make_view(shape, DataType::f32, ref_x.data(), TensorLayout::NHWC);
+    TensorView rsv = make_view({6}, DataType::f32, ref_s.data(), TensorLayout::Dense);
+    TensorView rbv = make_view({6}, DataType::f32, ref_b.data(), TensorLayout::Dense);
+    std::vector<float> ref(static_cast<size_t>(outs[0].numel()));
+    auto ref_out = make_view(shape, DataType::f32, ref.data(), TensorLayout::NHWC);
+    const TensorView rins[] = {rxv, rsv, rbv};
+    {
+        ComputeContext ctx;
+        backend::cpu::reference::norm_ref(attrs, ref_out, rins, ctx);
+    }
+    const auto got = test::f16_to_f32(out16);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        NNOPS_EXPECT_NEAR(got[i], ref[i], test::kF16AccumTol * std::max(1.0f, std::fabs(ref[i])));
+    }
+}
+
+NNOPS_TEST(norm_instancenorm_threaded_matches_serial) {
+    // Channel-block tasks are independent, so 1T and 4T are bit-identical.
+    const std::vector<int64_t> shape{2, 9, 11, 20};
+    auto x_data = channel_last_data(shape, 801, -1.0f, 1.0f);
+    auto s_data = channel_last_data({20}, 802, 0.5f, 1.5f);
+    auto b_data = channel_last_data({20}, 803, -0.5f, 0.5f);
+    TensorView xv = make_view(shape, DataType::f32, x_data.data(), TensorLayout::NHWC);
+    TensorView sv = make_view({20}, DataType::f32, s_data.data(), TensorLayout::Dense);
+    TensorView bv = make_view({20}, DataType::f32, b_data.data(), TensorLayout::Dense);
+    NormAttributes attrs;
+    attrs.type = NormType::InstanceNorm;
+    const TensorDesc descs[] = {xv.desc(), sv.desc(), bv.desc()};
+    auto outs = norm_desc(attrs, descs);
+    const size_t n = static_cast<size_t>(outs[0].numel());
+    std::vector<float> serial(n, 0.0f), par(n, 0.0f);
+    auto ys = make_view(shape, DataType::f32, serial.data(), TensorLayout::NHWC);
+    auto yp = make_view(shape, DataType::f32, par.data(), TensorLayout::NHWC);
+    const TensorView ins[] = {xv, sv, bv};
+    NNOPS_EXPECT_TRUE(norm_run(attrs, ys, ins, ComputeContext{}) == Status::ok);
+    nnops::test::SimplePool pool(4);
+    ComputeContext ctx;
+    ctx.cpu = pool.cpu;
+    NNOPS_EXPECT_TRUE(norm_run(attrs, yp, ins, ctx) == Status::ok);
+    NNOPS_EXPECT_TRUE(std::memcmp(serial.data(), par.data(), n * sizeof(float)) == 0);
+}
+
+NNOPS_TEST(norm_instancenorm_validation) {
+    const std::vector<int64_t> shape{1, 3, 4, 5};
+    auto x_data = channel_last_data(shape, 901, -1.0f, 1.0f);
+    auto s_data = channel_last_data({5}, 902, 0.5f, 1.5f);
+    auto b_data = channel_last_data({5}, 903, -0.5f, 0.5f);
+    auto bad_data = channel_last_data({4}, 904, 0.5f, 1.5f);
+    TensorView xv = make_view(shape, DataType::f32, x_data.data(), TensorLayout::NHWC);
+    TensorView sv = make_view({5}, DataType::f32, s_data.data(), TensorLayout::Dense);
+    TensorView bv = make_view({5}, DataType::f32, b_data.data(), TensorLayout::Dense);
+    TensorView bad_sv = make_view({4}, DataType::f32, bad_data.data(), TensorLayout::Dense);
+    std::vector<float> out(static_cast<size_t>(60), 0.0f);
+    auto yv = make_view(shape, DataType::f32, out.data(), TensorLayout::NHWC);
+
+    NormAttributes attrs;
+    attrs.type = NormType::InstanceNorm;
+
+    // bias without scale
+    {
+        NormInputs in;
+        in.input = xv;
+        in.bias = bv;
+        NNOPS_EXPECT_EQ(norm(attrs, yv, in, {}), Status::invalid_argument);
+    }
+    // wrong scale shape
+    {
+        const TensorView ins[] = {xv, bad_sv};
+        NNOPS_EXPECT_EQ(norm_run(attrs, yv, ins), Status::invalid_argument);
+    }
+    // dense layout is unsupported
+    {
+        TensorView xd = make_view(shape, DataType::f32, x_data.data(), TensorLayout::Dense);
+        const TensorView ins[] = {xd, sv};
+        auto yd = make_view(shape, DataType::f32, out.data(), TensorLayout::Dense);
+        NNOPS_EXPECT_EQ(norm_run(attrs, yd, ins), Status::unsupported);
+    }
+    // residual / one-plus-weight / modulation / gate are not InstanceNorm forms
+    {
+        NormAttributes a = attrs;
+        a.add_residual = true;
+        const TensorView ins[] = {xv, sv, bv, xv};
+        NNOPS_EXPECT_EQ(norm_run(a, yv, ins), Status::unsupported);
+    }
+    {
+        NormAttributes a = attrs;
+        a.one_plus_weight = true;
+        const TensorView ins[] = {xv, sv, bv};
+        NNOPS_EXPECT_EQ(norm_run(a, yv, ins), Status::unsupported);
+    }
+    {
+        NormAttributes a = attrs;
+        a.modulate = true;
+        NormInputs in;
+        in.input = xv;
+        in.scale = sv;
+        in.bias = bv;
+        in.mod_scale = sv;
+        in.mod_shift = bv;
+        NNOPS_EXPECT_EQ(norm(a, yv, in, {}), Status::unsupported);
+    }
+    // quantized X is not defined for InstanceNorm
+    {
+        TensorView xq = make_view(shape, DataType::s8, x_data.data(), TensorLayout::NHWC);
+        const TensorDesc descs[] = {xq.desc(), sv.desc()};
+        NormAttributes a = attrs;
+        auto outs = norm_desc(a, descs);
+        NNOPS_EXPECT_TRUE(!outs.empty());
+        NNOPS_EXPECT_EQ(outs[0].dtype, DataType::f32);
+        // norm() rejects at validate() before reading quant params.
+        const TensorView ins[] = {xq, sv};
+        auto yq = make_view(shape, DataType::f32, out.data(), TensorLayout::NHWC);
+        NNOPS_EXPECT_EQ(norm_run(a, yq, ins), Status::unsupported);
+    }
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_merged_norm {
 
@@ -2490,6 +2777,14 @@ NormInputs norm_inputs(const NormAttributes& attrs, std::span<const TensorView> 
     case NormType::LayerNorm:
     case NormType::GroupNorm:
         n.scale = in[i++];
+        if (base >= 3) {
+            n.bias = in[i++];
+        }
+        break;
+    case NormType::InstanceNorm:
+        if (base >= 2) {
+            n.scale = in[i++];
+        }
         if (base >= 3) {
             n.bias = in[i++];
         }
@@ -2552,6 +2847,7 @@ struct NormCase {
     DataType dtype = DataType::f32;
     TensorLayout layout = TensorLayout::Dense;
     bool bias = false;
+    bool affine = true;
     bool residual = false;
     bool add_to = false;
     bool scalar_scale = false;
@@ -2640,6 +2936,13 @@ void run_case(const NormCase& c, const char* what)
         if (c.bias) { add({C}, 96, -1.0f, 1.0f, false, TensorLayout::Dense); }
         break;
     }
+    case NormType::InstanceNorm: {
+        if (c.affine) {
+            add({C}, 95, -1.0f, 1.0f, false, TensorLayout::Dense);
+            if (c.bias) { add({C}, 96, -1.0f, 1.0f, false, TensorLayout::Dense); }
+        }
+        break;
+    }
     case NormType::L2Norm:
         if (c.residual) { add(c.shape, 97, -1.0f, 1.0f, padded, c.layout); }
         break;
@@ -2673,6 +2976,12 @@ void run_case(const NormCase& c, const char* what)
     case NormType::GroupNorm:
         slot(0);
         if (c.bias) { slot(1); }
+        break;
+    case NormType::InstanceNorm:
+        if (c.affine) {
+            slot(0);
+            if (c.bias) { slot(1); }
+        }
         break;
     case NormType::L2Norm:
         if (c.residual) { slot(0); }
@@ -2903,6 +3212,24 @@ NNOPS_TEST(cuda_group_norm_group_shapes) {
     c.shape = {2, 4, 3, 8};
     c.groups = 2;            // channels_per_group = 4
     run_case(c, "cuda_group_norm cpg4");
+}
+
+NNOPS_TEST(cuda_instance_norm) {
+    NormCase c;
+    c.type = NormType::InstanceNorm;
+    c.layout = TensorLayout::NHWC;
+    c.shape = {2, 5, 6, 8};  // NHWC storage order: [N, H, W, C]
+    c.bias = true;
+    run_case(c, "cuda_instance_norm");
+    c.shape = {1, 3, 4, 12};
+    c.affine = false;
+    c.bias = false;
+    run_case(c, "cuda_instance_norm_no_affine");
+    c.dtype = DataType::f16;
+    c.affine = true;
+    c.bias = true;
+    c.shape = {2, 4, 4, 8};
+    run_case(c, "cuda_instance_norm_f16");
 }
 
 NNOPS_TEST(cuda_group_norm_and_f16) {

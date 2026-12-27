@@ -125,7 +125,7 @@ Two patterns worth knowing:
 | Matrix / linear | `matmul` (f32 / f16 / s8×s8), `linear`, `quant_linear`, `moe` |
 | Attention | `attention` (explicit key/value; covers MHA at H_kv == H, cross-attention), `causal_attention` (KV cache), `multi_latent_attention`, `linear_attention` |
 | Recurrent | `rnn`, `lstm`, `gru` |
-| Normalization | `norm` (`LayerNorm`, `RMSNorm`, `BatchNorm`, `GroupNorm`, `L2Norm`), with AdaLN / AdaLN-Zero / FiLM modulation, `softmax` (softmax & log-softmax) |
+| Normalization | `norm` (`LayerNorm`, `RMSNorm`, `BatchNorm`, `GroupNorm`, `InstanceNorm`, `L2Norm`), with AdaLN / AdaLN-Zero / FiLM modulation, `softmax` (softmax & log-softmax) |
 | Element-wise | `eltwise` (add/sub/mul/div, NumPy broadcast), `unary` (exp/log family, trig, hyperbolic, erfc, …), `activation` (relu/leaky_relu/sigmoid/tanh/gelu variants/silu/hard_swish/hard_sigmoid/elu/selu/softplus/mish/prelu/quick_gelu), `clamp`, `cast`, `cumsum` |
 | Selection / predicate | `where`, `compare` (equal/greater/less/…), `logical` (and/or/xor/not) |
 | Indexing | `gather`, `gather_elements`, `gather_nd`, `scatter_elements`, `scatter_nd`, `pad`, `split`, `tile`, `expand` |

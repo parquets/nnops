@@ -1,6 +1,6 @@
 /// @file norm_ref.cpp
-/// @brief Naive CPU references for BatchNorm, LayerNorm, RMSNorm, GroupNorm and
-/// L2Norm, dispatched on NormAttributes::type.
+/// @brief Naive CPU references for BatchNorm, LayerNorm, RMSNorm, GroupNorm,
+/// InstanceNorm and L2Norm, dispatched on NormAttributes::type.
 ///
 /// Every type reads and writes f32 whatever the input dtype: the tests
 /// dequantize to f32, run this, and requantize. Addressing goes through
@@ -541,6 +541,78 @@ void group_norm_ref_impl(const NormAttributes& attrs,
     ctx.cpu.run(0, total_groups, process_group);
 }
 
+// ============================================================
+// InstanceNorm
+// ============================================================
+
+void instance_norm_ref_impl(const NormAttributes& attrs,
+                            TensorView& output,
+                            std::span<const TensorView> inputs,
+                            const ComputeContext& ctx)
+{
+    const auto& X = inputs[0];
+    const bool has_scale = inputs.size() >= 2 && !inputs[1].is_empty();
+    const bool has_bias = inputs.size() >= 3 && !inputs[2].is_empty();
+    const auto* x_ptr = X.ptr<float>();
+    const auto* s_ptr = has_scale ? inputs[1].ptr<float>() : nullptr;
+    const auto* b_ptr = has_bias ? inputs[2].ptr<float>() : nullptr;
+    auto* y_ptr = output.ptr<float>();
+
+    const int64_t rank = X.rank();
+    NNOPS_ASSERT(rank >= 2);
+    const int64_t N = X.shape(0);
+    const int64_t C = X.shape(rank - 1);
+    int64_t spatial = 1;
+    for (int64_t d = 1; d < rank - 1; ++d) {
+        spatial *= X.shape(d);
+    }
+    if (N == 0 || C == 0 || spatial == 0) {
+        return;
+    }
+
+    const int64_t x_n = X.stride_elems(0);
+    const int64_t y_n = output.stride_elems(0);
+    std::vector<int64_t> x_sp(static_cast<size_t>(spatial));
+    std::vector<int64_t> y_sp(static_cast<size_t>(spatial));
+    for (int64_t p = 0; p < spatial; ++p) {
+        x_sp[static_cast<size_t>(p)] = flat_offset(X, 1, rank - 1, p);
+        y_sp[static_cast<size_t>(p)] = flat_offset(output, 1, rank - 1, p);
+    }
+    const float inv_spatial = 1.0f / static_cast<float>(spatial);
+    const float epsilon = attrs.epsilon;
+
+    const auto process = [&](int64_t nc) {
+        const int64_t n = nc / C;
+        const int64_t c = nc - n * C;
+        const int64_t xb = n * x_n + c;
+        const int64_t yb = n * y_n + c;
+        float mean_val = 0.0f;
+        float m2 = 0.0f;
+        for (int64_t p = 0; p < spatial; ++p) {
+            const float x = x_ptr[xb + x_sp[static_cast<size_t>(p)]];
+            const float delta = x - mean_val;
+            mean_val += delta / static_cast<float>(p + 1);
+            m2 += delta * (x - mean_val);
+        }
+        const float var_val = m2 * inv_spatial;
+        const float inv_std = 1.0f / std::sqrt(var_val + epsilon);
+        const float s = has_scale ? s_ptr[c] : 1.0f;
+        const float b = has_bias ? b_ptr[c] : 0.0f;
+        for (int64_t p = 0; p < spatial; ++p) {
+            const int64_t xi = xb + x_sp[static_cast<size_t>(p)];
+            const int64_t yi = yb + y_sp[static_cast<size_t>(p)];
+            float val = (x_ptr[xi] - mean_val) * inv_std * s + b;
+            val = nnops::apply_epilogue(attrs.epilogue, val, c);
+            if (attrs.add_to) {
+                y_ptr[yi] += val;
+            } else {
+                y_ptr[yi] = val;
+            }
+        }
+    };
+    ctx.cpu.run(0, N * C, process);
+}
+
 }  // anonymous namespace
 
 void norm_ref(const NormAttributes& attrs,
@@ -560,6 +632,9 @@ void norm_ref(const NormAttributes& attrs,
         return;
     case NormType::GroupNorm:
         group_norm_ref_impl(attrs, output, inputs, ctx);
+        return;
+    case NormType::InstanceNorm:
+        instance_norm_ref_impl(attrs, output, inputs, ctx);
         return;
     case NormType::L2Norm:
         l2_norm_ref_impl(attrs, output, inputs, ctx);

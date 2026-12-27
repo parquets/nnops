@@ -1,13 +1,16 @@
 #pragma once
 /// @file norm.hpp
 /// @brief Normalization operators — BatchNorm, LayerNorm, RMSNorm, GroupNorm,
-///        L2Norm.
+///        InstanceNorm, L2Norm.
 ///
 /// One NormAttributes struct and one norm() entry, distinguished by NormType;
 /// the SIMD kernels are consolidated (simd_kernel/simd_norm.hpp).
 ///
 /// Inputs by type: BatchNorm X,scale,bias,mean,var (5); LayerNorm X,scale[,bias]
-/// (2-3); RMSNorm X,scale (2); GroupNorm X,scale[,bias] (2-3); L2Norm X (1).
+/// (2-3); RMSNorm X,scale (2); GroupNorm X,scale[,bias] (2-3); InstanceNorm
+/// X[,scale[,bias]] (1-3: a channel-last per-(sample, channel) normalization
+/// over the spatial axes; the affine is optional, and bias needs scale);
+/// L2Norm X (1).
 /// With `add_residual`, one trailing input R is pre-added to X (see the
 /// attribute). The output Y has X's shape.
 ///
@@ -31,8 +34,8 @@
 /// LayerNorm / RMSNorm / L2Norm with axis == rank-1 only — one normalization
 /// row is then exactly one quantization row. Y is f32/f16 (dequantized) or
 /// s8/u8 (requantized) per output_dtype, while scale and bias stay f32.
-/// BatchNorm and GroupNorm have no quantized route, and add_to is rejected on
-/// it.
+/// BatchNorm, GroupNorm and InstanceNorm have no quantized route, and add_to is
+/// rejected on it.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -51,6 +54,8 @@ enum class NormType : uint8_t {
     RMSNorm = 2,     ///< root mean square, no mean subtraction
     GroupNorm = 3,   ///< per group of channels + spatial dims
     L2Norm = 4,      ///< L2 norm, no scale/bias
+    InstanceNorm = 5, ///< per-(sample, channel) over spatial dims (channel-last);
+                      ///< optional per-channel affine [C]
 };
 
 /// Only the fields relevant to the selected `type` are used; the rest are
@@ -63,7 +68,7 @@ struct NormAttributes {
     int64_t axis = -1;
 
     /// GroupNorm: number of channel groups. C must be divisible by it; 1 is
-    /// LayerNorm-like, C is InstanceNorm-like.
+    /// LayerNorm-like, C is InstanceNorm-like. InstanceNorm ignores it.
     int64_t num_groups = 1;
 
     float epsilon = 1e-5f;
@@ -117,9 +122,9 @@ struct NormAttributes {
     /// read+write pass over the activation.
     ///
     /// The quantization stage's channel index is the output channel for
-    /// BatchNorm and GroupNorm, the position within the normalized row for
-    /// LayerNorm / RMSNorm / L2Norm, and the last-dimension position for
-    /// non-spatial BatchNorm. CPU and CUDA apply the same chain.
+    /// BatchNorm, GroupNorm and InstanceNorm, the position within the
+    /// normalized row for LayerNorm / RMSNorm / L2Norm, and the
+    /// last-dimension position for non-spatial BatchNorm. CPU and CUDA apply the same chain.
     Epilogue epilogue{};
 
     /// Adaptive normalization (DiT's AdaLN / AdaLN-Zero, Diffusion Policy's
@@ -164,7 +169,9 @@ struct NormAttributes {
 ///   scale, [bias,]               BatchNorm: scale, bias, mean, variance
 ///                                 LayerNorm/GroupNorm: scale, bias if present
 ///                                 (LayerNorm's bias slot stays even when empty
-///                                 under add_residual); RMSNorm: scale
+///                                 under add_residual); InstanceNorm: each of
+///                                 scale/bias present individually (both may
+///                                 be absent; bias requires scale); RMSNorm: scale
 ///                                 L2Norm: none
 ///   [residual,]                  add_residual
 ///   [gate,]                      gate_activation (RMSNormGated)
@@ -173,8 +180,8 @@ struct NormAttributes {
 template <class T>
 struct NormInputsT {
     T input;
-    T scale;
-    T bias;
+    T scale;     ///< LayerNorm/GroupNorm/RMSNorm; InstanceNorm optional [C]
+    T bias;      ///< optional / BatchNorm / InstanceNorm optional [C]
     T mean;      ///< BatchNorm
     T variance;  ///< BatchNorm
     T residual;  ///< add_residual
