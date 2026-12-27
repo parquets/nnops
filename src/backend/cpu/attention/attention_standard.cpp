@@ -290,7 +290,7 @@ void attention_standard_impl(const AttentionConfig& cfg, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(B * H * Sq * Sk * (Dqk + Dv), kMinParallelMacsPerThread, 0, NG, run);
+    ctx.cpu.run(0, NG, run);
 }
 
 } // anonymous namespace

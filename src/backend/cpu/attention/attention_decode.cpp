@@ -517,7 +517,7 @@ void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(B * H * Sk * (Dqk + Dv), kMinParallelMacsPerThread, 0, NG, run);
+    ctx.cpu.run(0, NG, run);
 
     if (splits == 1) {
         return;
@@ -595,7 +595,7 @@ void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
             simd::s_store(&o_row[d], acc[d] * inv);
         }
     };
-    ctx.cpu.run_with_work(B * H * Dv * splits, kMinParallelElemsPerThread, 0, nmerge, merge);
+    ctx.cpu.run(0, nmerge, merge);
 }
 
 } // anonymous namespace

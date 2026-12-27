@@ -124,8 +124,7 @@ void pad_impl(const PadAttributes& attrs, TensorView& output, std::span<const Te
     const int64_t steps_per_task = std::max<int64_t>(1, std::min<int64_t>(256, (int64_t{1} << 16) / run));
     const int64_t tasks = (steps + steps_per_task - 1) / steps_per_task;
 
-    ctx.cpu.run_with_work(numel * static_cast<int64_t>(sizeof(T)),
-                          kMinParallelBytesPerThread, 0, tasks, [&](int64_t ci) {
+    ctx.cpu.run(0, tasks, [&](int64_t ci) {
         const int64_t begin = ci * steps_per_task;
         const int64_t end = std::min(begin + steps_per_task, steps);
 

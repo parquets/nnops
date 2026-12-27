@@ -222,14 +222,12 @@ public:
     /// (batch, head, query block).
     void dispatch() const
     {
-        ctx.cpu.run_with_work(B * H * Sq * Sk * (Dqk + Dv), kMinParallelMacsPerThread,
-                              0, NG, [&](int64_t idx) {
-                                  FlashAttention task(*this, idx);
-                                  task.run();
-                              });
+        ctx.cpu.run(0, NG, [&](int64_t idx) {
+            FlashAttention task(*this, idx);
+            task.run();
+        });
         if (splits > 1) {
-            ctx.cpu.run_with_work(nmerge * Dv * splits, kMinParallelElemsPerThread,
-                                  0, nmerge, [&](int64_t idx) { merge(idx); });
+            ctx.cpu.run(0, nmerge, [&](int64_t idx) { merge(idx); });
         }
     }
 
@@ -470,8 +468,7 @@ private:
         const int64_t vb = v_b, vh = v_h, vrs = v_rs;
         const int nqk = static_cast<int>(Dqk);
         const int ndv = static_cast<int>(Dv);
-        ctx.cpu.run_with_work(rows * (Dqk + Dv), kMinParallelElemsPerThread,
-                              0, B * Hkv, [&](int64_t t) {
+        ctx.cpu.run(0, B * Hkv, [&](int64_t t) {
             const int64_t b = t / Hkv;
             const int64_t h = t % Hkv;
             const T* kr = ksrc + b * kb + h * kh;

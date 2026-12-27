@@ -308,8 +308,7 @@ void deformable_conv2d_impl(const DeformableConv2DAttributes& attrs, TensorView&
         }
     }
 
-    ctx.cpu.run_with_work(output.numel() * K_total, kMinParallelMacsPerThread, 0, tasks,
-                          [&](int64_t task) {
+    ctx.cpu.run(0, tasks, [&](int64_t task) {
         const int64_t ow_tile = task % tiles_per_row;
         const int64_t rem = task / tiles_per_row;
         const int64_t oh = rem % OH;

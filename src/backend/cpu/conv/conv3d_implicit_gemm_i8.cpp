@@ -38,7 +38,6 @@
 #if defined(NNOPS_ARCH_SME)
 #include "backend/cpu/aarch64/sme/pack_i8_sme.hpp" // pack_b_i8_sme — the ZA blob's pack
 #endif
-#include "backend/cpu/aarch64/sme/mma_sme.hpp" // available_sme — the ZA route gate
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/half.hpp"
 
@@ -214,8 +213,7 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
                                        static_cast<int8_t>(zp_a));
                 }
             };
-            ictx.cpu.run_with_work(rows * gm.OW * kdim, kMinParallelElemsPerThread,
-                                   0, rows, gather_row);
+            ictx.cpu.run(0, rows, gather_row);
             a_ptr = col;
         }
 
@@ -255,8 +253,7 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
         // The GEMM has already dequantized/requantized into the staged tile, so
         // the scatter is a row copy into the padded or offset destination.
         const int64_t row_bytes = gm.OC_per_G * esz_c;
-        ictx.cpu.run_with_work(nblk * row_bytes, kMinParallelBytesPerThread, 0, nblk,
-                               [&](int64_t p) {
+        ictx.cpu.run(0, nblk, [&](int64_t p) {
             const int64_t od = p / (nh * gm.OW);
             const int64_t rem = p % (nh * gm.OW);
             const int64_t oh = rem / gm.OW;
@@ -322,9 +319,7 @@ bool conv3d_i8_col_gemm(const Conv3DAttributes& attrs, const ConvChannels& gm, T
     // The group's B is read-only, so every task shares it: the raw weight is
     // addressed in place and a prepacked blob is fixed at load time.
     const ComputeContext serial_ctx{};
-    ctx.cpu.run_with_work(static_cast<int64_t>(gm.N) * gm.OD * gm.OH * gm.OW *
-                                  gm.OC * kdim,
-                              kMinParallelMacsPerThread, 0, tasks, [&](int64_t t) {
+    ctx.cpu.run(0, tasks, [&](int64_t t) {
         const int64_t slot = (slots < tasks) ? ctx.cpu.current_thread_id() : t;
         const int64_t bi = t % blocks;
         const int64_t gi = t / blocks;
@@ -440,8 +435,7 @@ void conv3d_packed_weight_pack_i8(const Conv3DAttributes& attrs, const TensorVie
 #endif
         return;
     }
-    ctx.cpu.run_with_work(static_cast<int64_t>(G) * kdim * OCG,
-                          kMinParallelBytesPerThread, 0, G * kdim, [&](int64_t i) {
+    ctx.cpu.run(0, G * kdim, [&](int64_t i) {
         const int64_t g = i / kdim;
         const int64_t k = i % kdim;
         std::memcpy(dst + g * pg.group_elems + k * OCG, src + k * OC + g * OCG,

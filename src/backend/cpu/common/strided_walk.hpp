@@ -39,7 +39,7 @@ inline void walk_logical(const int64_t* dims, int64_t rank, int64_t numel,
     constexpr int64_t kChunk = 1 << 16;
     const int64_t chunks = (numel + kChunk - 1) / kChunk;
 
-    ctx.cpu.run_with_work(numel, kMinParallelElemsPerThread, 0, chunks, [&](int64_t ci) {
+    ctx.cpu.run(0, chunks, [&](int64_t ci) {
         const int64_t begin = ci * kChunk;
         const int64_t end = std::min(begin + kChunk, numel);
 

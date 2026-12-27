@@ -113,8 +113,7 @@ void wino_pack_weight_hwio(const TensorView& weight, TensorView& u_out,
     const bool f23 = ug.order == backend::cpu::WinoOrder::F23;
     // The group and the in-group channel flatten to one index, so the task axis
     // is the weight's whole output-channel extent.
-    ctx.cpu.run_with_work(OC * ICG * ug.pos, kMinParallelElemsPerThread, 0, OC,
-                          [&](int64_t o) {
+    ctx.cpu.run(0, OC, [&](int64_t o) {
         const int64_t gg = o / OCG;
         const int64_t n = o % OCG;
         const int64_t j = gg * ug.jb + n / ug.nr;

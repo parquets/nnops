@@ -194,7 +194,7 @@ void residual_add(TensorView& out, const TensorView& src, const ComputeContext& 
         return;
     }
 
-    ctx.cpu.run_with_work(rows * cols, kMinParallelElemsPerThread, 0, rows, [&](int64_t r) {
+    ctx.cpu.run(0, rows, [&](int64_t r) {
         epilogue_inplace<T>(1, static_cast<int>(cols), out.ptr<T>(static_cast<size_t>(r)),
                             static_cast<int>(out.row_stride_elems()),
                             static_cast<const T*>(nullptr), Epilogue{},

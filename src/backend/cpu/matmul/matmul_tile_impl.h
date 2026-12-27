@@ -514,7 +514,7 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
 
         if (split_n) {
             // NKM: one n-block per parallel task, every block over all of M.
-            ctx.cpu.run_with_work(static_cast<int64_t>(Mi) * Ni * Ki, kMinParallelMacsPerThread, 0, num_blocks, [&](int64_t blk) {
+            ctx.cpu.run(0, num_blocks, [&](int64_t blk) {
                 const auto nr = n_range(plan, blk, Ni);
                 const int64_t slot = block_slot(plan.num_slots, num_blocks, blk, ctx);
                 matmul_block<R>(attrs, c_p, ldc, a_p, lda, b_src, Ki, kc, mc, 0, Mi, nr.start,
@@ -532,7 +532,7 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
                     R::pack_b(attrs, b_src, k, actual_kc, 0, Ni, pack_b_base, R::ldd_b(actual_kc),
                               a_biased);
                 }
-                ctx.cpu.run_with_work(static_cast<int64_t>(Mi) * Ni * actual_kc, kMinParallelMacsPerThread, 0, num_blocks, [&](int64_t blk) {
+                ctx.cpu.run(0, num_blocks, [&](int64_t blk) {
                     const auto mr = m_range(plan, blk, num_blocks, Mi);
                     matmul_tile<R>(attrs, c_p, ldc, a_p, lda, mr.start, mr.count, mc, 0, Ni, k,
                                    actual_kc, last_k, plan.pack_a, pack_b_base,
@@ -542,7 +542,7 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
             }
         } else {
             // MKN: every m-block packs its own full-N B per k-block.
-            ctx.cpu.run_with_work(static_cast<int64_t>(Mi) * Ni * Ki, kMinParallelMacsPerThread, 0, num_blocks, [&](int64_t blk) {
+            ctx.cpu.run(0, num_blocks, [&](int64_t blk) {
                 const auto mr = m_range(plan, blk, num_blocks, Mi);
                 const int64_t slot = block_slot(plan.num_slots, num_blocks, blk, ctx);
                 matmul_block<R>(attrs, c_p, ldc, a_p, lda, b_src, Ki, kc, mc, mr.start, mr.count, 0,

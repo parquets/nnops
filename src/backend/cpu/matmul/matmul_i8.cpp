@@ -290,7 +290,7 @@ void compute_int8_reductions(const int8_t* a_ptr, bool a_u8, int64_t lda, const 
                             int32_t* r) {
         const int64_t tasks =
             std::min<int64_t>(n_out, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-        ctx.cpu.run_with_work(n_out * K, kMinParallelElemsPerThread, 0, tasks, [&](int64_t t) {
+        ctx.cpu.run(0, tasks, [&](int64_t t) {
             const int64_t i0 = t * n_out / tasks;
             const int64_t i1 = (t + 1) * n_out / tasks;
             if (rows) {
@@ -376,7 +376,7 @@ void quantize_activation(const TensorView& a, TensorView& aq, const ComputeConte
     int8_t* ds8 = u8 ? nullptr : aq.ptr<int8_t>();
 
     const int64_t tasks = std::min<int64_t>(rows, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-    ctx.cpu.run_with_work(rows * K, kMinParallelElemsPerThread, 0, tasks, [&](int64_t t) {
+    ctx.cpu.run(0, tasks, [&](int64_t t) {
         const int64_t r0 = t * rows / tasks;
         const int64_t r1 = (t + 1) * rows / tasks;
         if (r1 <= r0) {

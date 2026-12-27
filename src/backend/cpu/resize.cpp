@@ -206,8 +206,7 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0,
-                          N * plane_tiles, process);
+    ctx.cpu.run(0, N * plane_tiles, process);
 }
 
 Status resize_cpu(const ResizeAttributes& attrs, TensorView& output,

@@ -122,7 +122,7 @@ void with_stage(const ComputeContext& ctx, int64_t n, int64_t stage_len, Body bo
         body(s, stage);
     };
     if (par) {
-        ctx.cpu.run_with_work(n * stage_len, kMinParallelElemsPerThread, 0, n, run);
+        ctx.cpu.run(0, n, run);
     } else {
         for (int64_t s = 0; s < n; ++s) {
             run(s);

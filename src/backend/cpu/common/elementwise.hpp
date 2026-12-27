@@ -46,12 +46,11 @@ namespace quant_kernel = x86_64;
 namespace quant_kernel = aarch64;
 #endif
 
-/// `ctx.cpu.run_with_work(work, min_work, 0, count, body)`: parallel when a hook is installed, sequential
+/// `ctx.cpu.run(0, count, body)`: parallel when a hook is installed, sequential
 /// otherwise.
-inline void run_parallel(const ComputeContext& ctx, int64_t count, int64_t work,
-                         const ParallelForBody& body)
+inline void run_parallel(const ComputeContext& ctx, int64_t count, const ParallelForBody& body)
 {
-    ctx.cpu.run_with_work(work, kMinParallelElemsPerThread, 0, count, body);
+    ctx.cpu.run(0, count, body);
 }
 
 /// Row-major view of a pitch-aware tensor, with input/output row strides.
@@ -152,7 +151,7 @@ void tiled_float_transform(const TensorView& input, TensorView& output, const Co
         apply(in + r * g.in_stride + c, out + r * g.out_stride + c, m, n, g.in_stride,
               g.out_stride);
     };
-    run_parallel(ctx, grid.row_tiles * grid.col_tiles, total, body);
+    run_parallel(ctx, grid.row_tiles * grid.col_tiles, body);
 }
 
 /// Row-tiled binary float transform (two inputs, independent strides).
@@ -184,7 +183,7 @@ void tiled_float_transform2(const TensorView& a, const TensorView& b, TensorView
         apply(ap + r * g.in_stride + c, bp + r * b_stride + c, op + r * g.out_stride + c, m, n,
               g.in_stride, b_stride, g.out_stride);
     };
-    run_parallel(ctx, grid.row_tiles * grid.col_tiles, total, body);
+    run_parallel(ctx, grid.row_tiles * grid.col_tiles, body);
 }
 
 /// Fill per-row scale/zero arrays for a ≤TILE_H-row tile of a quantized tensor.
@@ -287,7 +286,7 @@ void quantized_unary_transform(const TensorView& input, TensorView& output,
                       out_scale, out_zero);
     };
 
-    run_parallel(ctx, h_tiles * w_tiles, numel, body);
+    run_parallel(ctx, h_tiles * w_tiles, body);
 }
 
 /// Fused quantized binary: dequantize A and B → apply op (f32) → quantize.
@@ -363,7 +362,7 @@ void quantized_binary_transform(const TensorView& a_in, const TensorView& b_in, 
                       o_scale, o_zero);
     };
 
-    run_parallel(ctx, h_tiles * w_tiles, numel, body);
+    run_parallel(ctx, h_tiles * w_tiles, body);
 }
 
 } // namespace nnops::backend::cpu

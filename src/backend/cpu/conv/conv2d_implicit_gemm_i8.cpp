@@ -159,10 +159,8 @@ void materialize_plane(const TensorView& in, int8_t* dst, float scale, int32_t z
     }
     const int64_t slab = (total + nt - 1) / nt;
     const int64_t nslab = (total + slab - 1) / slab;
-    ctx.cpu.run_with_work(total, kMinParallelElemsPerThread, 0, nslab,
-                          [&](int64_t i) {
-                              plane_range(i * slab, std::min(i * slab + slab, total));
-                          });
+    ctx.cpu.run(0, nslab,
+                [&](int64_t i) { plane_range(i * slab, std::min(i * slab + slab, total)); });
 }
 
 // ---- the packed-B route ---------------------------------------------------
@@ -1453,8 +1451,7 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
                 // (s_a * s_w) / s_out, ORT's QLinearConv association.
                 scale[o] = (s_x * (s_b != nullptr ? s_b[oc] : s_b_scalar)) / out_scale;
             }
-            ctx.cpu.run_with_work(N * OH * OW * OC * ICc * Kc * Kc,
-                                  kMinParallelMacsPerThread, 0, N * OH, [&](int64_t t) {
+            ctx.cpu.run(0, N * OH, [&](int64_t t) {
                 const int64_t n = t / OH;
                 const int64_t oh = t - n * OH;
                 k::stem_conv_row_i8<TAct, TOut, ICc, Kc>(
@@ -1490,12 +1487,7 @@ void conv2d_int8_impl(const Conv2DAttributes& attrs, TensorView& output,
     }
     I8ConvCtx<TAct, TOut> c;
     init_i8_ctx(c, attrs, output, inputs, ctx, plan, scratch);
-    ctx.cpu.run_with_work(output.numel() *
-                              (inputs[0].shape(inputs[0].rank() - 1) /
-                               std::max<int64_t>(attrs.groups, 1)) *
-                              attrs.kernel_size[0] * attrs.kernel_size[1],
-                          kMinParallelMacsPerThread, 0, c.total,
-                          [&](int64_t t) { run_i8_task(c, t); });
+    ctx.cpu.run(0, c.total, [&](int64_t t) { run_i8_task(c, t); });
 }
 
 } // anonymous namespace
@@ -1676,8 +1668,7 @@ void write_weight_sums(const int8_t* w, int64_t OC, int64_t ic_per_group, int64_
     const int64_t w_tap = ic_per_group * w_ic;
     // One output channel is one task: a channel's taps are strided, but the
     // writes are disjoint and this is the pack's smallest cost.
-    ctx.cpu.run_with_work(OC * karea * ic_per_group, kMinParallelElemsPerThread, 0, OC,
-                          [&](int64_t oc) {
+    ctx.cpu.run(0, OC, [&](int64_t oc) {
         int32_t acc = 0;
         for (int64_t t = 0; t < karea; ++t) {
             const int8_t* const row = w + t * w_tap + oc;

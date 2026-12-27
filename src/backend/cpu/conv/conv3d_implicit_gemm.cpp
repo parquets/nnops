@@ -153,8 +153,7 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
                     static_cast<int>(gm.DH), static_cast<int>(gm.DW), static_cast<int>(gm.PD),
                     static_cast<int>(gm.PH), static_cast<int>(gm.PW));
             };
-            ictx.cpu.run_with_work(rows * gm.OW * kdim, kMinParallelElemsPerThread,
-                                   0, rows, gather_row);
+            ictx.cpu.run(0, rows, gather_row);
         }
 
         const int64_t ashape[] = {nblk, kdim};
@@ -181,8 +180,7 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
         const T* src_base = direct ? ctile : stage;
         const int64_t src_pitch = direct ? gm.OC : gm.OC_per_G;
         const int64_t oc_base = g * gm.OC_per_G;
-        ictx.cpu.run_with_work(nblk * gm.OC_per_G * static_cast<int64_t>(sizeof(T)), kMinParallelBytesPerThread, 0, nblk,
-                               [&](int64_t p) {
+        ictx.cpu.run(0, nblk, [&](int64_t p) {
             const int64_t od = p / (nh * gm.OW);
             const int64_t rem = p % (nh * gm.OW);
             const int64_t oh = rem / gm.OW;
@@ -250,9 +248,7 @@ Status conv3d_im2col_gemm(const ConvChannels& gm, TensorView& output,
     // The group's B is read-only, so every task shares it; the raw weight is
     // addressed in place and a prepacked blob is fixed at load time.
     const ComputeContext serial_ctx{};
-    ctx.cpu.run_with_work(static_cast<int64_t>(gm.N) * gm.OD * gm.OH * gm.OW *
-                                  gm.OC * kdim,
-                              kMinParallelMacsPerThread, 0, tasks, [&](int64_t t) {
+    ctx.cpu.run(0, tasks, [&](int64_t t) {
         const int64_t slot = (slots < tasks) ? ctx.cpu.current_thread_id() : t;
         const int64_t bi = t % blocks;
         const int64_t gi = t / blocks;
@@ -299,11 +295,8 @@ void conv3d_gather(const ConvChannels& gm, TensorView& output, std::span<const T
     const auto* w_ptr = weight.ptr<T>();
     const auto* b_ptr = has_bias ? inputs[2].ptr<T>() : nullptr;
     auto* out_ptr = output.ptr<T>();
-    const int64_t kdim = gm.IC_per_G * gm.KD * gm.KH * gm.KW;
 
-    ctx.cpu.run_with_work(static_cast<int64_t>(gm.N) * gm.OD * gm.OH * gm.OW *
-                                  gm.OC * kdim,
-                              kMinParallelMacsPerThread, 0, gm.N, [&](int64_t n) {
+    ctx.cpu.run(0, gm.N, [&](int64_t n) {
         for (int64_t g = 0; g < gm.G; ++g) {
             for (int64_t oc_l = 0; oc_l < gm.OC_per_G; ++oc_l) {
                 const int64_t oc = g * gm.OC_per_G + oc_l;

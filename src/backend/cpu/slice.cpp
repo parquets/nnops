@@ -116,8 +116,7 @@ void slice_impl(const SliceAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(total * static_cast<int64_t>(sizeof(T)),
-                          kMinParallelBytesPerThread, 0, outer_total, body);
+    ctx.cpu.run(0, outer_total, body);
 }
 
 } // anonymous namespace

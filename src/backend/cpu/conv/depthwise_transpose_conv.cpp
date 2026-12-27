@@ -64,7 +64,7 @@ void dwtconv_scalar(const DwtConvGeom& gm, TensorView& output,
     const int64_t w_kw = weight.stride_elems(1);
     const int64_t C = gm.C;
 
-    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, gm.N * gm.OH, [&](int64_t task) {
+    ctx.cpu.run(0, gm.N * gm.OH, [&](int64_t task) {
         const int64_t n = task / gm.OH;
         const int64_t oh = task % gm.OH;
         const T* in_np = in_ptr + n * in_n;
@@ -148,7 +148,7 @@ void dwtconv_impl(const DwtConvGeom& gm, TensorView& output,
 
     const int64_t nc = std::min(gm.SW, gm.OW);
 
-    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * gm.KH * gm.KW, kMinParallelMacsPerThread, 0, rows * strips, [&](int64_t task) {
+    ctx.cpu.run(0, rows * strips, [&](int64_t task) {
         const int64_t st = task % strips;
         const int64_t row = task / strips;
         const int64_t oh = row % gm.OH;

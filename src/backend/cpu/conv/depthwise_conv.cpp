@@ -90,9 +90,7 @@ void dwconv_fp_impl(const DepthwiseConvAttributes& attrs, TensorView& output,
     const int64_t chunks = conv_channel_chunks(groups, nblocks, ctx.cpu.thread_count());
     const int64_t blocks_per = (nblocks + chunks - 1) / chunks;
 
-    ctx.cpu.run_with_work(output.numel() * attrs.kernel_size[0] * attrs.kernel_size[1] *
-                                  attrs.kernel_size[2],
-                          kMinParallelMacsPerThread, 0, groups * chunks, [&](int64_t tid) {
+    ctx.cpu.run(0, groups * chunks, [&](int64_t tid) {
         const ConvGridPos gp = conv_grid_pos(tid, strips, hgroups, OD, chunks);
 
         // Per-task copy: `p` is shared by every worker, so od/oh cannot live in it.

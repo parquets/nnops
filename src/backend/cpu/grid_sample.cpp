@@ -123,8 +123,7 @@ void grid_sample_impl(const GridSampleAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(output.numel(), kMinParallelElemsPerThread, 0,
-                          N * plane_tiles, process);
+    ctx.cpu.run(0, N * plane_tiles, process);
 }
 
 Status grid_sample_cpu(const GridSampleAttributes& attrs, TensorView& output,

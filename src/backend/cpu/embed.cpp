@@ -79,8 +79,7 @@ void embed_direct_impl(const EmbedAttributes& /*attrs*/, TensorView& output,
         std::memcpy(out_ptr + n * out_row_stride, weight_ptr + idx * w_row_stride, row_bytes);
     };
 
-    ctx.cpu.run_with_work(num_indices * static_cast<int64_t>(row_bytes),
-                          kMinParallelBytesPerThread, 0, num_indices, body);
+    ctx.cpu.run(0, num_indices, body);
 }
 
 template <typename T> // T = weight storage type (int8_t / uint8_t)
@@ -150,8 +149,7 @@ void embed_int8_dequant_impl(const EmbedAttributes& /*attrs*/, TensorView& outpu
         }
     };
 
-    ctx.cpu.run_with_work(num_indices * dim, kMinParallelElemsPerThread,
-                          0, num_indices, body);
+    ctx.cpu.run(0, num_indices, body);
 }
 
 } // anonymous namespace

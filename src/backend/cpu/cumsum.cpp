@@ -221,8 +221,7 @@ Status cumsum_impl(const CumSumAttributes& attrs, TensorView& output,
             const bool lockstep = dim >= 32 && full_groups >= threads;
 
             if (!lockstep) {
-                ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                                      upper_dim_count, [&](int64_t outer) {
+                ctx.cpu.run(0, upper_dim_count, [&](int64_t outer) {
                     const int64_t in_start = outer_offset(input, outer);
                     const int64_t out_start = outer_offset(output, outer);
                     scan_lane<T, Reverse, Exclusive>(in_ptr + in_start, out_ptr + out_start, dim,
@@ -232,8 +231,7 @@ Status cumsum_impl(const CumSumAttributes& attrs, TensorView& output,
             }
 
             const int64_t tasks = full_groups + tail_rows;
-            ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                                  tasks, [&](int64_t t) {
+            ctx.cpu.run(0, tasks, [&](int64_t t) {
                 if (t < full_groups) {
                     const T* in_rows[4];
                     T* out_rows[4];
@@ -266,8 +264,7 @@ Status cumsum_impl(const CumSumAttributes& attrs, TensorView& output,
         const int64_t istep = Reverse ? -axis_stride : axis_stride;
         const int64_t ostep = Reverse ? -out_axis_stride : out_axis_stride;
 
-        ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                              tasks, [&](int64_t t) {
+        ctx.cpu.run(0, tasks, [&](int64_t t) {
             const int64_t outer = t / lane_chunks;
             const int64_t chunk = t % lane_chunks;
             const int64_t lane0 = chunk * kChunk;

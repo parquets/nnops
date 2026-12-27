@@ -175,7 +175,7 @@ void tconv3d_gather(const ConvChannels& gm, TensorView& output, std::span<const 
 
     const int64_t karea = gm.KD * gm.KH * gm.KW;
 
-    ctx.cpu.run_with_work(static_cast<int64_t>(output.numel()) * gm.IC_per_G * karea, kMinParallelMacsPerThread, 0, gm.N * gm.OC, [&](int64_t task) {
+    ctx.cpu.run(0, gm.N * gm.OC, [&](int64_t task) {
         const int64_t n = task / gm.OC;
         const int64_t oc = task % gm.OC;
         const int64_t g = oc / gm.OC_per_G;

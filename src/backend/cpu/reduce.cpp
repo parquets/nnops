@@ -190,8 +190,7 @@ void reduce_spatial(const ReduceAttributes& attrs, TensorView& output, const Ten
                                                      attrs.coeff);
             s_store(&y_ptr[out_off], result);
         };
-        ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                              num_positions, process_pos);
+        ctx.cpu.run(0, num_positions, process_pos);
         return;
     }
 
@@ -203,8 +202,7 @@ void reduce_spatial(const ReduceAttributes& attrs, TensorView& output, const Ten
             reduce_scalar_strided(&x_ptr[in_off], axis_stride, D, attrs.type, attrs.coeff);
         s_store(&y_ptr[out_off], result);
     };
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                              num_positions, process_pos);
+    ctx.cpu.run(0, num_positions, process_pos);
 }
 
 template <typename T>
@@ -237,8 +235,7 @@ void reduce_contiguous_simd(const ReduceAttributes& attrs, TensorView& output,
         s_store(&y_ptr[decompose_flat_offset(row, output, 0, rank_out - 1)], result);
     };
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                          num_rows, process_row);
+    ctx.cpu.run(0, num_rows, process_row);
 }
 
 template <typename T>
@@ -275,8 +272,7 @@ void reduce_inner_contiguous_simd(const ReduceAttributes& attrs, TensorView& out
         }
     };
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                          num_outer, process_outer);
+    ctx.cpu.run(0, num_outer, process_outer);
 }
 
 template <typename T>
@@ -316,8 +312,7 @@ void reduce_general_scalar(const ReduceAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                          num_outer, process_outer);
+    ctx.cpu.run(0, num_outer, process_outer);
 }
 
 /// One dense reduced run with no kept tail: one row reduction per outer block.
@@ -330,8 +325,7 @@ void reduce_multi_fast_row(const ReduceAttributes& attrs, TensorView& output,
     const T* x_ptr = input.ptr<T>();
     T* y_ptr = output.ptr<T>();
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0, num_outer,
-                          [&](int64_t outer) {
+    ctx.cpu.run(0, num_outer, [&](int64_t outer) {
         const int64_t out_off = decompose_flat_offset(outer, output, 0, rank_out - 1);
         float result = 0.0f;
         kernel::reduce_process_contiguous_row<T>(x_ptr + outer * outer_stride, &result, reduce_size,
@@ -353,8 +347,7 @@ void reduce_multi_fast_lanes(const ReduceAttributes& attrs, TensorView& output,
     const float inv_reduce = 1.0f / static_cast<float>(reduce_size);
     const int64_t n_chunks = (num_inner + kLaneChunk - 1) / kLaneChunk;
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                          num_outer * n_chunks, [&](int64_t task) {
+    ctx.cpu.run(0, num_outer * n_chunks, [&](int64_t task) {
         const int64_t outer = task / n_chunks;
         const int64_t chunk = task % n_chunks;
         const int64_t lane0 = chunk * kLaneChunk;
@@ -428,8 +421,7 @@ void reduce_multi_general(const ReduceAttributes& attrs, TensorView& output,
     const bool is_lse = attrs.type == ReduceType::LogSumExp;
     const int64_t n_chunks = (lanes + kLaneChunk - 1) / kLaneChunk;
 
-    ctx.cpu.run_with_work(input.numel(), kMinParallelElemsPerThread, 0,
-                          units * n_chunks, [&](int64_t task) {
+    ctx.cpu.run(0, units * n_chunks, [&](int64_t task) {
         const int64_t unit = task / n_chunks;
         const int64_t chunk = task % n_chunks;
         const int64_t lane0 = chunk * kLaneChunk;
@@ -534,8 +526,7 @@ void reduce_copy(TensorView& output, const TensorView& input, const ComputeConte
     const T* x_ptr = input.ptr<T>();
     T* y_ptr = output.ptr<T>();
 
-    ctx.cpu.run_with_work(input.numel() * static_cast<int64_t>(sizeof(T)),
-                          kMinParallelBytesPerThread, 0, rows, [&](int64_t row) {
+    ctx.cpu.run(0, rows, [&](int64_t row) {
         std::copy_n(x_ptr + row * in_row, static_cast<size_t>(cols), y_ptr + row * out_row);
     });
 }

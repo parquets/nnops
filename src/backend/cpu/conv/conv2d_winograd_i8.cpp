@@ -228,8 +228,7 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
     const bool raw_s8 = kRawS8;
 
     // ---- pass 1: each (position, oc) row's absmax ----
-    ctx.cpu.run_with_work(OC * ICG * pos * 9, kMinParallelMacsPerThread, 0, OC,
-                          [&](int64_t o) {
+    ctx.cpu.run(0, OC, [&](int64_t o) {
         const float ws = raw_s8 ? quant_scale_at(qw, o) : 1.0f;
         const float wz = raw_s8 ? static_cast<float>(quant_zp_at(qw, o)) : 0.0f;
         float amax[36] = {};
@@ -258,8 +257,7 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
     // A task owns one (position, k block, oc panel), so its slot writes are
     // disjoint: the payload, the correction block and the scale tail.
     const int64_t tasks = pos * nb * jbg;
-    ctx.cpu.run_with_work(OC * ICG * pos * 9, kMinParallelMacsPerThread, 0, tasks,
-                          [&](int64_t t) {
+    ctx.cpu.run(0, tasks, [&](int64_t t) {
         int64_t r = t;
         const int64_t p = r % pos;
         r /= pos;
@@ -560,10 +558,7 @@ void conv2d_winograd_i8_impl(const Conv2DAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(output.numel() *
-                              (inputs[0].shape(inputs[0].rank() - 1) /
-                               std::max<int64_t>(attrs.groups, 1)) * 9,
-                          kMinParallelMacsPerThread, 0, plan.num_tasks, run_task);
+    ctx.cpu.run(0, plan.num_tasks, run_task);
 }
 
 } // namespace

@@ -90,11 +90,18 @@ void concat_impl(const ConcatAttributes& attrs, TensorView& output,
                 std::memcpy(o_ptr + o * group + axis_offset[static_cast<size_t>(i)] * unit,
                             in.ptr<T>() + o * run, static_cast<size_t>(run) * sizeof(T));
             };
-            // A compact copy below the work floor stays on the caller: tiny
-            // channel splits (a recurrent layer's gate concatenation) would
-            // wake the pool for a few memcpys.
-            ctx.cpu.run_with_work(output.numel() * static_cast<int64_t>(sizeof(T)),
-                                  kMinParallelBytesPerThread, 0, jobs, copy_job);
+            // A compact copy below 32 KiB stays on the caller: tiny channel
+            // splits (a recurrent layer's gate concatenation) would wake the
+            // pool for a few memcpys.
+            constexpr int64_t kMinParallelBytes = 32 * 1024;
+            if (jobs > 1 &&
+                output.numel() * static_cast<int64_t>(sizeof(T)) >= kMinParallelBytes) {
+                ctx.cpu.run(0, jobs, copy_job);
+            } else {
+                for (int64_t job = 0; job < jobs; ++job) {
+                    copy_job(job);
+                }
+            }
             return;
         }
     }
@@ -144,8 +151,7 @@ void concat_impl(const ConcatAttributes& attrs, TensorView& output,
     const int64_t max_tasks = std::max<int64_t>(1, numel / kMinTaskElems);
     const int64_t tasks = std::min<int64_t>({num_lines, max_tasks, workers * 2});
 
-    ctx.cpu.run_with_work(numel * static_cast<int64_t>(sizeof(T)),
-                          kMinParallelBytesPerThread, 0, tasks, [&](int64_t ti) {
+    ctx.cpu.run(0, tasks, [&](int64_t ti) {
         const int64_t begin = ti * num_lines / tasks;
         const int64_t end = (ti + 1) * num_lines / tasks;
 

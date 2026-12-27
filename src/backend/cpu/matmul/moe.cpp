@@ -394,7 +394,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     }
 
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(T);
-    ctx.cpu.run_with_work(total * H * static_cast<int64_t>(sizeof(T)), kMinParallelBytesPerThread, 0, total, [&](int64_t s) {
+    ctx.cpu.run(0, total, [&](int64_t s) {
         std::memcpy(gather + s * H,
                     in_ptr + static_cast<size_t>(route_row[static_cast<size_t>(s)]) * in_row_stride,
                     row_bytes);
@@ -443,7 +443,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
 
     // Stage 1: FC1 (and the value half) on one output-channel slice, then —
     // when gated — the gate×value combine over the same cells.
-    ctx.cpu.run_with_work(total * I * H, kMinParallelMacsPerThread, 0, E * ib, [&](int64_t task) {
+    ctx.cpu.run(0, E * ib, [&](int64_t task) {
         const int64_t e = task / ib;
         const int64_t nblk = task % ib;
         const int64_t begin = expert_off[static_cast<size_t>(e)];
@@ -508,7 +508,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     const T* fc2_a = swi_block ? gv : gates;
     const int64_t fc2_ld = swi_block ? 2 * I : I;
 
-    ctx.cpu.run_with_work(total * H * I, kMinParallelMacsPerThread, 0, E * hb, [&](int64_t task) {
+    ctx.cpu.run(0, E * hb, [&](int64_t task) {
         const int64_t e = task / hb;
         const int64_t nblk = task % hb;
         const int64_t begin = expert_off[static_cast<size_t>(e)];
@@ -534,7 +534,7 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     // f16 path this f32 accumulator is the only precision under our control —
     // each expert's GEMM result arrives stored as f16, and the f16 lanes below
     // widen at load and narrow once at store.
-    ctx.cpu.run_with_work(num_tokens * k * H, kMinParallelElemsPerThread, 0, num_tokens, [&](int64_t t) {
+    ctx.cpu.run(0, num_tokens, [&](int64_t t) {
         T* out_row = output.ptr<T>() + t * out_row_stride;
         constexpr int64_t L = simd::simd_lane_for<T>;
 

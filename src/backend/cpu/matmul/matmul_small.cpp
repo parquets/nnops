@@ -49,7 +49,7 @@ void prime_bias_pass(const MatMulAttributes& attrs, TensorView& output, const Ba
                             bias, M, N);
     };
     if (batch.total > 1) {
-        ctx.cpu.run_with_work(batch.total * M * N, kMinParallelElemsPerThread, 0, batch.total, prime);
+        ctx.cpu.run(0, batch.total, prime);
     } else {
         prime(0);
     }
@@ -243,14 +243,14 @@ void matmul_gemv(const MatMulAttributes& attrs, TensorView& output,
             }
         };
         if (batch.total * M * N * K >= NAIVE_PARALLEL_MACS) {
-            ctx.cpu.run_with_work(batch.total * M * N * K, kMinParallelMacsPerThread, 0, batch.total, element);
+            ctx.cpu.run(0, batch.total, element);
         } else {
             for (int64_t bi = 0; bi < batch.total; ++bi) {
                 element(bi);
             }
         }
     } else if (M * N * K >= NAIVE_PARALLEL_MACS) {
-        ctx.cpu.run_with_work(M * N * K, kMinParallelMacsPerThread, 0, blocks, [&](int64_t nb) { block(0, nb); });
+        ctx.cpu.run(0, blocks, [&](int64_t nb) { block(0, nb); });
     } else {
         for (int nb = 0; nb < blocks; ++nb) {
             block(0, nb);
@@ -298,7 +298,7 @@ void matmul_naive_small(const MatMulAttributes& attrs, TensorView& output,
     };
 
     if (batch.total > 1 && batch.total * M * N * K >= NAIVE_PARALLEL_MACS) {
-        ctx.cpu.run_with_work(batch.total * M * N * K, kMinParallelMacsPerThread, 0, batch.total, gemm);
+        ctx.cpu.run(0, batch.total, gemm);
     } else {
         for (int64_t bi = 0; bi < batch.total; ++bi) {
             gemm(bi);

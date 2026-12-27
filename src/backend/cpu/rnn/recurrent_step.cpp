@@ -286,7 +286,11 @@ void run_phase_kernel(const StepCtx<T>& s, const ComputeContext& ctx)
         epilogue_tile<T, Kind>(tile, m0, mcnt, n0, ncnt);
     };
 
-    ctx.cpu.run_with_work(s.batch * s.cols * s.hidden, kMinParallelMacsPerThread, 0, tasks, body);
+    if (tasks <= 1) {
+        body(0);
+    } else {
+        ctx.cpu.run(0, tasks, body);
+    }
 }
 
 } // namespace
@@ -492,7 +496,13 @@ void project_chunk(const T* x, int64_t x_ld, T* c, int64_t ldc, const T* packed_
     };
 
     const int64_t tasks = m_blocks * n_blocks;
-    ctx.cpu.run_with_work(work, kMinParallelMacsPerThread, 0, tasks, body);
+    if (threads <= 1 || tasks <= 1) {
+        for (int64_t task = 0; task < tasks; ++task) {
+            body(task);
+        }
+    } else {
+        ctx.cpu.run(0, tasks, body);
+    }
 }
 
 template void project_chunk<float>(const float*, int64_t, float*, int64_t, const float*, int64_t,

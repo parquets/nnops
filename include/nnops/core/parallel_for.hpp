@@ -9,7 +9,6 @@
 /// thread_id still reports only thread_slots() distinct ids, so scratch indexed
 /// by current_thread_id() must be sized to that, not to the item count.
 
-#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -58,13 +57,6 @@ using ParallelForBody = FunctionRef<void(int64_t)>;
 /// pf(begin, end, body) — process [begin, end); empty means sequential.
 using ParallelForFn = std::function<void(int64_t, int64_t, const ParallelForBody&)>;
 
-/// pf(begin, end, body, max_threads) — as ParallelForFn, with the region
-/// capped to @p max_threads participants. A backend that can size its team
-/// installs this so a work-aware run wakes only as many workers as the work
-/// pays for instead of the whole pool.
-using ParallelForThreadsFn =
-    std::function<void(int64_t, int64_t, const ParallelForBody&, int64_t)>;
-
 /// Grid size (>= 1) — the worker count unless the backend over-subscribes.
 using ThreadCountFn = std::function<int()>;
 
@@ -74,20 +66,10 @@ using ThreadIdFn = std::function<int()>;
 /// Distinct ids thread_id can report; defaults to thread_count().
 using ThreadSlotsFn = std::function<int()>;
 
-/// Per-participant work floors for CpuBackend::run_with_work. An operator
-/// passes its own total work in the unit that fits it (bytes for copies,
-/// elements for elementwise/reductions, MACs for GEMM/conv) and the helper
-/// keeps tiny regions on the caller instead of waking the pool.
-inline constexpr int64_t kMinParallelBytesPerThread = 8 * 1024;
-inline constexpr int64_t kMinParallelElemsPerThread = 2048;
-inline constexpr int64_t kMinParallelMacsPerThread = int64_t{1} << 16;
-
 /// CPU execution hooks: scheduling and per-thread scratch sizing/indexing.
 struct CpuBackend {
     /// Process range [begin, end) with body(index).
     ParallelForFn parallel_for = nullptr;
-    /// Optional thread-capped variant of parallel_for, used by run_with_work.
-    ParallelForThreadsFn parallel_for_threads = nullptr;
     /// Grid size (>= 1); the real worker count unless over-subscribed.
     ThreadCountFn num_threads = nullptr;
     /// Current worker thread id (0-based).
@@ -102,44 +84,6 @@ struct CpuBackend {
         } else {
             for (int64_t i = begin; i < end; ++i) body(i);
         }
-    }
-
-    /// Work-aware run: size the team by the work — each participant needs at
-    /// least @p min_work_per_thread — capped by the item count and the pool
-    /// width. One participant stays on the caller; with a thread-capped hook
-    /// the backend wakes only the workers that share the work.
-    void run_with_work(int64_t total_work, int64_t min_work_per_thread,
-                       int64_t begin, int64_t end,
-                       const ParallelForBody& body) const {
-        const int64_t items = end - begin;
-        if (items <= 0) {
-            return;
-        }
-        if (items > 1 && (parallel_for || parallel_for_threads) && total_work > 0) {
-            const int64_t avail = std::max<int64_t>(thread_count(), 1);
-            int64_t wanted = avail;
-            if (min_work_per_thread > 0) {
-                wanted = std::max<int64_t>(1, total_work / min_work_per_thread);
-            }
-            const int64_t participants = std::min<int64_t>(items, std::min(avail, wanted));
-            if (participants >= 2) {
-                if (parallel_for_threads) {
-                    parallel_for_threads(begin, end, body, participants);
-                } else {
-                    parallel_for(begin, end, body);
-                }
-                return;
-            }
-        }
-        for (int64_t i = begin; i < end; ++i) {
-            body(i);
-        }
-    }
-
-    /// Convenience overload for the common begin == 0 case.
-    void run_with_work(int64_t total_work, int64_t min_work_per_thread,
-                       int64_t items, const ParallelForBody& body) const {
-        run_with_work(total_work, min_work_per_thread, 0, items, body);
     }
 
     /// Grid size, or 1 with no hook.

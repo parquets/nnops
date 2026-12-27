@@ -406,10 +406,7 @@ void conv2d_winograd_impl(const Conv2DAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run_with_work(output.numel() *
-                              (inputs[0].shape(inputs[0].rank() - 1) /
-                               std::max<int64_t>(attrs.groups, 1)) * 9,
-                          kMinParallelMacsPerThread, 0, plan.num_tasks, run_task);
+    ctx.cpu.run(0, plan.num_tasks, run_task);
 }
 
 /// Resolve the route: the activation is NHWC and U is prepacked as
