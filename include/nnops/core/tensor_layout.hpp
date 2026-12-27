@@ -97,6 +97,14 @@ enum class TensorLayout : uint8_t {
     // route.
     PackedBCudaQuant = 20,
 
+    // PackedDeformHWIO — the DeformableConv2D filter, packed per convolution
+    // group so each group's weight matrix is dense: shape [G, KH*KW*IC/G,
+    // OC/G] (Dense row-major, the OCG columns contiguous). The raw HWIO filter
+    // is [KH, KW, IC/G, OC] with the groups as column slices of the full OC
+    // axis, which makes a group's rows stride by the total OC; the packed form
+    // removes that stride. Opaque outside DeformableConv2D.
+    PackedDeformHWIO = 21,
+
     // ---- Prepacked matmul RHS (matmul / linear prepack) ----
     //
     // The GEMM's B operand, packed over its *whole* K once at load time instead of
@@ -165,6 +173,7 @@ constexpr TensorLayout kAllTensorLayouts[] = {
     TensorLayout::PackedB,
     TensorLayout::PackedBSme,
     TensorLayout::PackedBCudaQuant,
+    TensorLayout::PackedDeformHWIO,
     TensorLayout::PackedRecurrent,
     TensorLayout::Dense,
 };
@@ -249,6 +258,11 @@ constexpr bool is_packed_matmul_b(TensorLayout layout) noexcept {
 /// is (N, ⌈total / N⌉) and only the CUDA integer engine reads it.
 constexpr bool is_cuda_matmul_b(TensorLayout layout) noexcept {
     return layout == TensorLayout::PackedBCudaQuant;
+}
+
+/// True for DeformableConv2D's prepacked per-group filter; an opaque blob.
+constexpr bool is_packed_deform_weight(TensorLayout layout) noexcept {
+    return layout == TensorLayout::PackedDeformHWIO;
 }
 
 /// True for the recurrent family's prepacked weights; opaque, self-describing.

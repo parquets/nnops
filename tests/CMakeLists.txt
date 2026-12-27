@@ -66,6 +66,7 @@ set(TEST_SOURCES
     test_tile.cpp
     test_where.cpp
     test_roi_align.cpp
+    test_deformable_conv2d.cpp
     test_nms.cpp
     test_pixel_shuffle.cpp
     test_parallel_paths.cpp
@@ -186,6 +187,7 @@ if(NNOPS_BUILD_BENCHMARKS)
         bench_linear_attention.cpp
         bench_cast.cpp
         bench_aux_ops.cpp
+        bench_deformable_conv2d.cpp
     )
 
     if(NNOPS_BUILD_CUDA)

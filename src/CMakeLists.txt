@@ -54,6 +54,7 @@ set(NNOPS_CPU_SOURCES
     ops/roi_align.cpp
     ops/non_max_suppression.cpp
     ops/pixel_shuffle.cpp
+    ops/deformable_conv2d.cpp
 
     # CPU feature detection (runtime CPUID / NEON probing)
     detail/cpu_features.cpp
@@ -89,6 +90,7 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/roi_align.cpp
     backend/cpu/non_max_suppression.cpp
     backend/cpu/pixel_shuffle.cpp
+    backend/cpu/deformable_conv2d.cpp
 
     # CPU tiled matmul kernel (NKM loop with pack + MMA), split one file per
     # arithmetic family — the float routes with the classifier, the quantized
