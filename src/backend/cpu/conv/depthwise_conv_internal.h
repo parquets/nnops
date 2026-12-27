@@ -7,13 +7,13 @@
 ///   - depthwise_conv.cpp    — the float route (lane on C, raw HWCM weight) and
 ///                             the entry point's dtype dispatch;
 ///   - depthwise_conv_i8.cpp — the quantized route (s8/u8 activation and weight,
-///                             dequantized per row into a staging vector).
+///                             centered and accumulated in int32 lanes).
 ///
 /// Both run the same task grid — a strip of rows, cut to fit L2, with the
 /// weight axis splitting a strip into channel chunks when the grid cannot fill
 /// the pool — and walk the same window, so the params live here and the grid
 /// arithmetic is conv_util.h's. Only the channel tile differs (16 lanes fp, 8
-/// quantized).
+/// integer lanes in depthwise_conv_i8.cpp).
 
 #include "backend/cpu/simd_kernel/simd_depthwise_conv.hpp"
 #include "nnops/core/compute_context.hpp"

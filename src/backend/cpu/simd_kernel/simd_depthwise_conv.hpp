@@ -15,7 +15,7 @@
 /// four independent chains. A KD of 1 — the 2D case — degenerates the depth loop,
 /// and padding is bounds-checked in-kernel.
 ///
-/// Route map for one channel block (`dwconv_block` / `dwconv_block_quant`):
+/// Route map for one channel block (`dwconv_block`):
 ///
 ///   lanes > 16 / not a 3x3 -> dwconv_rows<2>    (generic rolled, two vectors)
 ///   lanes == 16, 3x3 s1/s2 -> dwconv_3x3_2v     (rolled) or _2v_4row (R = 4)
@@ -47,9 +47,10 @@
 /// f32 is one 64-byte line, so a sweep touches every line once, where an
 /// 8-channel block pays two sweeps for the same bytes.
 ///
-/// Quantized depthwise dequantizes this block's taps once per call into a dense
-/// staging block (9 vectors for a 3x3 against the group's thousands of FMAs), then
-/// runs `dwconv_rows` on the f32 weights; a pad lane gets scale 0.
+/// This header carries the floating-point route (f32/f16/bf16). The quantized
+/// s8/u8 route accumulates in the integer domain and lives in
+/// `simd_depthwise_conv_i8.hpp`; `kMaxQuantTaps` below is the tap cap both
+/// drivers share.
 
 #include "detail/bench_knobs.hpp"
 #include "nnops/detail/simd/simd.hpp"
@@ -76,41 +77,19 @@ struct DwConvParams {
     int64_t in_d_stride;      // input depth stride (elems)
     int64_t in_row_stride;    // input row stride (elems)
     int64_t pix_stride = 8;   // elems between pixels (= C, set by the driver)
-    int64_t w_tap_stride = 8; // elems between taps (= C of a raw HWCM filter,
-                              // 8 in the dequantized staging block)
-    // The activation's dequantization, for a raw-code source: applied per tap
-    // exactly as the staged plane would have been, so the two routes agree bit
-    // for bit. Unused when the source is fp.
-    float src_scale = 1.0f;
-    float src_zero = 0.0f;
+    int64_t w_tap_stride = 8; // elems between taps (= C of a raw HWCM filter)
     // ---- cursor (set before each call) ----
     int64_t od, oh;           // current output position
     int64_t ow0 = 0;          // first output column this call covers
     int64_t ow_end = -1;      // one past the last; negative means OW
 };
 
-/// The activation load the 3x3 kernels share. An fp plane is a plain vector
-/// load; a quantized one converts eight raw codes to f32 lane for lane — the
-/// zero point and the input scale are folded into the block's bias and weights
-/// before the call, which is why no scale is applied here.
+/// The activation load the 3x3 kernels share: a plain vector load of the fp
+/// plane.
 template <typename S>
-inline auto dw_src_load(const S* p, const struct DwConvParams& prm)
+inline auto dw_src_load(const S* p, const struct DwConvParams& /*prm*/)
 {
-    if constexpr (std::is_same_v<S, uint8_t> || std::is_same_v<S, int8_t>) {
-        // The staged plane held (code - zero) * scale; one tap reproduces it
-        // with the same two operations, so an fp and a raw-code source produce
-        // the same accumulator bit for bit.
-        v_f32x8 v;
-        if constexpr (std::is_same_v<S, uint8_t>) {
-            v = v_cvt_u8_to_f32(p);
-        } else {
-            v = v_cvt_s8_to_f32(p);
-        }
-        v = v_sub(v, v_set1_f32x8(prm.src_zero));
-        return v_mul(v, v_set1_f32x8(prm.src_scale));
-    } else {
-        return v_load(p);
-    }
+    return v_load(p);
 }
 
 /// R output rows per call; W is the weight type and Tag picks the epilogue overload.
@@ -1344,208 +1323,6 @@ inline void dwconv_block(T* out_rows, const T* in_img, const T* w_tap0, const T*
     }
 }
 
-/// The quantized fast path: sixteen channels of a 3x3 with the plane read as
-/// raw codes. The driver folds the input scale into the weight block and the
-/// input zero point into the bias, so a tap costs one conversion and one FMA.
-/// Returns false for a shape the straight-line kernels do not cover, and the
-/// caller stages the plane instead.
-template <int R, typename InT, typename T>
-inline bool dwconv_block_src(T* out_rows, const InT* in_img, const T* w_tap0, const T* bias_vec,
-                             const DwConvParams& p, const Epilogue& epilogue, bool add_to,
-                             bool pre_act, int64_t lanes)
-{
-    if (lanes != 2 * kChannelLanes || !dwconv_3x3_ok(p)) {
-        return false;
-    }
-    if (p.SH == 1) {
-        dwconv_3x3_2v<R, 1, T, InT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue, add_to,
-                                    pre_act);
-    } else {
-        dwconv_3x3_2v<R, 2, T, InT>(out_rows, in_img, w_tap0, bias_vec, p, epilogue, add_to,
-                                    pre_act);
-    }
-    return true;
-}
-
 constexpr int64_t kMaxQuantTaps = 9 * 9 * 9; // 729
-
-/// Dequantize this block's taps once per call into a staging block, then run the
-/// f32 kernel. Pad lanes get scale 0. The activation and the weight have their
-/// own integer types (`InT` / `WT`) — a QDQ graph pairs a u8 activation with an
-/// s8 weight — and each dequantizes through its own scale and zero point. The
-/// destination is either an integer (requantized with @p out_scale /
-/// @p out_zero) or an fp type, which takes the f32 accumulate directly; the bias
-/// follows: f32 on an integer destination, the output's own fp type on an fp
-/// one.
-template <int R, typename InT, typename WT, typename OutT, typename BiasT>
-inline void dwconv_block_quant(OutT* out_rows, const InT* in_img, const WT* w_tap0,
-                                      const float* w_scale, const int32_t* w_zero,
-                                      const BiasT* bias_vec, const DwConvParams& p,
-                                      const Epilogue& epilogue, bool add_to, bool pre_act,
-                                      int64_t lanes, float in_scale, float in_zero, float out_scale,
-                                      float out_zero)
-{
-    const int64_t taps = p.KD * p.KH * p.KW;
-    if (taps > kMaxQuantTaps) {
-        return;
-    } // the driver rejects this shape
-    const int64_t C = p.pix_stride;
-
-    alignas(32) float w_scale8[kChannelLanes];
-    alignas(32) float w_zero8[kChannelLanes];
-    for (int64_t l = 0; l < kChannelLanes; ++l) {
-        const bool live = (l < lanes) && (w_scale != nullptr);
-        w_scale8[l] = live ? w_scale[l] : 0.0f;
-        w_zero8[l] = (live && w_zero != nullptr) ? static_cast<float>(w_zero[l]) : 0.0f;
-    }
-
-    alignas(32) float wq[kMaxQuantTaps * kChannelLanes];
-    for (int64_t t = 0; t < taps; ++t) {
-        WT wt[kChannelLanes] = {};
-        std::memcpy(wt, w_tap0 + t * C, static_cast<size_t>(lanes) * sizeof(WT));
-        v_store(&wq[t * kChannelLanes], dequantize_channel(wt, w_scale8, w_zero8));
-    }
-
-    // The staging block is dense 8-lane taps, so the tap stride is the vector
-    // width even though the pixel stride is the channel count.
-    DwConvParams pq = p;
-    pq.w_tap_stride = kChannelLanes;
-
-    // The bias is one vector in the f32 domain whatever its storage is: an fp
-    // destination's bias is its own type, the integer one's is f32.
-    v_f32x8 vb0;
-    if (bias_vec == nullptr) {
-        vb0 = v_zero_f32x8();
-    } else if constexpr (std::is_same_v<BiasT, float>) {
-        vb0 = load_lanes(bias_vec, lanes);
-    } else {
-        BiasT tmp[kChannelLanes] = {};
-        std::memcpy(tmp, bias_vec, static_cast<size_t>(lanes) * sizeof(BiasT));
-        vb0 = v_load_f32(tmp);
-    }
-    const v_f32x8 vbias[1] = {vb0};
-
-    constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
-    if constexpr (kFpOut) {
-        if (lanes == kChannelLanes) {
-            const QuantSrc<InT, true> src[1] = {
-                QuantSrc<InT, true>{in_img, in_scale, in_zero, lanes}};
-            const DeqDst<OutT, true> dst[1] = {DeqDst<OutT, true>{
-                out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-        } else {
-            const QuantSrc<InT, false> src[1] = {
-                QuantSrc<InT, false>{in_img, in_scale, in_zero, lanes}};
-            const DeqDst<OutT, false> dst[1] = {DeqDst<OutT, false>{
-                out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-        }
-    } else {
-        if (lanes == kChannelLanes) {
-            const QuantSrc<InT, true> src[1] = {
-                QuantSrc<InT, true>{in_img, in_scale, in_zero, lanes}};
-            const QuantDst<OutT, true> dst[1] = {QuantDst<OutT, true>{
-                out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-        } else {
-            const QuantSrc<InT, false> src[1] = {
-                QuantSrc<InT, false>{in_img, in_scale, in_zero, lanes}};
-            const QuantDst<OutT, false> dst[1] = {QuantDst<OutT, false>{
-                out_rows, p.out_row_stride, out_scale, out_zero, add_to, p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(pq, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-        }
-    }
-}
-
-
-/// The staged route: the activation was dequantized to f32 once per call, so a
-/// tap is one load instead of a u8 load plus three conversion instructions on
-/// every use, and the block can be sixteen lanes wide. Same row kernel and
-/// destination forms as the quantized block — only the source is already float.
-template <int R, typename OutT, typename BiasT>
-inline void dwconv_block_staged(OutT* out_rows, const float* in_img, const float* wq,
-                                const BiasT* bias_vec, const DwConvParams& p,
-                                const Epilogue& epilogue, bool add_to, bool pre_act,
-                                int64_t lanes, float out_scale, float out_zero)
-{
-    constexpr bool kFpOut = std::is_same_v<OutT, float> || std::is_same_v<OutT, half>;
-    constexpr int64_t kVec = kChannelLanes;
-
-    // One f32 vector per lane vector whatever the bias's own type holds.
-    alignas(32) BiasT bias_tmp[2 * kVec] = {};
-    if (bias_vec != nullptr) {
-        std::memcpy(bias_tmp, bias_vec, static_cast<size_t>(lanes) * sizeof(BiasT));
-    }
-    const v_f32x8 vb_lo = v_load_f32(bias_tmp);
-    const v_f32x8 vb_hi = v_load_f32(bias_tmp + kVec);
-    const v_f32x8 vbias[2] = {vb_lo, vb_hi};
-    const v_f32x8 vbias1[1] = {vb_lo};
-
-    if (lanes > kVec) {
-        // A short tail vector is masked: a full-vector store at the block's end
-        // would spill into the next pixel (see dwconv_block).
-        const bool full = lanes == 2 * kVec;
-        const int64_t tail = lanes - kVec;
-        if (full) {
-            const FpSrc<float, true> src[2] = {FpSrc<float, true>{in_img, kVec},
-                                               FpSrc<float, true>{in_img + kVec, kVec}};
-            if constexpr (kFpOut) {
-                const DeqDst<OutT, true> dst[2] = {
-                    DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
-                    DeqDst<OutT, true>{out_rows + kVec, p.out_row_stride, add_to, p.pix_stride,
-                                       kVec}};
-                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-            } else {
-                const QuantDst<OutT, true> dst[2] = {
-                    QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
-                                         p.pix_stride, kVec},
-                    QuantDst<OutT, true>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
-                                         add_to, p.pix_stride, kVec}};
-                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-            }
-        } else {
-            const FpSrc<float, false> src[2] = {FpSrc<float, false>{in_img, kVec},
-                                                FpSrc<float, false>{in_img + kVec, tail}};
-            if constexpr (kFpOut) {
-                const DeqDst<OutT, false> dst[2] = {
-                    DeqDst<OutT, false>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec},
-                    DeqDst<OutT, false>{out_rows + kVec, p.out_row_stride, add_to,
-                                        p.pix_stride, tail}};
-                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-            } else {
-                const QuantDst<OutT, false> dst[2] = {
-                    QuantDst<OutT, false>{out_rows, p.out_row_stride, out_scale, out_zero,
-                                          add_to, p.pix_stride, kVec},
-                    QuantDst<OutT, false>{out_rows + kVec, p.out_row_stride, out_scale, out_zero,
-                                          add_to, p.pix_stride, tail}};
-                dwconv_rows<R, 2>(p, wq, &out_scale, epilogue, src, dst, vbias, pre_act);
-            }
-        }
-    } else if (lanes == kVec) {
-        const FpSrc<float, true> src[1] = {FpSrc<float, true>{in_img, kVec}};
-        if constexpr (kFpOut) {
-            const DeqDst<OutT, true> dst[1] = {
-                DeqDst<OutT, true>{out_rows, p.out_row_stride, add_to, p.pix_stride, kVec}};
-            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
-        } else {
-            const QuantDst<OutT, true> dst[1] = {
-                QuantDst<OutT, true>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
-                                     p.pix_stride, kVec}};
-            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
-        }
-    } else {
-        const FpSrc<float, false> src[1] = {FpSrc<float, false>{in_img, lanes}};
-        if constexpr (kFpOut) {
-            const DeqDst<OutT, false> dst[1] = {
-                DeqDst<OutT, false>{out_rows, p.out_row_stride, add_to, p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
-        } else {
-            const QuantDst<OutT, false> dst[1] = {
-                QuantDst<OutT, false>{out_rows, p.out_row_stride, out_scale, out_zero, add_to,
-                                      p.pix_stride, lanes}};
-            dwconv_rows<R, 1>(p, wq, &out_scale, epilogue, src, dst, vbias1, pre_act);
-        }
-    }
-}
 
 } // namespace nnops::kernel

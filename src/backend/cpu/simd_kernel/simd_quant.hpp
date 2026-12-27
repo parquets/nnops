@@ -8,11 +8,10 @@
 /// v_cvt_s8_to_f32 / v_cvt_u8_to_f32 (or the _to_f16 pair). The helpers are
 /// overloaded on pointer type so callers stay type-agnostic.
 ///
-/// The bottom group is shared with the quantized conv/pooling kernels: the
-/// activation is PerTensor (dequantize_tensor broadcasts scale/zero_point), the
-/// depthwise weight is PerChannel (dequantize_channel takes per-lane scale/
-/// zero_point), and requantize_store rounds to nearest even through the arch
-/// `requantize_8`. `quant_kernel` resolves to the active arch's primitives.
+/// The bottom group is shared with the quantized pooling kernels: the activation
+/// is PerTensor (dequantize_tensor broadcasts scale/zero_point) and
+/// requantize_store rounds to nearest even through the arch `requantize_8`.
+/// `quant_kernel` resolves to the active arch's primitives.
 
 #include "nnops/core/data_type.hpp"
 #include "nnops/detail/simd/simd.hpp"
@@ -167,20 +166,6 @@ template <typename InT> inline v_f32x8 dequantize_tensor(const InT* p, float sca
     }
     v = v_sub(v, v_set1_f32x8(zero));
     return v_mul(v, v_set1_f32x8(scale));
-}
-
-/// Dequantize eight weight values (PerChannel: per-lane scale/zero_point).
-template <typename InT>
-inline v_f32x8 dequantize_channel(const InT* p, const float* scale8, const float* zero8)
-{
-    v_f32x8 v;
-    if constexpr (std::is_same_v<InT, int8_t>) {
-        v = v_cvt_s8_to_f32(p);
-    } else {
-        v = v_cvt_u8_to_f32(p);
-    }
-    v = v_sub(v, v_load(zero8));
-    return v_mul(v, v_load(scale8));
 }
 
 /// Requantize eight lanes; @p add_to dequantizes the existing output, adds in

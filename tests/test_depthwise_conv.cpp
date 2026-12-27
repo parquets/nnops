@@ -424,7 +424,9 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
                                const QuantParams& in_qp,
                                const QuantParams& w_qp,
                                const QuantParams& out_qp,
-                               bool has_bias)
+                               bool has_bias,
+                               const std::vector<InT>& in_override = {},
+                               const std::vector<WT>& w_override = {})
 {
     // An integer destination requantizes; an fp one takes the dequantizing
     // store, whose bias is the destination's own type (see depthwise_conv.hpp).
@@ -461,6 +463,12 @@ static void dwconv_q_test(const std::vector<int64_t>& in_shape,
         int32_t v = static_cast<int32_t>((i * 5 + 1) % 5) - 2;
         if constexpr (std::is_same_v<WT, uint8_t>) { v += 2; }
         w_data[i] = static_cast<WT>(v);
+    }
+    if (!in_override.empty()) {
+        in_data = in_override;
+    }
+    if (!w_override.empty()) {
+        w_data = w_override;
     }
     std::vector<BiasT> bias_data;
     if (has_bias) {
@@ -679,6 +687,114 @@ NNOPS_TEST(dwconv_q_u8_wide_direct_path) {
     dwconv_q_test<uint8_t, uint8_t>({1, 32, 8, 9}, {32, 1, 3, 3}, attrs,
         make_per_tensor(1.0f / 64.0f, 128), make_per_channel(wscales, wzps),
         make_per_tensor(1.0f / 50.0f, 120), true);
+}
+
+// ---- The integer kernel's fast/general split and correction terms --------
+
+NNOPS_TEST(dwconv_q_fast_asym_u8_act) {
+    // u8 activation with a non-128 zero point against s8 symmetric weights:
+    // AArch64 takes the fast s8 path, folding (128 - zp)·Σw into the
+    // correction seeded on interior pixels and per valid tap on the border.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu6;
+    std::vector<float> wscales(24);
+    std::vector<int32_t> wzps(24, 0);
+    for (int c = 0; c < 24; ++c) {
+        wscales[static_cast<size_t>(c)] = 0.02f * static_cast<float>(1 + c % 4);
+    }
+    dwconv_q_test<uint8_t, uint8_t, int8_t>({1, 24, 9, 11}, {24, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f / 32.0f, 100), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f / 64.0f, 110), true);
+}
+
+NNOPS_TEST(dwconv_q_fast_s8_act_nonzero_zp_stride2) {
+    // s8 activation with a non-zero zero point (offset 0, correction -zp·Σw)
+    // and a stride-2 3x3 window: borders exercise the per-tap correction.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 2, 2}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales(16, 0.5f);
+    std::vector<int32_t> wzps(16, 0);
+    dwconv_q_test<int8_t, int8_t, int8_t>({1, 16, 8, 9}, {16, 1, 3, 3}, attrs,
+        make_per_tensor(0.25f, 3), make_per_channel(wscales, wzps),
+        make_per_tensor(0.5f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_general_weight_zp_fallback) {
+    // A weight zero point that pushes the centered taps past s8 (2 - (-127) =
+    // 129) rejects the fast path: the general int16 kernel must agree with the
+    // reference with an activation zero point too.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 1, 1}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales(8, 0.25f);
+    std::vector<int32_t> wzps = {0, 0, 0, 0, 0, 0, 0, -127};
+    dwconv_q_test<uint8_t, float, int8_t>({1, 8, 7, 7}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.125f, 100), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), true);
+}
+
+NNOPS_TEST(dwconv_q_fast_5x5_generic_geometry) {
+    // 5x5 goes through the generic geometry with the integer fast path and an
+    // activation zero point (offset correction on every border).
+    DepthwiseConvAttributes attrs{{1, 5, 5}, {1, 1, 1}, {1, 1, 1}, {0, 2, 2}};
+    attrs.epilogue.type = EpilogueActivateType::HardSwish;
+    std::vector<float> wscales(8, 0.125f);
+    std::vector<int32_t> wzps(8, 0);
+    dwconv_q_test<uint8_t, uint8_t, int8_t>({1, 8, 9, 9}, {8, 1, 5, 5}, attrs,
+        make_per_tensor(0.05f, 110), make_per_channel(wscales, wzps),
+        make_per_tensor(0.04f, 100), true);
+}
+
+NNOPS_TEST(dwconv_q_fast_3d_asym) {
+    // The 3-D generic geometry (volume taps) with the fast path and an
+    // activation zero point.
+    DepthwiseConvAttributes attrs{{3, 3, 3}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    std::vector<float> wscales(8, 0.25f);
+    std::vector<int32_t> wzps(8, 0);
+    dwconv_q_test<uint8_t, float, int8_t>({1, 8, 3, 4, 5}, {8, 1, 3, 3, 3}, attrs,
+        make_per_tensor(0.125f, 100), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false);
+}
+
+NNOPS_TEST(dwconv_q_fast_extreme_codes) {
+    // Full-range s8: (-128) × (-128) = 16384 fits the s8×s8→s16 widening
+    // product, and nine taps sum in int32 (no int16 partial sum). The u8
+    // zero code paired with in_zp 0 checks the offset correction cancels.
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}};
+    std::vector<float> wscales(8, 1.0f);
+    std::vector<int32_t> wzps(8, 0);
+    const std::vector<int8_t> in_s8(8 * 3 * 3, static_cast<int8_t>(-128));
+    const std::vector<int8_t> w_s8(8 * 9, static_cast<int8_t>(-128));
+    dwconv_q_test<int8_t, float, int8_t>({1, 8, 3, 3}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false, in_s8, w_s8);
+    const std::vector<uint8_t> in_u8(8 * 3 * 3, uint8_t{0});
+    dwconv_q_test<uint8_t, float, int8_t>({1, 8, 3, 3}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false, in_u8, w_s8);
+}
+
+NNOPS_TEST(dwconv_q_generic_paired_dilation) {
+    // Dilation makes the 3x3 take the generic geometry (paired interior).
+    DepthwiseConvAttributes attrs{{1, 3, 3}, {1, 1, 1}, {1, 2, 2}, {0, 2, 2}};
+    attrs.epilogue.type = EpilogueActivateType::Relu;
+    std::vector<float> wscales(8, 0.25f);
+    std::vector<int32_t> wzps(8, 0);
+    dwconv_q_test<uint8_t, float, int8_t>({1, 8, 9, 9}, {8, 1, 3, 3}, attrs,
+        make_per_tensor(0.125f, 100), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false);
+}
+
+NNOPS_TEST(dwconv_q_generic_extreme_codes) {
+    // Full-range s8 through the generic geometry: the -128 weight disables the
+    // int16 paired path, so the exact per-tap widen lands on the right sum.
+    DepthwiseConvAttributes attrs{{1, 5, 5}, {1, 1, 1}, {1, 1, 1}, {0, 2, 2}};
+    std::vector<float> wscales(8, 1.0f);
+    std::vector<int32_t> wzps(8, 0);
+    const std::vector<int8_t> in_s8(8 * 5 * 5, static_cast<int8_t>(-128));
+    const std::vector<int8_t> w_s8(8 * 25, static_cast<int8_t>(-128));
+    dwconv_q_test<int8_t, float, int8_t>({1, 8, 5, 5}, {8, 1, 5, 5}, attrs,
+        make_per_tensor(1.0f, 0), make_per_channel(wscales, wzps),
+        make_per_tensor(1.0f, 0), false, in_s8, w_s8);
 }
 
 // ---- The dequantizing store: an fp destination ---------------------------
