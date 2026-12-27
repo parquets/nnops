@@ -1104,7 +1104,11 @@ void i8_build_oc_cols(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t oc_lo, 
         const int64_t off = g * c.oc_per_group + ocn;
         // In place only when the weight is a blob (or the shared prepack); the
         // staging route refills one buffer per block and stays per-call.
-        if (c.panels != nullptr) {
+        if (c.panels != nullptr && c.icn_block >= c.ic_per_group) {
+            // The panel pointer is cached only for the whole-K form. With a
+            // K-split (quantized multi-tap convs over a large ic group),
+            // each ic block has its own panel; leaving the first block's
+            // pointer here made every split multiply block 0's weights.
             col.b_panel = pick_i8_b(c, g, 0, ocn, ocnc, c.ic_per_group,
                                     static_cast<int>(c.kdim_max), 0, nullptr, nullptr);
         }
