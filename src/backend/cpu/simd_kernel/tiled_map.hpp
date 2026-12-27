@@ -27,6 +27,8 @@ namespace nnops::kernel {
 using namespace simd;
 
 /// Vector type produced by `v_load` for element type `T` (v_f32x8 / v_f16x8).
+/// Kept for the kernels that do their own typed loads; the tiled mapper below
+/// computes in f32 lanes for every float storage type.
 template <typename T> using simd_vec_t = decltype(v_load(std::declval<const T*>()));
 
 /// Invoke `fn` with the elements of `arr` expanded as separate arguments.
@@ -43,17 +45,26 @@ inline void tiled_map_simd(const std::array<const T*, Nin>& in,
                            int64_t m, int64_t n, bool add_to, SimdK&& simd_kernel,
                            ScalarK&& scalar_kernel)
 {
-    constexpr int L = simd_lane_for<T>; // 8 for both f32 and f16
+    // f32 lanes for every float storage type: on x86 an f16 vector op widens
+    // to f32 and narrows back per step, so an activation chain paid several
+    // convert round trips per vector. Widening once on load and narrowing once
+    // on store matches the f32 reference and CUDA's f32 compute.
+    constexpr int L = 8;
     for (int64_t r = 0; r < m; ++r) {
         T* out_row = out + r * out_pitch;
         int64_t i = 0;
         for (; i + L <= n; i += L) {
-            std::array<simd_vec_t<T>, Nin> v;
+            std::array<v_f32x8, Nin> v;
             for (int j = 0; j < Nin; ++j) {
-                v[j] = v_load(in[j] + r * in_pitch[j] + i);
+                v[j] = v_load_f32(in[j] + r * in_pitch[j] + i);
             }
-            v_store_add(out_row + i, apply_array(simd_kernel, v, std::make_index_sequence<Nin>{}),
-                        add_to);
+            const v_f32x8 y =
+                apply_array(simd_kernel, v, std::make_index_sequence<Nin>{});
+            if (add_to) {
+                v_store_f32(out_row + i, v_add(v_load_f32(out_row + i), y));
+            } else {
+                v_store_f32(out_row + i, y);
+            }
         }
         for (; i < n; ++i) {
             std::array<float, Nin> s;

@@ -534,6 +534,85 @@ NNOPS_BENCH(elementwise_math) {
     }
 }
 
+NNOPS_BENCH(elementwise_f16) {
+    std::printf("--- element-wise math, [1M] f16 (storage-width bytes) ---\n");
+    const std::vector<int> threads = bench_threads({1});
+    constexpr int64_t N = int64_t{1} << 20;
+    std::vector<float> a_f32 = random_f32(N, 31);
+    std::vector<float> b_f32 = random_f32(N, 32);
+    std::vector<nnops::backend::cpu::half> a = test::f32_to_f16(a_f32);
+    std::vector<nnops::backend::cpu::half> b = test::f32_to_f16(b_f32);
+    std::vector<nnops::backend::cpu::half> o(static_cast<size_t>(N));
+    const int64_t shape[] = {N};
+    TensorView va(std::span<const int64_t>(shape, 1), DataType::f16, a.data());
+    TensorView vb(std::span<const int64_t>(shape, 1), DataType::f16, b.data());
+    TensorView vo(std::span<const int64_t>(shape, 1), DataType::f16, o.data());
+    const TensorView ins[] = {va};
+
+    auto bench_unary = [&](const char* name, UnaryType t) {
+        UnaryAttributes attrs;
+        attrs.type = t;
+        const Row row{name, N * 2 * 2, 10};
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { unary(attrs, vo, ins[0], ctx); });
+    };
+    auto bench_act = [&](const char* name, ActivationType t) {
+        ActivationAttributes attrs;
+        attrs.type = t;
+        const Row row{name, N * 2 * 2, 10};
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { activation(attrs, vo, ins[0], {}, ctx); });
+    };
+    bench_unary("f16 exp", UnaryType::Exp);
+    bench_unary("f16 tanh", UnaryType::Tanh);
+    bench_act("f16 sigmoid", ActivationType::Sigmoid);
+    bench_act("f16 silu", ActivationType::Silu);
+    bench_act("f16 gelu tanh", ActivationType::Gelu);
+    {
+        ClampAttributes attrs;
+        attrs.min_val = -0.5f;
+        attrs.max_val = 0.5f;
+        const Row row{"f16 clamp", N * 2 * 2, 10};
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { clamp(attrs, vo, ins[0], ctx); });
+    }
+    {
+        EltwiseAttributes attrs;
+        attrs.type = EltwiseType::Add;
+        const Row row{"f16 add", N * 2 * 3, 10};
+        row_all_arms(row, threads, [&](const ComputeContext& ctx) { eltwise(attrs, vo, va, vb, ctx); });
+    }
+}
+
+NNOPS_BENCH(reduce_softmax_f16) {
+    std::printf("--- row reductions / softmax, [2048,4096] f16 ---\n");
+    const std::vector<int> threads = bench_threads({1});
+    constexpr int64_t M = 2048, Nn = 4096;
+    const int64_t shape[] = {M, Nn};
+    const int64_t rowshape[] = {M, 1};
+    std::vector<float> a = random_f32(M * Nn, 41);
+    std::vector<nnops::backend::cpu::half> ah = test::f32_to_f16(a);
+    std::vector<nnops::backend::cpu::half> oh(static_cast<size_t>(M * Nn));
+    std::vector<nnops::backend::cpu::half> rh(static_cast<size_t>(M));
+    TensorView va(std::span<const int64_t>(shape, 2), DataType::f16, ah.data());
+    TensorView vo(std::span<const int64_t>(shape, 2), DataType::f16, oh.data());
+    TensorView vr(std::span<const int64_t>(rowshape, 2), DataType::f16, rh.data());
+
+    {
+        ReduceAttributes attrs;
+        attrs.axes = {-1};
+        attrs.type = ReduceType::Sum;
+        attrs.keepdims = true;
+        const Row row{"f16 reduce sum axis -1", M * Nn * 2 + M * 2, 5};
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { reduce(attrs, vr, va, ctx); });
+    }
+    {
+        SoftmaxAttributes attrs;
+        attrs.axis = -1;
+        const Row row{"f16 softmax axis -1", M * Nn * 2 * 2, 5};
+        row_all_arms(row, threads,
+                     [&](const ComputeContext& ctx) { softmax(attrs, vo, va, ctx); });
+    }
+}
+
 NNOPS_BENCH(reduce_scan_softmax) {
     std::printf("--- row reductions / scan / softmax, [2048,4096] f32 ---\n");
     const std::vector<int> threads = bench_threads({1});

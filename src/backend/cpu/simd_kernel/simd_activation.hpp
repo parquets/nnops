@@ -6,7 +6,8 @@
 /// pre-computes vector constants once per call, and delegates the
 /// row-by-row SIMD+scalar loop to tiled_unary_simd.
 ///
-/// Only lane=8 SIMD types (v_f32x8 / v_f16x8), matching simd_lane_for<T>.
+/// The tiled loop runs in f32 lanes (v_f32x8) for f32/f16/bf16 storage, so
+/// f16 widens once on load and narrows once on store.
 ///
 /// Usage:
 ///   #include "simd_kernel/simd_activation.hpp"
@@ -28,7 +29,7 @@ template <typename T>
 inline void relu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vzero = v_zero(in);
+    auto vzero = v_zero_f32x8();
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to, [vzero](auto x) { return v_relu(x, vzero); },
         [](float v) { return v > 0.0f ? v : 0.0f; });
@@ -38,8 +39,8 @@ template <typename T>
 inline void leaky_relu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
                        int64_t out_pitch, bool add_to, float alpha)
 {
-    auto vzero = v_zero(in);
-    auto valpha = v_set1(in, alpha);
+    auto vzero = v_zero_f32x8();
+    auto valpha = v_set1_f32x8(alpha);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, valpha](auto x) { return v_leaky_relu(x, vzero, valpha); },
@@ -50,7 +51,7 @@ template <typename T>
 inline void sigmoid(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                     bool add_to = false)
 {
-    auto vone = v_set1(in, 1.0f);
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to, [vone](auto x) { return v_sigmoid(x, vone); },
         [](float v) { return 1.0f / (1.0f + std::exp(-v)); });
@@ -60,10 +61,10 @@ template <typename T>
 inline void gelu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vhalf = v_set1(in, 0.5f);
-    auto vone = v_set1(in, 1.0f);
-    auto vc = v_set1(in, 0.7978845608028654f);
-    auto vcoeff = v_set1(in, 0.044715f);
+    auto vhalf = v_set1_f32x8(0.5f);
+    auto vone = v_set1_f32x8(1.0f);
+    auto vc = v_set1_f32x8(0.7978845608028654f);
+    auto vcoeff = v_set1_f32x8(0.044715f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vhalf, vone, vc, vcoeff](auto x) { return v_gelu(x, vhalf, vone, vc, vcoeff); },
@@ -76,7 +77,7 @@ template <typename T>
 inline void silu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vone = v_set1(in, 1.0f);
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to, [vone](auto x) { return v_silu(x, vone); },
         [](float x) { return x / (1.0f + std::exp(-x)); });
@@ -86,10 +87,10 @@ template <typename T>
 inline void hard_swish(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
                        int64_t out_pitch, bool add_to, float beta)
 {
-    auto vzero = v_zero(in);
-    auto v3 = v_set1(in, 3.0f);
-    auto v6 = v_set1(in, 6.0f);
-    auto vscale = v_set1(in, beta / 6.0f);
+    auto vzero = v_zero_f32x8();
+    auto v3 = v_set1_f32x8(3.0f);
+    auto v6 = v_set1_f32x8(6.0f);
+    auto vscale = v_set1_f32x8(beta / 6.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, v3, v6, vscale](auto x) { return v_hard_swish(x, vzero, v3, v6, vscale); },
@@ -100,9 +101,9 @@ template <typename T>
 inline void elu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                 bool add_to, float alpha)
 {
-    auto vzero = v_zero(in);
-    auto valpha = v_set1(in, alpha);
-    auto vone = v_set1(in, 1.0f);
+    auto vzero = v_zero_f32x8();
+    auto valpha = v_set1_f32x8(alpha);
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, valpha, vone](auto x) { return v_elu(x, vzero, valpha, vone); },
@@ -113,10 +114,10 @@ template <typename T>
 inline void hard_sigmoid(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
                          int64_t out_pitch, bool add_to, float alpha, float beta)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
-    auto valpha = v_set1(in, alpha);
-    auto vbeta = v_set1(in, beta);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto valpha = v_set1_f32x8(alpha);
+    auto vbeta = v_set1_f32x8(beta);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone, valpha, vbeta](auto x) {
@@ -129,10 +130,10 @@ template <typename T>
 inline void softplus(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                      bool add_to, float beta)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
-    auto vbeta = v_set1(in, beta);
-    auto vinv = v_set1(in, 1.0f / beta);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto vbeta = v_set1_f32x8(beta);
+    auto vinv = v_set1_f32x8(1.0f / beta);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone, vbeta, vinv](auto x) {
@@ -148,10 +149,10 @@ template <typename T>
 inline void selu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to, float alpha, float scale)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
-    auto valpha = v_set1(in, alpha);
-    auto vscale = v_set1(in, scale);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto valpha = v_set1_f32x8(alpha);
+    auto vscale = v_set1_f32x8(scale);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone, valpha, vscale](auto x) { return v_selu(x, vzero, valpha, vscale, vone); },
@@ -162,8 +163,8 @@ template <typename T>
 inline void mish(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone](auto x) { return v_mish(x, vzero, vone); },
@@ -176,8 +177,8 @@ template <typename T>
 inline void quick_gelu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
                        int64_t out_pitch, bool add_to, float alpha)
 {
-    auto vone = v_set1(in, 1.0f);
-    auto valpha = v_set1(in, alpha);
+    auto vone = v_set1_f32x8(1.0f);
+    auto valpha = v_set1_f32x8(alpha);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vone, valpha](auto x) { return v_quick_gelu(x, vone, valpha); },
@@ -225,10 +226,10 @@ template <typename T>
 inline void celu(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to, float alpha)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
-    auto valpha = v_set1(in, alpha);
-    auto vinv = v_set1(in, 1.0f / alpha);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto valpha = v_set1_f32x8(alpha);
+    auto vinv = v_set1_f32x8(1.0f / alpha);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone, valpha, vinv](auto x) { return v_celu(x, vzero, vone, valpha, vinv); },
@@ -241,8 +242,8 @@ template <typename T>
 inline void bnll(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vzero = v_zero(in);
-    auto vone = v_set1(in, 1.0f);
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vzero, vone](auto x) { return v_softplus(x, vzero, vone); },

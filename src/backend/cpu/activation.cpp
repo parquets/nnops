@@ -120,7 +120,6 @@ void prelu_impl(const ActivationAttributes& attrs, TensorView& output,
     const int64_t in_stride = x.row_stride_elems();
     const int64_t out_stride = output.row_stride_elems();
     const bool add_to = attrs.add_to;
-    const T* type_tag = nullptr;
 
     const int64_t rows_total = x.total_rows();
     if (rows_total == 0) {
@@ -139,19 +138,20 @@ void prelu_impl(const ActivationAttributes& attrs, TensorView& output,
         : x.shape(x.rank() - 1);
     const bool c_aligned = (C % L) == 0;
 
-    // The slope vector for the L lanes starting at column @p c0.
+    // The slope vector for the L lanes starting at column @p c0. The pixel
+    // arithmetic runs in f32 lanes, like the tiled element-wise kernels.
     const auto slope_vec = [&](int64_t c0) {
         if (slope_n == 1) {
-            return v_set1(type_tag, s_load(sp));
+            return v_set1_f32x8(s_load(sp));
         }
         if (c_aligned) {
-            return v_load(&sp[c0 % C]);
+            return v_load_f32(&sp[c0 % C]);
         }
         // The channel repeats every C, so one vector can straddle two pixels;
         // gather its lanes.
-        T lane_alpha[L];
+        float lane_alpha[L];
         for (int l = 0; l < L; ++l) {
-            s_store(&lane_alpha[l], s_load(&sp[(c0 + l) % C]));
+            lane_alpha[l] = s_load(&sp[(c0 + l) % C]);
         }
         return v_load(lane_alpha);
     };
@@ -165,10 +165,14 @@ void prelu_impl(const ActivationAttributes& attrs, TensorView& output,
             T* dst = out + r * out_stride;
             int64_t c0 = 0;
             for (; c0 + L <= cols; c0 += L) {
-                const auto xv = v_load(src + c0);
+                const auto xv = v_load_f32(src + c0);
                 const auto av = slope_vec(c0);
-                const auto y = kernel::v_leaky_relu(xv, v_zero(type_tag), av);
-                v_store_add(dst + c0, y, add_to);
+                const auto y = kernel::v_leaky_relu(xv, v_zero_f32x8(), av);
+                if (add_to) {
+                    v_store_f32(dst + c0, v_add(v_load_f32(dst + c0), y));
+                } else {
+                    v_store_f32(dst + c0, y);
+                }
             }
             for (; c0 < cols; ++c0) {
                 const float a = (slope_n == 1) ? s_load(sp) : s_load(&sp[c0 % C]);

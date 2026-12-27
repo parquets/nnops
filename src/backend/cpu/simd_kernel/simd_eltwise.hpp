@@ -4,11 +4,9 @@
 ///
 /// Each function operates on an m-row × n-column tile with pitch (stride
 /// in elements) for both inputs and output. The API is type-generic via
-/// v_load/v_store_add/s_load/s_store_add dispatch — instantiate with
-/// `float` or `half` (f16).
-///
-/// Only lane=8 SIMD types are used (v_f32x8 / v_f16x8), matching the
-/// simd_lane_for<T> = 8 convention used throughout the CPU backend.
+/// v_load_f32/v_store_f32 dispatch — instantiate with `float` or `half` (f16).
+/// The vector loop computes in f32 lanes for every float storage type and
+/// narrows once on store.
 ///
 /// Usage:
 ///   #include "simd_kernel/simd_eltwise.hpp"
@@ -118,7 +116,7 @@ template <typename T>
 inline void logaddexp(const T* a, const T* b, T* out, int64_t m, int64_t n, int64_t a_pitch,
                       int64_t b_pitch, int64_t out_pitch, bool add_to = false)
 {
-    auto vone = v_set1(a, 1.0f);
+    auto vone = v_set1_f32x8(1.0f);
     tiled_eltwise_simd(
         a, b, out, m, n, a_pitch, b_pitch, out_pitch, add_to,
         [vone](auto va, auto vb) {

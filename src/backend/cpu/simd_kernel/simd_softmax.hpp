@@ -16,7 +16,8 @@
 /// (FlashAttention) online softmax: the caller keeps the running max/sum across
 /// KV tiles and does the final normalization itself.
 ///
-/// Only lane=8 SIMD types (v_f32x8 / v_f16x8), matching simd_lane_for<T>.
+/// The row/lane kernels compute in f32 lanes for every float storage type and
+/// narrow once on store.
 
 #include "nnops/detail/simd/simd.hpp"
 #include "simd_reduce_primitive.hpp"
@@ -37,23 +38,23 @@ inline void softmax_per_lane(const T* x, T* y, int64_t D, int64_t stride, bool l
         stride_y = stride;
     }
 
-    auto v_inv_T = v_set1(x, inv_T);
+    const auto v_inv_T = v_set1_f32x8(inv_T);
 
-    auto v_max_vec = v_set1(x, -std::numeric_limits<float>::infinity());
+    auto v_max_vec = v_set1_f32x8(-std::numeric_limits<float>::infinity());
     for (int64_t k = 0; k < D; ++k) {
-        v_max_vec = v_max(v_max_vec, v_load(x + k * stride));
+        v_max_vec = v_max(v_max_vec, v_load_f32(x + k * stride));
     }
 
-    auto v_sum_vec = v_zero(x);
+    auto v_sum_vec = v_zero_f32x8();
     auto v_neg_max = v_neg(v_max_vec);
     for (int64_t k = 0; k < D; ++k) {
-        auto v = v_add(v_load(x + k * stride), v_neg_max);
+        auto v = v_add(v_load_f32(x + k * stride), v_neg_max);
         if (inv_T != 1.0f) {
             v = v_mul(v, v_inv_T);
         }
         v = v_exp(v);
         if (!log_softmax) {
-            v_store(y + k * stride_y, v);
+            v_store_f32(y + k * stride_y, v);
         }
         v_sum_vec = v_add(v_sum_vec, v);
     }
@@ -61,12 +62,13 @@ inline void softmax_per_lane(const T* x, T* y, int64_t D, int64_t stride, bool l
     if (log_softmax) {
         auto v_bias = v_sub(v_neg(v_mul(v_max_vec, v_inv_T)), v_log(v_sum_vec));
         for (int64_t k = 0; k < D; ++k) {
-            v_store(y + k * stride_y, v_add(v_mul(v_load(x + k * stride), v_inv_T), v_bias));
+            v_store_f32(y + k * stride_y,
+                        v_add(v_mul(v_load_f32(x + k * stride), v_inv_T), v_bias));
         }
     } else {
-        auto v_inv = v_div(v_set1(x, 1.0f), v_sum_vec);
+        auto v_inv = v_div(v_set1_f32x8(1.0f), v_sum_vec);
         for (int64_t k = 0; k < D; ++k) {
-            v_store(y + k * stride_y, v_mul(v_load(y + k * stride_y), v_inv));
+            v_store_f32(y + k * stride_y, v_mul(v_load_f32(y + k * stride_y), v_inv));
         }
     }
 }
@@ -82,9 +84,9 @@ constexpr float kSoftmaxExpFloor = -80.0f;
 template <typename T, bool HasMask> inline auto softmax_xm(const T* x, const T* mask, int64_t i)
 {
     if constexpr (HasMask) {
-        return v_add(v_load(x + i), v_load(mask + i));
+        return v_add(v_load_f32(x + i), v_load_f32(mask + i));
     } else {
-        return v_load(x + i);
+        return v_load_f32(x + i);
     }
 }
 
@@ -107,12 +109,12 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
                                               bool log_softmax, float inv_T,
                                               float sink = -std::numeric_limits<float>::infinity())
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     int64_t i = 0;
 
     float max_val = -std::numeric_limits<float>::infinity();
     {
-        auto v_max_val = v_set1(x, max_val);
+        auto v_max_val = v_set1_f32x8(max_val);
         for (; i + L <= D; i += L) {
             v_max_val = v_max(v_max_val, softmax_xm<T, HasMask>(x, mask, i));
         }
@@ -135,10 +137,10 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
     const bool store_exp = !log_softmax;
 
     {
-        auto v_sum = v_zero(x);
-        auto v_neg_max = v_set1(x, neg_max);
-        auto v_inv_T = v_set1(x, inv_T);
-        auto v_floor = v_set1(x, kSoftmaxExpFloor);
+        auto v_sum = v_zero_f32x8();
+        auto v_neg_max = v_set1_f32x8(neg_max);
+        auto v_inv_T = v_set1_f32x8(inv_T);
+        auto v_floor = v_set1_f32x8(kSoftmaxExpFloor);
         for (; i + L <= D; i += L) {
             auto v = v_add(softmax_xm<T, HasMask>(x, mask, i), v_neg_max);
             if (inv_T != 1.0f) {
@@ -146,7 +148,7 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
             }
             v = v_exp(v_max(v, v_floor));
             if (store_exp) {
-                v_store(y + i, v);
+                v_store_f32(y + i, v);
             }
             v_sum = v_add(v_sum, v);
         }
@@ -170,27 +172,27 @@ inline void softmax_process_standard_row_impl(const T* x, const T* mask, T* y, i
     i = 0;
     if (log_softmax) {
         const float bias = neg_max * inv_T - std::log(sum_exp);
-        auto v_bias = v_set1(x, bias);
+        auto v_bias = v_set1_f32x8(bias);
         if (inv_T != 1.0f) {
-            auto v_inv_T = v_set1(x, inv_T);
+            auto v_inv_T = v_set1_f32x8(inv_T);
             for (; i + L <= D; i += L) {
-                v_store(y + i, v_add(v_mul(softmax_xm<T, HasMask>(x, mask, i), v_inv_T), v_bias));
+                v_store_f32(y + i, v_add(v_mul(softmax_xm<T, HasMask>(x, mask, i), v_inv_T), v_bias));
             }
             for (; i < D; ++i) {
                 s_store(&y[i], softmax_xm_scalar<T, HasMask>(x, mask, i) * inv_T + bias);
             }
         } else {
             for (; i + L <= D; i += L) {
-                v_store(y + i, v_add(softmax_xm<T, HasMask>(x, mask, i), v_bias));
+                v_store_f32(y + i, v_add(softmax_xm<T, HasMask>(x, mask, i), v_bias));
             }
             for (; i < D; ++i) {
                 s_store(&y[i], softmax_xm_scalar<T, HasMask>(x, mask, i) + bias);
             }
         }
     } else {
-        auto v_inv = v_set1(x, 1.0f / sum_exp);
+        auto v_inv = v_set1_f32x8(1.0f / sum_exp);
         for (; i + L <= D; i += L) {
-            v_store(y + i, v_mul(v_load(y + i), v_inv));
+            v_store_f32(y + i, v_mul(v_load_f32(y + i), v_inv));
         }
         for (; i < D; ++i) {
             s_store(&y[i], s_load(&y[i]) / sum_exp);
@@ -223,21 +225,21 @@ template <typename T> inline float softmax_row_max(const T* x, int64_t n)
 template <typename T>
 inline float softmax_row_exp_sum(const T* x, T* y, int64_t n, float ref_max, float inv_T)
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     int64_t i = 0;
     float sum = 0.0f;
     {
-        auto v_sum = v_zero(x);
-        auto v_neg_ref = v_set1(x, -ref_max);
-        auto v_inv_T = v_set1(x, inv_T);
-        auto v_floor = v_set1(x, kSoftmaxExpFloor);
+        auto v_sum = v_zero_f32x8();
+        auto v_neg_ref = v_set1_f32x8(-ref_max);
+        auto v_inv_T = v_set1_f32x8(inv_T);
+        auto v_floor = v_set1_f32x8(kSoftmaxExpFloor);
         for (; i + L <= n; i += L) {
-            auto v = v_add(v_load(x + i), v_neg_ref);
+            auto v = v_add(v_load_f32(x + i), v_neg_ref);
             if (inv_T != 1.0f) {
                 v = v_mul(v, v_inv_T);
             }
             v = v_exp(v_max(v, v_floor));
-            v_store(y + i, v);
+            v_store_f32(y + i, v);
             v_sum = v_add(v_sum, v);
         }
         sum = v_reduce_sum(v_sum);

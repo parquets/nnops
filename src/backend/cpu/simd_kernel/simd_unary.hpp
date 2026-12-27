@@ -4,9 +4,9 @@
 ///
 /// Each function walks an m-row × n-column tile with a per-row pitch in
 /// elements for input and output. The API is type-generic via the
-/// v_load/v_store_add/s_load/s_store_add dispatch, so instantiate it with
-/// `float` or `half` (f16). Only lane=8 types (v_f32x8 / v_f16x8), matching the
-/// simd_lane_for<T> = 8 convention used throughout the CPU backend.
+/// v_load_f32/v_store_f32 dispatch, so instantiate it with `float` or `half`
+/// (f16). The vector loop computes in f32 lanes for every float storage type,
+/// widening f16 once on load and narrowing once on store.
 ///
 /// Every kernel supports `add_to`: true accumulates onto the output
 /// (out[i] += fn(in[i])), false overwrites it (out[i] = fn(in[i])).
@@ -196,7 +196,7 @@ template <typename T>
 inline void exp2(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vln2 = v_set1(in, 0.6931471805599453f);
+    auto vln2 = v_set1_f32x8(0.6931471805599453f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vln2](auto x) { return v_exp(v_mul(x, vln2)); }, [](float v) { return std::exp2(v); });
@@ -206,7 +206,7 @@ template <typename T>
 inline void log2(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vinvln2 = v_set1(in, 1.4426950408889634f);
+    auto vinvln2 = v_set1_f32x8(1.4426950408889634f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vinvln2](auto x) { return v_mul(v_log(x), vinvln2); },
@@ -217,7 +217,7 @@ template <typename T>
 inline void log10(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                   bool add_to = false)
 {
-    auto vinvln10 = v_set1(in, 0.4342944819032518f);
+    auto vinvln10 = v_set1_f32x8(0.4342944819032518f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vinvln10](auto x) { return v_mul(v_log(x), vinvln10); },
@@ -228,7 +228,7 @@ template <typename T>
 inline void sinh(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vhalf = v_set1(in, 0.5f);
+    auto vhalf = v_set1_f32x8(0.5f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vhalf](auto x) { return v_mul(v_sub(v_exp(x), v_exp(v_neg(x))), vhalf); },
@@ -239,7 +239,7 @@ template <typename T>
 inline void cosh(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    auto vhalf = v_set1(in, 0.5f);
+    auto vhalf = v_set1_f32x8(0.5f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vhalf](auto x) { return v_mul(v_add(v_exp(x), v_exp(v_neg(x))), vhalf); },
@@ -324,7 +324,7 @@ inline void rsqrt(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, i
 {
     // v_rsqrt is the AVX approximate reciprocal (~2^-12), so it is not used
     // here: 1/sqrt gives the correctly rounded result the scalar tail expects.
-    auto vone = v_set1(in, 1.0f);
+    auto vone = v_set1_f32x8(1.0f);
     tiled_unary_simd(
         in, out, m, n, in_pitch, out_pitch, add_to,
         [vone](auto x) { return v_div(vone, v_sqrt(x)); },

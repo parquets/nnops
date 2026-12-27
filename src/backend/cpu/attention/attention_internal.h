@@ -294,12 +294,11 @@ constexpr bool kQkI8ABiased = int8_a_pack_bias(DataType::s8) != 0;
 /// max |x| over a row, the dynamic quantization scale's numerator.
 template <class T> inline float row_absmax(const T* x, int64_t n)
 {
-    using V = kernel::simd_vec_t<T>;
-    constexpr int64_t L = simd::simd_lane_for<T>;
+    constexpr int64_t L = 8;
     int64_t i = 0;
-    V acc = simd::v_zero(x);
+    simd::v_f32x8 acc = simd::v_zero_f32x8();
     for (; i + L <= n; i += L) {
-        acc = simd::v_max(acc, simd::v_abs(simd::v_load(x + i)));
+        acc = simd::v_max(acc, simd::v_abs(simd::v_load_f32(x + i)));
     }
     float best = simd::v_reduce_max(acc);
     for (; i < n; ++i) {
@@ -647,14 +646,14 @@ template <class T> inline void row_fill(T* row, int64_t n, float val)
 /// RHS pack, while the decode route applies both here.
 template <class T> inline void row_softcap(T* row, int64_t n, float scale, float cap)
 {
-    using V = kernel::simd_vec_t<T>;
-    constexpr int L = simd::simd_lane_for<T>;
-    const V vinv = simd::v_set1(row, scale / cap);
-    const V vcap = simd::v_set1(row, cap);
+    constexpr int L = 8;
+    const simd::v_f32x8 vinv = simd::v_set1_f32x8(scale / cap);
+    const simd::v_f32x8 vcap = simd::v_set1_f32x8(cap);
     int64_t i = 0;
     for (; i + L <= n; i += L) {
-        const V x = simd::v_load(row + i);
-        simd::v_store(row + i, simd::v_mul(vcap, kernel::v_tanh(simd::v_mul(x, vinv))));
+        const simd::v_f32x8 x = simd::v_load_f32(row + i);
+        simd::v_store_f32(row + i,
+                          simd::v_mul(vcap, kernel::v_tanh(simd::v_mul(x, vinv))));
     }
     for (; i < n; ++i) {
         simd::s_store(&row[i], cap * std::tanh(simd::s_load(&row[i]) * scale / cap));

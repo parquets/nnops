@@ -3,8 +3,8 @@
 /// @brief CPU kernels for 2D/3D spatial resize.
 ///
 /// One sample is one task: the lane is C, so a pixel's whole channel
-/// vector is interpolated at once.
-/// vector interpolates with v_fmadd and only the C tail runs scalar.
+/// vector is interpolated at once in f32 lanes (f16 widens once and narrows
+/// once on store), and only the C tail runs scalar.
 ///
 /// The coordinate tables (source indices and the weight of the upper/right
 /// neighbour) are built once per call by the driver; nearest encodes itself as
@@ -20,6 +20,18 @@
 namespace nnops::kernel {
 
 using namespace simd;
+
+/// Pixel arithmetic stays in f32 lanes for every float storage type (the f16
+/// vector ops on x86 widen and narrow per step), and narrows once on store.
+template <typename T>
+inline void resize_store_f32(T* dst, const v_f32x8& v, bool add_to)
+{
+    if (add_to) {
+        v_store_f32(dst, v_add(v_load_f32(dst), v));
+    } else {
+        v_store_f32(dst, v);
+    }
+}
 
 // ============================================================
 // Coordinate helpers
@@ -107,11 +119,11 @@ template <typename T>
 inline void resize_pixel_2d(T* dst, const T* a0, const T* a1, const T* b0, const T* b1, int64_t C,
                             float w_x, float w_y, bool linear, bool add_to)
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     if (!linear) {
         int64_t c = 0;
         for (; c + L <= C; c += L) {
-            v_store_add(dst + c, v_load(a0 + c), add_to);
+            resize_store_f32(dst + c, v_load_f32(a0 + c), add_to);
         }
         for (; c < C; ++c) {
             s_store_add(&dst[c], s_load(&a0[c]), add_to);
@@ -119,16 +131,16 @@ inline void resize_pixel_2d(T* dst, const T* a0, const T* a1, const T* b0, const
         return;
     }
 
-    const auto vw_x = v_set1(dst, w_x);
-    const auto vw_x0 = v_set1(dst, 1.0f - w_x);
-    const auto vw_y = v_set1(dst, w_y);
-    const auto vw_y0 = v_set1(dst, 1.0f - w_y);
+    const auto vw_x = v_set1_f32x8(w_x);
+    const auto vw_x0 = v_set1_f32x8(1.0f - w_x);
+    const auto vw_y = v_set1_f32x8(w_y);
+    const auto vw_y0 = v_set1_f32x8(1.0f - w_y);
 
     int64_t c = 0;
     for (; c + L <= C; c += L) {
-        const auto top = v_fmadd(vw_x0, v_load(a0 + c), v_mul(vw_x, v_load(a1 + c)));
-        const auto bot = v_fmadd(vw_x0, v_load(b0 + c), v_mul(vw_x, v_load(b1 + c)));
-        v_store_add(dst + c, v_fmadd(vw_y0, top, v_mul(vw_y, bot)), add_to);
+        const auto top = v_fmadd(vw_x0, v_load_f32(a0 + c), v_mul(vw_x, v_load_f32(a1 + c)));
+        const auto bot = v_fmadd(vw_x0, v_load_f32(b0 + c), v_mul(vw_x, v_load_f32(b1 + c)));
+        resize_store_f32(dst + c, v_fmadd(vw_y0, top, v_mul(vw_y, bot)), add_to);
     }
     const float w_x0 = 1.0f - w_x;
     const float w_y0 = 1.0f - w_y;
@@ -167,7 +179,7 @@ void resize_3d(T* out, const T* in, int64_t C, int64_t OD, int64_t OH, int64_t O
                     const float* wx, int64_t in_d_stride, int64_t in_row_stride,
                     int64_t out_d_stride, int64_t out_row_stride, bool linear, bool add_to)
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
 
     for (int64_t od = 0; od < OD; ++od) {
         const T* d0 = in + z0[od] * in_d_stride;
@@ -205,28 +217,28 @@ void resize_3d(T* out, const T* in, int64_t C, int64_t OD, int64_t OH, int64_t O
                     continue;
                 }
 
-                const auto vw_x = v_set1(dst, w_x);
-                const auto vw_x0 = v_set1(dst, 1.0f - w_x);
-                const auto vw_y = v_set1(dst, w_y);
-                const auto vw_y0 = v_set1(dst, 1.0f - w_y);
-                const auto vw_z = v_set1(dst, w_z);
-                const auto vw_z0 = v_set1(dst, w_z0);
+                const auto vw_x = v_set1_f32x8(w_x);
+                const auto vw_x0 = v_set1_f32x8(1.0f - w_x);
+                const auto vw_y = v_set1_f32x8(w_y);
+                const auto vw_y0 = v_set1_f32x8(1.0f - w_y);
+                const auto vw_z = v_set1_f32x8(w_z);
+                const auto vw_z0 = v_set1_f32x8(w_z0);
 
                 int64_t c = 0;
                 for (; c + L <= C; c += L) {
                     const auto z0_top =
-                        v_fmadd(vw_x0, v_load(a000 + c), v_mul(vw_x, v_load(a100 + c)));
+                        v_fmadd(vw_x0, v_load_f32(a000 + c), v_mul(vw_x, v_load_f32(a100 + c)));
                     const auto z0_bot =
-                        v_fmadd(vw_x0, v_load(a010 + c), v_mul(vw_x, v_load(a110 + c)));
+                        v_fmadd(vw_x0, v_load_f32(a010 + c), v_mul(vw_x, v_load_f32(a110 + c)));
                     const auto z0_val = v_fmadd(vw_y0, z0_top, v_mul(vw_y, z0_bot));
 
                     const auto z1_top =
-                        v_fmadd(vw_x0, v_load(a001 + c), v_mul(vw_x, v_load(a101 + c)));
+                        v_fmadd(vw_x0, v_load_f32(a001 + c), v_mul(vw_x, v_load_f32(a101 + c)));
                     const auto z1_bot =
-                        v_fmadd(vw_x0, v_load(a011 + c), v_mul(vw_x, v_load(a111 + c)));
+                        v_fmadd(vw_x0, v_load_f32(a011 + c), v_mul(vw_x, v_load_f32(a111 + c)));
                     const auto z1_val = v_fmadd(vw_y0, z1_top, v_mul(vw_y, z1_bot));
 
-                    v_store_add(dst + c, v_fmadd(vw_z0, z0_val, v_mul(vw_z, z1_val)), add_to);
+                    resize_store_f32(dst + c, v_fmadd(vw_z0, z0_val, v_mul(vw_z, z1_val)), add_to);
                 }
                 for (; c < C; ++c) {
                     const float z0_top = w_x0 * s_load(&a000[c]) + w_x * s_load(&a100[c]);
@@ -250,39 +262,39 @@ template <typename T>
 inline void resize_pixel_2d_cubic(T* dst, const T* const* rows, const ResizeCubicTap& xt,
                                   const float* wy, int64_t C, bool add_to)
 {
-    constexpr int L = simd_lane_for<T>;
-    const auto vx0 = v_set1(dst, xt.w[0]);
-    const auto vx1 = v_set1(dst, xt.w[1]);
-    const auto vx2 = v_set1(dst, xt.w[2]);
-    const auto vx3 = v_set1(dst, xt.w[3]);
-    const auto vy0 = v_set1(dst, wy[0]);
-    const auto vy1 = v_set1(dst, wy[1]);
-    const auto vy2 = v_set1(dst, wy[2]);
-    const auto vy3 = v_set1(dst, wy[3]);
+    constexpr int L = 8;
+    const auto vx0 = v_set1_f32x8(xt.w[0]);
+    const auto vx1 = v_set1_f32x8(xt.w[1]);
+    const auto vx2 = v_set1_f32x8(xt.w[2]);
+    const auto vx3 = v_set1_f32x8(xt.w[3]);
+    const auto vy0 = v_set1_f32x8(wy[0]);
+    const auto vy1 = v_set1_f32x8(wy[1]);
+    const auto vy2 = v_set1_f32x8(wy[2]);
+    const auto vy3 = v_set1_f32x8(wy[3]);
 
     int64_t c = 0;
     for (; c + L <= C; c += L) {
         auto acc =
-            v_mul(vy0, v_fmadd(vx3, v_load(rows[0] + xt.idx[3] * C + c),
-                               v_fmadd(vx2, v_load(rows[0] + xt.idx[2] * C + c),
-                                       v_fmadd(vx1, v_load(rows[0] + xt.idx[1] * C + c),
-                                               v_mul(vx0, v_load(rows[0] + xt.idx[0] * C + c))))));
-        auto h1 = v_fmadd(vx3, v_load(rows[1] + xt.idx[3] * C + c),
-                          v_fmadd(vx2, v_load(rows[1] + xt.idx[2] * C + c),
-                                  v_fmadd(vx1, v_load(rows[1] + xt.idx[1] * C + c),
-                                          v_mul(vx0, v_load(rows[1] + xt.idx[0] * C + c)))));
-        auto h2 = v_fmadd(vx3, v_load(rows[2] + xt.idx[3] * C + c),
-                          v_fmadd(vx2, v_load(rows[2] + xt.idx[2] * C + c),
-                                  v_fmadd(vx1, v_load(rows[2] + xt.idx[1] * C + c),
-                                          v_mul(vx0, v_load(rows[2] + xt.idx[0] * C + c)))));
-        auto h3 = v_fmadd(vx3, v_load(rows[3] + xt.idx[3] * C + c),
-                          v_fmadd(vx2, v_load(rows[3] + xt.idx[2] * C + c),
-                                  v_fmadd(vx1, v_load(rows[3] + xt.idx[1] * C + c),
-                                          v_mul(vx0, v_load(rows[3] + xt.idx[0] * C + c)))));
+            v_mul(vy0, v_fmadd(vx3, v_load_f32(rows[0] + xt.idx[3] * C + c),
+                               v_fmadd(vx2, v_load_f32(rows[0] + xt.idx[2] * C + c),
+                                       v_fmadd(vx1, v_load_f32(rows[0] + xt.idx[1] * C + c),
+                                               v_mul(vx0, v_load_f32(rows[0] + xt.idx[0] * C + c))))));
+        auto h1 = v_fmadd(vx3, v_load_f32(rows[1] + xt.idx[3] * C + c),
+                          v_fmadd(vx2, v_load_f32(rows[1] + xt.idx[2] * C + c),
+                                  v_fmadd(vx1, v_load_f32(rows[1] + xt.idx[1] * C + c),
+                                          v_mul(vx0, v_load_f32(rows[1] + xt.idx[0] * C + c)))));
+        auto h2 = v_fmadd(vx3, v_load_f32(rows[2] + xt.idx[3] * C + c),
+                          v_fmadd(vx2, v_load_f32(rows[2] + xt.idx[2] * C + c),
+                                  v_fmadd(vx1, v_load_f32(rows[2] + xt.idx[1] * C + c),
+                                          v_mul(vx0, v_load_f32(rows[2] + xt.idx[0] * C + c)))));
+        auto h3 = v_fmadd(vx3, v_load_f32(rows[3] + xt.idx[3] * C + c),
+                          v_fmadd(vx2, v_load_f32(rows[3] + xt.idx[2] * C + c),
+                                  v_fmadd(vx1, v_load_f32(rows[3] + xt.idx[1] * C + c),
+                                          v_mul(vx0, v_load_f32(rows[3] + xt.idx[0] * C + c)))));
         acc = v_fmadd(vy1, h1, acc);
         acc = v_fmadd(vy2, h2, acc);
         acc = v_fmadd(vy3, h3, acc);
-        v_store_add(dst + c, acc, add_to);
+        resize_store_f32(dst + c, acc, add_to);
     }
     for (; c < C; ++c) {
         float v = 0.0f;

@@ -14,7 +14,8 @@
 ///   - row_reduce_sum_sq<T>: fused sum + sum-of-squares reduce; returns floats
 ///     regardless of T (fp16 values are promoted).
 ///
-/// Only lane=8 SIMD types (v_f32x8 / v_f16x8), matching simd_lane_for<T>.
+/// The vector paths compute in f32 lanes for every float storage type, so f16
+/// reductions accumulate in f32 without a per-op convert round trip.
 
 #include "nnops/detail/simd/simd.hpp"
 
@@ -114,31 +115,34 @@ struct ReduceL1 {
 
 template <typename T, typename Op> inline float row_reduce(const T* x, int64_t n)
 {
-    constexpr int L = simd_lane_for<T>;
+    // f32 lanes for every float storage type: f16 accumulation in f16 loses
+    // precision and on x86 pays a convert round trip per vector op.
+    constexpr int L = 8;
     int64_t i = 0;
+    const float* tag = nullptr;
 
-    auto a0 = Op::vec_identity(x);
-    auto a1 = Op::vec_identity(x);
-    auto a2 = Op::vec_identity(x);
-    auto a3 = Op::vec_identity(x);
+    auto a0 = Op::vec_identity(tag);
+    auto a1 = Op::vec_identity(tag);
+    auto a2 = Op::vec_identity(tag);
+    auto a3 = Op::vec_identity(tag);
     for (; i + 4 * L <= n; i += 4 * L) {
-        a0 = Op::combine(a0, v_load(x + i));
-        a1 = Op::combine(a1, v_load(x + i + L));
-        a2 = Op::combine(a2, v_load(x + i + 2 * L));
-        a3 = Op::combine(a3, v_load(x + i + 3 * L));
+        a0 = Op::combine(a0, v_load_f32(x + i));
+        a1 = Op::combine(a1, v_load_f32(x + i + L));
+        a2 = Op::combine(a2, v_load_f32(x + i + 2 * L));
+        a3 = Op::combine(a3, v_load_f32(x + i + 3 * L));
     }
     auto acc = Op::combine(Op::combine(a0, a1), Op::combine(a2, a3));
 
-    auto a4 = Op::vec_identity(x);
-    auto a5 = Op::vec_identity(x);
+    auto a4 = Op::vec_identity(tag);
+    auto a5 = Op::vec_identity(tag);
     for (; i + 2 * L <= n; i += 2 * L) {
-        a4 = Op::combine(a4, v_load(x + i));
-        a5 = Op::combine(a5, v_load(x + i + L));
+        a4 = Op::combine(a4, v_load_f32(x + i));
+        a5 = Op::combine(a5, v_load_f32(x + i + L));
     }
     acc = Op::combine(acc, Op::combine(a4, a5));
 
     for (; i + L <= n; i += L) {
-        acc = Op::combine(acc, v_load(x + i));
+        acc = Op::combine(acc, v_load_f32(x + i));
     }
     float s = Op::horizontal(acc);
 
@@ -150,26 +154,26 @@ template <typename T, typename Op> inline float row_reduce(const T* x, int64_t n
 
 template <typename T> inline std::pair<float, float> row_reduce_sum_sq(const T* x, int64_t n)
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     int64_t i = 0;
     float sum = 0.0f;
     float sum_sq = 0.0f;
 
     {
-        auto v_sum0 = v_zero(x);
-        auto v_sum_sq0 = v_zero(x);
-        auto v_sum1 = v_zero(x);
-        auto v_sum_sq1 = v_zero(x);
-        auto v_sum2 = v_zero(x);
-        auto v_sum_sq2 = v_zero(x);
-        auto v_sum3 = v_zero(x);
-        auto v_sum_sq3 = v_zero(x);
+        auto v_sum0 = v_zero_f32x8();
+        auto v_sum_sq0 = v_zero_f32x8();
+        auto v_sum1 = v_zero_f32x8();
+        auto v_sum_sq1 = v_zero_f32x8();
+        auto v_sum2 = v_zero_f32x8();
+        auto v_sum_sq2 = v_zero_f32x8();
+        auto v_sum3 = v_zero_f32x8();
+        auto v_sum_sq3 = v_zero_f32x8();
 
         for (; i + 4 * L <= n; i += 4 * L) {
-            auto v0 = v_load(x + i);
-            auto v1 = v_load(x + i + L);
-            auto v2 = v_load(x + i + 2 * L);
-            auto v3 = v_load(x + i + 3 * L);
+            auto v0 = v_load_f32(x + i);
+            auto v1 = v_load_f32(x + i + L);
+            auto v2 = v_load_f32(x + i + 2 * L);
+            auto v3 = v_load_f32(x + i + 3 * L);
             v_sum0 = v_add(v_sum0, v0);
             v_sum_sq0 = v_fmadd(v0, v0, v_sum_sq0);
             v_sum1 = v_add(v_sum1, v1);
@@ -182,13 +186,13 @@ template <typename T> inline std::pair<float, float> row_reduce_sum_sq(const T* 
         auto v_sum = v_add(v_add(v_sum0, v_sum1), v_add(v_sum2, v_sum3));
         auto v_sum_sq = v_add(v_add(v_sum_sq0, v_sum_sq1), v_add(v_sum_sq2, v_sum_sq3));
 
-        auto v_sum4 = v_zero(x);
-        auto v_sum_sq4 = v_zero(x);
-        auto v_sum5 = v_zero(x);
-        auto v_sum_sq5 = v_zero(x);
+        auto v_sum4 = v_zero_f32x8();
+        auto v_sum_sq4 = v_zero_f32x8();
+        auto v_sum5 = v_zero_f32x8();
+        auto v_sum_sq5 = v_zero_f32x8();
         for (; i + 2 * L <= n; i += 2 * L) {
-            auto v4 = v_load(x + i);
-            auto v5 = v_load(x + i + L);
+            auto v4 = v_load_f32(x + i);
+            auto v5 = v_load_f32(x + i + L);
             v_sum4 = v_add(v_sum4, v4);
             v_sum_sq4 = v_fmadd(v4, v4, v_sum_sq4);
             v_sum5 = v_add(v_sum5, v5);
@@ -198,7 +202,7 @@ template <typename T> inline std::pair<float, float> row_reduce_sum_sq(const T* 
         v_sum_sq = v_add(v_sum_sq, v_add(v_sum_sq4, v_sum_sq5));
 
         for (; i + L <= n; i += L) {
-            auto v = v_load(x + i);
+            auto v = v_load_f32(x + i);
             v_sum = v_add(v_sum, v);
             v_sum_sq = v_fmadd(v, v, v_sum_sq);
         }

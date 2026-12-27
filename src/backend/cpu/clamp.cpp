@@ -26,8 +26,8 @@ void clamp_impl(const ClampAttributes& attrs, TensorView& output,
 
     // Bounds are invariant across the tensor, so precompute the vectors once
     // and reuse them for every row/tile.
-    const auto vmin = simd::v_set1(inputs[0].ptr<T>(), min_val);
-    const auto vmax = simd::v_set1(inputs[0].ptr<T>(), max_val);
+    const auto vmin = simd::v_set1_f32x8(min_val);
+    const auto vmax = simd::v_set1_f32x8(max_val);
 
     tiled_float_transform<T>(
         inputs[0], output, ctx,

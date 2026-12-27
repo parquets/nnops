@@ -85,10 +85,10 @@ void gated_combine_act(const T* base, int64_t n2, int64_t n, T* out, int64_t out
                        int64_t rows, bool add_to, const Epilogue& ep, float alpha, float beta,
                        float limit)
 {
-    const auto tag = base;
-    const auto vlim = simd::v_set1(tag, limit);
+    const float* const tag = nullptr;
+    const auto vlim = simd::v_set1_f32x8(limit);
     const auto vnlim = simd::v_neg(vlim);
-    const auto vbeta = simd::v_set1(tag, beta);
+    const auto vbeta = simd::v_set1_f32x8(beta);
     const bool clamp = std::isfinite(limit);
 
     // act(gate) · (value + beta), both halves clamped to ±limit when finite.

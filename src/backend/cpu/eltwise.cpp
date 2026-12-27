@@ -99,7 +99,7 @@ void broadcast_loop(const TensorView& a, const TensorView& b, TensorView& out,
                     const ComputeContext& ctx, SimdK&& simd_op, ScalarK&& scalar_op, bool add_to)
 {
     using namespace simd;
-    constexpr int64_t L = simd_lane_for<T>;
+    constexpr int64_t L = 8;
 
     const T* ap = a.ptr<T>();
     const T* bp = b.ptr<T>();
@@ -113,19 +113,25 @@ void broadcast_loop(const TensorView& a, const TensorView& b, TensorView& out,
         T* o_row = op_ptr + oo;
 
         // A broadcasting operand is read as one broadcast value, never as a lane
-        // that would run past the end of its storage.
+        // that would run past the end of its storage. The run arithmetic stays
+        // in f32 lanes for every float storage type, like the tiled mapper.
         const bool a_bcast = (step[0] == 0);
         const bool b_bcast = (step[1] == 0);
-        const auto a1 = a_bcast ? v_set1(a_row, s_load(a_row)) : v_zero(a_row);
-        const auto b1 = b_bcast ? v_set1(b_row, s_load(b_row)) : v_zero(b_row);
         const float a_s = a_bcast ? s_load(a_row) : 0.0f;
         const float b_s = b_bcast ? s_load(b_row) : 0.0f;
+        const auto a1 = v_set1_f32x8(a_s);
+        const auto b1 = v_set1_f32x8(b_s);
 
         int64_t i = 0;
         for (; i + L <= run; i += L) {
-            const auto va = a_bcast ? a1 : v_load(a_row + i * step[0]);
-            const auto vb = b_bcast ? b1 : v_load(b_row + i * step[1]);
-            v_store_add(o_row + i, simd_op(va, vb), add_to);
+            const auto va = a_bcast ? a1 : v_load_f32(a_row + i * step[0]);
+            const auto vb = b_bcast ? b1 : v_load_f32(b_row + i * step[1]);
+            const auto y = simd_op(va, vb);
+            if (add_to) {
+                v_store_f32(o_row + i, v_add(v_load_f32(o_row + i), y));
+            } else {
+                v_store_f32(o_row + i, y);
+            }
         }
         for (; i < run; ++i) {
             const float va = a_bcast ? a_s : s_load(a_row + i * step[0]);
@@ -234,11 +240,10 @@ void eltwise_impl(const EltwiseAttributes& attrs, TensorView& output,
             [](float x, float y) { return std::fmod(x, y); }, add_to);
         break;
     case EltwiseType::LogAddExp: {
-        const T* one_ptr = inputs[0].ptr<T>();
         broadcast_loop<T>(
             inputs[0], inputs[1], output, ctx,
-            [one_ptr](auto x, auto y) {
-                const auto one = simd::v_set1(one_ptr, 1.0f);
+            [](auto x, auto y) {
+                const auto one = simd::v_set1_f32x8(1.0f);
                 const auto hi = simd::v_max(x, y);
                 const auto lo = simd::v_min(x, y);
                 return simd::v_add(hi, simd::v_log(simd::v_add(one, simd::v_exp(simd::v_sub(lo, hi)))));

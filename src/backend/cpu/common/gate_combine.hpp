@@ -93,11 +93,14 @@ template <EpilogueActivateType Act, typename T>
 inline void gate_scale_row(T* y, const T* g, int64_t n, float alpha = 1.0f)
 {
     using namespace simd;
-    constexpr int L = simd_lane_for<T>;
+    // f32 lanes for every storage dtype, like the other tiled element-wise
+    // kernels: an f16 vector op converts per step on x86.
+    constexpr int L = 8;
     int64_t i = 0;
     for (; i + L <= n; i += L) {
-        const auto gv = gate_act_vec<Act>(v_load(g + i), g, alpha);
-        v_store(y + i, v_mul(v_load(y + i), gv));
+        const auto gv = gate_act_vec<Act>(v_load_f32(g + i),
+                                          static_cast<const float*>(nullptr), alpha);
+        v_store_f32(y + i, v_mul(v_load_f32(y + i), gv));
     }
     for (; i < n; ++i) {
         s_store(&y[i], s_load(&y[i]) * gate_act_scalar<Act>(s_load(&g[i]), alpha));
@@ -131,9 +134,9 @@ inline void gate_combine_tile(const T* gate, const T* value, T* out, int64_t m, 
                               float alpha, float beta, float limit)
 {
     using namespace simd;
-    const auto vlim = v_set1(gate, limit);
+    const auto vlim = v_set1_f32x8(limit);
     const auto vnlim = v_neg(vlim);
-    const auto vbeta = v_set1(gate, beta);
+    const auto vbeta = v_set1_f32x8(beta);
     const bool clamp = std::isfinite(limit);
 
     auto vec = [=](auto g, auto v) {
@@ -141,7 +144,8 @@ inline void gate_combine_tile(const T* gate, const T* value, T* out, int64_t m, 
             g = v_max(v_min(g, vlim), vnlim);
             v = v_max(v_min(v, vlim), vnlim);
         }
-        return v_mul(gate_act_vec<Act>(g, gate, alpha), v_add(v, vbeta));
+        return v_mul(gate_act_vec<Act>(g, static_cast<const float*>(nullptr), alpha),
+                     v_add(v, vbeta));
     };
     auto scalar = [=](float g, float v) {
         if (clamp) {

@@ -6,7 +6,8 @@
 ///   1. Contiguous: multi-accumulator unrolling per row, delegated to row_reduce.
 ///   2. Inner-contiguous: SIMD across the inner (non-reduced) axes.
 ///
-/// Only lane-8 vector types (v_f32x8 / v_f16x8), matching simd_lane_for<T>.
+/// The vector paths compute in f32 lanes for every float storage type and
+/// narrow once on store, so f16 reductions get f32 accumulation.
 ///
 /// The post-reduction step (Mean divide, L2 sqrt, LogSum log, then the `coeff`
 /// multiplier) is factored into reduce_finalize_scalar / reduce_finalize_vec so
@@ -48,12 +49,12 @@ inline float reduce_finalize_scalar(float acc, ReduceType type, float inv_count,
 
 /// The vector twin of reduce_finalize_scalar; LogSumExp is finalized in the
 /// kernel itself and falls through unchanged here.
-template <typename T, typename V>
-inline V reduce_finalize_vec(V acc, ReduceType type, float inv_count, float coeff, const T* tag)
+template <typename V>
+inline V reduce_finalize_vec(V acc, ReduceType type, float inv_count, float coeff)
 {
     switch (type) {
     case ReduceType::Mean:
-        acc = v_mul(acc, v_set1(tag, inv_count));
+        acc = v_mul(acc, v_set1_f32x8(inv_count));
         break;
     case ReduceType::L2:
         acc = v_sqrt(acc);
@@ -65,7 +66,7 @@ inline V reduce_finalize_vec(V acc, ReduceType type, float inv_count, float coef
         break;
     }
     if (coeff != 1.0f) {
-        acc = v_mul(acc, v_set1(tag, coeff));
+        acc = v_mul(acc, v_set1_f32x8(coeff));
     }
     return acc;
 }
@@ -81,18 +82,18 @@ inline float row_logsumexp(const T* x, int64_t n, float coeff)
     if (!std::isfinite(maxv)) {
         result = maxv;
     } else {
-        constexpr int L = simd_lane_for<T>;
-        const auto vmax = v_set1(x, maxv);
+        constexpr int L = 8;
+        const auto vmax = v_set1_f32x8(maxv);
         int64_t i = 0;
-        auto a0 = v_zero(x);
-        auto a1 = v_zero(x);
+        auto a0 = v_zero_f32x8();
+        auto a1 = v_zero_f32x8();
         for (; i + 2 * L <= n; i += 2 * L) {
-            a0 = v_add(a0, v_exp(v_sub(v_load(x + i), vmax)));
-            a1 = v_add(a1, v_exp(v_sub(v_load(x + i + L), vmax)));
+            a0 = v_add(a0, v_exp(v_sub(v_load_f32(x + i), vmax)));
+            a1 = v_add(a1, v_exp(v_sub(v_load_f32(x + i + L), vmax)));
         }
         auto acc = v_add(a0, a1);
         for (; i + L <= n; i += L) {
-            acc = v_add(acc, v_exp(v_sub(v_load(x + i), vmax)));
+            acc = v_add(acc, v_exp(v_sub(v_load_f32(x + i), vmax)));
         }
         float sum = v_reduce_sum(acc);
         for (; i < n; ++i) {
@@ -152,7 +153,7 @@ inline void reduce_process_inner_contiguous_block(const T* x_base, T* y_base, in
                                                   int64_t axis_stride, ReduceType type,
                                                   float inv_reduce, float coeff = 1.0f)
 {
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     int64_t inner = inner_start;
     const bool scale_coeff = (coeff != 1.0f);
 
@@ -161,117 +162,117 @@ inline void reduce_process_inner_contiguous_block(const T* x_base, T* y_base, in
     case ReduceType::Mean:
     case ReduceType::LogSum: {
         for (; inner + L <= inner_end; inner += L) {
-            auto v_sum0 = v_zero(x_base);
-            auto v_sum1 = v_zero(x_base);
-            auto v_sum2 = v_zero(x_base);
-            auto v_sum3 = v_zero(x_base);
+            auto v_sum0 = v_zero_f32x8();
+            auto v_sum1 = v_zero_f32x8();
+            auto v_sum2 = v_zero_f32x8();
+            auto v_sum3 = v_zero_f32x8();
 
             int64_t k = 0;
             for (; k + 4 <= reduce_size; k += 4) {
-                v_sum0 = v_add(v_sum0, v_load(x_base + (k + 0) * axis_stride + inner));
-                v_sum1 = v_add(v_sum1, v_load(x_base + (k + 1) * axis_stride + inner));
-                v_sum2 = v_add(v_sum2, v_load(x_base + (k + 2) * axis_stride + inner));
-                v_sum3 = v_add(v_sum3, v_load(x_base + (k + 3) * axis_stride + inner));
+                v_sum0 = v_add(v_sum0, v_load_f32(x_base + (k + 0) * axis_stride + inner));
+                v_sum1 = v_add(v_sum1, v_load_f32(x_base + (k + 1) * axis_stride + inner));
+                v_sum2 = v_add(v_sum2, v_load_f32(x_base + (k + 2) * axis_stride + inner));
+                v_sum3 = v_add(v_sum3, v_load_f32(x_base + (k + 3) * axis_stride + inner));
             }
             auto v_sum = v_add(v_add(v_sum0, v_sum1), v_add(v_sum2, v_sum3));
 
-            auto v_sum4 = v_zero(x_base);
-            auto v_sum5 = v_zero(x_base);
+            auto v_sum4 = v_zero_f32x8();
+            auto v_sum5 = v_zero_f32x8();
             for (; k + 2 <= reduce_size; k += 2) {
-                v_sum4 = v_add(v_sum4, v_load(x_base + (k + 0) * axis_stride + inner));
-                v_sum5 = v_add(v_sum5, v_load(x_base + (k + 1) * axis_stride + inner));
+                v_sum4 = v_add(v_sum4, v_load_f32(x_base + (k + 0) * axis_stride + inner));
+                v_sum5 = v_add(v_sum5, v_load_f32(x_base + (k + 1) * axis_stride + inner));
             }
             v_sum = v_add(v_sum, v_add(v_sum4, v_sum5));
 
             for (; k < reduce_size; ++k) {
-                v_sum = v_add(v_sum, v_load(x_base + k * axis_stride + inner));
+                v_sum = v_add(v_sum, v_load_f32(x_base + k * axis_stride + inner));
             }
 
-            v_sum = reduce_finalize_vec<T>(v_sum, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_sum);
+            v_sum = reduce_finalize_vec(v_sum, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_sum);
         }
         break;
     }
 
     case ReduceType::Max: {
         for (; inner + L <= inner_end; inner += L) {
-            auto v_best0 = v_set1(x_base, -std::numeric_limits<float>::infinity());
-            auto v_best1 = v_set1(x_base, -std::numeric_limits<float>::infinity());
+            auto v_best0 = v_set1_f32x8(-std::numeric_limits<float>::infinity());
+            auto v_best1 = v_set1_f32x8(-std::numeric_limits<float>::infinity());
 
             int64_t k = 0;
             for (; k + 2 <= reduce_size; k += 2) {
-                v_best0 = v_max(v_best0, v_load(x_base + (k + 0) * axis_stride + inner));
-                v_best1 = v_max(v_best1, v_load(x_base + (k + 1) * axis_stride + inner));
+                v_best0 = v_max(v_best0, v_load_f32(x_base + (k + 0) * axis_stride + inner));
+                v_best1 = v_max(v_best1, v_load_f32(x_base + (k + 1) * axis_stride + inner));
             }
             auto v_best = v_max(v_best0, v_best1);
 
             for (; k < reduce_size; ++k) {
-                v_best = v_max(v_best, v_load(x_base + k * axis_stride + inner));
+                v_best = v_max(v_best, v_load_f32(x_base + k * axis_stride + inner));
             }
 
-            v_best = reduce_finalize_vec<T>(v_best, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_best);
+            v_best = reduce_finalize_vec(v_best, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_best);
         }
         break;
     }
 
     case ReduceType::Min: {
         for (; inner + L <= inner_end; inner += L) {
-            auto v_best0 = v_set1(x_base, std::numeric_limits<float>::infinity());
-            auto v_best1 = v_set1(x_base, std::numeric_limits<float>::infinity());
+            auto v_best0 = v_set1_f32x8(std::numeric_limits<float>::infinity());
+            auto v_best1 = v_set1_f32x8(std::numeric_limits<float>::infinity());
 
             int64_t k = 0;
             for (; k + 2 <= reduce_size; k += 2) {
-                v_best0 = v_min(v_best0, v_load(x_base + (k + 0) * axis_stride + inner));
-                v_best1 = v_min(v_best1, v_load(x_base + (k + 1) * axis_stride + inner));
+                v_best0 = v_min(v_best0, v_load_f32(x_base + (k + 0) * axis_stride + inner));
+                v_best1 = v_min(v_best1, v_load_f32(x_base + (k + 1) * axis_stride + inner));
             }
             auto v_best = v_min(v_best0, v_best1);
 
             for (; k < reduce_size; ++k) {
-                v_best = v_min(v_best, v_load(x_base + k * axis_stride + inner));
+                v_best = v_min(v_best, v_load_f32(x_base + k * axis_stride + inner));
             }
 
-            v_best = reduce_finalize_vec<T>(v_best, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_best);
+            v_best = reduce_finalize_vec(v_best, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_best);
         }
         break;
     }
 
     case ReduceType::Prod: {
-        const auto v_one = v_set1(x_base, 1.0f);
+        const auto v_one = v_set1_f32x8(1.0f);
         for (; inner + L <= inner_end; inner += L) {
             auto v_acc0 = v_one;
             auto v_acc1 = v_one;
             int64_t k = 0;
             for (; k + 2 <= reduce_size; k += 2) {
-                v_acc0 = v_mul(v_acc0, v_load(x_base + (k + 0) * axis_stride + inner));
-                v_acc1 = v_mul(v_acc1, v_load(x_base + (k + 1) * axis_stride + inner));
+                v_acc0 = v_mul(v_acc0, v_load_f32(x_base + (k + 0) * axis_stride + inner));
+                v_acc1 = v_mul(v_acc1, v_load_f32(x_base + (k + 1) * axis_stride + inner));
             }
             auto v_acc = v_mul(v_acc0, v_acc1);
             for (; k < reduce_size; ++k) {
-                v_acc = v_mul(v_acc, v_load(x_base + k * axis_stride + inner));
+                v_acc = v_mul(v_acc, v_load_f32(x_base + k * axis_stride + inner));
             }
-            v_acc = reduce_finalize_vec<T>(v_acc, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_acc);
+            v_acc = reduce_finalize_vec(v_acc, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_acc);
         }
         break;
     }
 
     case ReduceType::L1: {
         for (; inner + L <= inner_end; inner += L) {
-            auto v_acc0 = v_zero(x_base);
-            auto v_acc1 = v_zero(x_base);
+            auto v_acc0 = v_zero_f32x8();
+            auto v_acc1 = v_zero_f32x8();
             int64_t k = 0;
             for (; k + 2 <= reduce_size; k += 2) {
-                v_acc0 = v_add(v_acc0, v_abs(v_load(x_base + (k + 0) * axis_stride + inner)));
-                v_acc1 = v_add(v_acc1, v_abs(v_load(x_base + (k + 1) * axis_stride + inner)));
+                v_acc0 = v_add(v_acc0, v_abs(v_load_f32(x_base + (k + 0) * axis_stride + inner)));
+                v_acc1 = v_add(v_acc1, v_abs(v_load_f32(x_base + (k + 1) * axis_stride + inner)));
             }
             auto v_acc = v_add(v_acc0, v_acc1);
             for (; k < reduce_size; ++k) {
-                v_acc = v_add(v_acc, v_abs(v_load(x_base + k * axis_stride + inner)));
+                v_acc = v_add(v_acc, v_abs(v_load_f32(x_base + k * axis_stride + inner)));
             }
-            v_acc = reduce_finalize_vec<T>(v_acc, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_acc);
+            v_acc = reduce_finalize_vec(v_acc, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_acc);
         }
         break;
     }
@@ -279,22 +280,22 @@ inline void reduce_process_inner_contiguous_block(const T* x_base, T* y_base, in
     case ReduceType::SumSq:
     case ReduceType::L2: {
         for (; inner + L <= inner_end; inner += L) {
-            auto v_acc0 = v_zero(x_base);
-            auto v_acc1 = v_zero(x_base);
+            auto v_acc0 = v_zero_f32x8();
+            auto v_acc1 = v_zero_f32x8();
             int64_t k = 0;
             for (; k + 2 <= reduce_size; k += 2) {
-                auto x0 = v_load(x_base + (k + 0) * axis_stride + inner);
-                auto x1 = v_load(x_base + (k + 1) * axis_stride + inner);
+                auto x0 = v_load_f32(x_base + (k + 0) * axis_stride + inner);
+                auto x1 = v_load_f32(x_base + (k + 1) * axis_stride + inner);
                 v_acc0 = v_fmadd(x0, x0, v_acc0);
                 v_acc1 = v_fmadd(x1, x1, v_acc1);
             }
             auto v_acc = v_add(v_acc0, v_acc1);
             for (; k < reduce_size; ++k) {
-                auto xv = v_load(x_base + k * axis_stride + inner);
+                auto xv = v_load_f32(x_base + k * axis_stride + inner);
                 v_acc = v_fmadd(xv, xv, v_acc);
             }
-            v_acc = reduce_finalize_vec<T>(v_acc, type, inv_reduce, coeff, x_base);
-            v_store(y_base + inner, v_acc);
+            v_acc = reduce_finalize_vec(v_acc, type, inv_reduce, coeff);
+            v_store_f32(y_base + inner, v_acc);
         }
         break;
     }

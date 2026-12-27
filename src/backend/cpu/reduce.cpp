@@ -417,7 +417,7 @@ void reduce_multi_general(const ReduceAttributes& attrs, TensorView& output,
 
     const T* x_ptr = input.ptr<T>();
     T* y_ptr = output.ptr<T>();
-    constexpr int L = simd_lane_for<T>;
+    constexpr int L = 8;
     const bool is_lse = attrs.type == ReduceType::LogSumExp;
     const int64_t n_chunks = (lanes + kLaneChunk - 1) / kLaneChunk;
 
@@ -483,13 +483,13 @@ void reduce_multi_general(const ReduceAttributes& attrs, TensorView& output,
 
         int64_t lane = lane0;
         for (; lane + L <= lane1; lane += L) {
-            auto acc = Op::vec_identity(x_ptr);
+            auto acc = Op::vec_identity(static_cast<const float*>(nullptr));
             int64_t delta = 0;
             do {
-                acc = Op::combine(acc, v_load(x_ptr + in_base + delta + lane));
+                acc = Op::combine(acc, v_load_f32(x_ptr + in_base + delta + lane));
             } while (step(delta));
-            acc = kernel::reduce_finalize_vec<T>(acc, attrs.type, inv_count, attrs.coeff, x_ptr);
-            v_store(y_ptr + out_off + lane, acc);
+            acc = kernel::reduce_finalize_vec(acc, attrs.type, inv_count, attrs.coeff);
+            v_store_f32(y_ptr + out_off + lane, acc);
         }
         for (; lane < lane1; ++lane) {
             float acc = Op::scalar_identity();
