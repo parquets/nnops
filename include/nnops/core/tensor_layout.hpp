@@ -36,6 +36,11 @@ enum class TensorLayout : uint8_t {
     DHWIO = 16,     ///< [KD][KH][KW][IC/G][OC] — the 3-D twin of HWIO, TF's
                     ///< conv3d filter: the shape *is* D×H×W×I×O, OC contiguous.
 
+    OIHW = 22,      ///< [OC][IC/G][KH][KW] — the ONNX/PyTorch 2-D conv filter:
+                    ///< one output channel's input channels and taps contiguous.
+                    ///< Accepted by conv2d_prepack_* directly; compute() consumes
+                    ///< the prepacked blob (PackedHWIO / Winograd U).
+
     // ---- Winograd-transformed weight, spatial ----
     PackedWinoWeightLast = 6,  ///< the U for a spatial activation, as the
                                ///< GEMM's B panels [16][⌈IC/G ÷ KC⌉][G·⌈OC/G ÷ nr⌉][ldd],
@@ -162,6 +167,7 @@ constexpr TensorLayout kAllTensorLayouts[] = {
     TensorLayout::NHWC,
     TensorLayout::NDHWC,
     TensorLayout::HWIO,
+    TensorLayout::OIHW,
     TensorLayout::PackedWinoWeightLast,
     TensorLayout::HWCM,
     TensorLayout::PackedHWIO,
@@ -204,6 +210,16 @@ constexpr bool is_channel_last(TensorLayout layout) noexcept {
 /// True for HWIO, the conv weight order of a spatial activation.
 constexpr bool is_channel_last_weight(TensorLayout layout) noexcept {
     return layout == TensorLayout::HWIO;
+}
+
+/// True for OIHW, the ONNX/PyTorch conv weight order.
+constexpr bool is_oihw_weight(TensorLayout layout) noexcept {
+    return layout == TensorLayout::OIHW;
+}
+
+/// True for a raw 2-D conv weight in either supported order.
+constexpr bool is_raw_conv_weight(TensorLayout layout) noexcept {
+    return layout == TensorLayout::HWIO || layout == TensorLayout::OIHW;
 }
 
 /// True for DHWIO, the 3-D conv weight order of an NDHWC activation.

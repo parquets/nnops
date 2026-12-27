@@ -1616,44 +1616,87 @@ bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weig
 
 namespace {
 
-/// The float prepack's sibling (conv2d_implicit_gemm.cpp): same split, same loop.
+/// The float prepack's sibling (conv2d_implicit_gemm.cpp): same split, same
+/// loop, now one task per panel so even a 1x1 weight with one oc block fills
+/// the pool. OIHW input is transposed into the same panels via the per-task
+/// stage; the final panel layout is always the arch packer's.
 void pack_weight_i8(const TensorView& weight, TensorView& packed,
-                         const ConvPackedWeight& g, int64_t ic_per_group, int64_t oc_per_group,
-                         int64_t groups, const ComputeContext& ctx)
+                    const ConvPackedWeight& g, int64_t ic_per_group, int64_t oc_per_group,
+                    int64_t groups, const ComputeContext& ctx)
 {
+    const bool oihw = is_oihw_weight(weight.layout());
     const int64_t karea = g.kdim_max / g.icn_block;
     const int64_t num_ic_blocks = g.nfull_ic + (g.tail_ic ? 1 : 0);
     const int64_t num_oc_blocks = (oc_per_group + g.ocn_block - 1) / g.ocn_block;
-    const int64_t per_group = num_oc_blocks * num_ic_blocks;
+    const int64_t panels = g.block_panels;
+    const int64_t tasks = groups * num_oc_blocks * num_ic_blocks * panels;
     const bool a_biased = arch::mma_i8_folds_a_bias;
 
     const int8_t* const w = weight.ptr<int8_t>();
     int8_t* const blob = packed.ptr<int8_t>();
+    const int64_t OC_full = oihw ? weight.shape(0) : weight.shape(3);
+    const int64_t w_ic = OC_full;
+    const int64_t w_tap = ic_per_group * w_ic;
     const int64_t stage_len = g.nr * g.kdim_max; // bytes
 
-    impl::with_stage(ctx, groups * per_group, stage_len, [&](int64_t s, char* stage_raw) {
-        int8_t* const stage = reinterpret_cast<int8_t*>(stage_raw);
-        const int64_t gg = s / per_group;
-        const int64_t rem = s % per_group;
-        const int64_t ob = rem / num_ic_blocks;
-        const int64_t ib = rem % num_ic_blocks;
+    impl::with_stage(ctx, tasks, stage_len, weight.numel(),
+                     [&](int64_t s, char* stage_raw) {
+        int64_t r = s;
+        const int64_t pin = r % panels; r /= panels;
+        const int64_t ib = r % num_ic_blocks; r /= num_ic_blocks;
+        const int64_t ob = r % num_oc_blocks; r /= num_oc_blocks;
+        const int64_t gg = r;
 
+        const int64_t oc0 = ob * g.ocn_block + pin * g.nr;
+        if (oc0 >= oc_per_group) {
+            return;
+        }
+        const int64_t ocnc = std::min(g.nr, oc_per_group - oc0);
         const int64_t icn = ib * g.icn_block;
         const int64_t icnc = std::min(g.icn_block, ic_per_group - icn);
-        const int64_t kdim = icnc * karea;
-        const int64_t slot = gemm_panel_slot(kdim, g.nr, 1, true);
-        const int64_t oc0 = ob * g.ocn_block;
-        const int64_t oc1 = std::min(oc0 + g.ocn_block, oc_per_group);
+        const int kdim = static_cast<int>(icnc * karea);
+        const int64_t slot = g.slot(ib);
+        int8_t* const dst = blob + g.offset(gg, ib, oc0);
+        int8_t* const stage = reinterpret_cast<int8_t*>(stage_raw);
 
-        const int64_t w_ic = weight.shape(3);
-        const int64_t w_tap = ic_per_group * w_ic;
-        for (int64_t ocn = oc0; ocn < oc1; ocn += g.nr) {
-            const int64_t ocnc = std::min(g.nr, oc_per_group - ocn);
-            impl::pack_block_i8(blob + g.offset(gg, ib, ocn), slot, stage,
-                                        w + gg * oc_per_group + ocn + icn * w_ic, w_ic, w_tap, ocnc,
-                                        icnc, static_cast<int>(karea), g.nr, static_cast<int>(kdim),
-                                        a_biased);
+        if (!oihw) {
+            const int8_t* const w_panel = w + gg * oc_per_group + oc0 + icn * w_ic;
+            if (karea == 1) {
+                tile_pack_rhs_i8(false, static_cast<int>(ocnc), kdim, dst,
+                                 static_cast<int>(slot), w_panel, static_cast<int>(w_ic),
+                                 a_biased, false);
+                return;
+            }
+            for (int64_t t = 0; t < karea; ++t) {
+                for (int64_t i = 0; i < icnc; ++i) {
+                    std::memcpy(stage + (t * icnc + i) * g.nr,
+                                w_panel + t * w_tap + i * w_ic, static_cast<size_t>(ocnc));
+                }
+            }
+        } else {
+            const int8_t* rows[32];
+            int64_t live = 0;
+            for (int64_t lane = 0; lane < ocnc && lane < 32; ++lane) {
+                const int64_t oc_global = gg * oc_per_group + oc0 + lane;
+                rows[lane] = w + (oc_global * ic_per_group + icn) * karea;
+                ++live;
+            }
+            for (int64_t t = 0; t < karea; ++t) {
+                for (int64_t i = 0; i < icnc; ++i) {
+                    int8_t* const drow = stage + (t * icnc + i) * g.nr;
+                    const int64_t src_off = i * karea + t;
+                    for (int64_t lane = 0; lane < live; ++lane) {
+                        drow[lane] = rows[lane][src_off];
+                    }
+                    for (int64_t lane = live; lane < g.nr; ++lane) {
+                        drow[lane] = 0;
+                    }
+                }
+            }
         }
+        tile_pack_rhs_i8(false, static_cast<int>(ocnc), kdim, dst,
+                         static_cast<int>(slot), stage, static_cast<int>(g.nr),
+                         a_biased, false);
     });
 }
 
@@ -1662,13 +1705,25 @@ void pack_weight_i8(const TensorView& weight, TensorView& packed,
 void write_weight_sums(const int8_t* w, int64_t OC, int64_t ic_per_group, int64_t karea,
                        const TensorView& weight, int32_t* out, const ComputeContext& ctx)
 {
+    if (is_oihw_weight(weight.layout())) {
+        const int64_t k = ic_per_group * karea;
+        prepack::run(ctx, 0, OC, weight.numel(), 32 * 1024, [&](int64_t oc) {
+            const int8_t* const row = w + oc * k;
+            int32_t acc = 0;
+            for (int64_t i = 0; i < k; ++i) {
+                acc += row[i];
+            }
+            out[oc] = acc;
+        });
+        return;
+    }
     // [KH][KW][IC/G][OC]: the walk covers the group's input channels and
     // *all* groups' output channels at once — the OC axis spans groups.
     const int64_t w_ic = weight.shape(3);
     const int64_t w_tap = ic_per_group * w_ic;
     // One output channel is one task: a channel's taps are strided, but the
     // writes are disjoint and this is the pack's smallest cost.
-    ctx.cpu.run(0, OC, [&](int64_t oc) {
+    prepack::run(ctx, 0, OC, weight.numel(), 32 * 1024, [&](int64_t oc) {
         int32_t acc = 0;
         for (int64_t t = 0; t < karea; ++t) {
             const int8_t* const row = w + t * w_tap + oc;
@@ -1756,7 +1811,7 @@ void conv_packed_weight_pack_i8(const TensorView& weight, TensorView& packed,
 
     // The R_b table trails the panels at an unaligned byte offset, so it is
     // accumulated whole and copied in.
-    const int64_t OC = weight.shape(3);
+    const int64_t OC = is_oihw_weight(weight.layout()) ? weight.shape(0) : weight.shape(3);
     const int64_t karea = g.kdim_max / g.icn_block;
     ScratchArray<int32_t> sums(ctx);
     sums.zero(static_cast<size_t>(OC));

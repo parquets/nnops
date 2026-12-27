@@ -4931,3 +4931,235 @@ NNOPS_TEST(cuda_conv2d_i8_depthwise) {
 }
 }  // namespace cuda_merged_merged_conv2d
 #endif  // NNOPS_HAS_CUDA
+
+// Direct ONNX-ecosystem input: conv2d_prepack_weight accepts the raw OIHW
+// filter as well as HWIO. Both orders must pack to the same blob byte for byte
+// and the packed OIHW blob must drive the same compute result.
+NNOPS_TEST(conv2d_prepack_oihw_matches_hwio) {
+    const auto fill_weight = [](std::vector<float>& hwio, std::vector<float>& oihw,
+                                int64_t kh, int64_t kw, int64_t icg, int64_t oc) {
+        const int64_t karea = kh * kw;
+        hwio.resize(static_cast<size_t>(kh * kw * icg * oc));
+        oihw.resize(static_cast<size_t>(oc * icg * karea));
+        for (int64_t o = 0; o < oc; ++o) {
+            for (int64_t i = 0; i < icg; ++i) {
+                for (int64_t t = 0; t < karea; ++t) {
+                    const float v = 0.125f * static_cast<float>((char)((o * 13 + i * 7 + t * 5 + 3) & 15) - 8);
+                    oihw[static_cast<size_t>((o * icg + i) * karea + t)] = v;
+                    hwio[static_cast<size_t>((t * icg + i) * oc + o)] = v;
+                }
+            }
+        }
+    };
+    struct Case { int64_t h, w, ic, oc, kh, kw, pad, groups; ConvAlgorithm alg; };
+    const Case cases[] = {
+        {8, 8, 16, 24, 3, 3, 1, 1, ConvAlgorithm::ImplicitGemm},
+        {7, 9, 32, 20, 1, 1, 0, 1, ConvAlgorithm::ImplicitGemm},
+        {6, 6, 16, 16, 3, 3, 1, 2, ConvAlgorithm::ImplicitGemm},
+        {5, 5, 12, 12, 5, 5, 2, 1, ConvAlgorithm::ImplicitGemm},
+        {8, 8, 16, 16, 3, 3, 1, 1, ConvAlgorithm::Winograd},
+        {6, 6, 16, 16, 3, 3, 1, 1, ConvAlgorithm::Winograd},
+    };
+    for (const Case& c : cases) {
+        const int64_t icg = c.ic / c.groups;
+        std::vector<float> w_hw, w_oi;
+        fill_weight(w_hw, w_oi, c.kh, c.kw, icg, c.oc);
+        const int64_t sh_hw[] = {c.kh, c.kw, icg, c.oc};
+        const int64_t sh_oi[] = {c.oc, icg, c.kh, c.kw};
+        TensorView wv_hw(std::span<const int64_t>(sh_hw, 4), DataType::f32, w_hw.data(),
+                         TensorLayout::HWIO);
+        TensorView wv_oi(std::span<const int64_t>(sh_oi, 4), DataType::f32, w_oi.data(),
+                         TensorLayout::OIHW);
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {c.kh, c.kw};
+        attrs.stride = {1, 1};
+        attrs.dilation = {1, 1};
+        attrs.padding = {c.pad, c.pad};
+        attrs.groups = c.groups;
+        attrs.algorithm = c.alg;
+        std::vector<float> blob_hw, blob_oi;
+        TensorView ph = prepack_filter<float>(wv_hw, attrs, blob_hw);
+        TensorView po = prepack_filter<float>(wv_oi, attrs, blob_oi);
+        NNOPS_EXPECT_EQ(ph.layout(), po.layout());
+        NNOPS_EXPECT_EQ(ph.rank(), po.rank());
+        NNOPS_EXPECT_EQ(blob_hw.size(), blob_oi.size());
+        NNOPS_EXPECT_TRUE(std::memcmp(blob_hw.data(), blob_oi.data(),
+                                      blob_hw.size() * sizeof(float)) == 0);
+
+        const int64_t ish[] = {1, c.h, c.w, c.ic};
+        const int64_t osh[] = {1, c.h, c.w, c.oc};
+        std::vector<float> in(static_cast<size_t>(c.h * c.w * c.ic));
+        for (size_t i = 0; i < in.size(); ++i) {
+            in[i] = 0.0625f * static_cast<float>((int)((i * 11 + 5) % 17) - 8);
+        }
+        std::vector<float> out_ref(static_cast<size_t>(c.h * c.w * c.oc));
+        std::vector<float> out_new(out_ref.size());
+        TensorView in_v(std::span<const int64_t>(ish, 4), DataType::f32, in.data(),
+                        TensorLayout::NHWC);
+        TensorView ref_v(std::span<const int64_t>(osh, 4), DataType::f32, out_ref.data(),
+                         TensorLayout::NHWC);
+        TensorView new_v(std::span<const int64_t>(osh, 4), DataType::f32, out_new.data(),
+                         TensorLayout::NHWC);
+        if (c.alg == ConvAlgorithm::Winograd) {
+            const TensorView ins_ref[] = {in_v, ph};
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, ref_v, ins_ref)));
+        } else {
+            const TensorView ins_ref[] = {in_v, wv_hw};
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, ref_v, ins_ref)));
+        }
+        const TensorView ins_new[] = {in_v, po};
+        NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, new_v, ins_new)));
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            NNOPS_EXPECT_NEAR(out_new[i], out_ref[i], 1e-5f);
+        }
+    }
+}
+
+// f16 rides the same OIHW stage and the same panel kernels; the Winograd U
+// transform is also exercised with OIHW input.
+NNOPS_TEST(conv2d_prepack_oihw_matches_hwio_f16) {
+    struct Case { int64_t h, w, ic, oc, kh, kw, pad; ConvAlgorithm alg; };
+    const Case cases[] = {
+        {6, 6, 16, 16, 3, 3, 1, ConvAlgorithm::ImplicitGemm},
+        {6, 6, 16, 16, 3, 3, 1, ConvAlgorithm::Winograd},
+    };
+    for (const Case& c : cases) {
+        const int64_t karea = c.kh * c.kw;
+        std::vector<half> w_hw(static_cast<size_t>(karea * c.ic * c.oc));
+        std::vector<half> w_oi(w_hw.size());
+        for (int64_t o = 0; o < c.oc; ++o) {
+            for (int64_t i = 0; i < c.ic; ++i) {
+                for (int64_t t = 0; t < karea; ++t) {
+                    const float v = 0.0625f * static_cast<float>((int)((o * 13 + i * 7 + t * 5 + 3) & 15) - 8);
+                    const half hv = float_to_half(v);
+                    w_oi[static_cast<size_t>((o * c.ic + i) * karea + t)] = hv;
+                    w_hw[static_cast<size_t>((t * c.ic + i) * c.oc + o)] = hv;
+                }
+            }
+        }
+        const int64_t sh_hw[] = {c.kh, c.kw, c.ic, c.oc};
+        const int64_t sh_oi[] = {c.oc, c.ic, c.kh, c.kw};
+        TensorView wv_hw(std::span<const int64_t>(sh_hw, 4), DataType::f16, w_hw.data(),
+                         TensorLayout::HWIO);
+        TensorView wv_oi(std::span<const int64_t>(sh_oi, 4), DataType::f16, w_oi.data(),
+                         TensorLayout::OIHW);
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {c.kh, c.kw};
+        attrs.stride = {1, 1};
+        attrs.dilation = {1, 1};
+        attrs.padding = {c.pad, c.pad};
+        attrs.algorithm = c.alg;
+        std::vector<half> blob_hw, blob_oi;
+        TensorView ph = prepack_filter<half>(wv_hw, attrs, blob_hw);
+        TensorView po = prepack_filter<half>(wv_oi, attrs, blob_oi);
+        NNOPS_EXPECT_EQ(blob_hw.size(), blob_oi.size());
+        NNOPS_EXPECT_TRUE(std::memcmp(blob_hw.data(), blob_oi.data(),
+                                      blob_hw.size() * sizeof(half)) == 0);
+
+        const int64_t ish[] = {1, c.h, c.w, c.ic};
+        const int64_t osh[] = {1, c.h, c.w, c.oc};
+        std::vector<half> in(static_cast<size_t>(c.h * c.w * c.ic));
+        for (size_t i = 0; i < in.size(); ++i) {
+            in[i] = float_to_half(0.0625f * static_cast<float>((int)((i * 11 + 5) % 17) - 8));
+        }
+        std::vector<half> out_ref(static_cast<size_t>(c.h * c.w * c.oc));
+        std::vector<half> out_new(out_ref.size());
+        TensorView in_v(std::span<const int64_t>(ish, 4), DataType::f16, in.data(),
+                        TensorLayout::NHWC);
+        TensorView ref_v(std::span<const int64_t>(osh, 4), DataType::f16, out_ref.data(),
+                         TensorLayout::NHWC);
+        TensorView new_v(std::span<const int64_t>(osh, 4), DataType::f16, out_new.data(),
+                         TensorLayout::NHWC);
+        if (c.alg == ConvAlgorithm::Winograd) {
+            const TensorView ins_ref[] = {in_v, ph};
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, ref_v, ins_ref)));
+        } else {
+            const TensorView ins_ref[] = {in_v, wv_hw};
+            NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, ref_v, ins_ref)));
+        }
+        const TensorView ins_new[] = {in_v, po};
+        NNOPS_EXPECT_TRUE(is_ok(conv_run(attrs, new_v, ins_new)));
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            NNOPS_EXPECT_NEAR(half_to_float(out_new[i]), half_to_float(out_ref[i]), 2e-2f);
+        }
+    }
+}
+
+// The quantized panel packer is the same layout for either raw order, including
+// the trailing R_b sums table computed from the raw s8 filter.
+NNOPS_TEST(conv2d_i8_prepack_oihw_matches_hwio) {
+    struct Case { int64_t kh, kw, icg, oc, groups; };
+    const Case cases[] = {{3, 3, 8, 16, 1}, {1, 1, 32, 24, 1}, {3, 3, 8, 16, 2}};
+    for (const Case& c : cases) {
+        const int64_t karea = c.kh * c.kw;
+        std::vector<int8_t> hwio(static_cast<size_t>(karea * c.icg * c.oc));
+        std::vector<int8_t> oihw(static_cast<size_t>(c.oc * c.icg * karea));
+        for (int64_t o = 0; o < c.oc; ++o) {
+            for (int64_t i = 0; i < c.icg; ++i) {
+                for (int64_t t = 0; t < karea; ++t) {
+                    const int8_t v = static_cast<int8_t>(((o * 7 + i * 11 + t * 3 + 5) % 21) - 10);
+                    oihw[static_cast<size_t>((o * c.icg + i) * karea + t)] = v;
+                    hwio[static_cast<size_t>((t * c.icg + i) * c.oc + o)] = v;
+                }
+            }
+        }
+        QuantParams qp;
+        qp.scale = 0.03125f;
+        qp.zero_point = 0;
+        const int64_t sh_hw[] = {c.kh, c.kw, c.icg, c.oc};
+        const int64_t sh_oi[] = {c.oc, c.icg, c.kh, c.kw};
+        TensorView wv_hw(std::span<const int64_t>(sh_hw, 4), DataType::s8, hwio.data(),
+                         TensorLayout::HWIO, qp);
+        TensorView wv_oi(std::span<const int64_t>(sh_oi, 4), DataType::s8, oihw.data(),
+                         TensorLayout::OIHW, qp);
+        Conv2DAttributes attrs;
+        attrs.kernel_size = {c.kh, c.kw};
+        attrs.stride = {1, 1};
+        attrs.dilation = {1, 1};
+        attrs.groups = c.groups;
+        attrs.algorithm = ConvAlgorithm::ImplicitGemm;
+        std::vector<int8_t> blob_hw, blob_oi;
+        TensorView ph = prepack_filter<int8_t>(wv_hw, attrs, blob_hw);
+        TensorView po = prepack_filter<int8_t>(wv_oi, attrs, blob_oi);
+        NNOPS_EXPECT_EQ(blob_hw.size(), blob_oi.size());
+        NNOPS_EXPECT_TRUE(std::memcmp(blob_hw.data(), blob_oi.data(), blob_hw.size()) == 0);
+    }
+}
+
+// The dynamically quantized Winograd U transforms raw OIHW taps in the same
+// order and produces the same packed s8 blob byte for byte.
+NNOPS_TEST(conv2d_i8_wino_prepack_oihw_matches_hwio) {
+    const int64_t ic = 16, oc = 16;
+    std::vector<int8_t> hwio(static_cast<size_t>(9 * ic * oc));
+    std::vector<int8_t> oihw(hwio.size());
+    for (int64_t o = 0; o < oc; ++o) {
+        for (int64_t i = 0; i < ic; ++i) {
+            for (int64_t t = 0; t < 9; ++t) {
+                const int8_t v = static_cast<int8_t>(((o * 7 + i * 11 + t * 3 + 5) % 21) - 10);
+                oihw[static_cast<size_t>((o * ic + i) * 9 + t)] = v;
+                hwio[static_cast<size_t>((t * ic + i) * oc + o)] = v;
+            }
+        }
+    }
+    QuantParams qp;
+    qp.scale = 0.03125f;
+    qp.zero_point = 0;
+    const int64_t sh_hw[] = {3, 3, ic, oc};
+    const int64_t sh_oi[] = {oc, ic, 3, 3};
+    TensorView wv_hw(std::span<const int64_t>(sh_hw, 4), DataType::s8, hwio.data(),
+                     TensorLayout::HWIO, qp);
+    TensorView wv_oi(std::span<const int64_t>(sh_oi, 4), DataType::s8, oihw.data(),
+                     TensorLayout::OIHW, qp);
+    Conv2DAttributes attrs;
+    attrs.kernel_size = {3, 3};
+    attrs.stride = {1, 1};
+    attrs.dilation = {1, 1};
+    attrs.padding = {1, 1};
+    attrs.algorithm = ConvAlgorithm::Winograd;
+    attrs.winograd_dynamic_quant = true;
+    std::vector<int8_t> blob_hw, blob_oi;
+    TensorView ph = prepack_filter<int8_t>(wv_hw, attrs, blob_hw);
+    TensorView po = prepack_filter<int8_t>(wv_oi, attrs, blob_oi);
+    NNOPS_EXPECT_EQ(blob_hw.size(), blob_oi.size());
+    NNOPS_EXPECT_TRUE(std::memcmp(blob_hw.data(), blob_oi.data(), blob_hw.size()) == 0);
+}

@@ -1803,12 +1803,14 @@ TensorDesc packed_weight_desc(int64_t oc_per_group, int64_t groups, int64_t elem
 
 TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight)
 {
-    // The weight's own dims give the channel counts: HWIO is [KH][KW][IC/G][OC].
-    if (weight.rank != 4 || !is_channel_last_weight(weight.layout)) {
+    // The weight's own dims give the channel counts: HWIO is [KH][KW][IC/G][OC],
+    // OIHW is [OC][IC/G][KH][KW].
+    if (weight.rank != 4 || !is_raw_conv_weight(weight.layout)) {
         return TensorDesc{};
     }
-    const int64_t OC = weight.dims[3];
-    const int64_t ICG = weight.dims[2];
+    const bool oihw = is_oihw_weight(weight.layout);
+    const int64_t OC = oihw ? weight.dims[0] : weight.dims[3];
+    const int64_t ICG = oihw ? weight.dims[1] : weight.dims[2];
     const int64_t G = attrs.groups;
     if (G <= 0 || OC % G != 0 || ICG <= 0) {
         return TensorDesc{};
@@ -1822,7 +1824,9 @@ TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDe
     const bool sme_fp = (weight.dtype == DataType::f32 || weight.dtype == DataType::f16) &&
                         (OC / G) >= aarch64::sme_fp_nr;
     const bool sme_q8 = weight.dtype == DataType::s8 && (OC / G) >= aarch64::sme_nr_max;
-    const bool sme_blob = (sme_fp || sme_q8) && aarch64::available_sme();
+    // An OIHW source packs into the arch-neutral panels; the ZA blob is fed
+    // by the HWIO packer only.
+    const bool sme_blob = !oihw && (sme_fp || sme_q8) && aarch64::available_sme();
 #else
     const bool sme_blob = false;
 #endif
@@ -1836,54 +1840,92 @@ TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDe
 
 namespace {
 
-/// Pack the HWIO panels (PackedHWIO): one panel per (group, oc block,
-/// k block, panel), `nr` output channels wide.
-///
-/// A panel is what pack_block builds for an oc run one panel wide. The task
-/// split is (group, oc block, k block) — the layout's own unit, so every task
-/// writes a contiguous region without the panels of two oc blocks interleaving.
+/// Pack the HWIO panels (PackedHWIO): one task per (group, oc block, k block,
+/// panel). Panels were once packed inside one task per (group, oc block, k
+/// block), so a 1x1 conv with OC <= 192 produced a single serial task; the
+/// panel axis gives every weight enough independent units to fill the pool.
 template <class T>
 void pack_weight(const TensorView& weight, TensorView& packed, const ConvPackedWeight& g,
-                      int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
-                      const ComputeContext& ctx)
+                 int64_t ic_per_group, int64_t oc_per_group, int64_t groups,
+                 const ComputeContext& ctx)
 {
+    const bool oihw = is_oihw_weight(weight.layout());
     const int64_t karea = g.kdim_max / g.icn_block;
     const int64_t num_ic_blocks = g.nfull_ic + (g.tail_ic ? 1 : 0);
     const int64_t num_oc_blocks = (oc_per_group + g.ocn_block - 1) / g.ocn_block;
-    const int64_t per_group = num_oc_blocks * num_ic_blocks;
+    const int64_t panels = g.block_panels;
+    const int64_t tasks = groups * num_oc_blocks * num_ic_blocks * panels;
 
     const T* const w = weight.ptr<T>();
     T* const blob = packed.ptr<T>();
-    const int64_t stage_len = g.nr * g.kdim_max; // elements
+    const int64_t OC_full = oihw ? weight.shape(0) : weight.shape(3);
+    const int64_t w_ic = OC_full;
+    const int64_t w_tap = ic_per_group * w_ic;
+    const int64_t stage_elems = g.nr * g.kdim_max;
 
-    impl::with_stage(ctx, groups * per_group, stage_len * static_cast<int64_t>(sizeof(T)),
-               [&](int64_t s, char* stage_raw) {
-                   T* const stage = reinterpret_cast<T*>(stage_raw);
-                   const int64_t gg = s / per_group;
-                   const int64_t rem = s % per_group;
-                   const int64_t ob = rem / num_ic_blocks;
-                   const int64_t ib = rem % num_ic_blocks;
+    impl::with_stage(ctx, tasks, stage_elems * static_cast<int64_t>(sizeof(T)),
+                     weight.numel() * static_cast<int64_t>(sizeof(T)),
+                     [&](int64_t s, char* stage_raw) {
+        int64_t r = s;
+        const int64_t pin = r % panels; r /= panels;
+        const int64_t ib = r % num_ic_blocks; r /= num_ic_blocks;
+        const int64_t ob = r % num_oc_blocks; r /= num_oc_blocks;
+        const int64_t gg = r;
 
-                   const int64_t icn = ib * g.icn_block;
-                   const int64_t icnc = std::min(g.icn_block, ic_per_group - icn);
-                   const int64_t kdim = icnc * karea;
-                   const int64_t slot =
-                       gemm_panel_slot(kdim, g.nr, sizeof(T), false, std::is_same_v<T, bfloat16>);
-                   const int64_t oc0 = ob * g.ocn_block;
-                   const int64_t oc1 = std::min(oc0 + g.ocn_block, oc_per_group);
+        const int64_t oc0 = ob * g.ocn_block + pin * g.nr;
+        if (oc0 >= oc_per_group) {
+            return;
+        }
+        const int64_t ocnc = std::min(g.nr, oc_per_group - oc0);
+        const int64_t icn = ib * g.icn_block;
+        const int64_t icnc = std::min(g.icn_block, ic_per_group - icn);
+        const int kdim = static_cast<int>(icnc * karea);
+        const int64_t slot = g.slot(ib);
+        T* const dst = blob + g.offset(gg, ib, oc0);
+        T* const stage = reinterpret_cast<T*>(stage_raw);
 
-                   // HWIO: one input channel's tap is one OC-length run; the group's output
-                   // channels start at gg·oc_per_group.
-                   const int64_t w_ic = weight.shape(3);      // between input channels
-                   const int64_t w_tap = ic_per_group * w_ic; // between weight taps
-                   for (int64_t ocn = oc0; ocn < oc1; ocn += g.nr) {
-                       const int64_t ocnc = std::min(g.nr, oc_per_group - ocn);
-                       impl::pack_block<T>(blob + g.offset(gg, ib, ocn), slot, stage,
-                                                   w + gg * oc_per_group + ocn + icn * w_ic, w_ic,
-                                                   w_tap, ocnc, icnc, static_cast<int>(karea), g.nr,
-                                                   static_cast<int>(kdim));
-                   }
-               });
+        if (!oihw) {
+            const T* const w_panel = w + gg * oc_per_group + oc0 + icn * w_ic;
+            if (karea == 1) {
+                tile_pack_rhs(false, static_cast<int>(ocnc), kdim, dst,
+                              static_cast<int>(slot), w_panel, static_cast<int>(w_ic), 1.0f);
+                return;
+            }
+            for (int64_t t = 0; t < karea; ++t) {
+                for (int64_t i = 0; i < icnc; ++i) {
+                    std::memcpy(stage + (t * icnc + i) * g.nr,
+                                w_panel + t * w_tap + i * w_ic,
+                                static_cast<size_t>(ocnc) * sizeof(T));
+                }
+            }
+        } else {
+            // OIHW: [OC][IC/G][KH][KW]. One output channel's k values are
+            // contiguous, in [ic][tap] order; the panel wants [tap][ic] rows of
+            // `ocnc` output channels. Gather into the cache-resident stage, then
+            // let the arch panel packer write the final layout.
+            const T* rows[32];
+            int64_t live = 0;
+            for (int64_t lane = 0; lane < ocnc && lane < 32; ++lane) {
+                const int64_t oc_global = gg * oc_per_group + oc0 + lane;
+                rows[lane] = w + (oc_global * ic_per_group + icn) * karea;
+                ++live;
+            }
+            for (int64_t t = 0; t < karea; ++t) {
+                for (int64_t i = 0; i < icnc; ++i) {
+                    T* const drow = stage + (t * icnc + i) * g.nr;
+                    const int64_t src_off = i * karea + t;
+                    for (int64_t lane = 0; lane < live; ++lane) {
+                        drow[lane] = rows[lane][src_off];
+                    }
+                    for (int64_t lane = live; lane < g.nr; ++lane) {
+                        drow[lane] = T{};
+                    }
+                }
+            }
+        }
+        tile_pack_rhs(false, static_cast<int>(ocnc), kdim, dst,
+                      static_cast<int>(slot), stage, static_cast<int>(g.nr), 1.0f);
+    });
 }
 
 #if defined(NNOPS_ARCH_SME)
@@ -1945,8 +1987,9 @@ void pack_weight_sme(const TensorView& weight, TensorView& packed, const ConvPac
 void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                              TensorView& packed, const ComputeContext& ctx)
 {
-    const int64_t OC = weight.shape(3);
-    const int64_t ICG = weight.shape(2);
+    const bool oihw = is_oihw_weight(weight.layout());
+    const int64_t OC = oihw ? weight.shape(0) : weight.shape(3);
+    const int64_t ICG = oihw ? weight.shape(1) : weight.shape(2);
     const int64_t G = attrs.groups;
     const int64_t OCG = OC / G;
     const DataType dtype = weight.data_type();
@@ -1954,6 +1997,7 @@ void conv_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& we
     // The blob's layout picks the geometry, and the weight's dtype the family's
     // packer; an s8 weight's blob also carries the R_b table.
     const bool sme_blob = packed.layout() == TensorLayout::PackedHWIOSme;
+    NNOPS_ASSERT(!(oihw && sme_blob) && "conv_packed_weight_pack: OIHW has no ZA blob");
     const ConvPackedWeight g = sme_blob ?
                                    conv_packed_weight_sme(attrs, ICG, OCG, dtype) :
                                    conv_packed_weight(attrs, ICG, OCG, dtype);

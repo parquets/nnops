@@ -57,6 +57,12 @@ using ParallelForBody = FunctionRef<void(int64_t)>;
 /// pf(begin, end, body) — process [begin, end); empty means sequential.
 using ParallelForFn = std::function<void(int64_t, int64_t, const ParallelForBody&)>;
 
+/// pf(begin, end, body, max_threads) — as ParallelForFn, capped to at most
+/// @p max_threads participants. Optional; a backend that can size its team
+/// installs it so work-sized prepack regions do not wake the whole pool.
+using ParallelForThreadsFn =
+    std::function<void(int64_t, int64_t, const ParallelForBody&, int64_t)>;
+
 /// Grid size (>= 1) — the worker count unless the backend over-subscribes.
 using ThreadCountFn = std::function<int()>;
 
@@ -70,6 +76,8 @@ using ThreadSlotsFn = std::function<int()>;
 struct CpuBackend {
     /// Process range [begin, end) with body(index).
     ParallelForFn parallel_for = nullptr;
+    /// Optional participant-capped variant of parallel_for.
+    ParallelForThreadsFn parallel_for_threads = nullptr;
     /// Grid size (>= 1); the real worker count unless over-subscribed.
     ThreadCountFn num_threads = nullptr;
     /// Current worker thread id (0-based).

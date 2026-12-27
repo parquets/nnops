@@ -5,7 +5,9 @@
 /// Input [N, IH, IW, IC] (channel-last), weight HWIO [KH, KW, IC/G, OC] — there
 /// the tensor's *shape* is the weight itself — output [N, OH, OW, OC], bias
 /// [OC]. The activation and the weight order must pair (see validate()). Groups
-/// and dilation are supported.
+/// and dilation are supported. The prepack pair also accepts the ONNX/PyTorch
+/// OIHW [OC, IC/G, KH, KW] raw filter directly; both orders fill the same
+/// PackedHWIO / Winograd U blob, which is what compute() then consumes.
 ///
 /// Data types: f32/f16 on every input and output (the floating-point route), or
 /// the quantized route — an s8 weight with per-channel QuantParams against a
@@ -318,9 +320,9 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
                                   std::optional<TensorDesc> activation,
                                   const ComputeContext& ctx, TensorDesc& out);
 
-/// Fill the caller's buffer from the raw weight. The Winograd order is read
-/// back from `dst`'s leading dimension, so the query and the fill cannot
-/// disagree. For a quantized ImplicitGemm weight the blob holds the panels and
+/// Fill the caller's buffer from the raw weight (HWIO or OIHW). The Winograd
+/// order is read back from `dst`'s leading dimension, so the query and the fill
+/// cannot disagree. For a quantized ImplicitGemm weight the blob holds the panels and
 /// the R_b sums only, so `dst` must carry the source weight's QuantParams —
 /// compute() reads the scales back off the blob's view, and a default-built one
 /// would dequantize with scale 1.

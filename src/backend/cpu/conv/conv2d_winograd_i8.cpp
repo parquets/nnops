@@ -30,6 +30,7 @@
 /// (`tile_pack_quant_lhs_i8`) was measured ~10% slower — the 4x-deeper fp V
 /// shrinks tile_block — so the s8 V block stays.
 
+#include "backend/cpu/common/prepack_parallel.hpp"
 #include "conv2d_winograd.h"
 #include "backend/cpu/matmul/matmul_helper.h"        // int8 panel pack/MMA + geometry
 #include "backend/cpu/simd_kernel/simd_winograd.hpp" // the F(2,3) transforms
@@ -201,6 +202,7 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
     constexpr bool kRawS8 = std::is_same_v<T, int8_t>;
     const int64_t OC = OCG * G;
     const int64_t tap = ICG * OC; // one filter position ([kh][kw]) of all groups
+    const bool oihw = is_oihw_weight(weight.layout());
     const int64_t pos = ug.pos;
     const int64_t nr = ug.nr;
     const int64_t kc = ug.kc;
@@ -228,15 +230,17 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
     const bool raw_s8 = kRawS8;
 
     // ---- pass 1: each (position, oc) row's absmax ----
-    ctx.cpu.run(0, OC, [&](int64_t o) {
+    prepack::run(ctx, 0, OC, weight.numel() * static_cast<int64_t>(sizeof(T)), 32 * 1024,
+                [&](int64_t o) {
         const float ws = raw_s8 ? quant_scale_at(qw, o) : 1.0f;
         const float wz = raw_s8 ? static_cast<float>(quant_zp_at(qw, o)) : 0.0f;
         float amax[36] = {};
         for (int64_t ic = 0; ic < ICG; ++ic) {
-            const T* src = w + ic * OC + o;
+            const T* src = oihw ? (w + (o * ICG + ic) * 9) : (w + ic * OC + o);
+            const int64_t tap_step = oihw ? 1 : tap;
             float g9[9];
             for (int t = 0; t < 9; ++t) {
-                const float v = wino_weight_tap<T>(src, t * tap);
+                const float v = wino_weight_tap<T>(src, t * tap_step);
                 g9[t] = raw_s8 ? (v - wz) * ws : v;
             }
             for (int64_t p = 0; p < pos; ++p) {
@@ -257,7 +261,8 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
     // A task owns one (position, k block, oc panel), so its slot writes are
     // disjoint: the payload, the correction block and the scale tail.
     const int64_t tasks = pos * nb * jbg;
-    ctx.cpu.run(0, tasks, [&](int64_t t) {
+    prepack::run(ctx, 0, tasks, weight.numel() * static_cast<int64_t>(sizeof(T)), 32 * 1024,
+                [&](int64_t t) {
         int64_t r = t;
         const int64_t p = r % pos;
         r /= pos;
@@ -278,10 +283,11 @@ Status wino_pack_i8_t(const TensorView& weight, TensorView& u_out, const WinoU& 
                 if (j * nr + col < OCG) {
                     const float ws = raw_s8 ? quant_scale_at(qw, o) : 1.0f;
                     const float wz = raw_s8 ? static_cast<float>(quant_zp_at(qw, o)) : 0.0f;
-                    const T* src = w + ic * OC + o;
+                    const T* src = oihw ? (w + (o * ICG + ic) * 9) : (w + ic * OC + o);
+                    const int64_t tap_step = oihw ? 1 : tap;
                     float g9[9];
                     for (int tt = 0; tt < 9; ++tt) {
-                        const float v = wino_weight_tap<T>(src, tt * tap);
+                        const float v = wino_weight_tap<T>(src, tt * tap_step);
                         g9[tt] = raw_s8 ? (v - wz) * ws : v;
                     }
                     float acc = 0.0f;

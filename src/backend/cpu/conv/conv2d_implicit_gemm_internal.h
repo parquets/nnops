@@ -19,6 +19,7 @@
 
 #include "conv2d_implicit_gemm.h"
 #include "backend/cpu/common/scratch.hpp"
+#include "backend/cpu/common/prepack_parallel.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -109,25 +110,19 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
 /// pack's only scratch. Falls back to one tile and a serial loop when the
 /// backend reports no thread ids: a shared tile would race.
 template <class Body>
-void with_stage(const ComputeContext& ctx, int64_t n, int64_t stage_len, Body body)
+void with_stage(const ComputeContext& ctx, int64_t n, int64_t stage_len,
+                int64_t total_work_bytes, Body body)
 {
     const int nslots = std::max(ctx.cpu.thread_slot_count(), 1);
-    const bool par = nslots > 1 && n > 1;
     // One char array keeps this helper type-agnostic.
     ScratchArray<char> stages(ctx, static_cast<size_t>(nslots * stage_len));
     auto run = [&](int64_t s) {
         char* const stage =
             stages.data() +
-            (par ? static_cast<int64_t>(ctx.cpu.current_thread_id()) : 0) * stage_len;
+            static_cast<int64_t>(ctx.cpu.current_thread_id()) * stage_len;
         body(s, stage);
     };
-    if (par) {
-        ctx.cpu.run(0, n, run);
-    } else {
-        for (int64_t s = 0; s < n; ++s) {
-            run(s);
-        }
-    }
+    prepack::run(ctx, 0, n, total_work_bytes, 32 * 1024, run);
 }
 
 } // namespace impl

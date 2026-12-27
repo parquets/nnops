@@ -38,6 +38,7 @@
 #if defined(NNOPS_ARCH_SME)
 #include "backend/cpu/aarch64/sme/pack_i8_sme.hpp" // pack_b_i8_sme — the ZA blob's pack
 #endif
+#include "backend/cpu/aarch64/sme/mma_sme.hpp" // available_sme — the ZA route gate
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/half.hpp"
 

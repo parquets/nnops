@@ -34,6 +34,7 @@
 
 #include "matmul_helper.h"
 #include "matmul_pack_walk.h"
+#include "backend/cpu/common/prepack_parallel.hpp"
 
 #include <array>
 
@@ -826,7 +827,8 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
         int8_t* const blob = packed.ptr<int8_t>();
         const int64_t tasks =
             std::min<int64_t>(cells, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-        ctx.cpu.run(0, tasks, [&](int64_t t) {
+        prepack::run(ctx, 0, tasks, N * K * static_cast<int64_t>(data_type_size(dt)), 32 * 1024,
+                     [&](int64_t t) {
             const int64_t c0 = t * cells / tasks;
             const int64_t c1 = (t + 1) * cells / tasks;
             for (int64_t c = c0; c < c1; ++c) {
@@ -852,7 +854,8 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
     const int64_t cells = nb * g.np;
     const int64_t tasks =
         std::min<int64_t>(cells, std::max<int64_t>(ctx.cpu.thread_count(), 1));
-    ctx.cpu.run(0, tasks, [&](int64_t t) {
+    prepack::run(ctx, 0, tasks, N * K * static_cast<int64_t>(data_type_size(dt)), 32 * 1024,
+                     [&](int64_t t) {
         const int64_t c0 = t * cells / tasks;
         const int64_t c1 = (t + 1) * cells / tasks;
         for (int64_t c = c0; c < c1; ++c) {

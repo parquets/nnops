@@ -23,6 +23,7 @@
 /// exactly one route: each backend refuses the others' forms.
 
 #include "nnops/ops/conv2d.hpp"
+#include "backend/cpu/common/prepack_parallel.hpp"
 #include "nnops/ops/depthwise_conv.hpp"
 #include "nnops/detail/assert.hpp"
 #include "dispatch.hpp"
@@ -95,66 +96,210 @@ DataType quant_conv_out_dtype(const Conv2DAttributes& attrs, DataType act) noexc
     return (int_out || !fp_act) ? attrs.output_dtype : act;
 }
 
-/// Pack HWIO ([KH][KW][IC/G][OC], OC contiguous) into the B panels:
-/// the same G g Gᵀ, one 3×3 gather per (ic, oc), written [pos][kb][g·jb + j][ldd]
-/// k-major. The oc padding must arrive zeroed. Scalar per element because the
-/// gather is a stride-tap walk, but one output channel is still one task: it
-/// owns the (k, col) lane of every position, so the split needs no scratch.
+/// Vectorised G g Gᵀ across a panel's output-channel columns: the lanes are
+/// contiguous output channels, so one transform covers eight channels with
+/// the same operation order as the scalar helper.
+inline void wino_f23_transform_vec(const nnops::simd::v_f32x8 g[9],
+                                   nnops::simd::v_f32x8 u[16]) noexcept
+{
+    using namespace nnops::simd;
+    const v_f32x8 half = v_set1_f32x8(0.5f);
+    v_f32x8 t[4][3];
+    for (int j = 0; j < 3; ++j) {
+        const v_f32x8 g0 = g[0 * 3 + j], g1 = g[1 * 3 + j], g2 = g[2 * 3 + j];
+        t[0][j] = g0;
+        t[1][j] = v_mul(v_add(v_add(g0, g1), g2), half);
+        t[2][j] = v_mul(v_add(v_sub(g0, g1), g2), half);
+        t[3][j] = g2;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const v_f32x8 c0 = t[i][0], c1 = t[i][1], c2 = t[i][2];
+        u[i * 4 + 0] = c0;
+        u[i * 4 + 1] = v_mul(v_add(v_add(c0, c1), c2), half);
+        u[i * 4 + 2] = v_mul(v_add(v_sub(c0, c1), c2), half);
+        u[i * 4 + 3] = c2;
+    }
+}
+
+inline void wino_f43_transform_vec(const nnops::simd::v_f32x8 g[9],
+                                   nnops::simd::v_f32x8 u[36]) noexcept
+{
+    using namespace nnops::simd;
+    const v_f32x8 c1_6 = v_set1_f32x8(1.0f / 6.0f);
+    const v_f32x8 c1_24 = v_set1_f32x8(1.0f / 24.0f);
+    const v_f32x8 c2v = v_set1_f32x8(2.0f);
+    const v_f32x8 c4v = v_set1_f32x8(4.0f);
+    const v_f32x8 c1_4 = v_set1_f32x8(0.25f);
+    v_f32x8 t[6][3];
+    for (int j = 0; j < 3; ++j) {
+        const v_f32x8 g0 = g[0 * 3 + j], g1 = g[1 * 3 + j], g2 = g[2 * 3 + j];
+        t[0][j] = v_mul(g0, c1_4);
+        t[1][j] = v_mul(v_add(v_add(g0, g1), g2), v_set1_f32x8(-1.0f / 6.0f));
+        t[2][j] = v_mul(v_sub(v_sub(g1, g0), g2), c1_6);
+        t[3][j] = v_mul(v_add(v_add(g0, v_mul(g1, c2v)), v_mul(g2, c4v)), c1_24);
+        t[4][j] = v_mul(v_add(v_sub(g0, v_mul(g1, c2v)), v_mul(g2, c4v)), c1_24);
+        t[5][j] = g2;
+    }
+    for (int i = 0; i < 6; ++i) {
+        const v_f32x8 c0 = t[i][0], c1 = t[i][1], c2 = t[i][2];
+        u[i * 6 + 0] = v_mul(c0, c1_4);
+        u[i * 6 + 1] = v_mul(v_add(v_add(c0, c1), c2), v_set1_f32x8(-1.0f / 6.0f));
+        u[i * 6 + 2] = v_mul(v_sub(v_sub(c1, c0), c2), c1_6);
+        u[i * 6 + 3] = v_mul(v_add(v_add(c0, v_mul(c1, c2v)), v_mul(c2, c4v)), c1_24);
+        u[i * 6 + 4] = v_mul(v_add(v_sub(c0, v_mul(c1, c2v)), v_mul(c2, c4v)), c1_24);
+        u[i * 6 + 5] = c2;
+    }
+}
+
+/// Pack a raw 3x3 filter (HWIO [KH][KW][IC/G][OC] or OIHW [OC][IC/G][KH][KW])
+/// into the B panels: the same G g Gᵀ, one 3×3 gather per (ic, oc), written
+/// [pos][kb][g·jb + j][ldd] k-major. One task owns a whole output-channel panel,
+/// so its writes are contiguous lanes of every position (and a task never
+/// shares a cache line with its neighbours); the oc padding is zeroed
+/// separately by wino_zero_padding. HWIO hands the panel's gather contiguous
+/// runs across OC, OIHW hands each output channel's nine taps contiguous.
 template <class T>
 void wino_pack_weight_hwio(const TensorView& weight, TensorView& u_out,
                            const backend::cpu::WinoU& ug, int64_t ICG, int64_t OCG,
                            int64_t G, const ComputeContext& ctx)
 {
+    const bool oihw = is_oihw_weight(weight.layout());
     const T* g = weight.ptr<T>();
     T* u = u_out.ptr<T>();
     // Strides come from the dims, not the pitch: a weight is a load-time constant.
     const int64_t OC = OCG * G;
     const int64_t tap = ICG * OC; // one weight position ([kh][kw]) of all groups
     const bool f23 = ug.order == backend::cpu::WinoOrder::F23;
-    // The group and the in-group channel flatten to one index, so the task axis
-    // is the weight's whole output-channel extent.
-    ctx.cpu.run(0, OC, [&](int64_t o) {
-        const int64_t gg = o / OCG;
-        const int64_t n = o % OCG;
-        const int64_t j = gg * ug.jb + n / ug.nr;
-        const int64_t col = n - (n / ug.nr) * ug.nr;
+    const bool za_half = ug.za && std::is_same_v<T, backend::cpu::half>;
+    const int64_t nr = ug.nr;
+    const int64_t panels = G * ug.jb;
+    const int64_t work_bytes = weight.numel() * static_cast<int64_t>(sizeof(T));
+
+    backend::cpu::prepack::run(ctx, 0, panels, work_bytes, 32 * 1024, [&](int64_t task) {
+        const int64_t gg = task / ug.jb;
+        const int64_t j = task - gg * ug.jb;
+        const int64_t o0 = gg * OCG + j * nr;
+        const int64_t np = std::min(nr, OCG - j * nr);
+        if (np <= 0) {
+            return;
+        }
+        const int64_t jj = gg * ug.jb + j;
         for (int64_t ic = 0; ic < ICG; ++ic) {
             const int64_t kb = ic / ug.kc;
             const int64_t k = ic - kb * ug.kc;
-            const T* src = g + ic * OC + o;
-            T gt[9];
-            for (int t = 0; t < 9; ++t) {
-                gt[t] = src[t * tap];
-            }
-            T uu[36];
-            if (f23) {
-                nnops::kernel::winograd_weight_transform(gt, 3, uu, 4, 1);
+            T gtab[9][32];
+            if (!oihw) {
+                for (int t = 0; t < 9; ++t) {
+                    const T* const src = g + t * tap + ic * OC + o0;
+                    for (int64_t col = 0; col < np; ++col) {
+                        gtab[t][col] = src[col];
+                    }
+                }
             } else {
-                nnops::kernel::winograd43_weight_transform(gt, 3, uu, 6, 1);
+                for (int64_t col = 0; col < np; ++col) {
+                    const T* const src = g + ((o0 + col) * ICG + ic) * 9;
+                    for (int t = 0; t < 9; ++t) {
+                        gtab[t][col] = src[t];
+                    }
+                }
             }
-            // The ZA f16 panel interleaves a column's K pair: k and k+1 of one
-            // column sit at col*2 and col*2+1 of the same K-pair row.
-            int64_t lane = k * ug.nr + col;
-            if (ug.za && std::is_same_v<T, backend::cpu::half>) {
-                lane = (k / 2) * (2 * ug.nr) + col * 2 + (k & 1);
+            alignas(32) T tmp[36][32]; // [pos][col]: one contiguous write per (k, pos)
+            for (int64_t c0 = 0; c0 < np; c0 += 8) {
+                const int lanes = static_cast<int>(std::min<int64_t>(8, np - c0));
+                nnops::simd::v_f32x8 gv[9];
+                for (int t = 0; t < 9; ++t) {
+                    gv[t] = nnops::kernel::wino_load_lanes<T>(&gtab[t][c0], lanes);
+                }
+                nnops::simd::v_f32x8 uv[36];
+                if (f23) {
+                    wino_f23_transform_vec(gv, uv);
+                } else {
+                    wino_f43_transform_vec(gv, uv);
+                }
+                for (int64_t p = 0; p < ug.pos; ++p) {
+                    nnops::kernel::wino_store_lanes<T>(&tmp[p][c0], uv[p], lanes);
+                }
             }
-            T* dst = u + (kb * ug.jbg + j) * ug.ldd + lane;
+            T* const slot = u + (kb * ug.jbg + jj) * ug.ldd;
             for (int64_t p = 0; p < ug.pos; ++p) {
-                dst[p * ug.plane] = uu[p];
+                T* const row = slot + p * ug.plane;
+                if (za_half) {
+                    // The ZA f16 panel interleaves a column's K pair: k and k+1
+                    // of one column sit at col*2 and col*2+1 of the K-pair row.
+                    const int64_t base = (k / 2) * (2 * nr);
+                    for (int64_t col = 0; col < np; ++col) {
+                        row[base + col * 2 + (k & 1)] = tmp[p][col];
+                    }
+                } else {
+                    std::memcpy(row + k * nr, tmp[p], static_cast<size_t>(np) * sizeof(T));
+                }
             }
         }
     });
 }
+
+/// Zero only the bytes the Winograd U writer leaves untouched: the panel
+/// alignment tail and the oc columns past a group's live width. The writer
+/// covers every valid (position, k, oc) cell, so the full-buffer memset the
+/// first implementation did was a second pass over the whole 10-100 MB U.
+template <class T>
+void wino_zero_padding(TensorView& u_out, const backend::cpu::WinoU& ug,
+                       int64_t OCG, int64_t G)
+{
+    T* const u = u_out.ptr<T>();
+    const int64_t used = ug.kc * ug.nr;
+    const int64_t tail = ug.ldd - used;
+    const int64_t slots = ug.nb * ug.jbg;
+    if (tail > 0) {
+        for (int64_t p = 0; p < ug.pos; ++p) {
+            T* const plane = u + p * ug.plane;
+            for (int64_t s = 0; s < slots; ++s) {
+                std::memset(plane + s * ug.ldd + used, 0,
+                            static_cast<size_t>(tail) * sizeof(T));
+            }
+        }
+    }
+    const bool za_half = ug.za && std::is_same_v<T, backend::cpu::half>;
+    for (int64_t g = 0; g < G; ++g) {
+        for (int64_t j = 0; j < ug.jb; ++j) {
+            const int64_t live = std::min(ug.nr, OCG - j * ug.nr);
+            if (live >= ug.nr) {
+                continue;
+            }
+            const int64_t jj = g * ug.jb + j;
+            for (int64_t kb = 0; kb < ug.nb; ++kb) {
+                for (int64_t p = 0; p < ug.pos; ++p) {
+                    T* const slot = u + p * ug.plane + (kb * ug.jbg + jj) * ug.ldd;
+                    for (int64_t k = 0; k < ug.kc; ++k) {
+                        for (int64_t col = live; col < ug.nr; ++col) {
+                            const int64_t lane =
+                                za_half ? ((k / 2) * (2 * ug.nr) + col * 2 + (k & 1))
+                                        : (k * ug.nr + col);
+                            slot[lane] = T{};
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // anonymous namespace
 
 // ---- policy queries --------------------------------------------------------
 
 bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weight)
 {
-    if (attrs.groups <= 1 || !is_channel_last_weight(weight.layout) || weight.rank < 4) {
+    if (attrs.groups <= 1 || weight.rank < 4) {
         return false;
     }
-    return weight.dims[2] == 1 && weight.dims[3] == attrs.groups;
+    if (is_channel_last_weight(weight.layout)) {
+        return weight.dims[2] == 1 && weight.dims[3] == attrs.groups;
+    }
+    if (is_oihw_weight(weight.layout)) {
+        return weight.dims[1] == 1 && weight.dims[0] == attrs.groups;
+    }
+    return false;
 }
 
 WinogradOrder wino_pick_order(int64_t out_h, int64_t out_w, int num_workers) noexcept
@@ -243,9 +388,11 @@ void conv2d_recommend_attrs(Conv2DAttributes& attrs, const TensorDesc& input,
         attrs.winograd_dynamic_quant = false;
         return;
     }
-    const int64_t icg = weight.rank >= 3 ? weight.dims[2] : 0;
-    const int64_t ocg =
-        weight.rank >= 4 ? weight.dims[3] / std::max<int64_t>(attrs.groups, 1) : 0;
+    const bool oihw = is_oihw_weight(weight.layout);
+    const int64_t icg =
+        weight.rank >= (oihw ? 2 : 3) ? weight.dims[oihw ? 1 : 2] : 0;
+    const int64_t oc = weight.rank >= 4 ? (oihw ? weight.dims[0] : weight.dims[3]) : 0;
+    const int64_t ocg = oc / std::max<int64_t>(attrs.groups, 1);
     const int64_t ih = input.rank >= 3 ? input.dims[1] : 0;
     const int64_t iw = input.rank >= 3 ? input.dims[2] : 0;
     if (cpu && attrs.winograd_dynamic_quant &&
@@ -523,7 +670,7 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
                            std::optional<TensorDesc> activation, const ComputeContext& ctx,
                            TensorDesc& out)
 {
-    if (weight.rank() != 4 || !is_channel_last_weight(weight.layout())) {
+    if (weight.rank() != 4 || !is_raw_conv_weight(weight.layout())) {
         return Status::invalid_argument;
     }
     // The dynamic-quant flag is a Winograd policy; prepack must not silently
@@ -579,8 +726,9 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
             attrs.stride[1] != 1 || attrs.dilation[0] < 1 || attrs.dilation[1] < 1) {
             return Status::invalid_argument;
         }
-        const int64_t ICG = weight.shape(2);
-        const int64_t OC = weight.shape(3);
+        const bool oihw = is_oihw_weight(weight.layout());
+        const int64_t ICG = oihw ? weight.shape(1) : weight.shape(2);
+        const int64_t OC = oihw ? weight.shape(0) : weight.shape(3);
         const int64_t G = attrs.groups;
         if (G < 1 || OC % G != 0 || ICG <= 0) {
             return Status::invalid_argument;
@@ -638,6 +786,9 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         // an SME machine the same geometry runs the GEMM and still packs. The
         // int8 twin answers the same way.
         const int64_t ks = attrs.kernel_size[0];
+        const bool oihw = is_oihw_weight(weight.layout());
+        const int64_t w_oc = oihw ? weight.shape(0) : weight.shape(3);
+        const int64_t w_icg = oihw ? weight.shape(1) : weight.shape(2);
         // Any fp epilogue rides the row pass after the direct kernel; only the
         // quantized round trip / clip stages are outside the fp stem contract.
         const bool ep_ok =
@@ -647,17 +798,19 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
         // The native f16 arm carries an 8-channel tail; f32 and the staged f16
         // path still write 16-channel blocks.
         const bool oc_ok =
-            (weight.data_type() == DataType::f16) ? (weight.shape(3) >= 16 && weight.shape(3) % 8 == 0)
-                                                  : (weight.shape(3) % 16 == 0);
+            (weight.data_type() == DataType::f16) ? (w_oc >= 16 && w_oc % 8 == 0)
+                                                  : (w_oc % 16 == 0);
 #else
-        const bool oc_ok = weight.shape(3) % 16 == 0;
+        const bool oc_ok = w_oc % 16 == 0;
 #endif
+        // The tiny direct stem kernel reads the raw HWIO filter; an OIHW source
+        // takes the panel route and packs a blob.
         const bool stem_geo =
-            is_channel_last_weight(weight.layout()) && attrs.groups == 1 &&
+            !oihw && is_channel_last_weight(weight.layout()) && attrs.groups == 1 &&
             (weight.data_type() == DataType::f32 || weight.data_type() == DataType::f16) &&
-            weight.shape(2) <= 4 && oc_ok && ks == attrs.kernel_size[1] &&
+            w_icg <= 4 && oc_ok && ks == attrs.kernel_size[1] &&
             ks >= 3 && ks <= 7 && (ks & 1) && !attrs.add_to && ep_ok;
-        const bool i8_stem_geo = backend::cpu::conv_i8_stem_geometry(attrs, weight);
+        const bool i8_stem_geo = !oihw && backend::cpu::conv_i8_stem_geometry(attrs, weight);
 
         const TensorDesc d = backend::cpu::conv_packed_weight_desc(attrs, weight.desc());
         if (d.rank == 0) {
@@ -676,7 +829,7 @@ Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorVie
 Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& weight, TensorView& dst,
                       const ComputeContext& ctx)
 {
-    if (weight.rank() != 4 || !is_channel_last_weight(weight.layout()) || dst.is_empty()) {
+    if (weight.rank() != 4 || !is_raw_conv_weight(weight.layout()) || dst.is_empty()) {
         return Status::invalid_argument;
     }
     if (attrs.winograd_dynamic_quant && attrs.algorithm != ConvAlgorithm::Winograd) {
@@ -732,8 +885,9 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
         }
         const auto order = pos == 16 ? backend::cpu::WinoOrder::F23
                                      : backend::cpu::WinoOrder::F43;
-        const int64_t ICG = weight.shape(2);
-        const int64_t OC = weight.shape(3);
+        const bool oihw = is_oihw_weight(weight.layout());
+        const int64_t ICG = oihw ? weight.shape(1) : weight.shape(2);
+        const int64_t OC = oihw ? weight.shape(0) : weight.shape(3);
         const int64_t G = attrs.groups;
         if (G < 1 || OC % G != 0 || ICG <= 0) {
             return Status::invalid_argument;
@@ -774,13 +928,15 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
         if (dst.storage_bytes() < static_cast<size_t>(ug.total) * static_cast<size_t>(elem_size)) {
             return Status::invalid_argument;
         }
-        // The oc axis is padded to whole panels; those columns stay zero.
-        std::memset(dst.ptr<char>(), 0,
-                    static_cast<size_t>(ug.total) * static_cast<size_t>(elem_size));
+        // The oc axis is padded to whole panels; only those columns and the
+        // slot-alignment tail need zeroing — the transform writes every live
+        // cell.
         if (weight.data_type() == DataType::f32) {
+            wino_zero_padding<float>(dst, ug, OCG, G);
             wino_pack_weight_hwio<float>(weight, dst, ug, ICG, OCG, G, ctx);
         } else {
             NNOPS_ASSERT(weight.data_type() == DataType::f16);
+            wino_zero_padding<backend::cpu::half>(dst, ug, OCG, G);
             wino_pack_weight_hwio<backend::cpu::half>(weight, dst, ug, ICG, OCG, G, ctx);
         }
         return Status::ok;
