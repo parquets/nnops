@@ -43,24 +43,29 @@ __global__ void transpose_tile_kernel(const T* __restrict__ src, T* __restrict__
     const int ty = int(threadIdx.y);
     const T* s = src + int64_t(blockIdx.z) * m * k;
     T* d = dst + int64_t(blockIdx.z) * m * k;
-    const int64_t m0 = int64_t(blockIdx.y) * kTransposeTile;
     const int64_t k0 = int64_t(blockIdx.x) * kTransposeTile;
+    const int64_t m_tiles = (m + kTransposeTile - 1) / kTransposeTile;
 
-    for (int j = 0; j < kTransposeTile; j += kTransposeRows) {
-        const int64_t r = m0 + ty + j;
-        const int64_t c = k0 + tx;
-        if (r < m && c < k) {
-            tile[ty + j][tx] = s[r * k + c];
-        }
-    }
-    __syncthreads();
+    for (int64_t m_tile = blockIdx.y; m_tile < m_tiles; m_tile += gridDim.y) {
+        const int64_t m0 = m_tile * kTransposeTile;
 
-    for (int j = 0; j < kTransposeTile; j += kTransposeRows) {
-        const int64_t r = k0 + ty + j;
-        const int64_t c = m0 + tx;
-        if (r < k && c < m) {
-            d[r * m + c] = tile[tx][ty + j];
+        for (int j = 0; j < kTransposeTile; j += kTransposeRows) {
+            const int64_t r = m0 + ty + j;
+            const int64_t c = k0 + tx;
+            if (r < m && c < k) {
+                tile[ty + j][tx] = s[r * k + c];
+            }
         }
+        __syncthreads();
+
+        for (int j = 0; j < kTransposeTile; j += kTransposeRows) {
+            const int64_t r = k0 + ty + j;
+            const int64_t c = m0 + tx;
+            if (r < k && c < m) {
+                d[r * m + c] = tile[tx][ty + j];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -139,7 +144,8 @@ bool try_transpose(const PermuteAttributes& attrs, const TensorView& input,
     }
 
     const dim3 grid(static_cast<unsigned>(ceil_div(k, int64_t(kTransposeTile))),
-                    static_cast<unsigned>(ceil_div(m, int64_t(kTransposeTile))),
+                    static_cast<unsigned>(std::min<int64_t>(
+                        ceil_div(m, int64_t(kTransposeTile)), 65535)),
                     static_cast<unsigned>(batch));
     const dim3 block(kTransposeTile, kTransposeRows);
     transpose_tile_kernel<T><<<grid, block, 0, stream>>>(input.ptr<T>(), output.ptr<T>(), m, k);
@@ -165,7 +171,7 @@ Status permute_entry(const PermuteAttributes& attrs, TensorView& output, const T
     }
 
     if (try_transpose<T>(attrs, input, output, stream)) {
-        return Status::ok;
+        return cuda_launch_status();
     }
 
     int64_t dims[8], src_strides[8], dst_strides[8];
