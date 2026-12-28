@@ -29,11 +29,15 @@
 /// The bias, `epilogue`, `add_to` and `residual_pre_activation` follow the fp
 /// Conv2D write-back order.
 ///
-/// CPU f32/f16 only for now; there is no quantized route. The optional prepack
-/// pair (deformable_conv2d_prepack_weight_desc / _prepack_weight) fills a
+/// f32/f16 only; there is no quantized route. CPU and CUDA both run the
+/// implicit-GEMM route (the CUDA kernel mirrors the CPU's bilinear activation
+/// gather and reuses Conv2D's tiles). The optional prepack pair
+/// (deformable_conv2d_prepack_weight_desc / _prepack_weight) fills a
 /// caller-owned blob whose packed weight is [G, KH*KW*IC/G, OC/G] (layout
 /// PackedDeformHWIO), removing the raw HWIO's full-OC row stride per group;
-/// compute() accepts either the raw HWIO weight or the packed blob.
+/// compute() accepts either the raw HWIO weight or the packed blob on both
+/// backends. On CUDA the pack runs as a device kernel, so both views must hold
+/// device pointers.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

@@ -253,6 +253,9 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/matmul/matmul_epilogue_lut.cu
         backend/cuda/conv/conv2d.cu
         backend/cuda/conv/conv2d_i8.cu
+        # DeformableConv2D: the Conv2D implicit-GEMM tiles with the bilinear
+        # deformation gather and its prepacked per-group weight.
+        backend/cuda/conv/deformable_conv2d.cu
         backend/cuda/conv/transpose_conv2d.cu
         # Conv1D is a rank-4 lift onto conv2d.cu; the 3-D pair shares one
         # implicit GEMM whose only difference is the activation gather

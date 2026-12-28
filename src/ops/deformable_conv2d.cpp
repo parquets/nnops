@@ -16,6 +16,9 @@
 #include "nnops/detail/assert.hpp"
 #include "nnops/detail/shape_inference.hpp"
 #include "nnops/detail/half.hpp"
+#if defined(NNOPS_HAS_CUDA)
+#include "backend/cuda/conv/deformable_conv2d_cuda.h"
+#endif
 
 #include <array>
 #include <cstring>
@@ -24,6 +27,7 @@
 namespace nnops {
 
 NNOPS_DECLARE_CPU(DeformableConv2DAttributes, deformable_conv2d_cpu)
+NNOPS_DECLARE_CUDA(DeformableConv2DAttributes, deformable_conv2d_cuda)
 
 namespace {
 
@@ -260,6 +264,11 @@ Status deformable_conv2d(const DeformableConv2DAttributes& attrs_in, TensorView&
     if (ctx.backend == Backend::CPU) {
         return backend::cpu::deformable_conv2d_cpu(attrs, out, view_in, ctx);
     }
+#if defined(NNOPS_HAS_CUDA)
+    if (ctx.backend == Backend::CUDA) {
+        return backend::cuda::deformable_conv2d_cuda(attrs, out, view_in, ctx);
+    }
+#endif
     return Status::unsupported;
 }
 
@@ -267,7 +276,11 @@ Status deformable_conv2d_prepack_weight_desc(const DeformableConv2DAttributes& a
                                              const TensorView& weight,
                                              const ComputeContext& ctx, TensorDesc& out)
 {
-    if (ctx.backend != Backend::CPU) {
+    if (ctx.backend == Backend::CUDA) {
+#if !defined(NNOPS_HAS_CUDA)
+        return Status::unsupported;
+#endif
+    } else if (ctx.backend != Backend::CPU) {
         return Status::unsupported;
     }
     int64_t G = 0, K = 0, OCG = 0;
@@ -288,8 +301,13 @@ Status deformable_conv2d_prepack_weight(const DeformableConv2DAttributes& attrs,
                                         const TensorView& weight, TensorView& dst,
                                         const ComputeContext& ctx)
 {
-    if (ctx.backend != Backend::CPU) {
+    if (ctx.backend != Backend::CPU && ctx.backend != Backend::CUDA) {
         return Status::unsupported;
+    }
+    if (ctx.backend == Backend::CUDA) {
+#if !defined(NNOPS_HAS_CUDA)
+        return Status::unsupported;
+#endif
     }
     if (dst.is_empty()) {
         return Status::invalid_argument;
@@ -301,6 +319,11 @@ Status deformable_conv2d_prepack_weight(const DeformableConv2DAttributes& attrs,
         dst.data_type() != weight.data_type()) {
         return Status::invalid_argument;
     }
+#if defined(NNOPS_HAS_CUDA)
+    if (ctx.backend == Backend::CUDA) {
+        return backend::cuda::deformable_conv2d_prepack_weight_cuda(attrs, weight, dst, ctx);
+    }
+#endif
     const int64_t OC = G * OCG;
     if (weight.data_type() == DataType::f32) {
         pack_weight_impl<float>(weight, dst, ctx, G, K, OC, OCG);

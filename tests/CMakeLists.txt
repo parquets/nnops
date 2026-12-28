@@ -195,6 +195,7 @@ if(NNOPS_BUILD_BENCHMARKS)
             bench_cuda_matmul.cpp
             bench_cuda_linear.cpp
             bench_cuda_conv2d.cpp
+            bench_cuda_deformable_conv2d.cpp
             bench_cuda_conv1d.cpp
             bench_cuda_conv3d.cpp
             bench_cuda_transpose_conv2d.cpp

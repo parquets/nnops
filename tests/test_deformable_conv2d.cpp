@@ -1,5 +1,5 @@
 /// @file test_deformable_conv2d.cpp
-/// @brief DeformableConv2D tests (CPU, f32/f16).
+/// @brief DeformableConv2D tests (CPU and CUDA, f32/f16).
 ///
 /// Starts from the ONNX DeformConv backend-test cases (basic with and without
 /// padding, mask + bias, multiple offset groups) transposed into nnops'
@@ -10,12 +10,17 @@
 #include "nnops/ops/deformable_conv2d.hpp"
 #include "common/test_harness.hpp"
 #include "common/test_helpers.hpp"
+#ifdef NNOPS_HAS_CUDA
+#include "common/cuda_test_helper.hpp"
+#include "common/cuda_general_helpers.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -816,3 +821,484 @@ NNOPS_TEST(deform_conv2d_parallel_matches_serial) {
                                       serial.size() * sizeof(float)) == 0);
     }
 }
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_deformable_conv2d {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+namespace {
+
+std::pair<int64_t, int64_t> dcn_hw(const DeformableConv2DAttributes& a, int64_t IH, int64_t IW)
+{
+    if (a.auto_pad != DeformableConv2DAttributes::AutoPad::NOTSET) {
+        return {(IH + a.stride[0] - 1) / a.stride[0],
+                (IW + a.stride[1] - 1) / a.stride[1]};
+    }
+    const bool explicit_pad = a.padding_begin[0] != 0 || a.padding_begin[1] != 0 ||
+                              a.padding_end[0] != 0 || a.padding_end[1] != 0;
+    const int64_t pt = explicit_pad ? a.padding_begin[0] : a.padding[0];
+    const int64_t pl = explicit_pad ? a.padding_begin[1] : a.padding[1];
+    const int64_t pb = explicit_pad ? a.padding_end[0] : a.padding[0];
+    const int64_t pr = explicit_pad ? a.padding_end[1] : a.padding[1];
+    return {out_size(IH, a.kernel_size[0], a.stride[0], a.dilation[0], pt, pb),
+            out_size(IW, a.kernel_size[1], a.stride[1], a.dilation[1], pl, pr)};
+}
+
+BackendOp dcn_op(const DeformableConv2DAttributes& attrs)
+{
+    return free_op(
+        attrs,
+        [](const DeformableConv2DAttributes& a, std::span<const TensorDesc> d, TensorDesc& o) {
+            const TensorDesc bias = d.size() > 3 ? d[3] : TensorDesc{};
+            const TensorDesc mask = d.size() > 4 ? d[4] : TensorDesc{};
+            return deformable_conv2d_output_desc(a, d[0], d[1], d[2], bias, mask, o);
+        },
+        [](const DeformableConv2DAttributes& a, std::span<TensorView> o,
+           std::span<const TensorView> i, const ComputeContext& c) {
+            const TensorView bias = i.size() > 3 ? i[3] : TensorView{};
+            const TensorView mask = i.size() > 4 ? i[4] : TensorView{};
+            return deformable_conv2d(a, o[0], i[0], i[1], i[2], bias, mask, c);
+        });
+}
+
+/// One complete case: uploads the same host tensors through cg_check's CPU
+/// oracle and compares the CUDA result against it.
+void run_case(const DeformableConv2DAttributes& attrs, int64_t N, int64_t IH, int64_t IW,
+              int64_t IC, int64_t OC, DataType dt, uint64_t seed, bool has_bias, bool has_mask,
+              double tol, const char* what)
+{
+    const int64_t KH = attrs.kernel_size[0], KW = attrs.kernel_size[1];
+    const int64_t karea = KH * KW;
+    const int64_t G = attrs.groups, OG = attrs.offset_groups;
+    const auto [OH, OW] = dcn_hw(attrs, IH, IW);
+    HostTensor x = cg_as_nhwc(cg_rand_t({N, IH, IW, IC}, dt, false, seed + 1, -1.0f, 1.0f));
+    HostTensor w = cg_as_layout(
+        cg_rand_t({KH, KW, IC / G, OC}, dt, false, seed + 2, -0.8f, 0.8f), TensorLayout::HWIO);
+    HostTensor off =
+        cg_as_nhwc(cg_rand_t({N, OH, OW, 2 * OG * karea}, dt, false, seed + 3, -1.2f, 1.2f));
+    HostTensor bias;
+    HostTensor mask;
+    if (has_bias) {
+        bias = cg_rand_t({OC}, dt, false, seed + 4, -0.5f, 0.5f);
+    }
+    if (has_mask) {
+        mask = cg_as_nhwc(
+            cg_rand_t({N, OH, OW, OG * karea}, dt, false, seed + 5, 0.1f, 1.3f));
+    }
+    const HostTensor* bptr = has_bias ? &bias : nullptr;
+    const HostTensor* mptr = has_mask ? &mask : nullptr;
+    cg_check(dcn_op(attrs), {&x, &w, &off, bptr, mptr}, tol, what);
+}
+
+/// add_to / residual_pre_activation with a non-zero destination seed: the
+/// plain cg_check allocates a zero output, so a residual read would be lost.
+void run_add_to_case(const DeformableConv2DAttributes& attrs, int64_t N, int64_t IH, int64_t IW,
+                     int64_t IC, int64_t OC, DataType dt, uint64_t seed, const char* what)
+{
+    const int64_t KH = attrs.kernel_size[0], KW = attrs.kernel_size[1];
+    const int64_t karea = KH * KW;
+    const int64_t G = attrs.groups, OG = attrs.offset_groups;
+    const auto [OH, OW] = dcn_hw(attrs, IH, IW);
+    HostTensor x = cg_as_nhwc(cg_rand_t({N, IH, IW, IC}, dt, false, seed + 1, -1.0f, 1.0f));
+    HostTensor w = cg_as_layout(
+        cg_rand_t({KH, KW, IC / G, OC}, dt, false, seed + 2, -0.8f, 0.8f), TensorLayout::HWIO);
+    HostTensor off =
+        cg_as_nhwc(cg_rand_t({N, OH, OW, 2 * OG * karea}, dt, false, seed + 3, -1.2f, 1.2f));
+    HostTensor out_shape =
+        cg_rand_t({N, OH, OW, OC}, dt, false, seed + 4, -1.0f, 1.0f);
+    HostTensor out_init = cg_as_nhwc(out_shape);
+    HostTensor cpu_out =
+        make_host_zeroed(std::vector<int64_t>{N, OH, OW, OC}, dt, false, TensorLayout::NHWC);
+    std::memcpy(cpu_out.bytes.data(), out_init.bytes.data(), out_init.bytes.size());
+
+    const std::vector<int64_t> xshape = {N, IH, IW, IC};
+    const std::vector<int64_t> wshape = {KH, KW, IC / G, OC};
+    const std::vector<int64_t> oshape = {N, OH, OW, 2 * OG * karea};
+    const std::vector<int64_t> yshape = {N, OH, OW, OC};
+    TensorView xv(xshape, dt, x.bytes.data(), TensorLayout::NHWC);
+    TensorView wv(wshape, dt, w.bytes.data(), TensorLayout::HWIO);
+    TensorView ov(oshape, dt, off.bytes.data(), TensorLayout::NHWC);
+    TensorView yv(yshape, dt, cpu_out.bytes.data(), TensorLayout::NHWC);
+    const Status cs = deformable_conv2d(attrs, yv, xv, wv, ov, TensorView{}, TensorView{},
+                                        cpu_context());
+    if (!is_ok(cs)) {
+        throw std::runtime_error(std::string(what) + ": cpu compute failed");
+    }
+
+    DeviceTensor dx = to_device(x);
+    DeviceTensor dw = to_device(w);
+    DeviceTensor doff = to_device(off);
+    DeviceTensor dout = to_device(out_init);
+    TensorView dy = dout.view;
+    const TensorView ins[] = {dx.view, dw.view, doff.view, TensorView{}, TensorView{}};
+    const Status gs = deformable_conv2d(attrs, dy, ins[0], ins[1], ins[2], ins[3], ins[4],
+                                        cuda_context());
+    if (!is_ok(gs)) {
+        throw std::runtime_error(std::string(what) + ": cuda compute failed");
+    }
+    CudaBuffer::sync();
+    HostTensor got =
+        make_host_zeroed(std::vector<int64_t>{N, OH, OW, OC}, dt, false, TensorLayout::NHWC);
+    from_device(dout, got);
+    const double tol = dt == DataType::f16 ? 0.2 : 1e-3;
+    cg_expect_close_any(got, cpu_out, tol, what);
+}
+
+}  // namespace
+
+NNOPS_TEST(cuda_deform_conv2d_f32_basic)
+{
+    DeformableConv2DAttributes a;
+    a.kernel_size = {3, 3};
+    a.padding = {1, 1};
+    run_case(a, 1, 5, 6, 8, 12, DataType::f32, 500, true, true, 1e-3,
+             "cuda dcn f32 basic mask+bias");
+    run_case(a, 1, 5, 6, 8, 12, DataType::f32, 520, false, false, 1e-3,
+             "cuda dcn f32 basic no bias/mask");
+    run_case(a, 2, 5, 6, 8, 12, DataType::f32, 540, true, false, 1e-3,
+             "cuda dcn f32 batch bias");
+}
+
+NNOPS_TEST(cuda_deform_conv2d_f32_variants)
+{
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 2};
+        a.padding = {1, 1};
+        a.stride = {2, 1};
+        a.groups = 2;
+        a.offset_groups = 2;
+        run_case(a, 1, 6, 7, 16, 12, DataType::f32, 600, true, true, 1e-3,
+                 "cuda dcn f32 grouped stride");
+    }
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.stride = {2, 2};
+        a.dilation = {2, 1};
+        run_case(a, 1, 7, 8, 24, 19, DataType::f32, 620, true, true, 1e-3,
+                 "cuda dcn f32 dilation odd oc");
+    }
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding_begin = {1, 0};
+        a.padding_end = {2, 1};
+        a.stride = {1, 2};
+        run_case(a, 1, 6, 7, 12, 10, DataType::f32, 640, true, false, 1e-3,
+                 "cuda dcn f32 asymmetric pad");
+    }
+    for (auto ap : {DeformableConv2DAttributes::AutoPad::SAME_UPPER,
+                    DeformableConv2DAttributes::AutoPad::SAME_LOWER}) {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.stride = {2, 2};
+        a.auto_pad = ap;
+        run_case(a, 1, 7, 8, 8, 8, DataType::f32, 660, false, true, 1e-3,
+                 ap == DeformableConv2DAttributes::AutoPad::SAME_UPPER
+                     ? "cuda dcn f32 SAME_UPPER"
+                     : "cuda dcn f32 SAME_LOWER");
+    }
+    {
+        // A k-group crossing an offset-group boundary (IC_per_og = 12 against
+        // the 8-channel fill group): the per-channel scalar fallback inside
+        // the vector route.
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.offset_groups = 2;
+        run_case(a, 1, 5, 6, 24, 8, DataType::f32, 690, true, true, 1e-3,
+                 "cuda dcn f32 cross offset group");
+    }
+    {
+        // IC = 12 is not a multiple of the narrow tile's 8-channel fill group:
+        // the element-wise A fill path.
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.offset_groups = 2;
+        run_case(a, 1, 5, 6, 12, 8, DataType::f32, 695, true, true, 1e-3,
+                 "cuda dcn f32 scalar A fill");
+    }
+}
+
+NNOPS_TEST(cuda_deform_conv2d_f32_epilogue)
+{
+    DeformableConv2DAttributes a;
+    a.kernel_size = {3, 3};
+    a.padding = {1, 1};
+    const EpilogueActivateType acts[] = {
+        EpilogueActivateType::None,     EpilogueActivateType::Relu,
+        EpilogueActivateType::Relu6,    EpilogueActivateType::LeakyRelu,
+        EpilogueActivateType::Sigmoid,  EpilogueActivateType::Tanh,
+        EpilogueActivateType::Silu,     EpilogueActivateType::HardSwish,
+        EpilogueActivateType::Elu,      EpilogueActivateType::Gelu,
+        EpilogueActivateType::GeluExact};
+    uint64_t seed = 700;
+    for (EpilogueActivateType t : acts) {
+        DeformableConv2DAttributes ea = a;
+        ea.epilogue.type = t;
+        ea.epilogue.alpha = 0.2f;
+        ea.epilogue.beta = 1.0f;
+        run_case(ea, 1, 5, 6, 8, 8, DataType::f32, seed, true, false, 2e-3,
+                 "cuda dcn f32 epilogue");
+        seed += 10;
+    }
+    {
+        DeformableConv2DAttributes ea = a;
+        ea.epilogue.min_clip = -0.5f;
+        ea.epilogue.max_clip = 1.5f;
+        ea.epilogue.type = EpilogueActivateType::Relu;
+        ea.epilogue.qdq_scale = 0.03f;
+        ea.epilogue.qdq_zero_point = 5;
+        ea.epilogue.qdq_min = 0;
+        ea.epilogue.qdq_max = 255;
+        run_case(ea, 1, 5, 6, 8, 8, DataType::f32, 800, true, true, 2e-2,
+                 "cuda dcn f32 clip+qdq");
+    }
+    {
+        DeformableConv2DAttributes ea = a;
+        ea.epilogue.quant = EpilogueQuantType::Requantize;
+        ea.epilogue.quant_scales = nullptr;
+        ea.epilogue.quant_zero_points = nullptr;
+        ea.epilogue.quant_param_count = 0;
+        run_case(ea, 1, 5, 6, 8, 8, DataType::f32, 810, true, false, 1e-3,
+                 "cuda dcn f32 quant per-tensor");
+    }
+    {
+        // Per-output-channel scale table (host arrays staged by the backend).
+        DeformableConv2DAttributes ea = a;
+        static const float scales[8] = {0.05f, 0.04f, 0.06f, 0.03f,
+                                        0.05f, 0.07f, 0.045f, 0.055f};
+        static const int32_t zps[8] = {3, 1, 2, 0, 4, 1, 2, 3};
+        ea.epilogue.quant = EpilogueQuantType::Dequantize;
+        ea.epilogue.quant_scales = scales;
+        ea.epilogue.quant_zero_points = zps;
+        ea.epilogue.quant_param_count = 8;
+        run_case(ea, 1, 5, 6, 8, 8, DataType::f32, 820, true, false, 1e-3,
+                 "cuda dcn f32 quant per-channel");
+    }
+    {
+        DeformableConv2DAttributes ea = a;
+        ea.add_to = true;
+        ea.residual_pre_activation = false;
+        run_add_to_case(ea, 1, 5, 6, 8, 8, DataType::f32, 830,
+                        "cuda dcn f32 add_to");
+        ea.residual_pre_activation = true;
+        run_add_to_case(ea, 1, 5, 6, 8, 8, DataType::f32, 840,
+                        "cuda dcn f32 add_to pre_act");
+    }
+}
+
+NNOPS_TEST(cuda_deform_conv2d_f16)
+{
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.stride = {2, 2};
+        a.dilation = {2, 1};
+        run_case(a, 1, 7, 8, 32, 16, DataType::f16, 900, true, true, 0.2,
+                 "cuda dcn f16 vector mask+bias");
+    }
+    {
+        // IC = 4 and OC = 6: neither the vector A fill nor the vector B fill.
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        run_case(a, 1, 4, 5, 4, 6, DataType::f16, 920, true, true, 0.2,
+                 "cuda dcn f16 scalar fill");
+    }
+    {
+        // Two groups / two offset groups: IC/G = 8 falls to the scalar A fill,
+        // IC/G = 16 takes the 16-channel vector fill.
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.groups = 2;
+        a.offset_groups = 2;
+        run_case(a, 1, 5, 6, 16, 12, DataType::f16, 940, true, true, 0.2,
+                 "cuda dcn f16 grouped scalar fill");
+        run_case(a, 1, 5, 6, 32, 12, DataType::f16, 945, true, true, 0.2,
+                 "cuda dcn f16 grouped vector fill");
+        run_case(a, 1, 5, 6, 32, 24, DataType::f16, 960, true, false, 0.2,
+                 "cuda dcn f16 grouped vector oc");
+    }
+    {
+        // Cross-offset-group k-group: IC_per_og = 24 against the 16-channel
+        // fill group; the per-channel scalar fallback inside the vector route.
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.offset_groups = 2;
+        run_case(a, 1, 5, 6, 48, 16, DataType::f16, 980, true, true, 0.2,
+                 "cuda dcn f16 cross offset group");
+        // IC = 24 is not a multiple of 16: the element-wise A fill.
+        run_case(a, 1, 5, 6, 24, 16, DataType::f16, 985, true, true, 0.2,
+                 "cuda dcn f16 scalar A fill");
+    }
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        a.add_to = true;
+        a.residual_pre_activation = true;
+        run_add_to_case(a, 1, 5, 6, 16, 8, DataType::f16, 990,
+                        "cuda dcn f16 add_to pre_act");
+    }
+}
+
+NNOPS_TEST(cuda_deform_conv2d_wide_tile)
+{
+    DeformableConv2DAttributes a;
+    a.kernel_size = {3, 3};
+    a.padding = {1, 1};
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        const double tol = dt == DataType::f16 ? 0.2 : 1e-3;
+        const char* tag = dt == DataType::f16 ? "f16" : "f32";
+        // OC > 64 takes the 64x128 tile; 72 and 68 exercise the n tail (vector
+        // and scalar filter fill respectively).
+        const std::string n72 = std::string("cuda dcn wide tile ") + tag + " oc72";
+        const std::string n68 = std::string("cuda dcn wide tile ") + tag + " oc68";
+        run_case(a, 1, 5, 6, 16, 72, dt, 1040, true, true, tol, n72.c_str());
+        run_case(a, 1, 5, 6, 16, 68, dt, 1050, true, true, tol, n68.c_str());
+    }
+}
+
+NNOPS_TEST(cuda_deform_conv2d_splitk)
+{
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        run_case(a, 1, 14, 14, 64, 64, DataType::f32, 1000, true, true, 2e-3,
+                 "cuda dcn f32 split-K");
+    }
+    {
+        DeformableConv2DAttributes a;
+        a.kernel_size = {3, 3};
+        a.padding = {1, 1};
+        run_case(a, 1, 14, 14, 64, 64, DataType::f16, 1020, true, true, 0.25,
+                 "cuda dcn f16 split-K");
+    }
+}
+
+NNOPS_TEST(cuda_deform_conv2d_prepack)
+{
+    for (DataType dt : {DataType::f32, DataType::f16}) {
+        const int64_t N = 1, IH = 5, IW = 6, IC = 32, KH = 3, KW = 3, OC = 12;
+        const int64_t G = 2, OG = 2, karea = KH * KW, ICG = IC / G, OCG = OC / G;
+        const int64_t K = karea * ICG;
+        DeformableConv2DAttributes a;
+        a.kernel_size = {KH, KW};
+        a.padding = {1, 1};
+        a.groups = G;
+        a.offset_groups = OG;
+        const auto [OH, OW] = dcn_hw(a, IH, IW);
+
+        HostTensor x = cg_as_nhwc(cg_rand_t({N, IH, IW, IC}, dt, false, 1101, -1.0f, 1.0f));
+        HostTensor w = cg_as_layout(
+            cg_rand_t({KH, KW, ICG, OC}, dt, false, 1102, -0.8f, 0.8f), TensorLayout::HWIO);
+        HostTensor off =
+            cg_as_nhwc(cg_rand_t({N, OH, OW, 2 * OG * karea}, dt, false, 1103, -1.2f, 1.2f));
+        HostTensor bias = cg_rand_t({OC}, dt, false, 1104, -0.5f, 0.5f);
+        HostTensor mask =
+            cg_as_nhwc(cg_rand_t({N, OH, OW, OG * karea}, dt, false, 1105, 0.1f, 1.3f));
+
+        const double tol = dt == DataType::f16 ? 0.2 : 1e-3;
+        // CPU oracle on the raw weight.
+        const HostTensor* ins_ptrs[5] = {&x, &w, &off, &bias, &mask};
+        std::vector<TensorDesc> descs;
+        for (const HostTensor* t : ins_ptrs) {
+            descs.push_back(t->view.desc());
+        }
+        TensorDesc od;
+        if (!is_ok(deformable_conv2d_output_desc(a, descs[0], descs[1], descs[2], descs[3],
+                                                 descs[4], od))) {
+            throw std::runtime_error("cuda dcn prepack: output desc failed");
+        }
+        HostTensor cpu_out = make_host_zeroed(od.dims, dt, false, od.layout);
+        const std::vector<int64_t> xshape = {N, IH, IW, IC};
+        const std::vector<int64_t> wshape = {KH, KW, ICG, OC};
+        const std::vector<int64_t> oshape = {N, OH, OW, 2 * OG * karea};
+        const std::vector<int64_t> mshape = {N, OH, OW, OG * karea};
+        const std::vector<int64_t> yshape = {N, OH, OW, OC};
+        const std::vector<int64_t> bshape = {OC};
+        TensorView xv(xshape, dt, x.bytes.data(), TensorLayout::NHWC);
+        TensorView wv(wshape, dt, w.bytes.data(), TensorLayout::HWIO);
+        TensorView ov(oshape, dt, off.bytes.data(), TensorLayout::NHWC);
+        TensorView bv(bshape, dt, bias.bytes.data(), TensorLayout::Dense);
+        TensorView mv(mshape, dt, mask.bytes.data(), TensorLayout::NHWC);
+        TensorView yv(yshape, dt, cpu_out.bytes.data(), TensorLayout::NHWC);
+        if (!is_ok(deformable_conv2d(a, yv, xv, wv, ov, bv, mv, cpu_context()))) {
+            throw std::runtime_error("cuda dcn prepack: cpu raw failed");
+        }
+
+        // Descriptor query agrees between the CPU and CUDA backends.
+        TensorDesc pdc, pdg;
+        if (!is_ok(deformable_conv2d_prepack_weight_desc(a, wv, cpu_context(), pdc)) ||
+            !is_ok(deformable_conv2d_prepack_weight_desc(a, wv, cuda_context(), pdg))) {
+            throw std::runtime_error("cuda dcn prepack: desc failed");
+        }
+        if (pdg.layout != TensorLayout::PackedDeformHWIO || pdg.rank != 3 ||
+            pdg.dims[0] != G || pdg.dims[1] != K || pdg.dims[2] != OCG ||
+            pdg.dtype != dt || pdg.row_stride_elems != OCG ||
+            pdg.dims[0] != pdc.dims[0] || pdg.dims[1] != pdc.dims[1] ||
+            pdg.dims[2] != pdc.dims[2]) {
+            throw std::runtime_error("cuda dcn prepack: desc mismatch");
+        }
+
+        // Prepack on the device.
+        DeviceTensor dw = to_device(w);
+        const std::vector<int64_t> pdshape = {G, K, OCG};
+        HostTensor blob_h = make_host_zeroed(pdshape, dt, false, TensorLayout::PackedDeformHWIO);
+        DeviceTensor blob_d = to_device(blob_h);
+        const Status ps = deformable_conv2d_prepack_weight(a, dw.view, blob_d.view,
+                                                           cuda_context());
+        if (!is_ok(ps)) {
+            throw std::runtime_error("cuda dcn prepack: pack failed");
+        }
+        CudaBuffer::sync();
+        from_device(blob_d, blob_h);
+
+        // The blob is the raw HWIO with each group's column slice concatenated.
+        const int64_t esz = dt == DataType::f16 ? 2 : 4;
+        for (int64_t g = 0; g < G; ++g) {
+            for (int64_t k = 0; k < K; ++k) {
+                for (int64_t o = 0; o < OCG; ++o) {
+                    const size_t dst_i = static_cast<size_t>((g * K + k) * OCG + o);
+                    const size_t src_idx = static_cast<size_t>(k * OC + (g * OCG + o));
+                    if (std::memcmp(blob_h.bytes.data() + dst_i * esz,
+                                    w.bytes.data() + src_idx * esz, static_cast<size_t>(esz)) !=
+                        0) {
+                        throw std::runtime_error("cuda dcn prepack: blob mismatch");
+                    }
+                }
+            }
+        }
+
+        // Compute with the packed device blob against the CPU raw oracle.
+        DeviceTensor dx = to_device(x);
+        DeviceTensor doff = to_device(off);
+        DeviceTensor dbias = to_device(bias);
+        DeviceTensor dmask = to_device(mask);
+        HostTensor got = make_host_zeroed(od.dims, dt, false, od.layout);
+        DeviceTensor dout = alloc_like(got.view, got);
+        TensorView douts[] = {dout.view};
+        const TensorView dins[] = {dx.view, blob_d.view, doff.view, dbias.view, dmask.view};
+        const Status gs = deformable_conv2d(a, douts[0], dins[0], dins[1], dins[2], dins[3],
+                                            dins[4], cuda_context());
+        if (!is_ok(gs)) {
+            throw std::runtime_error("cuda dcn prepack: packed compute failed");
+        }
+        CudaBuffer::sync();
+        from_device(dout, got);
+        cg_expect_close_any(got, cpu_out, tol, "cuda dcn prepack compute");
+    }
+}
+
+}  // namespace cuda_merged_deformable_conv2d
+#endif  // NNOPS_HAS_CUDA
