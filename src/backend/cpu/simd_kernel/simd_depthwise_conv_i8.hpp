@@ -393,6 +393,20 @@ inline void dw_i8_requant_store8(OutT* dst, v_f32x8 v, float inv_scale, float ze
     const __m128i i8 = std::is_same_v<OutT, uint8_t> ? _mm_packus_epi16(i16, i16)
                                                      : _mm_packs_epi16(i16, i16);
     _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), i8);
+#elif defined(NNOPS_ARCH_AARCH64)
+    constexpr bool kU8 = std::is_same_v<OutT, uint8_t>;
+    const float32x4_t inv = vdupq_n_f32(inv_scale);
+    const int32x4_t vz = vdupq_n_s32(static_cast<int32_t>(zero));
+    const int32x4_t i0 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(v.lo, inv)), vz);
+    const int32x4_t i1 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(v.hi, inv)), vz);
+    const int16x8_t i16 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    if constexpr (kU8) {
+        const uint8x8_t u8 = vqmovun_s16(i16);
+        vst1_u8(dst, u8);
+    } else {
+        const int8x8_t s8 = vqmovn_s16(i16);
+        vst1_s8(reinterpret_cast<int8_t*>(dst), s8);
+    }
 #else
     alignas(32) float buf[kDwI8Lanes];
     v_store(buf, v);
@@ -882,5 +896,291 @@ inline void dw_i8_tile_generic(const InT* in_blk, const DwI8Weight<FAST>* wc,
         }
     }
 }
+
+
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__) && defined(__AVXVNNI__)
+// =========================================================================
+//  AVX-VNNI 16-channel 3x3 depthwise: 4 taps per vpdpbusd
+// =========================================================================
+//
+// Four taps of one channel are packed into the four bytes of one dword, so a
+// single vpdpbusd accumulates four taps for eight channels at once (two ymm
+// halves cover sixteen channels). The input pixels of four taps are
+// interleaved with two levels of unpack: 8-bit pairs then 16-bit pairs, which
+// lands each channel's four tap bytes contiguously. Weights are interleaved
+// once per block into the same layout. The ninth tap uses a single-byte dot
+// (the other three bytes zero).
+//
+// The unsigned activation code is the raw byte for u8 input and the +128
+// unsigned byte for s8 input (XOR 0x80), so the zero-point and padding
+// correction folds into one per-channel int32 seed as in the paired-madd path:
+// a padding tap feeds the input zero-point byte and contributes exactly zero
+// after the seed.
+
+template <typename InT>
+inline __m128i dw_vnni_load16(const InT* p) noexcept
+{
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    if constexpr (std::is_same_v<InT, int8_t>) {
+        v = _mm_xor_si128(v, _mm_set1_epi8(static_cast<char>(0x80)));
+    }
+    return v;
+}
+
+inline __m256i dw_vnni_dp(__m256i acc, __m256i a, __m256i b) noexcept
+{
+    return _mm256_dpbusd_avx_epi32(acc, a, b);
+}
+
+/// Transpose four 16-byte tap vectors of 16 channels into two ymm operands:
+/// lane c holds [tap0_c, tap1_c, tap2_c, tap3_c] as four bytes.
+inline void dw_vnni_pack4_16(const __m128i x0, const __m128i x1, const __m128i x2,
+                             const __m128i x3, __m256i& va_lo, __m256i& va_hi) noexcept
+{
+    const __m128i lo01 = _mm_unpacklo_epi8(x0, x1);
+    const __m128i lo23 = _mm_unpacklo_epi8(x2, x3);
+    const __m128i hi01 = _mm_unpackhi_epi8(x0, x1);
+    const __m128i hi23 = _mm_unpackhi_epi8(x2, x3);
+    const __m128i c0_3 = _mm_unpacklo_epi16(lo01, lo23);
+    const __m128i c4_7 = _mm_unpackhi_epi16(lo01, lo23);
+    va_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(c0_3), c4_7, 1);
+    const __m128i c8_11 = _mm_unpacklo_epi16(hi01, hi23);
+    const __m128i c12_15 = _mm_unpackhi_epi16(hi01, hi23);
+    va_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(c8_11), c12_15, 1);
+}
+
+inline __m256i dw_vnni_w_single8(const int8_t* p) noexcept
+{
+    const __m128i x = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    return _mm256_cvtepu8_epi32(x);
+}
+
+/// One 16-channel channel block of a 3x3 stride-1/2 depthwise over a strip of
+/// up to four output rows. `in_c` already points at channel c0 of the image;
+/// `wc8` is tap-major [9][16] centered signed weights; `corr` is the per-channel
+/// integer seed (coef * sum of the centered weights); `Epi::store` receives the
+/// two float-converted half vectors and writes the destination.
+template <typename InT, typename Epi>
+inline void dw_i8_3x3_vnni16(const InT* in_c, const DwConvParams& p, int64_t rows_here,
+                             const int8_t* wc8, const int32_t* corr, int32_t in_zp,
+                             const Epi& epi) noexcept
+{
+    const int64_t C = p.pix_stride;
+    const int64_t ow0 = p.ow0;
+    const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
+
+    alignas(32) InT padbuf[32];
+    for (int i = 0; i < 32; ++i) {
+        padbuf[i] = static_cast<InT>(in_zp);
+    }
+
+    // Pack the weights once per block: groups (0..3, 4..7) and the ninth tap.
+    const __m128i w00 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 0 * 16));
+    const __m128i w01 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 1 * 16));
+    const __m128i w02 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 2 * 16));
+    const __m128i w03 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 3 * 16));
+    __m256i w0_lo, w0_hi;
+    dw_vnni_pack4_16(w00, w01, w02, w03, w0_lo, w0_hi);
+    const __m128i w10 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 4 * 16));
+    const __m128i w11 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 5 * 16));
+    const __m128i w12 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 6 * 16));
+    const __m128i w13 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wc8 + 7 * 16));
+    __m256i w1_lo, w1_hi;
+    dw_vnni_pack4_16(w10, w11, w12, w13, w1_lo, w1_hi);
+    const __m256i w2_lo = dw_vnni_w_single8(wc8 + 8 * 16);
+    const __m256i w2_hi = dw_vnni_w_single8(wc8 + 8 * 16 + 8);
+
+    const __m256i corr_lo =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(corr));
+    const __m256i corr_hi =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(corr + 8));
+
+    for (int64_t r = 0; r < rows_here; ++r) {
+        const int64_t oh = p.oh + r;
+        const InT* rp[3];
+        bool rv[3];
+        for (int kh = 0; kh < 3; ++kh) {
+            const int64_t ih = oh * p.SH - p.PH + kh;
+            rv[kh] = ih >= 0 && ih < p.IH;
+            rp[kh] = rv[kh] ? in_c + ih * p.in_row_stride : nullptr;
+        }
+        const bool rows_ok = rv[0] && rv[1] && rv[2];
+        for (int64_t ow = ow0; ow < ow_end; ++ow) {
+            const int64_t col = ow * p.SW - p.PW;
+            const bool interior = rows_ok && col >= 0 && col + 2 < p.IW;
+            const InT* tp[9];
+            if (interior) {
+                const InT* const r0 = rp[0] + col * C;
+                const InT* const r1 = rp[1] + col * C;
+                const InT* const r2 = rp[2] + col * C;
+                tp[0] = r0;
+                tp[1] = r0 + C;
+                tp[2] = r0 + 2 * C;
+                tp[3] = r1;
+                tp[4] = r1 + C;
+                tp[5] = r1 + 2 * C;
+                tp[6] = r2;
+                tp[7] = r2 + C;
+                tp[8] = r2 + 2 * C;
+            } else {
+                for (int kh = 0; kh < 3; ++kh) {
+                    for (int kw = 0; kw < 3; ++kw) {
+                        const int64_t iw = col + kw;
+                        tp[kh * 3 + kw] =
+                            (rv[kh] && iw >= 0 && iw < p.IW)
+                                ? rp[kh] + iw * C
+                                : padbuf;
+                    }
+                }
+            }
+            const __m128i x0 = dw_vnni_load16(tp[0]);
+            const __m128i x1 = dw_vnni_load16(tp[1]);
+            const __m128i x2 = dw_vnni_load16(tp[2]);
+            const __m128i x3 = dw_vnni_load16(tp[3]);
+            __m256i va_lo, va_hi;
+            dw_vnni_pack4_16(x0, x1, x2, x3, va_lo, va_hi);
+            __m256i a_lo = dw_vnni_dp(corr_lo, va_lo, w0_lo);
+            __m256i a_hi = dw_vnni_dp(corr_hi, va_hi, w0_hi);
+
+            const __m128i x4 = dw_vnni_load16(tp[4]);
+            const __m128i x5 = dw_vnni_load16(tp[5]);
+            const __m128i x6 = dw_vnni_load16(tp[6]);
+            const __m128i x7 = dw_vnni_load16(tp[7]);
+            dw_vnni_pack4_16(x4, x5, x6, x7, va_lo, va_hi);
+            a_lo = dw_vnni_dp(a_lo, va_lo, w1_lo);
+            a_hi = dw_vnni_dp(a_hi, va_hi, w1_hi);
+
+            const __m128i x8 = dw_vnni_load16(tp[8]);
+            const __m256i s_lo = _mm256_cvtepu8_epi32(x8);
+            const __m256i s_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(x8, 8));
+            a_lo = dw_vnni_dp(a_lo, s_lo, w2_lo);
+            a_hi = dw_vnni_dp(a_hi, s_hi, w2_hi);
+
+            epi.store(r, ow, v_f32x8(_mm256_cvtepi32_ps(a_lo)),
+                      v_f32x8(_mm256_cvtepi32_ps(a_hi)));
+        }
+    }
+}
+#endif // NNOPS_ARCH_X86_64 && __AVX2__ && __AVXVNNI__
+
+
+#if defined(NNOPS_ARCH_AARCH64)
+// =========================================================================
+//  AArch64 NEON 3x3 depthwise: paired taps + fused direct store
+// =========================================================================
+//
+// The arithmetic is the existing fast paired path (two taps per int16 partial,
+// then one widen into int32), but the result is written through `Epi::store8`
+// straight from registers instead of landing in an int32 tile and being read
+// back by a second pass. Padding taps feed the centered zero-point byte, which
+// the existing (offset - in_zp) * sum(weights) seed cancels exactly, so border
+// pixels need no branch in the arithmetic.
+template <typename InT, typename Epi>
+inline void dw_i8_3x3_neon8_fused(const InT* in_c, const DwConvParams& p, int64_t rows_here,
+                                  const int8_t* wc8, const int32_t* corr, int32_t in_zp,
+                                  const Epi& epi) noexcept
+{
+    constexpr bool kU8 = std::is_same_v<InT, uint8_t>;
+    const int64_t C = p.pix_stride;
+    const int64_t ow0 = p.ow0;
+    const int64_t ow_end = (p.ow_end >= 0) ? p.ow_end : p.OW;
+
+    // Raw activation code of the zero point: after the u8 XOR (or directly
+    // for s8) it is the signed pad byte that the (offset - in_zp) seed cancels.
+    alignas(16) int8_t padbuf[16];
+    for (int i = 0; i < 16; ++i) {
+        padbuf[i] = static_cast<int8_t>(static_cast<uint8_t>(static_cast<InT>(in_zp)));
+    }
+
+    int8x8_t wv[9];
+    for (int t = 0; t < 9; ++t) {
+        wv[t] = vld1_s8(wc8 + t * kDwI8Lanes);
+    }
+    const int32x4_t corr_lo = vld1q_s32(corr);
+    const int32x4_t corr_hi = vld1q_s32(corr + 4);
+    const uint8x8_t x80 = vdup_n_u8(0x80);
+    const auto load8 = [&](const InT* ptr) -> int8x8_t {
+        if constexpr (kU8) {
+            const uint8x8_t v = vld1_u8(reinterpret_cast<const uint8_t*>(ptr));
+            return vreinterpret_s8_u8(veor_u8(v, x80));
+        } else {
+            return vld1_s8(reinterpret_cast<const int8_t*>(ptr));
+        }
+    };
+
+    for (int64_t r = 0; r < rows_here; ++r) {
+        const int64_t oh = p.oh + r;
+        const InT* rp[3];
+        bool rv[3];
+        for (int kh = 0; kh < 3; ++kh) {
+            const int64_t ih = oh * p.SH - p.PH + kh;
+            rv[kh] = ih >= 0 && ih < p.IH;
+            rp[kh] = rv[kh] ? in_c + ih * p.in_row_stride : nullptr;
+        }
+        const bool rows_ok = rv[0] && rv[1] && rv[2];
+        for (int64_t ow = ow0; ow < ow_end; ++ow) {
+            const int64_t col = ow * p.SW - p.PW;
+            const bool interior = rows_ok && col >= 0 && col + 2 < p.IW;
+            const InT* tp[9];
+            if (interior) {
+                const InT* const r0 = rp[0] + col * C;
+                const InT* const r1 = rp[1] + col * C;
+                const InT* const r2 = rp[2] + col * C;
+                tp[0] = r0;
+                tp[1] = r0 + C;
+                tp[2] = r0 + 2 * C;
+                tp[3] = r1;
+                tp[4] = r1 + C;
+                tp[5] = r1 + 2 * C;
+                tp[6] = r2;
+                tp[7] = r2 + C;
+                tp[8] = r2 + 2 * C;
+            } else {
+                for (int kh = 0; kh < 3; ++kh) {
+                    for (int kw = 0; kw < 3; ++kw) {
+                        const int64_t iw = col + kw;
+                        tp[kh * 3 + kw] =
+                            (rv[kh] && iw >= 0 && iw < p.IW)
+                                ? rp[kh] + iw * C
+                                : reinterpret_cast<const InT*>(padbuf);
+                    }
+                }
+            }
+            const int8x8_t x0 = load8(tp[0]);
+            const int8x8_t x1 = load8(tp[1]);
+            const int8x8_t x2 = load8(tp[2]);
+            const int8x8_t x3 = load8(tp[3]);
+            const int8x8_t x4 = load8(tp[4]);
+            const int8x8_t x5 = load8(tp[5]);
+            const int8x8_t x6 = load8(tp[6]);
+            const int8x8_t x7 = load8(tp[7]);
+            const int8x8_t x8 = load8(tp[8]);
+
+            int16x8_t a0 = vmull_s8(x0, wv[0]);
+            a0 = vmlal_s8(a0, x1, wv[1]);
+            int16x8_t a1 = vmull_s8(x2, wv[2]);
+            a1 = vmlal_s8(a1, x3, wv[3]);
+            int16x8_t a2 = vmull_s8(x4, wv[4]);
+            a2 = vmlal_s8(a2, x5, wv[5]);
+            int16x8_t a3 = vmull_s8(x6, wv[6]);
+            a3 = vmlal_s8(a3, x7, wv[7]);
+            const int16x8_t a4 = vmull_s8(x8, wv[8]);
+
+            int32x4_t lo = vaddl_s16(vget_low_s16(a0), vget_low_s16(a1));
+            int32x4_t hi = vaddl_s16(vget_high_s16(a0), vget_high_s16(a1));
+            const int32x4_t lo2 = vaddl_s16(vget_low_s16(a2), vget_low_s16(a3));
+            const int32x4_t hi2 = vaddl_s16(vget_high_s16(a2), vget_high_s16(a3));
+            lo = vaddq_s32(lo, lo2);
+            hi = vaddq_s32(hi, hi2);
+            lo = vaddw_s16(lo, vget_low_s16(a4));
+            hi = vaddw_s16(hi, vget_high_s16(a4));
+            lo = vaddq_s32(lo, corr_lo);
+            hi = vaddq_s32(hi, corr_hi);
+
+            epi.store8(r, ow, v_f32x8(vcvtq_f32_s32(lo), vcvtq_f32_s32(hi)));
+        }
+    }
+}
+#endif // NNOPS_ARCH_AARCH64
 
 } // namespace nnops::kernel

@@ -176,6 +176,182 @@ inline bool dw_i8_store_specialized(const DwI8StoreRowArgs<OutT>& a) noexcept
                 : dw_i8_store_by_act<OutT, kFpOut, false, false>(ep.type, a);
 }
 
+/// The fused direct-store path's inputs for one task strip and channel block.
+/// Both x86 AVX-VNNI (16 channels) and AArch64 NEON (8 channels) share the
+/// epilogue template: the per-pixel store is specialized at compile time so it
+/// carries no runtime stage branches.
+struct DwI8FusedArgs {
+    const uint8_t* in_c = nullptr;
+    nnops::kernel::DwConvParams pc{};
+    int64_t rows_here = 0;
+    const int8_t* wc8 = nullptr;
+    const int32_t* corr = nullptr;
+    int32_t in_zp = 0;
+    uint8_t* out_base = nullptr;
+    int64_t out_row_stride = 0;
+    int64_t C = 0;
+    int64_t c0 = 0;
+    const float* fscale = nullptr;
+    const float* fbias = nullptr;
+    float inv_out_scale = 0.0f;
+    float out_zero = 0.0f;
+    const nnops::Epilogue* ep = nullptr;
+    bool wide16 = false;
+};
+
+template <bool kQdq, bool kClip, nnops::EpilogueActivateType kAct>
+struct DwI8FusedEpi {
+    const DwI8FusedArgs& a;
+    v_f32x8 scale0{}, bias0{}, scale1{}, bias1{};
+    v_f32x8 vzero = v_set1_f32x8(0.0f);
+    v_f32x8 vqinv{}, vqz{}, vqmin{}, vqmax{}, vqscale{};
+    v_f32x8 vlo{}, vhi{};
+    v_f32x8 vthree = v_set1_f32x8(3.0f);
+    v_f32x8 vsix = v_set1_f32x8(6.0f);
+    v_f32x8 vhs_scale{};
+
+    explicit DwI8FusedEpi(const DwI8FusedArgs& args) noexcept : a(args) {
+        scale0 = v_load(a.fscale);
+        bias0 = v_load(a.fbias);
+        if (a.wide16) {
+            scale1 = v_load(a.fscale + 8);
+            bias1 = v_load(a.fbias + 8);
+        } else {
+            scale1 = scale0;
+            bias1 = bias0;
+        }
+        const nnops::Epilogue& ep = *a.ep;
+        if constexpr (kQdq) {
+            vqinv = v_set1_f32x8(1.0f / ep.qdq_scale);
+            vqz = v_set1_f32x8(static_cast<float>(ep.qdq_zero_point));
+            vqmin = v_set1_f32x8(static_cast<float>(ep.qdq_min));
+            vqmax = v_set1_f32x8(static_cast<float>(ep.qdq_max));
+            vqscale = v_set1_f32x8(ep.qdq_scale);
+        }
+        if constexpr (kClip) {
+            vlo = v_set1_f32x8(ep.min_clip);
+            vhi = v_set1_f32x8(ep.max_clip);
+        }
+        if constexpr (kAct == nnops::EpilogueActivateType::HardSwish) {
+            vhs_scale = v_set1_f32x8(ep.beta / 6.0f);
+        }
+    }
+
+    inline v_f32x8 apply(v_f32x8 f, const v_f32x8& sc, const v_f32x8& bi) const noexcept
+    {
+        v_f32x8 v = v_fmadd(f, sc, bi);
+        if constexpr (kQdq) {
+            v = v_add(v_round_even(v_mul(v, vqinv)), vqz);
+            v = v_min(v_max(v, vqmin), vqmax);
+            v = v_mul(v_sub(v, vqz), vqscale);
+        }
+        if constexpr (kClip) {
+            v = v_min(v_max(v, vlo), vhi);
+        }
+        if constexpr (kAct == nnops::EpilogueActivateType::Relu) {
+            v = v_relu(v, vzero);
+        } else if constexpr (kAct == nnops::EpilogueActivateType::Relu6) {
+            v = v_min(v_max(v, vzero), vsix);
+        } else if constexpr (kAct == nnops::EpilogueActivateType::HardSwish) {
+            v = v_hard_swish(v, vzero, vthree, vsix, vhs_scale);
+        }
+        return v;
+    }
+
+    /// Store 8 channels (one half of a channel block).
+    inline void store8(int64_t r, int64_t ow, v_f32x8 f0) const noexcept
+    {
+        uint8_t* const dst = a.out_base + r * a.out_row_stride + ow * a.C + a.c0;
+        const v_f32x8 v0 = apply(f0, scale0, bias0);
+        k::dw_i8_requant_store8<uint8_t>(dst, v0, a.inv_out_scale, a.out_zero);
+    }
+
+    /// Store 16 channels (two halves).
+    inline void store(int64_t r, int64_t ow, v_f32x8 f0, v_f32x8 f1) const noexcept
+    {
+        uint8_t* const dst = a.out_base + r * a.out_row_stride + ow * a.C + a.c0;
+        const v_f32x8 v0 = apply(f0, scale0, bias0);
+        k::dw_i8_requant_store8<uint8_t>(dst, v0, a.inv_out_scale, a.out_zero);
+        const v_f32x8 v1 = apply(f1, scale1, bias1);
+        k::dw_i8_requant_store8<uint8_t>(dst + 8, v1, a.inv_out_scale, a.out_zero);
+    }
+};
+
+template <bool kQdq, bool kClip, nnops::EpilogueActivateType kAct>
+inline void dw_i8_run_fused_x86(const DwI8FusedArgs& a) noexcept
+{
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__) && defined(__AVXVNNI__)
+    const DwI8FusedEpi<kQdq, kClip, kAct> epi(a);
+    k::dw_i8_3x3_vnni16<uint8_t>(a.in_c, a.pc, a.rows_here, a.wc8, a.corr, a.in_zp, epi);
+#else
+    (void)a;
+#endif
+}
+
+template <bool kQdq, bool kClip, nnops::EpilogueActivateType kAct>
+inline void dw_i8_run_fused_arm(const DwI8FusedArgs& a) noexcept
+{
+#if defined(NNOPS_ARCH_AARCH64)
+    const DwI8FusedEpi<kQdq, kClip, kAct> epi(a);
+    k::dw_i8_3x3_neon8_fused<uint8_t>(a.in_c, a.pc, a.rows_here, a.wc8, a.corr, a.in_zp,
+                                      epi);
+#else
+    (void)a;
+#endif
+}
+
+template <bool kQdq, bool kClip, bool kArm>
+inline bool dw_i8_run_fused_act(const DwI8FusedArgs& a) noexcept
+{
+    switch (a.ep->type) {
+    case nnops::EpilogueActivateType::None:
+        if constexpr (kArm) {
+            dw_i8_run_fused_arm<kQdq, kClip, nnops::EpilogueActivateType::None>(a);
+        } else {
+            dw_i8_run_fused_x86<kQdq, kClip, nnops::EpilogueActivateType::None>(a);
+        }
+        return true;
+    case nnops::EpilogueActivateType::Relu:
+        if constexpr (kArm) {
+            dw_i8_run_fused_arm<kQdq, kClip, nnops::EpilogueActivateType::Relu>(a);
+        } else {
+            dw_i8_run_fused_x86<kQdq, kClip, nnops::EpilogueActivateType::Relu>(a);
+        }
+        return true;
+    case nnops::EpilogueActivateType::Relu6:
+        if constexpr (kArm) {
+            dw_i8_run_fused_arm<kQdq, kClip, nnops::EpilogueActivateType::Relu6>(a);
+        } else {
+            dw_i8_run_fused_x86<kQdq, kClip, nnops::EpilogueActivateType::Relu6>(a);
+        }
+        return true;
+    case nnops::EpilogueActivateType::HardSwish:
+        if constexpr (kArm) {
+            dw_i8_run_fused_arm<kQdq, kClip, nnops::EpilogueActivateType::HardSwish>(a);
+        } else {
+            dw_i8_run_fused_x86<kQdq, kClip, nnops::EpilogueActivateType::HardSwish>(a);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <bool kArm>
+inline bool dw_i8_fused_dispatch(const DwI8FusedArgs& a) noexcept
+{
+    const nnops::Epilogue& ep = *a.ep;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const bool qdq = ep.qdq_scale > 0.0f;
+    const bool clip = ep.min_clip > -kInf || ep.max_clip < kInf;
+    if (qdq) {
+        return clip ? dw_i8_run_fused_act<true, true, kArm>(a)
+                    : dw_i8_run_fused_act<true, false, kArm>(a);
+    }
+    return clip ? dw_i8_run_fused_act<false, true, kArm>(a)
+                : dw_i8_run_fused_act<false, false, kArm>(a);
+}
+
 template <typename InT, typename WT, typename OutT>
 Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx)
@@ -287,6 +463,70 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
             const BiasT* const b_blk = b_ptr ? b_ptr + c0 : nullptr;
             const int32_t* const w_zp =
                 w_qp.zero_point_data ? w_qp.zero_point_data + c0 : nullptr;
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__) && defined(__AVXVNNI__)
+            if constexpr (std::is_same_v<InT, uint8_t> && std::is_same_v<WT, int8_t> &&
+                          std::is_same_v<OutT, uint8_t>) {
+                const bool vec_epi = epilogue_vector_exact(attrs.epilogue);
+                const auto act = attrs.epilogue.type;
+                const bool act_ok =
+                    act == nnops::EpilogueActivateType::None ||
+                    act == nnops::EpilogueActivateType::Relu ||
+                    act == nnops::EpilogueActivateType::Relu6 ||
+                    act == nnops::EpilogueActivateType::HardSwish;
+                if (tile_3x3 && blk + 1 < blk1 && c0 + 16 <= C && !pre_act && !add_to &&
+                    vec_epi && act_ok) {
+                    alignas(32) int8_t wc8_16[k::kMaxQuantTaps * 16];
+                    int32_t wsum16[16] = {};
+                    bool fits_s8 = true;
+                    for (int64_t t = 0; t < taps && fits_s8; ++t) {
+                        for (int64_t l = 0; l < 16; ++l) {
+                            const int32_t wz = w_zp ? w_zp[l] : 0;
+                            const int32_t v =
+                                static_cast<int32_t>(w_blk[t * C + l]) - wz;
+                            if (v < -128 || v > 127) {
+                                fits_s8 = false;
+                                break;
+                            }
+                            wc8_16[t * 16 + l] = static_cast<int8_t>(v);
+                            wsum16[l] += v;
+                        }
+                    }
+                    if (fits_s8) {
+                        alignas(32) int32_t corr16[16];
+                        for (int l = 0; l < 16; ++l) {
+                            corr16[l] = -in_zp * wsum16[l];
+                        }
+                        alignas(32) float fscale16[16];
+                        alignas(32) float fbias16[16];
+                        for (int l = 0; l < 16; ++l) {
+                            fscale16[l] = in_scale * w_qp.scale_data[c0 + l];
+                            fbias16[l] = b_ptr ? s_load(b_ptr + c0 + l) : 0.0f;
+                        }
+                        DwI8FusedArgs fa{};
+                        fa.in_c = in_img + c0;
+                        fa.pc = pc;
+                        fa.rows_here = rows_here;
+                        fa.wc8 = wc8_16;
+                        fa.corr = corr16;
+                        fa.in_zp = in_zp;
+                        fa.out_base = out_rows;
+                        fa.out_row_stride = p.out_row_stride;
+                        fa.C = C;
+                        fa.c0 = c0;
+                        fa.fscale = fscale16;
+                        fa.fbias = fbias16;
+                        fa.inv_out_scale = inv_out_scale;
+                        fa.out_zero = out_zero;
+                        fa.ep = &attrs.epilogue;
+                        fa.wide16 = true;
+                        if (dw_i8_fused_dispatch<false>(fa)) {
+                            ++blk; // skip the paired block
+                            continue;
+                        }
+                    }
+                }
+            }
+#endif
 
             // Center this block's taps into dense eight-lane rows. The int16
             // copy is the general-mode weight; on AArch64 an s8 copy is built
@@ -345,6 +585,45 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
             const InT* const in_blk = in_img + c0;
             const bool full = lanes == kBlk;
 #if defined(NNOPS_ARCH_AARCH64)
+            if constexpr (std::is_same_v<InT, uint8_t> && std::is_same_v<WT, int8_t> &&
+                          std::is_same_v<OutT, uint8_t>) {
+                const bool vec_epi = epilogue_vector_exact(attrs.epilogue);
+                const auto act = attrs.epilogue.type;
+                const bool act_ok =
+                    act == nnops::EpilogueActivateType::None ||
+                    act == nnops::EpilogueActivateType::Relu ||
+                    act == nnops::EpilogueActivateType::Relu6 ||
+                    act == nnops::EpilogueActivateType::HardSwish;
+                if (tile_3x3 && fast_ok && paired && full && !pre_act && !add_to &&
+                    vec_epi && act_ok) {
+                    alignas(32) float fscale8[8];
+                    alignas(32) float fbias8[8];
+                    for (int l = 0; l < 8; ++l) {
+                        fscale8[l] = in_scale * w_qp.scale_data[c0 + l];
+                        fbias8[l] = b_ptr ? s_load(b_ptr + c0 + l) : 0.0f;
+                    }
+                    DwI8FusedArgs fa{};
+                    fa.in_c = in_img + c0;
+                    fa.pc = pc;
+                    fa.rows_here = rows_here;
+                    fa.wc8 = wc8;
+                    fa.corr = corr;
+                    fa.in_zp = in_zp;
+                    fa.out_base = out_rows;
+                    fa.out_row_stride = p.out_row_stride;
+                    fa.C = C;
+                    fa.c0 = c0;
+                    fa.fscale = fscale8;
+                    fa.fbias = fbias8;
+                    fa.inv_out_scale = inv_out_scale;
+                    fa.out_zero = out_zero;
+                    fa.ep = &attrs.epilogue;
+                    fa.wide16 = false;
+                    if (dw_i8_fused_dispatch<true>(fa)) {
+                        continue;
+                    }
+                }
+            }
             if (fast_ok) {
                 if (full) {
                     if (tile_3x3) {
