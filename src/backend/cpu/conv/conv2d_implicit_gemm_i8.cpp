@@ -637,13 +637,23 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     const auto& epi = attrs.epilogue;
     const bool epi_per_tensor =
         epi.quant != EpilogueQuantType::Requantize || epi.quant_param_count <= 1;
+    const bool hs_clip_live =
+        epi.min_clip > -std::numeric_limits<float>::infinity() ||
+        epi.max_clip < std::numeric_limits<float>::infinity();
+    const bool hs_x86 =
+#if defined(NNOPS_ARCH_X86_64)
+        epi.type == EpilogueActivateType::HardSwish && epi.qdq_scale > 0.0f &&
+        !hs_clip_live;
+#else
+        false;
+#endif
     c.epi_i8_kern = !c.use_sme && I8ConvCtx<TAct, TOut>::kIntOut && !c.comp &&
                     plan.orig_size == 0 && c.icn_block >= c.ic_per_group &&
                     attrs.groups == 1 &&
                     !(has_bias && inputs[2].data_type() == DataType::f32) &&
                     epi_per_tensor &&
                     (epi.type == EpilogueActivateType::None ||
-                     epi.type == EpilogueActivateType::Relu);
+                     epi.type == EpilogueActivateType::Relu || hs_x86);
 #else
     c.epi_i8_kern = false;
 #endif
@@ -684,6 +694,10 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
             attrs.epilogue.min_clip > -std::numeric_limits<float>::infinity() ||
             attrs.epilogue.max_clip < std::numeric_limits<float>::infinity();
         c.epi_tail.clip = has_clip;
+        if (attrs.epilogue.type == EpilogueActivateType::HardSwish) {
+            c.epi_tail.hard_swish = true;
+            c.epi_tail.hard_swish_scale = attrs.epilogue.beta / 6.0f;
+        }
         if (c.epi_tail.qdq_scale > 0.0f || has_clip) {
             constexpr int32_t kLo = std::is_same_v<TOut, uint8_t> ? 0 : -128;
             constexpr int32_t kHi = std::is_same_v<TOut, uint8_t> ? 255 : 127;
@@ -1358,7 +1372,7 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
     if constexpr (!I8ConvCtx<TAct, TOut>::kIntOut ||
                   !(std::is_same_v<TAct, int8_t> || std::is_same_v<TAct, uint8_t>)) {
         return false;
-#if !defined(NNOPS_ARCH_AARCH64)
+#if !defined(NNOPS_ARCH_AARCH64) && !(defined(NNOPS_ARCH_X86_64) && defined(__AVXVNNI__))
     } else {
         return false;
     }
@@ -1448,6 +1462,11 @@ bool try_stem_i8(const Conv2DAttributes& attrs, TensorView& output,
             for (int64_t oc = 0; oc < OC; ++oc) {
                 const size_t o = static_cast<size_t>(oc);
                 bias_adj[o] = (bias != nullptr ? bias[oc] : 0) - coef * r_b[o];
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVXVNNI__)
+                // vpdpbusd reads the +128 unsigned activation code while the
+                // NEON dot reads the signed one; remove the extra 128·Σw.
+                bias_adj[o] -= 128 * r_b[o];
+#endif
                 // (s_a * s_w) / s_out, ORT's QLinearConv association.
                 scale[o] = (s_x * (s_b != nullptr ? s_b[oc] : s_b_scalar)) / out_scale;
             }
@@ -1576,7 +1595,7 @@ Status conv2d_quant_impl(const Conv2DAttributes& attrs, TensorView& output,
 
 bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weight)
 {
-#if !defined(NNOPS_ARCH_AARCH64)
+#if !defined(NNOPS_ARCH_AARCH64) && !(defined(NNOPS_ARCH_X86_64) && defined(__AVXVNNI__))
     (void)attrs;
     (void)weight;
     return false;
@@ -1600,6 +1619,9 @@ bool conv_i8_stem_geometry(const Conv2DAttributes& attrs, const TensorView& weig
            !attrs.add_to &&
            (ep == EpilogueActivateType::None || ep == EpilogueActivateType::Relu) &&
            (attrs.output_dtype == DataType::s8 || attrs.output_dtype == DataType::u8) &&
+           attrs.epilogue.qdq_scale <= 0.0f &&
+           attrs.epilogue.min_clip == -std::numeric_limits<float>::infinity() &&
+           attrs.epilogue.max_clip == std::numeric_limits<float>::infinity() &&
            !(attrs.epilogue.quant == EpilogueQuantType::Requantize &&
              attrs.epilogue.quant_param_count > 0) &&
            !impl::any_zp_nonzero(weight.quant_params(), OC);

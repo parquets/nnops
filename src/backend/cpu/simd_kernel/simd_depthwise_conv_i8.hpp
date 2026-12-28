@@ -342,26 +342,61 @@ struct DwI8Acc {
 
 #endif
 
+/// Convert one int32 accumulator vector to the float value domain with the
+/// per-lane scale and bias already in vector registers.
+inline v_f32x8 dw_i8_dequant8_v(const int32_t* acc, v_f32x8 scale,
+                                v_f32x8 bias) noexcept
+{
+#if defined(NNOPS_ARCH_AARCH64)
+    const v_f32x8 f(vcvtq_f32_s32(vld1q_s32(acc)),
+                    vcvtq_f32_s32(vld1q_s32(acc + 4)));
+    return v_fmadd(f, scale, bias);
+#elif defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
+    const __m256 a = _mm256_cvtepi32_ps(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc)));
+    return v_f32x8(_mm256_fmadd_ps(a, scale.val, bias.val));
+#else
+    alignas(32) float s[kDwI8Lanes];
+    alignas(32) float b[kDwI8Lanes];
+    v_store(s, scale);
+    v_store(b, bias);
+    float tmp[kDwI8Lanes];
+    for (int64_t l = 0; l < kDwI8Lanes; ++l) {
+        tmp[l] = static_cast<float>(acc[l]) * s[l] + b[l];
+    }
+    return v_load(tmp);
+#endif
+}
+
 /// Convert one int32 accumulator vector to the float value domain:
 /// `float(acc) * scale + bias`, per lane.
 inline v_f32x8 dw_i8_dequant8(const int32_t* acc, const float* scale,
                               const float* bias) noexcept
 {
-#if defined(NNOPS_ARCH_AARCH64)
-    const v_f32x8 f(vcvtq_f32_s32(vld1q_s32(acc)),
-                    vcvtq_f32_s32(vld1q_s32(acc + 4)));
-    return v_fmadd(f, v_load(scale), v_load(bias));
-#elif defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-    const __m256 a = _mm256_cvtepi32_ps(
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc)));
-    return v_f32x8(_mm256_fmadd_ps(a, _mm256_loadu_ps(scale),
-                                   _mm256_loadu_ps(bias)));
+    return dw_i8_dequant8_v(acc, v_load(scale), v_load(bias));
+}
+
+/// Requantize one eight-lane float vector directly into the destination
+/// bytes. The x86 AVX2 path keeps the vector in registers instead of bouncing
+/// through the stack buffer the generic `requantize_8` takes; the arithmetic
+/// matches `requantize_8` operation for operation (multiply, round, add zero,
+/// saturating packs).
+template <typename OutT>
+inline void dw_i8_requant_store8(OutT* dst, v_f32x8 v, float inv_scale, float zero) noexcept
+{
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__)
+    const __m256 scaled = _mm256_mul_ps(v.val, _mm256_set1_ps(inv_scale));
+    const __m256i q = _mm256_cvtps_epi32(scaled);
+    const __m256i qz = _mm256_add_epi32(q, _mm256_set1_epi32(static_cast<int32_t>(zero)));
+    const __m128i i16 =
+        _mm_packs_epi32(_mm256_castsi256_si128(qz), _mm256_extracti128_si256(qz, 1));
+    const __m128i i8 = std::is_same_v<OutT, uint8_t> ? _mm_packus_epi16(i16, i16)
+                                                     : _mm_packs_epi16(i16, i16);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), i8);
 #else
-    float tmp[kDwI8Lanes];
-    for (int64_t l = 0; l < kDwI8Lanes; ++l) {
-        tmp[l] = static_cast<float>(acc[l]) * scale[l] + bias[l];
-    }
-    return v_load(tmp);
+    alignas(32) float buf[kDwI8Lanes];
+    v_store(buf, v);
+    quant_kernel::requantize_8<OutT>(dst, buf, inv_scale, zero);
 #endif
 }
 
@@ -431,9 +466,86 @@ inline void dw_i8_tile_3x3(const InT* in_blk, const DwI8Weight<FAST>* wc,
     }
 #endif
 
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__)
+    // AVX2 fast path: pair two taps per vpmaddwd. Two signed 8-bit
+    // activations are interleaved and sign-extended to 16-bit, one
+    // vpmaddwd against the interleaved centered weights produces the
+    // pair's eight int32 lane sums in one instruction. Weights are
+    // pre-interleaved once per call; the nine taps become four pairs and
+    // one single (paired with a zero lane).
+    __m256i wpair[4];
+    __m256i wsingle;
+    if constexpr (!FAST && FULL) {
+        const int16_t* const w16 = reinterpret_cast<const int16_t*>(wc);
+        alignas(32) int16_t tmp[16];
+        for (int p = 0; p < 4; ++p) {
+            for (int l = 0; l < 8; ++l) {
+                tmp[2 * l] = w16[(2 * p) * 8 + l];
+                tmp[2 * l + 1] = w16[(2 * p + 1) * 8 + l];
+            }
+            wpair[p] = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp));
+        }
+        for (int l = 0; l < 8; ++l) {
+            tmp[2 * l] = w16[8 * 8 + l];
+            tmp[2 * l + 1] = 0;
+        }
+        wsingle = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp));
+    }
+    const __m128i zbytes = _mm_setzero_si128();
+    const __m128i xorsign = _mm_set1_epi8(static_cast<char>(0x80));
+    const auto load_cent = [&](const InT* ptr) -> __m128i {
+        __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+        if constexpr (std::is_same_v<InT, uint8_t>) {
+            raw = _mm_xor_si128(raw, xorsign);
+        }
+        return raw;
+    };
+#endif
     using Acc = DwI8Acc<InT, FAST>;
     for (int64_t ow = ow0; ow < ow_end; ++ow) {
         const bool interior = all_rows && ow >= ow_lo && ow <= ow_hi;
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__)
+        if constexpr (!FAST && FULL) {
+            if (interior) {
+                const __m256i vcorr =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(corr));
+                const int64_t base = ow * p.SW;
+                __m256i acc[4] = {vcorr, vcorr, vcorr, vcorr};
+                for (int r = 0; r < 4; ++r) {
+                    const InT* const tap[3] = {row[r][0] + base * C, row[r][1] + base * C,
+                                               row[r][2] + base * C};
+                    const __m128i x0 = load_cent(tap[0]);
+                    const __m128i x1 = load_cent(tap[0] + C);
+                    acc[r] = _mm256_add_epi32(
+                        acc[r], _mm256_madd_epi16(
+                                    _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x0, x1)), wpair[0]));
+                    const __m128i x2 = load_cent(tap[0] + 2 * C);
+                    const __m128i x3 = load_cent(tap[1]);
+                    acc[r] = _mm256_add_epi32(
+                        acc[r], _mm256_madd_epi16(
+                                    _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x2, x3)), wpair[1]));
+                    const __m128i x4 = load_cent(tap[1] + C);
+                    const __m128i x5 = load_cent(tap[1] + 2 * C);
+                    acc[r] = _mm256_add_epi32(
+                        acc[r], _mm256_madd_epi16(
+                                    _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x4, x5)), wpair[2]));
+                    const __m128i x6 = load_cent(tap[2]);
+                    const __m128i x7 = load_cent(tap[2] + C);
+                    acc[r] = _mm256_add_epi32(
+                        acc[r], _mm256_madd_epi16(
+                                    _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x6, x7)), wpair[3]));
+                    const __m128i x8 = load_cent(tap[2] + 2 * C);
+                    acc[r] = _mm256_add_epi32(
+                        acc[r], _mm256_madd_epi16(
+                                    _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x8, zbytes)),
+                                    wsingle));
+                    int32_t* const dst = tile + ((r * tile_cols + (ow - ow0)) * kDwI8Lanes);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), acc[r]);
+                }
+                continue;
+            }
+        }
+#endif
 #if defined(NNOPS_ARCH_AARCH64)
         if constexpr (FAST) {
             if (interior && paired) {
@@ -578,10 +690,105 @@ inline void dw_i8_tile_generic(const InT* in_blk, const DwI8Weight<FAST>* wc,
     const int32x4_t seed_lo = use_corr ? corr_lo : zero4;
     const int32x4_t seed_hi = use_corr ? corr_hi : zero4;
 #endif
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__)
+    // AVX2 paired-tap fast path for the generic geometry (5x5 depthwise is
+    // MobileNetV3's largest remaining gap). Like the 3x3 body, two taps share
+    // one vpmaddwd over interleaved centered weights. The lookup tables keep
+    // this to the shapes a depthwise kernel actually sees; a larger kernel
+    // keeps the rolled path.
+    constexpr int64_t kGenFastTaps = 49;
+    const int64_t gen_taps = p.KD * p.KH * p.KW;
+    const bool gen_fast = rows.built && gen_taps <= kGenFastTaps && gen_taps > 0;
+    const InT* tap_rows[kGenFastTaps * 4];
+    alignas(32) int16_t wgen[((kGenFastTaps + 1) / 2) * 16];
+    if constexpr (!FAST && FULL) {
+        if (gen_fast) {
+            const int64_t kdkh = p.KD * p.KH;
+            for (int64_t t = 0; t < kdkh * 4; ++t) {
+                tap_rows[t] = table[t];
+            }
+            const int16_t* const w16 = reinterpret_cast<const int16_t*>(wc);
+            const int64_t npair = (gen_taps + 1) / 2;
+            for (int64_t pi = 0; pi < npair; ++pi) {
+                const int64_t t0 = 2 * pi;
+                const int64_t t1 = t0 + 1;
+                for (int64_t l = 0; l < kDwI8Lanes; ++l) {
+                    wgen[pi * 16 + 2 * l] = w16[t0 * kDwI8Lanes + l];
+                    wgen[pi * 16 + 2 * l + 1] =
+                        t1 < gen_taps ? w16[t1 * kDwI8Lanes + l] : int16_t{0};
+                }
+            }
+        }
+    }
+    const __m128i zbytes_gen = _mm_setzero_si128();
+    const __m128i xorsign_gen = _mm_set1_epi8(static_cast<char>(0x80));
+    const auto load_cent_gen = [&](const InT* ptr) -> __m128i {
+        __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+        if constexpr (std::is_same_v<InT, uint8_t>) {
+            raw = _mm_xor_si128(raw, xorsign_gen);
+        }
+        return raw;
+    };
+#endif
 
     using Acc = DwI8Acc<InT, FAST>;
     for (int64_t ow = ow0; ow < ow_end; ++ow) {
         const bool interior = rows.built && rows.all_valid && ow >= ow_lo && ow <= ow_hi;
+#if defined(NNOPS_ARCH_X86_64) && defined(__AVX2__)
+        if constexpr (!FAST && FULL) {
+            if (gen_fast && interior) {
+                const __m256i vcorr =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(corr));
+                __m256i acc[4] = {vcorr, vcorr, vcorr, vcorr};
+                const int64_t tap_kw_area = p.KH * p.KW;
+                const int64_t npair = (gen_taps + 1) / 2;
+                const int64_t base = ow * p.SW;
+                for (int64_t pi = 0; pi < npair; ++pi) {
+                    const int64_t t0 = 2 * pi;
+                    const int64_t t1 = t0 + 1;
+                    const int64_t kd0 = t0 / tap_kw_area;
+                    const int64_t rem0 = t0 - kd0 * tap_kw_area;
+                    const int64_t kh0 = rem0 / p.KW;
+                    const int64_t kw0 = rem0 - kh0 * p.KW;
+                    const int64_t at0 = (base + kw0 * p.DW) * C;
+                    // Lanes for the rows all share the same (kd, kh) row pointer.
+                    const InT* row0[4];
+                    for (int r = 0; r < 4; ++r) {
+                        row0[r] = tap_rows[(kd0 * p.KH + kh0) * 4 + r] + at0;
+                    }
+                    const bool has1 = t1 < gen_taps;
+                    const InT* row1[4];
+                    if (has1) {
+                        const int64_t kd1 = t1 / tap_kw_area;
+                        const int64_t rem1 = t1 - kd1 * tap_kw_area;
+                        const int64_t kh1 = rem1 / p.KW;
+                        const int64_t kw1 = rem1 - kh1 * p.KW;
+                        const int64_t at1 = (base + kw1 * p.DW) * C;
+                        for (int r = 0; r < 4; ++r) {
+                            row1[r] = tap_rows[(kd1 * p.KH + kh1) * 4 + r] + at1;
+                        }
+                    }
+                    const __m256i wp =
+                        _mm256_load_si256(reinterpret_cast<const __m256i*>(
+                            wgen + pi * 16));
+                    for (int r = 0; r < 4; ++r) {
+                        const __m128i x0 = load_cent_gen(row0[r]);
+                        const __m128i x1 = has1 ? load_cent_gen(row1[r]) : zbytes_gen;
+                        acc[r] = _mm256_add_epi32(
+                            acc[r],
+                            _mm256_madd_epi16(
+                                _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x0, x1)), wp));
+                    }
+                }
+                for (int r = 0; r < 4; ++r) {
+                    int32_t* const dst =
+                        tile + ((r * tile_cols + (ow - ow0)) * kDwI8Lanes);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), acc[r]);
+                }
+                continue;
+            }
+        }
+#endif
 #if defined(NNOPS_ARCH_AARCH64)
         if constexpr (FAST) {
             if (interior && paired) {

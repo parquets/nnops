@@ -1061,53 +1061,118 @@ void grouped_direct_f32(const Conv2DAttributes& attrs, const FpConvCtx<float>& c
         }
         const v_f32x8 vbias = v_load(bias8);
 
-        const int64_t p_begin = r0 * ow;
-        const int64_t p_end = r1 * ow;
-        for (int64_t pbase = p_begin; pbase < p_end; pbase += MR) {
-            const int M = static_cast<int>(std::min<int64_t>(MR, p_end - pbase));
-            int64_t ohs[MR];
-            int64_t ows[MR];
-            v_f32x8 acc[MR];
-            for (int m = 0; m < MR; ++m) {
-                const int64_t pm = std::min(pbase + m, p_end - 1);
-                const int64_t oh = pm / ow;
-                const int64_t owm = pm - oh * ow;
-                ohs[m] = oh;
-                ows[m] = owm;
-                acc[m] = vbias;
-            }
+        // Walk one output row at a time. A flat pixel index needed an integer
+        // division per pixel and re-checked the row bounds for every tap; the
+        // row loop hoists the three input row pointers once and keeps the
+        // hot interior span free of per-pixel branches.
+        for (int64_t oh = r0; oh < r1; ++oh) {
+            const float* rowp[3];
+            bool rowok[3];
             for (int kh = 0; kh < 3; ++kh) {
-                for (int kw = 0; kw < 3; ++kw) {
-                    const float* pin[MR];
-                    for (int m = 0; m < MR; ++m) {
-                        const int64_t ih = ohs[m] * SH - PH + kh;
-                        const int64_t iw = ows[m] * SW - PW + kw;
-                        pin[m] = (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
-                                     ? in_g + ih * in_rs + iw * IC
-                                     : zeros;
+                const int64_t ih = oh * SH - PH + kh;
+                rowok[kh] = ih >= 0 && ih < IH;
+                rowp[kh] = rowok[kh] ? in_g + ih * in_rs : nullptr;
+            }
+            for (int64_t ow0 = 0; ow0 < ow; ow0 += MR) {
+                const int M = static_cast<int>(std::min<int64_t>(MR, ow - ow0));
+                v_f32x8 acc[MR];
+                for (int m = 0; m < MR; ++m) {
+                    acc[m] = vbias;
+                }
+                const bool x_interior =
+                    M == MR && (ow0 * SW - PW) >= 0 &&
+                    ((ow0 + M - 1) * SW + 2 - PW) < IW;
+                const bool slide =
+                    x_interior && SW == 1;
+                if (slide) {
+                    // Horizontal sliding window: for a fixed (kh, ic), the
+                    // three tap weights are loaded once and each input pixel
+                    // is broadcast once, feeding the up to three output
+                    // pixels whose windows contain it. The old tap-major loop
+                    // broadcast every pixel three times.
+                    for (int kh = 0; kh < 3; ++kh) {
+                        if (!rowok[kh]) {
+                            continue;
+                        }
+                        const float* const rbase = rowp[kh];
+                        for (int64_t ic = 0; ic < icg; ++ic) {
+                            const int64_t w0 = ((kh * 3 + 0) * icg + ic) * w_row;
+                            const int64_t w1 = ((kh * 3 + 1) * icg + ic) * w_row;
+                            const int64_t w2 = ((kh * 3 + 2) * icg + ic) * w_row;
+                            const v_f32x8 wv0 = v_load(wpanel + w0);
+                            const v_f32x8 wv1 = v_load(wpanel + w1);
+                            const v_f32x8 wv2 = v_load(wpanel + w2);
+                            const float* const xp =
+                                rbase + (ow0 - PW) * IC + ic;
+                            {
+                                const v_f32x8 x = v_set1(tag, xp[0]);
+                                acc[0] = v_fmadd(wv0, x, acc[0]);
+                            }
+                            {
+                                const v_f32x8 x = v_set1(tag, xp[IC]);
+                                acc[1] = v_fmadd(wv0, x, acc[1]);
+                                acc[0] = v_fmadd(wv1, x, acc[0]);
+                            }
+                            for (int j = 2; j < MR; ++j) {
+                                const v_f32x8 x = v_set1(tag, xp[j * IC]);
+                                acc[j] = v_fmadd(wv0, x, acc[j]);
+                                acc[j - 1] = v_fmadd(wv1, x, acc[j - 1]);
+                                acc[j - 2] = v_fmadd(wv2, x, acc[j - 2]);
+                            }
+                            {
+                                const v_f32x8 x = v_set1(tag, xp[MR * IC]);
+                                acc[MR - 1] = v_fmadd(wv1, x, acc[MR - 1]);
+                                acc[MR - 2] = v_fmadd(wv2, x, acc[MR - 2]);
+                            }
+                            {
+                                const v_f32x8 x = v_set1(tag, xp[(MR + 1) * IC]);
+                                acc[MR - 1] = v_fmadd(wv2, x, acc[MR - 1]);
+                            }
+                        }
                     }
-                    const int64_t kbase = (kh * 3 + kw) * icg;
-                    for (int64_t ic = 0; ic < icg; ++ic) {
-                        const v_f32x8 wv = v_load(wpanel + (kbase + ic) * w_row);
-                        for (int m = 0; m < MR; ++m) {
-                            const v_f32x8 av = v_set1(tag, pin[m][ic]);
-                            acc[m] = v_fmadd(wv, av, acc[m]);
+                } else {
+                    for (int kh = 0; kh < 3; ++kh) {
+                        if (!rowok[kh]) {
+                            continue;
+                        }
+                        const float* const rbase = rowp[kh] - PW * IC;
+                        for (int kw = 0; kw < 3; ++kw) {
+                            const float* pin[MR];
+                            if (x_interior) {
+                                const float* const xbase = rbase + (ow0 * SW + kw) * IC;
+                                for (int m = 0; m < MR; ++m) {
+                                    pin[m] = xbase + static_cast<int64_t>(m) * SW * IC;
+                                }
+                            } else {
+                                for (int m = 0; m < MR; ++m) {
+                                    const int64_t x = (ow0 + m) * SW + kw;
+                                    pin[m] = (x >= PW && x < IW + PW) ? rbase + x * IC : zeros;
+                                }
+                            }
+                            const int64_t kbase = (kh * 3 + kw) * icg;
+                            for (int64_t ic = 0; ic < icg; ++ic) {
+                                const v_f32x8 wv = v_load(wpanel + (kbase + ic) * w_row);
+                                for (int m = 0; m < MR; ++m) {
+                                    const v_f32x8 av = v_set1(tag, pin[m][ic]);
+                                    acc[m] = v_fmadd(wv, av, acc[m]);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for (int m = 0; m < M; ++m) {
-                if (has_epi) {
-                    acc[m] = apply_epilogue_vec<float>(ep, tag, acc[m]);
-                }
-                float* const dst = out_g + ohs[m] * out_rs + ows[m] * OC;
-                if (ocg == 8) {
-                    v_store(dst, acc[m]);
-                } else {
-                    alignas(32) float tmp[8];
-                    v_store(tmp, acc[m]);
-                    for (int64_t i = 0; i < ocg; ++i) {
-                        dst[i] = tmp[i];
+                for (int m = 0; m < M; ++m) {
+                    if (has_epi) {
+                        acc[m] = apply_epilogue_vec<float>(ep, tag, acc[m]);
+                    }
+                    float* const dst = out_g + oh * out_rs + (ow0 + m) * OC;
+                    if (ocg == 8) {
+                        v_store(dst, acc[m]);
+                    } else {
+                        alignas(32) float tmp[8];
+                        v_store(tmp, acc[m]);
+                        for (int64_t i = 0; i < ocg; ++i) {
+                            dst[i] = tmp[i];
+                        }
                     }
                 }
             }

@@ -93,6 +93,11 @@ struct Int8EpiTail {
     int32_t out_zp = 0;
     int32_t out_lo = 0; ///< final-code trap: clip/relu folded, type-clamped
     int32_t out_hi = 0;
+    /// x86 AVX-VNNI tailed store only: HardSwish(x) = x * relu6(x + 3) * scale,
+    /// applied in the value domain after the round trip. Other arches keep
+    /// their own epilogue kernels for this activation.
+    bool hard_swish = false;
+    float hard_swish_scale = 1.0f / 6.0f;
     /// The per-column bias pre-scaled into the value domain — the fp row
     /// pass's `float(b[n]) * (s_a*s_b[n])`, built by the caller. The plain
     /// store folds the int32 bias into the accumulate instead; null when none.

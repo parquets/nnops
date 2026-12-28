@@ -59,6 +59,8 @@
 
 #if defined(NNOPS_ARCH_AARCH64)
 #include <arm_neon.h>
+#elif defined(NNOPS_ARCH_X86_64)
+#include <immintrin.h>
 #endif
 
 namespace nnops::kernel {
@@ -505,7 +507,7 @@ void stem_conv_row(T* NNOPS_RESTRICT out, const T* NNOPS_RESTRICT in, const T* N
     }
 }
 
-#if defined(NNOPS_ARCH_AARCH64)
+#if defined(NNOPS_ARCH_AARCH64) || (defined(NNOPS_ARCH_X86_64) && defined(__AVXVNNI__))
 
 // =========================================================================
 //  The quantized twin: an s8/u8 tiny filter, requantized on the way out
@@ -577,6 +579,7 @@ inline void stem_pack_w_i8(int8_t* NNOPS_RESTRICT dst, const int8_t* NNOPS_RESTR
 /// integer add is associative and stays inside int32, and `scale` is the same
 /// `(s_a·s_b)/s_out` product the row epilogue forms per vector, so folding
 /// changes no byte. Both are indexed by output channel and never null.
+#if defined(NNOPS_ARCH_AARCH64)
 template <class TAct, class TOut, int IC, int K>
 void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, int64_t in_rs,
                       const int8_t* NNOPS_RESTRICT wpack,
@@ -739,7 +742,147 @@ void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, 
         }
     }
 }
+#elif defined(NNOPS_ARCH_X86_64) && defined(__AVXVNNI__)
+// AVX-VNNI twin of the AArch64 dot kernel. vpdpbusd's first operand is
+// unsigned and the second signed: every centered activation byte is stored
+// as its +128 unsigned code (u8 input raw, s8 input XOR 0x80; padding bytes
+// are the signed pad code XOR 0x80), and the +128·Σw bias is removed in
+// `try_stem_i8`'s precombined bias. The weight pack is the same four-k-byte
+// layout, read eight output channels (two four-channel groups) at a time.
+template <class TAct, class TOut, int IC, int K>
+void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, int64_t in_rs,
+                      const int8_t* NNOPS_RESTRICT wpack,
+                      const int32_t* NNOPS_RESTRICT bias_adj,
+                      const float* NNOPS_RESTRICT scale, int64_t IH, int64_t IW, int64_t OW,
+                      int64_t OC, int64_t oh, int SH, int SW, int PH, int PW, int DH, int DW,
+                      int8_t pad, int32_t zp_out, bool relu) noexcept
+{
+    constexpr bool kU8In = std::is_same_v<TAct, uint8_t>;
+    constexpr bool kU8Out = std::is_same_v<TOut, uint8_t>;
+    constexpr int kK = K * K * IC;
+    constexpr int kG = stem_i8_groups<IC, K>();
+    constexpr float kMin = kU8Out ? 0.0f : -128.0f;
+    constexpr float kMax = kU8Out ? 255.0f : 127.0f;
+    const __m256 vmin = _mm256_set1_ps(kMin - static_cast<float>(zp_out));
+    const __m256 vmax = _mm256_set1_ps(kMax - static_cast<float>(zp_out));
+    const __m128 vmin4 = _mm_set1_ps(kMin - static_cast<float>(zp_out));
+    const __m128 vmax4 = _mm_set1_ps(kMax - static_cast<float>(zp_out));
+    const __m128i vzp4 = _mm_set1_epi32(zp_out);
 
-#endif // NNOPS_ARCH_AARCH64
+    const int64_t top = oh * SH - PH;
+    const bool rows_in = top >= 0 && top + (K - 1) * DH < IH;
+    const uint8_t vmask = kU8In ? uint8_t{0} : uint8_t{0x80};
+    const uint8_t padb = static_cast<uint8_t>(static_cast<uint8_t>(pad) ^ 0x80u);
+    for (int64_t ow = 0; ow < OW; ++ow) {
+        std::array<uint32_t, kG> word{};
+        const int64_t col = ow * SW - PW;
+        const bool fast = rows_in && col >= 0 && col + (K - 1) * DW < IW;
+        int kk = 0;
+        if (fast) {
+            for (int kh = 0; kh < K; ++kh) {
+                const TAct* const row = in + (top + kh * DH) * in_rs;
+                for (int kw = 0; kw < K; ++kw) {
+                    const TAct* const p = row + (col + kw * DW) * IC;
+                    for (int ic = 0; ic < IC; ++ic, ++kk) {
+                        const uint8_t q = static_cast<uint8_t>(p[ic]);
+                        const uint8_t b = static_cast<uint8_t>(q ^ vmask);
+                        word[static_cast<size_t>(kk >> 2)] |=
+                            static_cast<uint32_t>(b) << (8 * (kk & 3));
+                    }
+                }
+            }
+        } else {
+            for (int kh = 0; kh < K; ++kh) {
+                const int64_t ih = top + kh * DH;
+                const TAct* const row =
+                    (ih >= 0 && ih < IH) ? in + ih * in_rs : nullptr;
+                if (row == nullptr) {
+                    for (int t = 0; t < K * IC; ++t, ++kk) {
+                        word[static_cast<size_t>(kk >> 2)] |=
+                            static_cast<uint32_t>(padb) << (8 * (kk & 3));
+                    }
+                    continue;
+                }
+                for (int kw = 0; kw < K; ++kw) {
+                    const int64_t iw = col + kw * DW;
+                    if (iw < 0 || iw >= IW) {
+                        for (int ic = 0; ic < IC; ++ic, ++kk) {
+                            word[static_cast<size_t>(kk >> 2)] |=
+                                static_cast<uint32_t>(padb) << (8 * (kk & 3));
+                        }
+                        continue;
+                    }
+                    const TAct* const p = row + iw * IC;
+                    for (int ic = 0; ic < IC; ++ic, ++kk) {
+                        const uint8_t q = static_cast<uint8_t>(p[ic]);
+                        const uint8_t b = static_cast<uint8_t>(q ^ vmask);
+                        word[static_cast<size_t>(kk >> 2)] |=
+                            static_cast<uint32_t>(b) << (8 * (kk & 3));
+                    }
+                }
+            }
+        }
+
+        int64_t oc = 0;
+        for (; oc + 8 <= OC; oc += 8) {
+            __m256i acc = _mm256_setzero_si256();
+            for (int g = 0; g < kG; ++g) {
+                const __m256i va =
+                    _mm256_set1_epi32(static_cast<int>(word[static_cast<size_t>(g)]));
+                const __m256i vw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                    wpack + (static_cast<int64_t>(g) * OC + oc) * 4));
+                acc = _mm256_dpbusd_avx_epi32(acc, va, vw);
+            }
+            __m256i v = _mm256_add_epi32(
+                acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias_adj + oc)));
+            if (relu) {
+                v = _mm256_max_epi32(v, _mm256_setzero_si256());
+            }
+            const __m256 f = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(v),
+                _mm256_loadu_ps(scale + oc));
+            const __m256 fc = _mm256_min_ps(_mm256_max_ps(f, vmin), vmax);
+            __m256i q = _mm256_cvtps_epi32(fc);
+            if (zp_out != 0) {
+                q = _mm256_add_epi32(q, _mm256_set1_epi32(zp_out));
+            }
+            const __m128i i16 = _mm_packs_epi32(_mm256_castsi256_si128(q),
+                                               _mm256_extracti128_si256(q, 1));
+            const __m128i i8 = kU8Out ? _mm_packus_epi16(i16, i16)
+                                      : _mm_packs_epi16(i16, i16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(orow + ow * OC + oc), i8);
+        }
+        if (oc < OC) { // OC is a multiple of four: one four-channel group
+            __m128i acc = _mm_setzero_si128();
+            for (int g = 0; g < kG; ++g) {
+                const __m128i va =
+                    _mm_set1_epi32(static_cast<int>(word[static_cast<size_t>(g)]));
+                const __m128i vw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                    wpack + (static_cast<int64_t>(g) * OC + oc) * 4));
+                acc = _mm_dpbusd_avx_epi32(acc, va, vw);
+            }
+            __m128i v = _mm_add_epi32(
+                acc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bias_adj + oc)));
+            if (relu) {
+                v = _mm_max_epi32(v, _mm_setzero_si128());
+            }
+            const __m128 f = _mm_mul_ps(
+                _mm_cvtepi32_ps(v), _mm_loadu_ps(scale + oc));
+            const __m128 fc = _mm_min_ps(_mm_max_ps(f, vmin4), vmax4);
+            __m128i q = _mm_cvtps_epi32(fc);
+            if (zp_out != 0) {
+                q = _mm_add_epi32(q, vzp4);
+            }
+            const __m128i i16 = _mm_packs_epi32(q, q);
+            const __m128i i8 = kU8Out ? _mm_packus_epi16(i16, i16)
+                                      : _mm_packs_epi16(i16, i16);
+            const uint32_t bits = static_cast<uint32_t>(_mm_cvtsi128_si32(i8));
+            std::memcpy(orow + ow * OC + oc, &bits, 4);
+        }
+    }
+}
+#endif // AArch64 / x86 AVX-VNNI direct stem
+
+#endif // NNOPS_ARCH_AARCH64 || (NNOPS_ARCH_X86_64 && __AVXVNNI__)
 
 } // namespace nnops::kernel

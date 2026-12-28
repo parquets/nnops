@@ -893,53 +893,70 @@ i8_col_q_x86(__m256 (&sc)[NG], __m256i (&bi)[NG], __m256 (&tb)[NG], __m256 vsa, 
     }
 }
 
+/// The epilogue constants of one `mma_pack_mr_nr16_epi_i8` call, broadcast
+/// once instead of per stored row.
+struct I8EpiConsts {
+    bool tailed = false;
+    bool qdq = false;
+    bool add_tail_bias = false;
+    __m256i vlo{};
+    __m256i vzp{};
+    __m256 vfmin{};
+    __m256 vfmax{};
+    __m256 inv_qdq{};
+    __m256 qdq_zp{};
+    __m256 qdq_min{};
+    __m256 qdq_max{};
+    __m256 qdq_scale{};
+    __m256 inv_out{};
+    __m256 out_zp{};
+    __m256 out_lo{};
+    __m256 out_hi{};
+    bool hard_swish = false;
+    __m256 hs_scale{};
+    __m256 hs_three{};
+    __m256 hs_six{};
+    __m256 hs_zero{};
+};
+
 /// Eight columns of one row: bias, Relu, scale, clamp, round, offset, narrow,
 /// store — or the `live` leading bytes of it.
 template <class TOut>
 NNOPS_FORCEINLINE void
-i8_storeq_x86(TOut* dst, int live, __m256i v, __m256 vscale, __m256i vbias, __m256i vlo,
-              __m256i vzp, __m256 vfmin, __m256 vfmax, __m256 vtb,
-              const Int8EpiTail* tail) noexcept
+i8_storeq_x86(TOut* dst, int live, __m256i v, __m256 vscale, __m256i vbias,
+              const I8EpiConsts& ec, __m256 vtb) noexcept
 {
-    const bool tailed = tail != nullptr && (tail->qdq_scale > 0.0f || tail->clip);
     v = _mm256_add_epi32(v, vbias);
-    if (!tailed) {
-        v = _mm256_max_epi32(v, vlo);
+    if (!ec.tailed) {
+        v = _mm256_max_epi32(v, ec.vlo);
     }
     __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), vscale);
     __m256i q;
-    // A live tail puts the store in the value domain, the fp row pass's own
-    // arithmetic: fma into the round trip's grid, nearest-even, and the same
-    // fma into the destination's grid. A plain store stays in the f domain with
-    // the int8 row pass's round-away. The clip and relu are `out_lo`/`out_hi`,
-    // the trap on the final code — clamping the code is clamping the value.
-    if (tailed) {
-        if (tail->bias != nullptr) {
+    if (ec.tailed) {
+        if (ec.add_tail_bias) {
             f = _mm256_add_ps(f, vtb);
         }
-        if (tail->qdq_scale > 0.0f) {
-            // QuantizeLinear order: round the quotient, then add the zero
-            // point. Folding zp into the fma rounds `q + zp` and loses the
-            // fraction a large zp needs for the rounding.
-            const __m256 z = _mm256_set1_ps(static_cast<float>(tail->qdq_zp));
-            __m256 k = _mm256_round_ps(_mm256_mul_ps(f, _mm256_set1_ps(tail->inv_qdq_scale)),
+        if (ec.qdq) {
+            __m256 k = _mm256_round_ps(_mm256_mul_ps(f, ec.inv_qdq),
                                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            k = _mm256_add_ps(k, z);
-            k = _mm256_min_ps(
-                _mm256_max_ps(k, _mm256_set1_ps(static_cast<float>(tail->qdq_min))),
-                _mm256_set1_ps(static_cast<float>(tail->qdq_max)));
-            f = _mm256_mul_ps(_mm256_sub_ps(k, z), _mm256_set1_ps(tail->qdq_scale));
+            k = _mm256_add_ps(k, ec.qdq_zp);
+            k = _mm256_min_ps(_mm256_max_ps(k, ec.qdq_min), ec.qdq_max);
+            f = _mm256_mul_ps(_mm256_sub_ps(k, ec.qdq_zp), ec.qdq_scale);
         }
-        __m256 d = _mm256_round_ps(_mm256_mul_ps(f, _mm256_set1_ps(tail->inv_out_scale)),
+        if (ec.hard_swish) {
+            __m256 r6 = _mm256_add_ps(f, ec.hs_three);
+            r6 = _mm256_max_ps(r6, ec.hs_zero);
+            r6 = _mm256_min_ps(r6, ec.hs_six);
+            f = _mm256_mul_ps(_mm256_mul_ps(f, r6), ec.hs_scale);
+        }
+        __m256 d = _mm256_round_ps(_mm256_mul_ps(f, ec.inv_out),
                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        d = _mm256_add_ps(d, _mm256_set1_ps(static_cast<float>(tail->out_zp)));
-        d = _mm256_min_ps(
-            _mm256_max_ps(d, _mm256_set1_ps(static_cast<float>(tail->out_lo))),
-            _mm256_set1_ps(static_cast<float>(tail->out_hi)));
+        d = _mm256_add_ps(d, ec.out_zp);
+        d = _mm256_min_ps(_mm256_max_ps(d, ec.out_lo), ec.out_hi);
         q = _mm256_cvtps_epi32(d);
     } else {
-        f = _mm256_min_ps(_mm256_max_ps(f, vfmin), vfmax);
-        q = _mm256_add_epi32(_mm256_cvtps_epi32(f), vzp);
+        f = _mm256_min_ps(_mm256_max_ps(f, ec.vfmin), ec.vfmax);
+        q = _mm256_add_epi32(_mm256_cvtps_epi32(f), ec.vzp);
     }
     const __m128i i16 =
         _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
@@ -1016,10 +1033,34 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
     const __m256 vout = _mm256_set1_ps(out_scale);
     const __m256 vreq = _mm256_set1_ps((s_a * s_b_scalar) / out_scale);
     const float zpf = static_cast<float>(zp_out);
-    const __m256 vfmin = _mm256_set1_ps(kLo - zpf);
-    const __m256 vfmax = _mm256_set1_ps(kHi - zpf);
-    const __m256i vlo = _mm256_set1_epi32(relu ? 0 : INT32_MIN);
-    const __m256i vzp = _mm256_set1_epi32(zp_out);
+    I8EpiConsts ec;
+    ec.vfmin = _mm256_set1_ps(kLo - zpf);
+    ec.vfmax = _mm256_set1_ps(kHi - zpf);
+    ec.vlo = _mm256_set1_epi32(relu ? 0 : INT32_MIN);
+    ec.vzp = _mm256_set1_epi32(zp_out);
+    if (tail != nullptr && (tail->qdq_scale > 0.0f || tail->clip)) {
+        ec.tailed = true;
+        ec.qdq = tail->qdq_scale > 0.0f;
+        ec.add_tail_bias = tail->bias != nullptr;
+        ec.inv_out = _mm256_set1_ps(tail->inv_out_scale);
+        ec.out_zp = _mm256_set1_ps(static_cast<float>(tail->out_zp));
+        ec.out_lo = _mm256_set1_ps(static_cast<float>(tail->out_lo));
+        ec.out_hi = _mm256_set1_ps(static_cast<float>(tail->out_hi));
+        if (ec.qdq) {
+            ec.inv_qdq = _mm256_set1_ps(tail->inv_qdq_scale);
+            ec.qdq_zp = _mm256_set1_ps(static_cast<float>(tail->qdq_zp));
+            ec.qdq_min = _mm256_set1_ps(static_cast<float>(tail->qdq_min));
+            ec.qdq_max = _mm256_set1_ps(static_cast<float>(tail->qdq_max));
+            ec.qdq_scale = _mm256_set1_ps(tail->qdq_scale);
+        }
+        if (tail->hard_swish) {
+            ec.hard_swish = true;
+            ec.hs_scale = _mm256_set1_ps(tail->hard_swish_scale);
+            ec.hs_three = _mm256_set1_ps(3.0f);
+            ec.hs_six = _mm256_set1_ps(6.0f);
+            ec.hs_zero = _mm256_setzero_ps();
+        }
+    }
 
     int n = 0;
     for (; n + mma_i8_nr_max <= nc; n += mma_i8_nr_max) {
@@ -1032,10 +1073,8 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, 16);
         for (int r = 0; r < MR; ++r) {
-            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
-                                vfmax, tb[0], tail);
-            i8_storeq_x86<TOut>(row[r] + n + 8, 8, acc[r][1], sc[1], bi[1], vlo, vzp, vfmin,
-                                vfmax, tb[1], tail);
+            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], ec, tb[0]);
+            i8_storeq_x86<TOut>(row[r] + n + 8, 8, acc[r][1], sc[1], bi[1], ec, tb[1]);
         }
         B += ldb_panel;
     }
@@ -1051,10 +1090,8 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
-            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
-                                vfmax, tb[0], tail);
-            i8_storeq_x86<TOut>(row[r] + n + 8, live - 8, acc[r][1], sc[1], bi[1], vlo, vzp,
-                                vfmin, vfmax, tb[1], tail);
+            i8_storeq_x86<TOut>(row[r] + n, 8, acc[r][0], sc[0], bi[0], ec, tb[0]);
+            i8_storeq_x86<TOut>(row[r] + n + 8, live - 8, acc[r][1], sc[1], bi[1], ec, tb[1]);
         }
     } else if (live > 0) {
         // One eight-column half is all the remainder can use.
@@ -1067,8 +1104,7 @@ mma_pack_mr_nr16_epi_i8(int mr, int nc, int kc, TOut* NNOPS_RESTRICT C, int64_t 
                         col_bias ? col_bias + n : nullptr,
                         (tail != nullptr && tail->bias != nullptr) ? tail->bias + n : nullptr, live);
         for (int r = 0; r < MR; ++r) {
-            i8_storeq_x86<TOut>(row[r] + n, live, acc[r][0], sc[0], bi[0], vlo, vzp, vfmin,
-                                vfmax, tb[0], tail);
+            i8_storeq_x86<TOut>(row[r] + n, live, acc[r][0], sc[0], bi[0], ec, tb[0]);
         }
     }
 }

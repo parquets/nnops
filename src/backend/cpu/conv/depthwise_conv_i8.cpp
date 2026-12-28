@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 namespace nnops::backend::cpu {
@@ -55,6 +56,124 @@ inline float old_value(const OutT* p, float out_scale, float out_zero) noexcept
     } else {
         return (static_cast<float>(*p) - out_zero) * out_scale;
     }
+}
+
+/// The per-block store inputs for the specialized vector epilogue loop.
+template <typename OutT> struct DwI8StoreRowArgs {
+    int64_t rows_here = 0;
+    int64_t ow0 = 0;
+    int64_t ow_end = 0;
+    OutT* out_rows = nullptr;
+    int64_t out_row_stride = 0;
+    int64_t C = 0;
+    int64_t c0 = 0;
+    const int32_t* tile = nullptr;
+    int64_t tile_cols = 0;
+    v_f32x8 vscale{};
+    v_f32x8 vbias{};
+    const nnops::Epilogue* ep = nullptr;
+    float inv_out_scale = 0.0f;
+    float out_zero = 0.0f;
+};
+
+/// Full-block vector store with the epilogue stages fixed at compile time.
+/// The generic loop branched on every stage and reloaded its constants per
+/// pixel; this path hoists the scale/bias vectors and every epilogue constant
+/// out of the row and column loops. Arithmetic is operation-for-operation
+/// identical to apply_epilogue_vec + dw_i8_requant_store8.
+template <typename OutT, bool kFpOut, bool kQdq, bool kClip,
+          nnops::EpilogueActivateType kAct>
+inline void dw_i8_store_full_rows(const DwI8StoreRowArgs<OutT>& a) noexcept
+{
+    const nnops::Epilogue& ep = *a.ep;
+    const v_f32x8 vzero = v_set1_f32x8(0.0f);
+    v_f32x8 vqinv{}, vqz{}, vqmin{}, vqmax{}, vqscale{};
+    if constexpr (kQdq) {
+        vqinv = v_set1_f32x8(1.0f / ep.qdq_scale);
+        vqz = v_set1_f32x8(static_cast<float>(ep.qdq_zero_point));
+        vqmin = v_set1_f32x8(static_cast<float>(ep.qdq_min));
+        vqmax = v_set1_f32x8(static_cast<float>(ep.qdq_max));
+        vqscale = v_set1_f32x8(ep.qdq_scale);
+    }
+    v_f32x8 vlo{}, vhi{};
+    if constexpr (kClip) {
+        vlo = v_set1_f32x8(ep.min_clip);
+        vhi = v_set1_f32x8(ep.max_clip);
+    }
+    const v_f32x8 vsix = v_set1_f32x8(6.0f);
+    const v_f32x8 vthree = v_set1_f32x8(3.0f);
+    const v_f32x8 vhs_scale = v_set1_f32x8(ep.beta / 6.0f);
+    for (int64_t r = 0; r < a.rows_here; ++r) {
+        OutT* const orow = a.out_rows + r * a.out_row_stride;
+        const int32_t* const trow = a.tile + r * a.tile_cols * k::kDwI8Lanes;
+        for (int64_t ow = a.ow0; ow < a.ow_end; ++ow) {
+            const int32_t* const tptr = trow + (ow - a.ow0) * k::kDwI8Lanes;
+            OutT* const dst = orow + ow * a.C + a.c0;
+            v_f32x8 v = k::dw_i8_dequant8_v(tptr, a.vscale, a.vbias);
+            if constexpr (kQdq) {
+                v = v_add(v_round_even(v_mul(v, vqinv)), vqz);
+                v = v_min(v_max(v, vqmin), vqmax);
+                v = v_mul(v_sub(v, vqz), vqscale);
+            }
+            if constexpr (kClip) {
+                v = v_min(v_max(v, vlo), vhi);
+            }
+            if constexpr (kAct == nnops::EpilogueActivateType::Relu) {
+                v = v_relu(v, vzero);
+            } else if constexpr (kAct == nnops::EpilogueActivateType::Relu6) {
+                v = v_min(v_max(v, vzero), vsix);
+            } else if constexpr (kAct == nnops::EpilogueActivateType::HardSwish) {
+                v = v_hard_swish(v, vzero, vthree, vsix, vhs_scale);
+            }
+            if constexpr (kFpOut) {
+                v_store_f32(dst, v);
+            } else {
+                k::dw_i8_requant_store8<OutT>(dst, v, a.inv_out_scale, a.out_zero);
+            }
+        }
+    }
+}
+
+template <typename OutT, bool kFpOut, bool kQdq, bool kClip>
+inline bool dw_i8_store_by_act(nnops::EpilogueActivateType act,
+                               const DwI8StoreRowArgs<OutT>& a) noexcept
+{
+    switch (act) {
+    case nnops::EpilogueActivateType::None:
+        dw_i8_store_full_rows<OutT, kFpOut, kQdq, kClip,
+                              nnops::EpilogueActivateType::None>(a);
+        return true;
+    case nnops::EpilogueActivateType::Relu:
+        dw_i8_store_full_rows<OutT, kFpOut, kQdq, kClip,
+                              nnops::EpilogueActivateType::Relu>(a);
+        return true;
+    case nnops::EpilogueActivateType::Relu6:
+        dw_i8_store_full_rows<OutT, kFpOut, kQdq, kClip,
+                              nnops::EpilogueActivateType::Relu6>(a);
+        return true;
+    case nnops::EpilogueActivateType::HardSwish:
+        dw_i8_store_full_rows<OutT, kFpOut, kQdq, kClip,
+                              nnops::EpilogueActivateType::HardSwish>(a);
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Dispatch to the compile-time-epilogue store; false leaves the generic loop.
+template <typename OutT, bool kFpOut>
+inline bool dw_i8_store_specialized(const DwI8StoreRowArgs<OutT>& a) noexcept
+{
+    const nnops::Epilogue& ep = *a.ep;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const bool qdq = ep.qdq_scale > 0.0f;
+    const bool clip = ep.min_clip > -kInf || ep.max_clip < kInf;
+    if (qdq) {
+        return clip ? dw_i8_store_by_act<OutT, kFpOut, true, true>(ep.type, a)
+                    : dw_i8_store_by_act<OutT, kFpOut, true, false>(ep.type, a);
+    }
+    return clip ? dw_i8_store_by_act<OutT, kFpOut, false, true>(ep.type, a)
+                : dw_i8_store_by_act<OutT, kFpOut, false, false>(ep.type, a);
 }
 
 template <typename InT, typename WT, typename OutT>
@@ -174,11 +293,13 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
             // alongside it and the fast mode is taken only if every live
             // centered value fits s8.
             alignas(32) int16_t wc16[k::kMaxQuantTaps * kBlk];
-#if defined(NNOPS_ARCH_AARCH64)
-            alignas(32) int8_t wc8[k::kMaxQuantTaps * kBlk];
-            int32_t wsum[kBlk] = {};
+#if defined(NNOPS_ARCH_AARCH64) || (defined(NNOPS_ARCH_X86_64) && defined(__AVX2__))
             bool fast_ok = true;
             bool paired = true;
+            int32_t wsum[kBlk] = {};
+#endif
+#if defined(NNOPS_ARCH_AARCH64)
+            alignas(32) int8_t wc8[k::kMaxQuantTaps * kBlk];
 #endif
             for (int64_t t = 0; t < taps; ++t) {
                 for (int64_t l = 0; l < kBlk; ++l) {
@@ -188,8 +309,10 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
                         const int32_t v =
                             static_cast<int32_t>(w_blk[t * C + l]) - wz;
                         cw = static_cast<int16_t>(v);
-#if defined(NNOPS_ARCH_AARCH64)
+#if defined(NNOPS_ARCH_AARCH64) || (defined(NNOPS_ARCH_X86_64) && defined(__AVX2__))
                         wsum[l] += v;
+#endif
+#if defined(NNOPS_ARCH_AARCH64)
                         if (v < -128 || v > 127) {
                             fast_ok = false;
                         }
@@ -209,7 +332,7 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
             }
 
             int32_t corr[kBlk] = {};
-#if defined(NNOPS_ARCH_AARCH64)
+#if defined(NNOPS_ARCH_AARCH64) || (defined(NNOPS_ARCH_X86_64) && defined(__AVX2__))
             // Fast mode centers a u8 activation by 128 (XOR 0x80) and an s8
             // activation by 0; move the remaining zero-point difference into a
             // per-channel integer correction seeded into the accumulator.
@@ -285,6 +408,26 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
             }
 
             const bool vec_epi = epilogue_vector_exact(attrs.epilogue);
+            if (full && !pre_act && !add_to && vec_epi) {
+                DwI8StoreRowArgs<OutT> sa{};
+                sa.rows_here = rows_here;
+                sa.ow0 = pc.ow0;
+                sa.ow_end = pc.ow_end;
+                sa.out_rows = out_rows;
+                sa.out_row_stride = p.out_row_stride;
+                sa.C = C;
+                sa.c0 = c0;
+                sa.tile = tile;
+                sa.tile_cols = tile_cols;
+                sa.vscale = v_load(fscale);
+                sa.vbias = v_load(fbias);
+                sa.ep = &attrs.epilogue;
+                sa.inv_out_scale = inv_out_scale;
+                sa.out_zero = out_zero;
+                if (dw_i8_store_specialized<OutT, kFpOut>(sa)) {
+                    continue;
+                }
+            }
             for (int64_t r = 0; r < rows_here; ++r) {
                 OutT* const orow = out_rows + r * p.out_row_stride;
                 const int32_t* const trow = tile + r * tile_cols * kBlk;
@@ -300,10 +443,8 @@ Status dwconv_quant_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
                             if constexpr (kFpOut) {
                                 v_store_f32(dst, e);
                             } else {
-                                alignas(32) float buf[kBlk];
-                                v_store(buf, e);
-                                k::quant_kernel::requantize_8<OutT>(dst, buf, inv_out_scale,
-                                                                    out_zero);
+                                k::dw_i8_requant_store8<OutT>(dst, e, inv_out_scale,
+                                                              out_zero);
                             }
                         } else {
                             alignas(32) float buf[kBlk];
