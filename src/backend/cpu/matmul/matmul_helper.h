@@ -925,9 +925,9 @@ struct MatMulPackedB {
 /// A float blob is cut into k segments of `seg` rows (a divisor of K), so one
 /// segment's panels sit contiguously at the per-call pack's stride — that is
 /// what lets the tile walk hand a whole N block to one microkernel call. The
-/// matmul routes want that; a consumer with its own whole-K panel walk (the
-/// recurrent driver's projection, Conv3D's implicit GEMM) passes
-/// @p segmented = false for the older [panel][K] layout.
+/// matmul routes and Conv3D's prepacked filter use that segmented layout; a
+/// consumer with its own whole-K panel walk (the recurrent driver's
+/// projection) passes @p segmented = false for the older [panel][K] layout.
 MatMulPackedB matmul_packed_b_geom(int64_t N, int64_t K, DataType dtype,
                                    bool segmented = true) noexcept;
 

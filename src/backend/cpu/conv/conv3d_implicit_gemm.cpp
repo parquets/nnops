@@ -412,12 +412,15 @@ Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group
         g.group_elems = kdim * oc_per_group;
     } else {
         const MatMulPackedB mb = matmul_packed_b_geom(oc_per_group, kdim, weight_dtype,
-                                           /*segmented=*/false);
+                                           /*segmented=*/true);
         if (!mb.ok()) {
             return g;
         }
         // Each group's sub-blob is a whole numel on its own, so the next group
-        // starts at a descriptor boundary.
+        // starts at a descriptor boundary. Use MatMul's segmented float layout:
+        // the group's view is handed to MatMul, whose PackedB reader decodes
+        // that layout, and a whole-K [panel][K] blob is only equivalent while
+        // there is one panel.
         g.group_elems = ((mb.total + oc_per_group - 1) / oc_per_group) * oc_per_group;
     }
     g.groups = groups;
@@ -522,7 +525,7 @@ void conv3d_packed_weight_pack(const Conv3DAttributes& attrs, const TensorView& 
                        blob + gi * g.group_elems * esz, (g.group_elems / OCG) * esz,
                        sme ? TensorLayout::PackedBSme : TensorLayout::PackedB);
         matmul_packed_b_pack(raw, dst, /*transpose_b=*/false, ctx,
-                             /*segmented=*/false);
+                             /*segmented=*/true);
     }
 }
 

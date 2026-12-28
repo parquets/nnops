@@ -487,6 +487,21 @@ NNOPS_TEST(conv3d_prepacked_filter) {
                 /*residual=*/true, false, /*pitch_out=*/true, /*packed=*/true);
 }
 
+NNOPS_TEST(conv3d_prepacked_wide_filter) {
+    // More output channels than one RHS panel (>16 on x86-64) and more than one
+    // K block: the prepacked blob spans several panels and k segments, which
+    // the whole-K packed layout used to misread once MatMul decoded it.
+    Conv3DAttributes k3;
+    k3.kernel_size = {3, 3, 3};
+    k3.padding = {1, 1, 1};
+    test_vs_ref({1, 6, 2, 2, 2}, {3, 3, 3, 6, 17}, k3, /*has_bias=*/true, false,
+                false, false, /*packed=*/true);
+    test_vs_ref({1, 16, 3, 3, 3}, {3, 3, 3, 16, 32}, k3, /*has_bias=*/true, false,
+                false, false, /*packed=*/true);
+    test_vs_ref({1, 16, 3, 3, 3}, {3, 3, 3, 16, 64}, k3, /*has_bias=*/true, false,
+                false, false, /*packed=*/true);
+}
+
 NNOPS_TEST(conv3d_f16) {
     using half = nnops::backend::cpu::half;
 
