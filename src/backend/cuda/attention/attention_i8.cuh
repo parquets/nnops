@@ -321,6 +321,53 @@ __global__ void attention_v_prep_kernel(P p, T* out)
     }
 }
 
+/// The vectorized twin of `attention_v_prep_kernel` for a 16-bit query: 16
+/// elements a thread from one 16 B s8 load, 256 threads a block over
+/// `rows_per_block` rows. One block a row with one element a thread was 4096
+/// blocks of 128 threads at Sk=512 — ~16 us for 0.5 MB, all scheduling and
+/// per-element conversion.
+template <class P>
+__global__ void attention_v_prep_half_kernel(P p, __half* out, int64_t rows, int rows_per_block)
+{
+    const int chunks = static_cast<int>(p.Dv) >> 4;
+    const int rloc = static_cast<int>(threadIdx.x) / chunks;
+    if (rloc >= rows_per_block) {
+        return;
+    }
+    const int c = (static_cast<int>(threadIdx.x) - rloc * chunks) << 4;
+    const int64_t row = int64_t(blockIdx.x) * rows_per_block + rloc;
+    if (row >= rows) {
+        return;
+    }
+    const int64_t bh = row / p.Sk;
+    const int64_t j = row - bh * p.Sk;
+    const int64_t b = bh / p.Hkv;
+    const int64_t hkv = bh - b * p.Hkv;
+    const int8_t* const src = v_row(p, b, hkv, j);
+    const float vs = kv_scale_at(p.vscale, p.vscale_per_token, b, hkv, j, p.Hkv, p.Sk);
+    __half* const dst = out + row * p.Dv + c;
+    uint4* const d4 = reinterpret_cast<uint4*>(dst);
+    if (src == nullptr) {
+        d4[0] = make_uint4(0u, 0u, 0u, 0u);
+        d4[1] = make_uint4(0u, 0u, 0u, 0u);
+    } else if ((reinterpret_cast<uintptr_t>(src + c) & 15u) == 0) {
+        const int4 raw = *reinterpret_cast<const int4*>(src + c);
+        const int8_t* const xb = reinterpret_cast<const int8_t*>(&raw);
+        __half2 h[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            h[i] = __floats2half2_rn(float(xb[2 * i]) * vs, float(xb[2 * i + 1]) * vs);
+        }
+        d4[0] = *reinterpret_cast<const uint4*>(&h[0]);
+        d4[1] = *reinterpret_cast<const uint4*>(&h[4]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            dst[i] = __float2half_rn(float(src[c + i]) * vs);
+        }
+    }
+}
+
 /// The value run turned over once per call into `[column][key]`, the pose the
 /// integer B fragment reads, zero-padded to a 32-key row stride. One block a
 /// (32-key, all-column) tile turns it through shared: 16 B read a row, 16 B

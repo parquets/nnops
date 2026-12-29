@@ -407,9 +407,51 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
         // score (the FFMA tile's softmax sees `acc*scale + bias`), so the scale
         // cannot be factored out of the max and every score takes the fma.
         const bool full = j0 + kBlockN <= jfull_w && j0 >= lofull_w;
+        // The plain path (no keep mask, no softcap) keeps the shortcuts below;
+        // softcap and keep need every score transformed and gathered, so they
+        // take the general branch and carry scores in log2 units afterwards.
+        const bool plain = !p.softcap_on && !p.has_keep;
+        const bool log2_scores = p.has_bias || !plain;
         float mx0 = kNegInf, mx1 = kNegInf;
         const int jc0 = static_cast<int>(j0) + 2 * (lane & 3);
-        if (p.has_bias) {
+        if (!plain) {
+            const int64_t qi0 = i0 + row0;
+            const int64_t qi1 = i0 + row1;
+            const T* const bb = p.bias + b * p.bias_b + h * p.bias_h;
+            const int64_t br0 = qi0 * p.bias_row;
+            const int64_t br1 = qi1 * p.bias_row;
+            const int64_t kb0 = b * p.keep_b + qi0 * p.keep_row;
+            const int64_t kb1 = b * p.keep_b + qi1 * p.keep_row;
+            const float filter_l2 = p.filter * kLog2e;
+            auto finish = [&](float v, bool live, int hi, int lo, int64_t qi, int64_t kb,
+                              int64_t br, int jc) -> float {
+                float nat = v * p.scale;
+                if (p.softcap_on) {
+                    nat = p.softcap * tanhf(nat / p.softcap);
+                }
+                float lv = nat * kLog2e;
+                if (!(live && attention_key_visible(jc, hi, lo, sink_n))) {
+                    return kNegInf;
+                }
+                if (p.has_keep && p.keep[kb + jc] == 0) {
+                    lv = filter_l2;
+                }
+                if (p.has_bias) {
+                    lv += s_load(bb + br + jc) * kLog2e;
+                }
+                return lv;
+            };
+#pragma unroll
+            for (int t = 0; t < kScoreNt; ++t) {
+                const int jc = jc0 + 8 * t;
+                s[t][0] = finish(s[t][0], live0, hi0, lo0, qi0, kb0, br0, jc);
+                s[t][1] = finish(s[t][1], live0, hi0, lo0, qi0, kb0, br0, jc + 1);
+                s[t][2] = finish(s[t][2], live1, hi1, lo1, qi1, kb1, br1, jc);
+                s[t][3] = finish(s[t][3], live1, hi1, lo1, qi1, kb1, br1, jc + 1);
+                mx0 = fmaxf(mx0, fmaxf(s[t][0], s[t][1]));
+                mx1 = fmaxf(mx1, fmaxf(s[t][2], s[t][3]));
+            }
+        } else if (p.has_bias) {
             const T* const bb = p.bias + b * p.bias_b + h * p.bias_h;
             const int64_t br0 = (i0 + row0) * p.bias_row;
             const int64_t br1 = (i0 + row1) * p.bias_row;
@@ -489,7 +531,7 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
         const bool ok1 = mn1 != kNegInf;
 
         float sum0 = 0.0f, sum1 = 0.0f;
-        if (p.has_bias && full) {
+        if (log2_scores && full && plain) {
             // Every row of this warp has a finite max, so the empty-row guard
             // selects nothing: same shortcut as the no-bias full chunk.
 #pragma unroll
@@ -501,8 +543,8 @@ __global__ void __launch_bounds__(kThreads, kBlocks) attention_kernel(AttnParams
                 sum0 += s[t][0] + s[t][1];
                 sum1 += s[t][2] + s[t][3];
             }
-        } else if (p.has_bias) {
-            // The bias path already holds the score in log2 units (fma above).
+        } else if (log2_scores) {
+            // The bias/general paths already hold the score in log2 units.
 #pragma unroll
             for (int t = 0; t < kScoreNt; ++t) {
                 s[t][0] = ok0 ? ex2(s[t][0] - mn0) : 0.0f;

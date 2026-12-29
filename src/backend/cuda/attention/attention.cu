@@ -161,8 +161,8 @@ inline bool tc_eligible(const AttnParams<T, KV8>& p)
     } else {
         const int mode = ::nnops::detail::cuda_attn_tc.load(std::memory_order_relaxed);
         const int fast = ::nnops::detail::cuda_attn_blocked.load(std::memory_order_relaxed);
-        return mode != 0 && fast != 0 && !p.has_keep && !p.softcap_on &&
-               p.Dqk <= 192 && (p.Dqk % 32) == 0 && (p.Dv % 32) == 0 && p.Dv <= 128;
+        return mode != 0 && fast != 0 && p.Dqk <= 192 && (p.Dqk % 32) == 0 &&
+               (p.Dv % 32) == 0 && p.Dv <= 128;
     }
 }
 
@@ -311,9 +311,25 @@ inline bool launch_i8(AttnParams<T, true> p, cudaStream_t stream)
                 <<<pgrid, 128, 0, stream>>>(p, static_cast<int8_t*>(ws.ptr), skt);
         } else {
             p.vprep = ws.ptr;
-            const dim3 pgrid(static_cast<unsigned>(p.B * p.Hkv * p.Sk));
-            i8::attention_v_prep_kernel<T, AttnParams<T, true>>
-                <<<pgrid, 128, 0, stream>>>(p, static_cast<T*>(ws.ptr));
+            const int64_t rows = int64_t(p.B) * p.Hkv * p.Sk;
+            const int64_t chunks = p.Dv / 16;
+            if constexpr (std::is_same_v<T, __half>) {
+                if (p.Dv % 16 == 0 && chunks >= 1 && chunks <= 256) {
+                    const int rpb = static_cast<int>(256 / chunks);
+                    const int64_t nb = (rows + rpb - 1) / rpb;
+                    const unsigned blocks = static_cast<unsigned>(nb);
+                    i8::attention_v_prep_half_kernel<AttnParams<T, true>>
+                        <<<blocks, 256, 0, stream>>>(p, static_cast<__half*>(ws.ptr), rows, rpb);
+                } else {
+                    const dim3 pgrid(static_cast<unsigned>(rows));
+                    i8::attention_v_prep_kernel<T, AttnParams<T, true>>
+                        <<<pgrid, 128, 0, stream>>>(p, static_cast<T*>(ws.ptr));
+                }
+            } else {
+                const dim3 pgrid(static_cast<unsigned>(rows));
+                i8::attention_v_prep_kernel<T, AttnParams<T, true>>
+                    <<<pgrid, 128, 0, stream>>>(p, static_cast<T*>(ws.ptr));
+            }
         }
         if (cudaGetLastError() != cudaSuccess) {
             detail::gemm_workspace_free(ws, stream);
@@ -454,14 +470,15 @@ inline bool mla_eligible(const AttnParams<T, false>& p)
 /// at one CTA a multiprocessor, so the DeepSeek shape offers eight blocks on
 /// this part and the run is the only other axis to spread over.
 ///
-/// The target is one full wave, and an *under*-filled one: every head group of
-/// a step reads the same latent run, so blocks resident together share it
-/// through L2, while one block over the wave line costs a whole second round of
-/// the slowest block. Measured on the 4096-token decode, eight head groups
-/// (DeepSeek's 128 heads): four splits, 32 blocks, 0.16 ms; five splits, 40
-/// blocks — two over 38 SMs — 0.22 ms; eight splits 0.19. One head group reads
-/// 0.084 ms at sixteen splits, 0.097 at thirty-two, so the run-axis split stops
-/// at sixteen.
+/// The target is one full wave: every head group of a step reads the same
+/// latent run, so blocks resident together share it through L2, while one block
+/// over the wave line costs a whole second round of the slowest block. Eight
+/// head groups (DeepSeek's 128 heads) take four splits = 32 blocks. One head
+/// group (H=16) takes up to 32 splits: at 4096 keys each split is 128 keys, the
+/// same four-tile span and the same total tile count as sixteen splits, but it
+/// puts 32 of the 38 SMs to work instead of 16. The earlier sixteen cap was
+/// priced against the serial merge pass; the merge now carries the row and the
+/// column chunk in its grid, so the extra split is a net win.
 inline int mla_decode_splits(int64_t blocks, int64_t sk)
 {
     const int forced = ::nnops::detail::cuda_attn_split.load(std::memory_order_relaxed);
@@ -472,7 +489,7 @@ inline int mla_decode_splits(int64_t blocks, int64_t sk)
         splits = static_cast<int>(device_sm_count_or_one() / blocks);
     }
     splits = static_cast<int>(std::min<int64_t>(splits, std::max<int64_t>(1, sk / (4 * mla::kBlockN))));
-    return std::max(1, std::min(splits, 16));
+    return std::max(1, std::min(splits, 32));
 }
 
 /// Launch the absorbed-MLA tile (and the split merge when the run was cut).
@@ -521,7 +538,9 @@ inline bool launch_mla(const AttnParams<T, false>& p, cudaStream_t stream)
         ok = cudaGetLastError() == cudaSuccess;
     }
     if (ok && splits > 1) {
-        const dim3 mgrid(static_cast<unsigned>(p.H / mla::kRows), static_cast<unsigned>(p.B),
+        const unsigned chunks =
+            static_cast<unsigned>((p.Dv + mla::kMergeThreads - 1) / mla::kMergeThreads);
+        const dim3 mgrid(static_cast<unsigned>(p.H) * chunks, static_cast<unsigned>(p.B),
                          static_cast<unsigned>(p.Sq));
         mla::attention_mla_merge_kernel<T><<<mgrid, mla::kMergeThreads, 0, stream>>>(p, s);
         ok = cudaGetLastError() == cudaSuccess;

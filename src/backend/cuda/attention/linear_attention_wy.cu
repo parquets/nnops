@@ -75,11 +75,19 @@ constexpr int kSStride = kDk + kPad; ///< S^T is [kDv][kDk + 8]
 constexpr int kXStride = kC + kPad;  ///< X^T is [kDv][kC + 8]
 constexpr int kPStride = kDk + kPad; ///< a chunk panel is [kC][kDk + 8]
 
-constexpr int kSmemHalfs = kDv * kSStride + 2 * kC * kPStride + kDv * kXStride;
+template <int kParts>
+constexpr int wy_smem_halfs()
+{
+    static_assert(kDv % kParts == 0, "value split");
+    constexpr int kDvP = kDv / kParts;
+    static_assert(kDvP % 64 == 0, "kernel 2's 64-column products");
+    return kDvP * kSStride + 2 * kC * kPStride + kDvP * kXStride;
+}
+constexpr int kSmemHalfs = wy_smem_halfs<1>();
 
-/// Kernel 1's shared block: the two gated key panels, the solved matrix, one
+/// Kernel 1's shared block: the two gated key panels (the ke slot also holds the
+/// solver's half-panel scratch after the W RHS is read), the solved matrix, one
 /// f32 right-hand-side block and the chunk's betas.
-constexpr int kPanelHalfs = 2 * kC * kPStride;
 constexpr int kPanelFloats = kC * kC + kC * kDk + kC;
 
 /// Conv taps the fused panel kernel carries in registers; a wider kernel takes
@@ -196,30 +204,128 @@ __device__ __forceinline__ void tap_preload(float (&win)[T], const __half* base,
     }
 }
 
-/// The forward substitution's body: D[r] = X[r] - sum_{s<r} M[r][s] D[s], one
-/// thread to a column. Column j never reads another column, so the row sweep
-/// needs no barrier.
-__device__ __forceinline__ void solve_column(float* x, const float* m, int col)
+/// Blocked forward substitution on the tensor cores: split the 64 rows into
+/// four 16-row blocks. Diagonal blocks stay scalar (a column a thread, 120
+/// MACs); the strictly lower block products M_ij X_j are m16n8k16 mma over
+/// half panels (M and an already-solved X block rounded to f16), accumulated in
+/// f32 and subtracted from the next block's right-hand side. The old one-pass
+/// column sweep was 78% of kernel 1: 114M instructions at 0.9% tensor use.
+constexpr int kSolveBlock = 16;
+constexpr int kSolveBlocks = kC / kSolveBlock;
+constexpr int kMPanelStride = kSolveBlock + 8; ///< skew for ldmatrix rows
+constexpr int kMhHalfs =
+    (kSolveBlocks * (kSolveBlocks - 1) / 2) * kSolveBlock * kMPanelStride;
+constexpr int kXhHalfs = kSolveBlock * kPStride;
+/// Two half terms (hi + lo) per value: one half is 11 bits, the pair ~22, so the
+/// block products keep f32 accuracy (the tests' 5e-4 abs bound rejects plain
+/// half panels).
+constexpr int kSolveHalfs = 2 * kMhHalfs + 2 * kXhHalfs;
+constexpr int kMhLoOffset = kMhHalfs;
+constexpr int kXhHiOffset = 2 * kMhHalfs;
+constexpr int kXhLoOffset = kXhHiOffset + kXhHalfs;
+static_assert(kSolveHalfs >= kC * kPStride, "ke panel fits in the solver scratch");
+constexpr int kPanelHalfs = kSolveHalfs + kC * kPStride;
+
+__device__ __forceinline__ int m_block_pair(int i, int j) { return i * (i - 1) / 2 + j; }
+
+/// Pack the strictly lower 16x16 blocks of M (f32) into hi+lo half panels for
+/// the A operand of the block products.
+__device__ __forceinline__ void build_m_half(__half* mh_hi, __half* mh_lo, const float* mf,
+                                             int tid)
 {
-    for (int r = 0; r < kC; ++r) {
-        const float* mr = m + r * kC;
-        float a[8] = {};
-        int s = 0;
-        for (; s + 8 <= r; s += 8) {
-            float v[8];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                v[k] = x[(s + k) * kDk + col];
-            }
+    for (int i = 1; i < kSolveBlocks; ++i) {
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                a[k] = fmaf(mr[s + k], v[k], a[k]);
+        for (int j = 0; j < i; ++j) {
+            const int off = m_block_pair(i, j) * kSolveBlock * kMPanelStride;
+            __half* const bhi = mh_hi + off;
+            __half* const blo = mh_lo + off;
+            for (int e = tid; e < kSolveBlock * kSolveBlock; e += kThreads) {
+                const int r = e >> 4;
+                const int s = e & 15;
+                const float v = mf[(kSolveBlock * i + r) * kC + kSolveBlock * j + s];
+                const __half hi = __float2half_rn(v);
+                const int o = r * kMPanelStride + s;
+                bhi[o] = hi;
+                blo[o] = __float2half_rn(v - __half2float(hi));
             }
         }
-        for (; s < r; ++s) {
-            a[0] = fmaf(mr[s], x[s * kDk + col], a[0]);
+    }
+}
+
+/// In-place blocked solve of (I + M) X = RHS. `xf` holds the RHS and receives X;
+/// `mh_hi`/`mh_lo` are the hi+lo half panels of M's strictly lower blocks and
+/// `xh_hi`/`xh_lo` hold the block just solved. Each solved block is pushed into
+/// every still-future block at once, so only one X block is live and the
+/// products use Ah*Bh + Al*Bh + Ah*Bl (a single half panel misses the tests'
+/// 5e-4 bound). A warp owns 32 columns end to end, so the sweep only needs
+/// warp syncs; the block-wide barrier is the caller's after build_m_half.
+__device__ __forceinline__ void solve_blocked(float* xf, const float* mf, const __half* mh_hi,
+                                              const __half* mh_lo, __half* xh_hi, __half* xh_lo,
+                                              int tid, int warp, int lane)
+{
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int cpair = 2 * (lane & 3);
+    for (int j = 0; j < kSolveBlocks; ++j) {
+        const int b0 = j * kSolveBlock;
+        // Diagonal 16x16 block: one column a thread.
+        const int col = tid;
+#pragma unroll
+        for (int r = 0; r < kSolveBlock; ++r) {
+            const int R = b0 + r;
+            const float* const mr = mf + R * kC + b0;
+            float a = 0.0f;
+#pragma unroll
+            for (int s = 0; s < r; ++s) {
+                a = fmaf(mr[s], xf[(b0 + s) * kDk + col], a);
+            }
+            const float x = xf[R * kDk + col] - a;
+            xf[R * kDk + col] = x;
+            const __half hi = __float2half_rn(x);
+            const int o = r * kPStride + col;
+            xh_hi[o] = hi;
+            xh_lo[o] = __float2half_rn(x - __half2float(hi));
         }
-        x[r * kDk + col] -= ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+        if (j + 1 == kSolveBlocks) {
+            break;
+        }
+        __syncwarp(); ///< this warp's columns of the solved block are complete
+        // The solved block as the B operand, shared by every target block.
+        uint32_t bfh[2][4], bfl[2][4];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            ld_b_t(xh_hi, kPStride, 0, warp * 32 + g * 16, lane, bfh[g]);
+            ld_b_t(xh_lo, kPStride, 0, warp * 32 + g * 16, lane, bfl[g]);
+        }
+        for (int i = j + 1; i < kSolveBlocks; ++i) {
+            const int off = m_block_pair(i, j) * kSolveBlock * kMPanelStride;
+            uint32_t afh[4], afl[4];
+            ld_a(mh_hi + off, kMPanelStride, 0, 0, lane, afh);
+            ld_a(mh_lo + off, kMPanelStride, 0, 0, lane, afl);
+            float acc[4][4] = {};
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                mma_h(acc[2 * g], afh, bfh[g][0], bfh[g][1]);
+                mma_h(acc[2 * g], afl, bfh[g][0], bfh[g][1]);
+                mma_h(acc[2 * g], afh, bfl[g][0], bfl[g][1]);
+                mma_h(acc[2 * g + 1], afh, bfh[g][2], bfh[g][3]);
+                mma_h(acc[2 * g + 1], afl, bfh[g][2], bfh[g][3]);
+                mma_h(acc[2 * g + 1], afh, bfl[g][2], bfl[g][3]);
+            }
+            const int bi = i * kSolveBlock;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int c = warp * 32 + 8 * t + cpair;
+                float* const row0p = xf + (bi + r0) * kDk + c;
+                float* const row1p = xf + (bi + r1) * kDk + c;
+                row0p[0] -= acc[t][0];
+                row0p[1] -= acc[t][1];
+                row1p[0] -= acc[t][2];
+                row1p[1] -= acc[t][3];
+            }
+        }
+        __syncwarp(); ///< the next diagonal sweep reads this warp's columns
     }
 }
 
@@ -242,7 +348,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_panels_kernel(LaPanelsParams p
 {
     extern __shared__ __half hsmem[];
     __half* const ke = hsmem;                              // [kC][kPStride]
-    __half* const ka = ke + kC * kPStride;                 // [kC][kPStride]
+    __half* const ka = hsmem + kSolveHalfs;                // [kC][kPStride]
     float* const mf = reinterpret_cast<float*>(ka + kC * kPStride); // [kC][kC]
     float* const xf = mf + kC * kC;                        // [kC][kDk]
     float* const bt = xf + kC * kDk;                       // [kC]
@@ -392,7 +498,15 @@ __global__ void __launch_bounds__(kThreads) la_wy_panels_kernel(LaPanelsParams p
     for (int row = 0; row < kC; ++row) {
         xf[row * kDk + tid] = bt[row] * __half2float(ke[row * kPStride + tid]);
     }
-    solve_column(xf, mf, tid);
+    __syncthreads(); ///< the ke panel is dead; its space is the solve scratch
+    __half* const solver = ke;
+    __half* const mh_hi = solver;
+    __half* const mh_lo = solver + kMhLoOffset;
+    __half* const xh_hi = solver + kXhHiOffset;
+    __half* const xh_lo = solver + kXhLoOffset;
+    build_m_half(mh_hi, mh_lo, mf, tid);
+    __syncthreads();
+    solve_blocked(xf, mf, mh_hi, mh_lo, xh_hi, xh_lo, tid, warp, lane);
     for (int row = 0; row < kC; ++row) {
         wg[row * kDk + tid] = __float2half_rn(xf[row * kDk + tid]);
     }
@@ -414,7 +528,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_panels_kernel(LaPanelsParams p
             xf[(r0 + j) * kDk + tid] = bt[r0 + j] * f;
         }
     }
-    solve_column(xf, mf, tid);
+    solve_blocked(xf, mf, mh_hi, mh_lo, xh_hi, xh_lo, tid, warp, lane);
     for (int row = 0; row < kC; ++row) {
         ug[row * kDk + tid] = __float2half_rn(xf[row * kDk + tid]);
     }
@@ -429,18 +543,29 @@ __global__ void __launch_bounds__(kThreads) la_wy_panels_kernel(LaPanelsParams p
 
 namespace {
 
+/// Kernel 2, optionally cut across its value width: `kParts = 2` gives each
+/// block one 64-column half of the state, readout and X, doubling the grid for
+/// heads few enough that one block a head leaves the multiprocessors idle. The
+/// columns are independent (every product is per value column), so the split
+/// costs only the repeated panel staging.
+template <int kParts>
 __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
 {
+    constexpr int kDvP = kDv / kParts;
+    constexpr int kDvChunks = kDvP / 64;
     extern __shared__ __half smem[];
-    __half* const sT = smem;                        // S^T [kDv][kSStride]
-    __half* const qe = sT + kDv * kSStride;         // Qe  [kC][kPStride]
+    __half* const sT = smem;                        // S^T [kDvP][kSStride]
+    __half* const qe = sT + kDvP * kSStride;        // Qe  [kC][kPStride]
     __half* const buf = qe + kC * kPStride;         // Ka, then W, then Ka again
-    __half* const xT = buf + kC * kPStride;         // X^T [kDv][kXStride]
+    __half* const xT = buf + kC * kPStride;         // X^T [kDvP][kXStride]
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int64_t bh = blockIdx.x;
+    const int part = kParts > 1 ? static_cast<int>(blockIdx.x % kParts) : 0;
+    const int64_t bh = kParts > 1 ? static_cast<int64_t>(blockIdx.x / kParts)
+                                  : static_cast<int64_t>(blockIdx.x);
+    const int dv_base = part * kDvP;
     const int64_t h = bh % p.hv;
     const int64_t b = bh / p.hv;
 
@@ -461,10 +586,10 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
     __half* const st0 = static_cast<__half*>(p.st) + b * ts0 + h * ts1;
 
     // The state arrives [Dk][Dv] and is kept transposed for the products.
-    for (int idx = tid; idx < kDk * kDv; idx += kThreads) {
-        const int i = idx / kDv;
-        const int j = idx - i * kDv;
-        sT[j * kSStride + i] = st0[i * ts2 + j];
+    for (int idx = tid; idx < kDk * kDvP; idx += kThreads) {
+        const int i = idx / kDvP;
+        const int jl = idx - i * kDvP;
+        sT[jl * kSStride + i] = st0[i * ts2 + dv_base + jl];
     }
     __syncthreads();
 
@@ -533,7 +658,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
 
         const __half* const uc = u0 + c * int64_t(kC) * kDv;
 #pragma unroll 1
-        for (int nh = 0; nh < 2; ++nh) {
+        for (int nh = 0; nh < kDvChunks; ++nh) {
             float xa[8][4];
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
@@ -556,19 +681,20 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
             }
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
-                const int j = 64 * nh + 8 * t + cpair;
+                const int jl = 64 * nh + 8 * t + cpair;
+                const int jg = dv_base + jl;
                 const float2 f0 =
-                    __half22float2(*reinterpret_cast<const __half2*>(uc + row0 * kDv + j));
+                    __half22float2(*reinterpret_cast<const __half2*>(uc + row0 * kDv + jg));
                 const float2 f1 =
-                    __half22float2(*reinterpret_cast<const __half2*>(uc + row1 * kDv + j));
+                    __half22float2(*reinterpret_cast<const __half2*>(uc + row1 * kDv + jg));
                 const float x00 = f0.x - xa[t][0];
                 const float x01 = f0.y - xa[t][1];
                 const float x10 = f1.x - xa[t][2];
                 const float x11 = f1.y - xa[t][3];
-                xT[j * kXStride + row0] = __float2half_rn(x00);
-                xT[(j + 1) * kXStride + row0] = __float2half_rn(x01);
-                xT[j * kXStride + row1] = __float2half_rn(x10);
-                xT[(j + 1) * kXStride + row1] = __float2half_rn(x11);
+                xT[jl * kXStride + row0] = __float2half_rn(x00);
+                xT[(jl + 1) * kXStride + row0] = __float2half_rn(x01);
+                xT[jl * kXStride + row1] = __float2half_rn(x10);
+                xT[(jl + 1) * kXStride + row1] = __float2half_rn(x11);
             }
         }
         __syncthreads(); ///< X^T is whole
@@ -576,7 +702,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
         // ---- readout: O = scale (Qe S + tril(Aq) X) ------------------------
         __half* const oc = o0 + c * int64_t(kC) * os2;
 #pragma unroll 1
-        for (int nh = 0; nh < 2; ++nh) {
+        for (int nh = 0; nh < kDvChunks; ++nh) {
             float oa[8][4];
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
@@ -609,10 +735,11 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
             }
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
-                const int j = 64 * nh + 8 * t + cpair;
-                *reinterpret_cast<__half2*>(oc + row0 * os2 + j) =
+                const int jl = 64 * nh + 8 * t + cpair;
+                const int jg = dv_base + jl;
+                *reinterpret_cast<__half2*>(oc + row0 * os2 + jg) =
                     __floats2half2_rn(p.scale * oa[t][0], p.scale * oa[t][1]);
-                *reinterpret_cast<__half2*>(oc + row1 * os2 + j) =
+                *reinterpret_cast<__half2*>(oc + row1 * os2 + jg) =
                     __floats2half2_rn(p.scale * oa[t][2], p.scale * oa[t][3]);
             }
         }
@@ -626,7 +753,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
 
         const float* const lcc = lc0 + c * kDk;
 #pragma unroll 1
-        for (int mp = 0; mp < 2; ++mp) {
+        for (int mp = 0; mp < kDvChunks; ++mp) {
             const int j0 = 64 * mp + warp * kRows;
             float sa[16][4];
 #pragma unroll
@@ -668,10 +795,10 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
     }
 
     // The state goes back in the caller's layout.
-    for (int idx = tid; idx < kDk * kDv; idx += kThreads) {
-        const int i = idx / kDv;
-        const int j = idx - i * kDv;
-        st0[i * ts2 + j] = sT[j * kSStride + i];
+    for (int idx = tid; idx < kDk * kDvP; idx += kThreads) {
+        const int i = idx / kDvP;
+        const int jl = idx - i * kDvP;
+        st0[i * ts2 + dv_base + jl] = sT[jl * kSStride + i];
     }
 }
 
@@ -711,16 +838,35 @@ bool wy_recurrent_launch(const LaWyParams& p, cudaStream_t stream)
     }
 
     static const bool ready = [] {
-        return cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel),
+        return cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<1>),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * kSmemHalfs)) == cudaSuccess;
+                                    int(sizeof(__half) * wy_smem_halfs<1>())) == cudaSuccess &&
+               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<2>),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    int(sizeof(__half) * wy_smem_halfs<2>())) == cudaSuccess;
     }();
     if (!ready) {
         cudaGetLastError();
         return false;
     }
-    const int smem = int(sizeof(__half) * kSmemHalfs);
-    la_wy_kernel<<<unsigned(p.b * p.hv), kThreads, smem, stream>>>(p);
+    // Few heads leave most multiprocessors idle; the value halves are
+    // independent, so split them while both halves still fit one wave.
+    static const int sm_count = [] {
+        int dev = 0, n = 1;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            n = 1;
+        }
+        return n > 0 ? n : 1;
+    }();
+    const int64_t blocks = p.b * p.hv;
+    if (blocks > 0 && blocks * 2 <= sm_count) {
+        la_wy_kernel<2><<<unsigned(blocks * 2), kThreads,
+                          int(sizeof(__half) * wy_smem_halfs<2>()), stream>>>(p);
+    } else {
+        la_wy_kernel<1><<<unsigned(blocks), kThreads,
+                          int(sizeof(__half) * wy_smem_halfs<1>()), stream>>>(p);
+    }
     return cuda_launch_status() == Status::ok;
 }
 
@@ -770,9 +916,12 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
         return cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_panels_kernel),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     panels) == cudaSuccess &&
-               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel),
+               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<1>),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * kSmemHalfs)) == cudaSuccess;
+                                    int(sizeof(__half) * wy_smem_halfs<1>())) == cudaSuccess &&
+               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<2>),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    int(sizeof(__half) * wy_smem_halfs<2>())) == cudaSuccess;
     }();
     if (!ready) {
         cudaGetLastError();

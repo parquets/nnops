@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_mla_kernel(AttnParams<T
 
     const int64_t b = blockIdx.z / s.splits;
     const int sid = s.splits > 1 ? static_cast<int>(blockIdx.z % s.splits) : 0;
-    const int64_t i = blockIdx.y;
+    const int64_t i = static_cast<int64_t>(gridDim.y - 1) - blockIdx.y;
     const int64_t hb = static_cast<int64_t>(blockIdx.x) * kRows;
     const int64_t hkv = hb / p.group;
 
@@ -291,11 +291,24 @@ __global__ void __launch_bounds__(kThreads, 1) attention_mla_kernel(AttnParams<T
         // chain already has enough neighbours to hide behind.)
         float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const uint32_t kb = k_off + depth_off + static_cast<uint32_t>(stage) * stage_bytes;
+        // Two depth steps a ldmatrix.x4: the upper half of the lanes address
+        // the next step's two 8-half column groups. kSteps = 9, so four x4
+        // pairs and one x2 tail replace nine x2 loads (mio_throttle was the
+        // top scoreboard stall on this tile).
+        constexpr int kPairs = kSteps / 2;
+        const uint32_t kb4 = kb + static_cast<uint32_t>(lane >> 4) * 32u;
 #pragma unroll
-        for (int ks = 0; ks < kSteps; ++ks) {
+        for (int kp = 0; kp < kPairs; ++kp) {
+            uint32_t kr[4];
+            ldmatrix_x4_at(&kr[0], &kr[1], &kr[2], &kr[3],
+                           kb4 + static_cast<uint32_t>(kp * 64));
+            hmma<T>(s4, qf[2 * kp], kr[0], kr[1]);
+            hmma<T>(s4, qf[2 * kp + 1], kr[2], kr[3]);
+        }
+        if constexpr ((kSteps & 1) != 0) {
             uint32_t kf[2];
-            ldmatrix_x2_at(&kf[0], &kf[1], kb + static_cast<uint32_t>(ks * 32));
-            hmma<T>(s4, qf[ks], kf[0], kf[1]);
+            ldmatrix_x2_at(&kf[0], &kf[1], kb + static_cast<uint32_t>((kSteps - 1) * 32));
+            hmma<T>(s4, qf[kSteps - 1], kf[0], kf[1]);
         }
         {
             const int kc = c0 + 8 * g;
@@ -445,11 +458,13 @@ __global__ void __launch_bounds__(kThreads, 1) attention_mla_kernel(AttnParams<T
     }
 }
 
-/// The split merge: one block a (batch, head group), sixteen rows and the value
-/// width. Every row's spans fold in the online-softmax weights, then the head
-/// sink, the normalization and the gate — the decode merge's arithmetic over
-/// this tile's partial layout. Its own block size: the tile's sixteen warps are
-/// for the mma pipeline, and nothing here computes.
+/// The split merge: one block a (query head, column chunk, batch, query row).
+/// Every row's spans fold in the online-softmax weights, then the head sink,
+/// the normalization and the gate — the decode merge's arithmetic over this
+/// tile's partial layout. One block used to walk all sixteen rows serially with
+/// two barriers each, which left a single head group at a 39 us floor for 236 KB
+/// of traffic; the grid now carries the row and the value-column chunk, and
+/// only the per-row weights need the one barrier.
 constexpr int kMergeThreads = 256;
 
 template <class T>
@@ -458,46 +473,48 @@ __global__ void __launch_bounds__(kMergeThreads) attention_mla_merge_kernel(Attn
 {
     __shared__ float w[32];
     __shared__ float norm;
+    const int64_t nchunks = (p.Dv + kMergeThreads - 1) / kMergeThreads;
+    const int64_t hc = blockIdx.x;
+    const int64_t h = hc / nchunks;
+    const int64_t chunk = hc - h * nchunks;
     const int64_t b = blockIdx.y;
-    const int64_t hb = static_cast<int64_t>(blockIdx.x) * kRows;
     const int64_t i = blockIdx.z;
+    const int64_t row = (b * p.H + h) * s.splits;
 
-    for (int r = 0; r < kRows; ++r) {
-        const int64_t row = (b * p.H + hb + r) * s.splits;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float m = kNegInf;
-            for (int sp = 0; sp < s.splits; ++sp) {
-                m = fmaxf(m, s.m[row + sp]);
-            }
-            if (p.sink != nullptr) {
-                m = fmaxf(m, sink_at(p, hb + r) * 1.4426950408889634f);
-            }
-            float l = 0.0f;
-            for (int sp = 0; sp < s.splits; ++sp) {
-                w[sp] = (s.m[row + sp] == kNegInf) ? 0.0f : ex2(s.m[row + sp] - m);
-                l += w[sp] * s.l[row + sp];
-            }
-            if (p.sink != nullptr) {
-                l += ex2(sink_at(p, hb + r) * 1.4426950408889634f - m);
-            }
-            norm = l > 0.0f ? 1.0f / l : 0.0f;
+    if (threadIdx.x == 0) {
+        float m = kNegInf;
+        for (int sp = 0; sp < s.splits; ++sp) {
+            m = fmaxf(m, s.m[row + sp]);
         }
-        __syncthreads();
-        const int64_t rbase = b * p.o_b + i * p.o_s + (hb + r) * p.o_h;
-        const int64_t gbase = b * p.g_b + i * p.g_s + (hb + r) * p.g_h;
-        for (int64_t c = threadIdx.x; c < p.Dv; c += blockDim.x) {
-            float acc = 0.0f;
-            for (int sp = 0; sp < s.splits; ++sp) {
-                acc += w[sp] * s.o[(row + sp) * p.Dv + c];
-            }
-            float v = acc * norm;
-            if (p.has_gate) {
-                v *= gate_act_value(p.gate_act, s_load(p.gate + gbase + c));
-            }
-            s_store(p.o + rbase + c, v);
+        if (p.sink != nullptr) {
+            m = fmaxf(m, sink_at(p, h) * 1.4426950408889634f);
         }
+        float l = 0.0f;
+        for (int sp = 0; sp < s.splits; ++sp) {
+            w[sp] = (s.m[row + sp] == kNegInf) ? 0.0f : ex2(s.m[row + sp] - m);
+            l += w[sp] * s.l[row + sp];
+        }
+        if (p.sink != nullptr) {
+            l += ex2(sink_at(p, h) * 1.4426950408889634f - m);
+        }
+        norm = l > 0.0f ? 1.0f / l : 0.0f;
     }
+    __syncthreads();
+    const int64_t c = chunk * kMergeThreads + threadIdx.x;
+    if (c >= p.Dv) {
+        return;
+    }
+    const int64_t rbase = b * p.o_b + i * p.o_s + h * p.o_h;
+    const int64_t gbase = b * p.g_b + i * p.g_s + h * p.g_h;
+    float acc = 0.0f;
+    for (int sp = 0; sp < s.splits; ++sp) {
+        acc += w[sp] * s.o[(row + sp) * p.Dv + c];
+    }
+    float v = acc * norm;
+    if (p.has_gate) {
+        v *= gate_act_value(p.gate_act, s_load(p.gate + gbase + c));
+    }
+    s_store(p.o + rbase + c, v);
 }
 
 } // namespace mla

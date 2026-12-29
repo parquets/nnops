@@ -2564,7 +2564,7 @@ NNOPS_TEST(cuda_gqa_long_shapes_matches_cpu) {
 // The 16-bit tensor-core tile (attention_f16.cuh): 64 query rows x 32 keys a
 // block, 16 rows a warp, an f16-accumulate score and an f32-accumulate output.
 // It carries the shapes with a head and value width of 32, 64, 128 or 192/128,
-// an additive bias (read per score) and no keep mask or softcap.
+// an additive bias (read per score), a keep mask and a logit softcap.
 /// The fused projection form: one [B, Sq, 3, H, D] tensor in, and Q/K/V read as
 /// its axis-2 slices. Those slices are pitched views of the rows a qkv gather
 /// would have copied, so the fused call has to answer exactly what three
@@ -2663,6 +2663,16 @@ NNOPS_TEST(cuda_gqa_tensor_core_matches_cpu) {
     b.head_bias = true;
     expect_explicit({1, 64, 4 * 32}, 96, 4, 2, b, DataType::f16, kF16AccumTol, 5e-2f,
                     "tc f16 d32 head bias");
+    // The keep mask (per-batch and per-query-row forms), which the tile now
+    // gathers per score.
+    ExplicitOpt keep2;
+    keep2.kpm = KpmKind::Keep2;
+    expect_explicit({1, 128, 4 * 64}, 96, 4, 2, keep2, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d64 keep2");
+    ExplicitOpt keep3;
+    keep3.kpm = KpmKind::Keep3;
+    expect_explicit({1, 128, 4 * 64}, 96, 4, 2, keep3, DataType::f16, kF16AccumTol, 5e-2f,
+                    "tc f16 d64 keep3");
 }
 
 NNOPS_TEST(cuda_gqa_tensor_core_cache_matches_cpu) {
@@ -2692,6 +2702,12 @@ NNOPS_TEST(cuda_gqa_tensor_core_cache_matches_cpu) {
     hsh.head_sink = true;
     hsh.dt = DataType::f16;
     expect_cache({1, 128, 4 * 128}, 128, 4, 2, hsh, kF16AccumTol, 5e-2f, "tc f16 head sink");
+    // The logit softcap, over a past segment so more than one chunk sees it.
+    CacheOpt cap;
+    cap.past = 40;
+    cap.softcap = 2.0f;
+    cap.dt = DataType::f16;
+    expect_cache({1, 128, 4 * 128}, 128, 4, 2, cap, kF16AccumTol, 5e-2f, "tc f16 softcap");
 }
 
 /// A long run — 1369 keys is 43 chunks — where the f16 output accumulator is

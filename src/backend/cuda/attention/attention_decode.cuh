@@ -283,32 +283,69 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
         if (j < j_end) {
             const KVT* row = k_row(p, b, hkv, j);
             if (row != nullptr) {
-                int d = d0;
                 if constexpr (VEC) {
-                    for (; d + 4 <= d1; d += 4) {
-                        const float4 k4 = load_kv4<KVT>(row + d);
+                    if ((p.Dqk & 15) == 0) {
+                        // The four lanes of one key cover sixteen consecutive
+                        // halves (32 B) each round: one full sector per key row
+                        // instead of four partial ones, and the four Q float4
+                        // broadcasts land on four disjoint bank quads instead
+                        // of the same four banks (the old d0 = g*32 mapping).
+                        const int nch = static_cast<int>(p.Dqk) >> 2;
+#pragma unroll 2
+                        for (int ch = g; ch < nch; ch += kLanesPerKey) {
+                            const int d = ch << 2;
+                            const float4 k4 = load_kv4<KVT>(row + d);
+#pragma unroll
+                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                                if (hh >= hb) {
+                                    continue;
+                                }
+                                const float4 q4 = *reinterpret_cast<const float4*>(
+                                    Qs + hh * qs_stride + d);
+                                a0[hh] += q4.x * k4.x;
+                                a1[hh] += q4.y * k4.y;
+                                a2[hh] += q4.z * k4.z;
+                                a3[hh] += q4.w * k4.w;
+                            }
+                        }
+                    } else {
+                        int d = d0;
+                        for (; d + 4 <= d1; d += 4) {
+                            const float4 k4 = load_kv4<KVT>(row + d);
+#pragma unroll
+                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                                if (hh >= hb) {
+                                    continue;
+                                }
+                                const float4 q4 = *reinterpret_cast<const float4*>(
+                                    Qs + hh * qs_stride + d);
+                                a0[hh] += q4.x * k4.x;
+                                a1[hh] += q4.y * k4.y;
+                                a2[hh] += q4.z * k4.z;
+                                a3[hh] += q4.w * k4.w;
+                            }
+                        }
+                        for (; d < d1; ++d) {
+                            const float ke = kv_elem<AttnParams<T, KV8>>(row + d);
+#pragma unroll
+                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                                if (hh >= hb) {
+                                    continue;
+                                }
+                                a0[hh] += Qs[hh * qs_stride + d] * ke;
+                            }
+                        }
+                    }
+                } else {
+                    for (int d = d0; d < d1; ++d) {
+                        const float ke = kv_elem<AttnParams<T, KV8>>(row + d);
 #pragma unroll
                         for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
                             if (hh >= hb) {
                                 continue;
                             }
-                            const float4 q4 =
-                                *reinterpret_cast<const float4*>(Qs + hh * qs_stride + d);
-                            a0[hh] += q4.x * k4.x;
-                            a1[hh] += q4.y * k4.y;
-                            a2[hh] += q4.z * k4.z;
-                            a3[hh] += q4.w * k4.w;
+                            a0[hh] += Qs[hh * qs_stride + d] * ke;
                         }
-                    }
-                }
-                for (; d < d1; ++d) {
-                    const float ke = kv_elem<AttnParams<T, KV8>>(row + d);
-#pragma unroll
-                    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
-                        if (hh >= hb) {
-                            continue;
-                        }
-                        a0[hh] += Qs[hh * qs_stride + d] * ke;
                     }
                 }
             }
