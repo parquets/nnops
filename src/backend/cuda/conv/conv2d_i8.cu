@@ -1176,18 +1176,45 @@ static_assert(kConvI8PackBN == ConvShapeI8::BN && kConvI8PackBK == ConvShapeI8::
                   kConvI8PackLD == ConvShapeI8::LD,
               "the blob's panels are the kernel's shared-memory panels");
 
+namespace {
+/// OIHW and HWIO carry the same filter values in different axis orders. The
+/// pack kernel only needs the four per-axis strides, so accepting both layouts
+/// here lets an ONNX-native OIHW weight pack straight from device memory
+/// without a host transpose.
+bool conv_i8_weight_geom(const TensorDesc& weight, int64_t& oc, int64_t& icg,
+                         int64_t& kh, int64_t& kw)
+{
+    const bool oihw = weight.layout == TensorLayout::OIHW;
+    const bool hwio = weight.layout == TensorLayout::HWIO;
+    if (weight.rank != 4 || weight.dtype != DataType::s8 || !(oihw || hwio)) {
+        return false;
+    }
+    if (oihw) {
+        oc = weight.dims[0];
+        icg = weight.dims[1];
+        kh = weight.dims[2];
+        kw = weight.dims[3];
+    } else {
+        kh = weight.dims[0];
+        kw = weight.dims[1];
+        icg = weight.dims[2];
+        oc = weight.dims[3];
+    }
+    return oc > 0 && icg > 0 && kh > 0 && kw > 0;
+}
+} // namespace
+
 TensorDesc conv_i8_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight)
 {
     TensorDesc d;
-    if (weight.rank != 4 || weight.dtype != DataType::s8 ||
-        weight.layout != TensorLayout::HWIO || attrs.algorithm == ConvAlgorithm::Winograd ||
-        attrs.groups <= 0 || weight.dims[3] % attrs.groups != 0) {
+    int64_t oc = 0, icg = 0, kh = 0, kw = 0;
+    if (!conv_i8_weight_geom(weight, oc, icg, kh, kw) ||
+        attrs.algorithm == ConvAlgorithm::Winograd || attrs.groups <= 0 ||
+        oc % attrs.groups != 0) {
         return d;
     }
-    const int64_t oc = weight.dims[3];
     const ConvI8PackGeom g =
-        conv_i8_pack_geom(attrs.groups, weight.dims[2], oc / attrs.groups, weight.dims[0],
-                          weight.dims[1]);
+        conv_i8_pack_geom(attrs.groups, icg, oc / attrs.groups, kh, kw);
     if (!g.ok) {
         return d;
     }
@@ -1203,15 +1230,13 @@ TensorDesc conv_i8_packed_weight_desc(const Conv2DAttributes& attrs, const Tenso
 Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                                   TensorView& out, const ComputeContext& ctx)
 {
-    if (weight.rank() != 4 || weight.data_type() != DataType::s8 ||
-        weight.layout() != TensorLayout::HWIO || attrs.groups <= 0 ||
-        weight.shape(3) % attrs.groups != 0) {
+    int64_t oc = 0, icg = 0, kh = 0, kw = 0;
+    if (!conv_i8_weight_geom(weight.desc(), oc, icg, kh, kw) ||
+        attrs.groups <= 0 || oc % attrs.groups != 0) {
         return Status::unsupported;
     }
-    const int64_t oc = weight.shape(3);
     const ConvI8PackGeom g =
-        conv_i8_pack_geom(attrs.groups, weight.shape(2), oc / attrs.groups, weight.shape(0),
-                          weight.shape(1));
+        conv_i8_pack_geom(attrs.groups, icg, oc / attrs.groups, kh, kw);
     if (!g.ok || out.rank() != 2 || out.data_type() != DataType::s8 ||
         out.layout() != TensorLayout::PackedHWIOCuda || out.shape(0) != oc ||
         out.numel() < g.total ||
@@ -1223,10 +1248,18 @@ Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorVie
     q.weight = weight.ptr<const void>();
     q.blob = out.ptr<void>();
     q.g = g;
-    q.w_kh = int32_t(weight.stride_elems(0));
-    q.w_kw = int32_t(weight.stride_elems(1));
-    q.w_ic = int32_t(weight.stride_elems(2));
-    q.w_n = int32_t(weight.stride_elems(3));
+    if (weight.layout() == TensorLayout::OIHW) {
+        // OIHW [OC][IC/G][KH][KW]: w_n is the per-output-channel row stride.
+        q.w_n = int32_t(weight.stride_elems(0));
+        q.w_ic = int32_t(weight.stride_elems(1));
+        q.w_kh = int32_t(weight.stride_elems(2));
+        q.w_kw = int32_t(weight.stride_elems(3));
+    } else {
+        q.w_kh = int32_t(weight.stride_elems(0));
+        q.w_kw = int32_t(weight.stride_elems(1));
+        q.w_ic = int32_t(weight.stride_elems(2));
+        q.w_n = int32_t(weight.stride_elems(3));
+    }
 
     const int64_t chunks = int64_t(g.groups) * g.ktiles * g.nblk * kConvI8PackBN *
                            (kConvI8PackBK / 16);

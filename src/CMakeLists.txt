@@ -188,6 +188,7 @@ if(NNOPS_BUILD_CUDA)
 
     set(NNOPS_CUDA_SOURCES
         backend/cuda/softmax.cu
+        backend/cuda/workspace_pool.cu
         backend/cuda/activation.cu
         backend/cuda/cumsum.cu
         backend/cuda/eltwise.cu

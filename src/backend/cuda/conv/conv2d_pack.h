@@ -26,10 +26,12 @@
 namespace nnops::backend::cuda {
 
 /// The blob's descriptor for this weight, or a rank-0 one when the geometry has
-/// no blob (anything but an s8 HWIO weight on the implicit-GEMM route).
+/// no blob (anything but an s8 OIHW/HWIO weight on the implicit-GEMM route).
 TensorDesc conv_i8_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
-/// Fill `out`, a buffer from the query above, from the raw weight.
+/// Fill `out`, a buffer from the query above, from the raw weight. Both ONNX
+/// OIHW and HWIO filters are accepted; the pack kernel indexes the source by
+/// its per-axis strides, so no host-side layout conversion is needed.
 Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                                   TensorView& out, const ComputeContext& ctx);
 

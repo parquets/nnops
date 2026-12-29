@@ -17,10 +17,20 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 namespace nnops::backend::cuda {
+
+/// Release threshold for the private workspace pool. Exposed for tuning and
+/// trimmed by nnops::cuda::trim_workspace_pool().
+inline std::atomic<unsigned long long>& workspace_pool_threshold() {
+    static std::atomic<unsigned long long> threshold{128ull << 20};
+    return threshold;
+}
+
+inline cudaMemPool_t workspace_pool();
 
 /// One stream-ordered buffer. Movable, not copyable.
 class DeviceScratch {
@@ -36,6 +46,15 @@ public:
         if (bytes <= 0) {
             return true;
         }
+#if CUDART_VERSION >= 11070
+        const cudaMemPool_t pool = workspace_pool();
+        if (pool != nullptr &&
+            cudaMallocFromPoolAsync(&ptr, size_t(bytes), pool, s) == cudaSuccess) {
+            async = true;
+            return true;
+        }
+        cudaGetLastError();
+#endif
         if (cudaMallocAsync(&ptr, size_t(bytes), s) == cudaSuccess) {
             async = true;
             return true;
@@ -106,7 +125,7 @@ inline cudaMemPool_t workspace_pool() {
             cudaGetLastError();
             return cudaMemPool_t{};
         }
-        unsigned long long keep = 128ull << 20;
+        unsigned long long keep = workspace_pool_threshold().load();
         cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &keep);
         return p;
     }();
