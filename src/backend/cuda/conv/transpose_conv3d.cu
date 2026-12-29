@@ -198,28 +198,32 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
                     static_cast<unsigned>(ceil_div(int64_t(p.ocg), bn)),
                     static_cast<unsigned>(int64_t(act.shape(0)) * p.groups));
 
-    // The packed weight, transposed into Conv3D's order once a call. The copy is
-    // the weight's own bytes against the panel gather's blocks times that, and
-    // it is what makes the fill's 16 B path the one that runs.
-    const int ocp = fp32 ? tconv3d_packed_row<float>(p.ocg)
-                         : tconv3d_packed_row<__half>(p.ocg);
-    detail::GemmWorkspace fws = detail::gemm_workspace_alloc(
-        int64_t(p.groups) * k * ocp * int64_t(data_type_size(dt)), stream);
-    if (fws.ptr != nullptr) {
-        if (fp32) {
+    if (fp32) {
+        // The packed weight, transposed into Conv3D's order once a call. The copy
+        // is the weight's own bytes against the panel gather's blocks times that,
+        // and it is what makes the fill's 16 B path the one that runs.
+        const int ocp = tconv3d_packed_row<float>(p.ocg);
+        detail::GemmWorkspace fws = detail::gemm_workspace_alloc(
+            int64_t(p.groups) * k * ocp * int64_t(data_type_size(dt)), stream);
+        if (fws.ptr != nullptr) {
             tconv3d_pack<float>(p, static_cast<float*>(fws.ptr), stream);
-        } else {
-            tconv3d_pack<__half>(p, static_cast<__half*>(fws.ptr), stream);
+            p.w = fws.ptr;
+            tconv3d_packed_strides(p, ocp);
+            p.w_vec = reinterpret_cast<uintptr_t>(p.w) % 16 == 0;
         }
-        p.w = fws.ptr;
-        tconv3d_packed_strides(p, ocp);
-        p.w_vec = reinterpret_cast<uintptr_t>(p.w) % 16 == 0;
+        const Status st = tconv3d_impl<float>(p, grid, tile, stream);
+        if (fws.ptr != nullptr) {
+            detail::gemm_workspace_free(fws, stream);
+        }
+        return st;
     }
-
-    const Status st = dt == DataType::f32 ? tconv3d_impl<float>(p, grid, tile, stream)
-                                         : tconv3d_impl<__half>(p, grid, tile, stream);
-    if (fws.ptr != nullptr) {
-        detail::gemm_workspace_free(fws, stream);
+    // 16-bit: pack straight into the swizzled B panels, the same blob Conv3D's
+    // entry builds, so the kernel's B fill is a linear copy.
+    C3Params q;
+    detail::GemmWorkspace ws = c3_pack_for_tile<__half>(p, tile, q, stream);
+    const Status st = tconv3d_impl<__half>(ws.ptr != nullptr ? q : p, grid, tile, stream);
+    if (ws.ptr != nullptr) {
+        detail::gemm_workspace_free(ws, stream);
     }
     return st;
 }

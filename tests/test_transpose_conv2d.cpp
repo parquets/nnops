@@ -1450,6 +1450,19 @@ NNOPS_TEST(cuda_transpose_conv2d) {
     }
 }
 
+NNOPS_TEST(cuda_transpose_conv2d_splitk) {
+    // A deep 4x4 upsampler whose 7x7 class grids leave the machine mostly idle:
+    // the host cuts the reduction into splits, writes f32 planes, and the reduce
+    // pass runs the epilogue once. Compare that path with the CPU oracle.
+    TConvCase c;
+    c.ic = 384; c.oc = 64; c.ih = c.iw = 7;
+    c.kh = c.kw = 4; c.sh = c.sw = 2; c.ph = c.pw = 1;
+    c.dtype = DataType::f16; c.use_bias = true;
+    run_case(c, "cuda_tconv_splitk");
+    c.epilogue.type = EpilogueActivateType::Relu;
+    run_case(c, "cuda_tconv_splitk_relu");
+}
+
 NNOPS_TEST(cuda_transpose_conv2d_groups) {
     TConvCase c;
     c.ic = 16; c.oc = 32; c.groups = 4;

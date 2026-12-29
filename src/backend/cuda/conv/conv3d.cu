@@ -507,10 +507,23 @@ Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
     if (dt == DataType::f32) {
         return conv3d_impl<float>(p, grid, tile, stream);
     }
+    C3Params q;
     if (dt == DataType::f16) {
-        return conv3d_impl<__half>(p, grid, tile, stream);
+        const detail::GemmWorkspace ws = c3_pack_for_tile<__half>(p, tile, q, stream);
+        const Status st =
+            conv3d_impl<__half>(ws.ptr != nullptr ? q : p, grid, tile, stream);
+        if (ws.ptr != nullptr) {
+            detail::gemm_workspace_free(ws, stream);
+        }
+        return st;
     }
-    return conv3d_impl<__nv_bfloat16>(p, grid, tile, stream);
+    const detail::GemmWorkspace ws = c3_pack_for_tile<__nv_bfloat16>(p, tile, q, stream);
+    const Status st =
+        conv3d_impl<__nv_bfloat16>(ws.ptr != nullptr ? q : p, grid, tile, stream);
+    if (ws.ptr != nullptr) {
+        detail::gemm_workspace_free(ws, stream);
+    }
+    return st;
 }
 
 

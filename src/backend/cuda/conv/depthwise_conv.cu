@@ -116,7 +116,8 @@ struct DwGeom {
 constexpr int kDwEpiNone = 0;
 constexpr int kDwEpiRelu = 1;
 constexpr int kDwEpiRelu6 = 2;
-constexpr int kDwEpiGeneral = 3;
+constexpr int kDwEpiHardSwish = 3;
+constexpr int kDwEpiGeneral = 4;
 
 template <int Epi> __device__ inline float dw_epilogue(const DwGeom& g, float x)
 {
@@ -129,8 +130,11 @@ template <int Epi> __device__ inline float dw_epilogue(const DwGeom& g, float x)
             return x;
         } else if constexpr (Epi == kDwEpiRelu) {
             return fmaxf(x, 0.0f);
-        } else {
+        } else if constexpr (Epi == kDwEpiRelu6) {
             return fminf(fmaxf(x, 0.0f), 6.0f);
+        } else {
+            const float r = fminf(fmaxf(x + 3.0f, 0.0f), 6.0f);
+            return x * r * (g.ep_beta / 6.0f);
         }
     }
 }
@@ -432,6 +436,9 @@ void depthwise_launch(DwGeom g, int64_t c_begin, int64_t c_count, const TensorVi
         return;
     case int(EpilogueActivateType::Relu6):
         dw_launch_epi<T, Vec, kDwEpiRelu6>(in, w, b, out, g, rows, grid, block, stream);
+        return;
+    case int(EpilogueActivateType::HardSwish):
+        dw_launch_epi<T, Vec, kDwEpiHardSwish>(in, w, b, out, g, rows, grid, block, stream);
         return;
     default:
         dw_launch_epi<T, Vec, kDwEpiGeneral>(in, w, b, out, g, rows, grid, block, stream);

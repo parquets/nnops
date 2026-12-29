@@ -26,6 +26,7 @@
 #include "../epi_quant.h"
 #include "../matmul/gemm_common.cuh"
 #include "conv2d_common.cuh"
+#include "conv_epilogue.cuh"
 #include "nnops/core/data_type.hpp"
 
 #include <cuda_bf16.h>
@@ -40,9 +41,9 @@ namespace nnops::backend::cuda::tconv {
 /// makes k contiguous, which is why the k-dense flag is never read here.
 using ConvParams = ::nnops::backend::cuda::ConvParams;
 
-__device__ inline int tdiv_floor(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
-__device__ inline int tdiv_ceil(int a, int b) { return -tdiv_floor(-a, b); }
-__device__ inline int tgcd(int a, int b)
+__host__ __device__ inline int tdiv_floor(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+__host__ __device__ inline int tdiv_ceil(int a, int b) { return -tdiv_floor(-a, b); }
+__host__ __device__ inline int tgcd(int a, int b)
 {
     while (b != 0) {
         const int t = a % b;
@@ -68,7 +69,7 @@ struct TClass {
 /// no solution or the solutions of a single residue class modulo SH/gcd. A class
 /// with no solution still owns outputs (their sum is empty and only the bias
 /// survives), so it is launched with a zero-length reduction rather than skipped.
-__device__ inline TClass tconv_class(const ConvParams& p, int cls)
+__host__ __device__ inline TClass tconv_class(const ConvParams& p, int cls)
 {
     TClass c;
     c.q = p;
@@ -134,6 +135,91 @@ __device__ inline TClass tconv_class(const ConvParams& p, int cls)
         int64_t(ch - p.ph + p.sh * m_lo_h) * p.out_h + int64_t(cw - p.pw + p.sw * m_lo_w) * p.out_w;
     c.w_off = int64_t(k0h > 0 ? k0h : 0) * p.w_kh + int64_t(k0w > 0 ? k0w : 0) * p.w_kw;
     return c;
+}
+
+/// The per-class geometry packed small (one class per block), so a kernel can
+/// compute the class once in shared memory instead of every thread running
+/// `tconv_class`'s gcd loop and its stack of integer divisions.
+struct TClassGeom {
+    int oh, ow;
+    int kh, kw;
+    int ph, pw;
+    int dh, dw;
+    int64_t w_kh, w_kw;
+    int64_t out_off, w_off;
+    int empty;
+};
+
+__host__ __device__ inline TClassGeom tconv_geom(const TClass& tc) noexcept
+{
+    TClassGeom g;
+    g.oh = tc.q.oh;
+    g.ow = tc.q.ow;
+    g.kh = tc.q.kh;
+    g.kw = tc.q.kw;
+    g.ph = tc.q.ph;
+    g.pw = tc.q.pw;
+    g.dh = tc.q.dh;
+    g.dw = tc.q.dw;
+    g.w_kh = tc.q.w_kh;
+    g.w_kw = tc.q.w_kw;
+    g.out_off = tc.out_off;
+    g.w_off = tc.w_off;
+    g.empty = tc.empty ? 1 : 0;
+    return g;
+}
+
+/// A class table passed by value in the kernel parameters: up to sixteen
+/// residue classes (SH·SW ≤ 16), built once on the host instead of every thread
+/// running `tconv_class`'s gcd loop and divisions. `valid` is false when the
+/// class count exceeds the table; the kernel then falls back to `tconv_class`.
+constexpr int kTConvMaxClasses = 16;
+struct TClassTable {
+    TClassGeom g[kTConvMaxClasses];
+    int valid;
+};
+
+inline TClassTable tconv_class_table(const ConvParams& p)
+{
+    TClassTable t{};
+    if (p.classes <= 0 || p.classes > kTConvMaxClasses) {
+        return t;
+    }
+    t.valid = 1;
+    for (int cls = 0; cls < p.classes; ++cls) {
+        t.g[cls] = tconv_geom(tconv_class(p, cls));
+    }
+    return t;
+}
+
+/// Rebuild the per-class parameter block from the base geometry and the shared
+/// class record.
+__device__ inline ConvParams tconv_apply_geom(const ConvParams& pin,
+                                              const TClassGeom& g) noexcept
+{
+    ConvParams q = pin;
+    q.oh = g.oh;
+    q.ow = g.ow;
+    q.kh = g.kh;
+    q.kw = g.kw;
+    q.sh = 1;
+    q.sw = 1;
+    q.ph = g.ph;
+    q.pw = g.pw;
+    q.dh = g.dh;
+    q.dw = g.dw;
+    q.w_kh = g.w_kh;
+    q.w_kw = g.w_kw;
+    q.out_h = pin.out_h * pin.sh;
+    q.out_w = pin.out_w * pin.sw;
+    return q;
+}
+
+/// Element offset of group @p g's weight slice: a packed HWIO weight carries
+/// its own group stride, a raw [IC][OC/G][KH][KW] one uses IC/G · w_ic.
+__device__ inline int64_t tconv_group_off(const ConvParams& p, int g) noexcept
+{
+    return int64_t(g) * (p.w_group != 0 ? p.w_group : int64_t(p.icg) * p.w_ic);
 }
 
 /// bias, residual, clamp, activation, residual — the CPU's ordering exactly:

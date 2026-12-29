@@ -49,6 +49,10 @@ struct ConvParams {
     // within the group, kh/kw the tap. A padded weight is not k-contiguous, so
     // the k-flattened (N, K) view only exists when w_k_dense holds.
     int64_t w_n = 0, w_ic = 0, w_kh = 0, w_kw = 0;
+    /// Element stride between groups when it does not equal IC/G · w_ic (a
+    /// packed HWIO weight lays each group out as [kh][kw][ic][n]). Zero keeps
+    /// the legacy IC/G · w_ic convention.
+    int64_t w_group = 0;
     bool w_k_dense = false;
 
     EpilogueActivateType epilogue = EpilogueActivateType::None;

@@ -44,6 +44,8 @@ namespace {
 /// holds on a row. A kernel on one axis longer than 32 taps falls back.
 constexpr int kD3AxisMax = 32;
 constexpr int kD3StrideMax = 16;
+/// The compact block list holds at most this many valid (kd, kh) pairs.
+constexpr int kD3PairMax = 256;
 /// A width-table entry that names no tap.
 constexpr int kD3None = INT_MIN;
 
@@ -81,15 +83,35 @@ __device__ __forceinline__ void d3_store(const C3Params& p, Elem* dst, const flo
     *reinterpret_cast<V*>(dst) = out;
 }
 
+/// The straight-line store: bias already in registers, then clip and the tagged
+/// activation, written as one 16 B vector.
+template <class Elem, int Vec, int Epi, bool Fast>
+__device__ __forceinline__ void d3_store_plain(const C3Params& p, Elem* dst, const float* acc,
+                                               const float (&bv)[Vec])
+{
+    using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
+    V out;
+    Elem* os = reinterpret_cast<Elem*>(&out);
+#pragma unroll
+    for (int v = 0; v < Vec; ++v) {
+        os[v] = Elem(conv_epi::plain_value<Epi, Fast>(acc[v] + bv[v], p.min_clip, p.max_clip,
+                                                      p.ep, p.ep_alpha, p.ep_beta));
+    }
+    *reinterpret_cast<V*>(dst) = out;
+}
+
 /// One output voxel row per block, a thread holding one 16 B channel run of one
 /// voxel. `blockIdx.z` is (batch, depth) and `blockIdx.y` the height index;
 /// `blockIdx.x` packs the channel-chunk group and the row's width tile.
 template <class Elem, int Vec>
 __global__ void dw3_kernel(C3Params p, int ow_blocks)
 {
-    __shared__ int sd_of[kD3AxisMax];
-    __shared__ int sh_of[kD3AxisMax];
-    __shared__ int sw_tab[kD3StrideMax * 16];
+    __shared__ int s_npair;
+    __shared__ int s_nkw[kD3StrideMax];
+    __shared__ int64_t s_pair_off[kD3PairMax];
+    __shared__ int64_t s_pair_woff[kD3PairMax];
+    __shared__ int s_kw_dv[kD3StrideMax * 16];
+    __shared__ int s_kw_k[kD3StrideMax * 16];
 
     const int tid = int(threadIdx.y * blockDim.x + threadIdx.x);
     const int nthr = int(blockDim.x * blockDim.y);
@@ -97,27 +119,54 @@ __global__ void dw3_kernel(C3Params p, int ow_blocks)
     const int img = int(blockIdx.z) / p.od;
     const int oh = int(blockIdx.y);
 
-    // The depth and height tables: block constants, so their quotients are
-    // computed once here rather than once a thread.
+    if (tid == 0) {
+        s_npair = 0;
+    }
+    for (int r = tid; r < p.sw; r += nthr) {
+        s_nkw[r] = 0;
+    }
+    __syncthreads();
+
+    // The compact block lists: only the (kd, kh) pairs that divide the stride
+    // and land inside the input, and per width residue only the taps that do.
+    // A stride-2 3x3x3 then walks ~3.4 taps instead of 27.
     const int d0 = od + p.pd;
-    for (int k = tid; k < p.kd; k += nthr) {
-        const int n = d0 - k * p.dd;
-        const int src = n % p.sd == 0 ? n / p.sd : -1;
-        sd_of[k] = unsigned(src) < unsigned(p.id) ? src : -1;
-    }
     const int h0 = oh + p.ph;
-    for (int k = tid; k < p.kh; k += nthr) {
-        const int n = h0 - k * p.dh;
-        const int src = n % p.sh == 0 ? n / p.sh : -1;
-        sh_of[k] = unsigned(src) < unsigned(p.ih) ? src : -1;
+    const int npairs = p.kd * p.kh;
+    for (int i = tid; i < npairs; i += nthr) {
+        const int kd = i / p.kh;
+        const int kh = i - kd * p.kh;
+        const int nd = d0 - kd * p.dd;
+        if (nd % p.sd != 0) {
+            continue;
+        }
+        const int id = nd / p.sd;
+        if (unsigned(id) >= unsigned(p.id)) {
+            continue;
+        }
+        const int nh = h0 - kh * p.dh;
+        if (nh % p.sh != 0) {
+            continue;
+        }
+        const int ih = nh / p.sh;
+        if (unsigned(ih) >= unsigned(p.ih)) {
+            continue;
+        }
+        const int slot = atomicAdd(&s_npair, 1);
+        s_pair_off[slot] = int64_t(id) * p.in_d + int64_t(ih) * p.in_h;
+        s_pair_woff[slot] = (int64_t(kd) * p.kh * p.kw + int64_t(kh) * p.kw) * p.ic;
     }
-    // The width table: (residue, tap) is the quotient of the head's remainder,
-    // which the thread adds to its own quotient of the voxel.
     for (int i = tid; i < p.sw * p.kw; i += nthr) {
         const int r = i / p.kw;
         const int k = i - r * p.kw;
         const int n = r + p.pw - k * p.dw;
-        sw_tab[i] = n % p.sw == 0 ? n / p.sw : kD3None;
+        if (n % p.sw != 0) {
+            continue;
+        }
+        const int dv = n / p.sw;
+        const int slot = atomicAdd(&s_nkw[r], 1);
+        s_kw_dv[r * 16 + slot] = dv;
+        s_kw_k[r * 16 + slot] = k;
     }
     __syncthreads();
 
@@ -128,51 +177,54 @@ __global__ void dw3_kernel(C3Params p, int ow_blocks)
         return;
     }
 
-    const int64_t in_d = p.in_d, in_h = p.in_h, in_w = p.in_w;
     const Elem* in = static_cast<const Elem*>(p.in) + int64_t(img) * p.in_batch + c0;
     const Elem* w = static_cast<const Elem*>(p.w) + c0;
     const int nw = ow / p.sw;
-    const int* wt = &sw_tab[(ow - nw * p.sw) * p.kw];
+    const int res = ow - nw * p.sw;
+    const int n_kw = s_nkw[res];
+    const int* kw_dv = &s_kw_dv[res * 16];
+    const int* kw_k = &s_kw_k[res * 16];
 
+    using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
     float acc[Vec] = {};
-    for (int kd = 0; kd < p.kd; ++kd) {
-        const int sd = sd_of[kd];
-        if (sd < 0) {
-            continue;
-        }
-        const int64_t pbase = sd * in_d;
-        const Elem* wp = w + (int64_t(kd) * p.kh * p.kw) * p.ic;
-        for (int kh = 0; kh < p.kh; ++kh) {
-            const int sh = sh_of[kh];
-            if (sh < 0) {
+    const int npair = s_npair;
+    for (int i = 0; i < npair; ++i) {
+        const int64_t base_off = s_pair_off[i];
+        const int64_t woff = s_pair_woff[i];
+        for (int j = 0; j < n_kw; ++j) {
+            const int iw = nw + kw_dv[j];
+            if (unsigned(iw) >= unsigned(p.iw)) {
                 continue;
             }
-            const Elem* xp = in + pbase + sh * in_h;
-            const Elem* wtap = wp + (int64_t(kh) * p.kw) * p.ic;
-            for (int kw = 0; kw < p.kw; ++kw) {
-                const int dv = wt[kw];
-                const int iw = nw + dv;
-                if (dv == kD3None || unsigned(iw) >= unsigned(p.iw)) {
-                    continue;
-                }
-                // One activation vector against one weight vector. The tap's
-                // channel run is contiguous on both sides.
-                using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
-                const V x = *reinterpret_cast<const V*>(xp + iw * in_w);
-                const V f = *reinterpret_cast<const V*>(wtap + int64_t(kw) * p.ic);
-                const Elem* xs = reinterpret_cast<const Elem*>(&x);
-                const Elem* fs = reinterpret_cast<const Elem*>(&f);
+            // One activation vector against one weight vector. The tap's
+            // channel run is contiguous on both sides.
+            const V x = *reinterpret_cast<const V*>(in + base_off + int64_t(iw) * p.in_w);
+            const V f = *reinterpret_cast<const V*>(w + woff + int64_t(kw_k[j]) * p.ic);
+            const Elem* xs = reinterpret_cast<const Elem*>(&x);
+            const Elem* fs = reinterpret_cast<const Elem*>(&f);
 #pragma unroll
-                for (int v = 0; v < Vec; ++v) {
-                    acc[v] = fmaf(s_load(fs + v), s_load(xs + v), acc[v]);
-                }
+            for (int v = 0; v < Vec; ++v) {
+                acc[v] = fmaf(s_load(fs + v), s_load(xs + v), acc[v]);
             }
         }
     }
 
     Elem* dst = static_cast<Elem*>(p.out) + int64_t(img) * p.out_batch + od * p.out_d +
                 oh * p.out_h + ow * p.out_w + c0;
-    d3_store<Elem, Vec>(p, dst, acc, c0);
+    if (conv_epi::plain_of(p.add_to != 0, p.qdq, p.ep_quant)) {
+        const Elem* bias = static_cast<const Elem*>(p.bias);
+        float bv[Vec];
+#pragma unroll
+        for (int v = 0; v < Vec; ++v) {
+            bv[v] = bias != nullptr ? s_load(bias + c0 + v) : 0.0f;
+        }
+        const int tag = conv_epi::tag_of(p.ep);
+#define NNOPS_DW3_STORE(E) d3_store_plain<Elem, Vec, E, true>(p, dst, acc, bv)
+        NNOPS_CONV_EPI_SWITCH(tag, NNOPS_DW3_STORE);
+#undef NNOPS_DW3_STORE
+    } else {
+        d3_store<Elem, Vec>(p, dst, acc, c0);
+    }
 }
 
 /// One output element a thread, channel innermost — the coalesced order on this
@@ -317,7 +369,8 @@ bool dw3_run(const C3Params& p, int64_t batch, cudaStream_t stream)
                       p.out_h % Vec == 0 && p.out_w % Vec == 0 &&
                       reinterpret_cast<uintptr_t>(p.in) % 16 == 0 &&
                       reinterpret_cast<uintptr_t>(p.out) % 16 == 0 && p.kd <= kD3AxisMax &&
-                      p.kh <= kD3AxisMax && p.kw <= 16 && p.sw <= kD3StrideMax;
+                      p.kh <= kD3AxisMax && p.kw <= 16 && p.sw <= kD3StrideMax &&
+                      p.kd * p.kh <= kD3PairMax;
     // The width tile: a lane thread is one 16 B channel run, so the block's
     // second axis is the row it walks. `blockIdx.z` then carries (batch, depth)
     // and the grid's height the output row. A channel count under one vector

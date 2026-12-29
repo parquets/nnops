@@ -49,7 +49,13 @@ namespace nnops::backend::cuda {
 
 using tconv::ConvParams;
 using tconv::TClass;
+using tconv::TClassGeom;
+using tconv::TClassTable;
+using tconv::tconv_apply_geom;
 using tconv::tconv_class;
+using tconv::tconv_class_table;
+using tconv::tconv_geom;
+using tconv::tconv_group_off;
 using tconv::tconv_store;
 
 Status depthwise_transpose_conv_i8_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
@@ -75,8 +81,11 @@ __device__ inline Elem tconv_weight(const ConvParams& p, const Elem* base, int n
 /// The vector fill, one 16 B vector per (row, k-group): k is the innermost
 /// axis, so a group of `kGroup` consecutive k is a run of whole channels
 /// inside a single tap -- contiguous in the activation and in the shared tile,
-/// so both the load and the store are one 16 B move.
-template <class Elem, int bK, class SmemA>
+/// so both the load and the store are one 16 B move. The copy is `cp.async`:
+/// the per-row bound and k-tail tests become the copy's predicate (zero-filling
+/// the shared slot), and its latency retires at the ring's wait instead of
+/// stalling the warp inside the gather.
+template <class Elem, int Threads, int bM, int bK, class SmemA>
 __device__ inline void conv_fill_a_vec(const ConvParams& p, SmemA sA, int stage, const Elem* in,
                                        const ConvRows& rows, int k0)
 {
@@ -94,22 +103,16 @@ __device__ inline void conv_fill_a_vec(const ConvParams& p, SmemA sA, int stage,
     const int koff = ic * inc + (kh * p.dh) * inh + (kw * p.dw) * inw;
     const int dh = kh * p.dh, dw = kw * p.dw;
     const bool k_ok = k < K;
-    const Vec zero = {};
+    constexpr int Rows = conv_rows_per_thread<Elem, Threads, bM, bK>();
 
 #pragma unroll
-    for (int i = 0; i < ConvRows::kMax; ++i) {
-        if (i >= rows.count) {
-            break;
-        }
-        Vec v = zero;
-        if (k_ok && rows.ok[i]) {
-            const int ih = rows.oh0[i] + dh;
-            const int iw = rows.ow0[i] + dw;
-            if (unsigned(ih) < unsigned(p.ih) && unsigned(iw) < unsigned(p.iw)) {
-                v = *reinterpret_cast<const Vec*>(in + koff + rows.off[i]);
-            }
-        }
-        *reinterpret_cast<Vec*>(&sA(rows.row[i], kg * kGroup, stage)) = v;
+    for (int i = 0; i < Rows; ++i) {
+        const int ih = rows.oh0[i] + dh;
+        const int iw = rows.ow0[i] + dw;
+        const bool ok = k_ok && rows.ok[i] && unsigned(ih) < unsigned(p.ih) &&
+                        unsigned(iw) < unsigned(p.iw);
+        Vec* const dst = reinterpret_cast<Vec*>(&sA(rows.row[i], kg * kGroup, stage));
+        cp_async_ca_16B_pred(dst, ok ? in + koff + rows.off[i] : in, ok);
     }
 }
 
@@ -169,22 +172,137 @@ __device__ inline Elem* tconv_out_addr(const ConvParams& p, int64_t base, int pi
            int64_t(n) * p.out_c;
 }
 
+/// The f16/bf16 tile's straight-line epilogue: the row decode once an output
+/// row, the bias already in registers, then clip and the tagged activation.
+template <class Elem, class S, int Epi, bool Fast>
+__device__ inline void tconv_store_plain_h(const ConvParams& p, int64_t out_base,
+                                           const float (&acc)[S::MA][S::NA][4],
+                                           const float (&bv)[S::NA][2], int M, int m0, int n0,
+                                           int warp_m, int warp_n, int cm, int cn)
+{
+    const int N = p.ocg;
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+            if (m >= M) {
+                continue;
+            }
+            const int oh = m / p.ow;
+            const int ow = m - oh * p.ow;
+            const int64_t row_base = out_base + int64_t(oh) * p.out_h + int64_t(ow) * p.out_w;
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int n = gn + cc;
+                    if (n >= N) {
+                        continue;
+                    }
+                    float v = acc[i][j][rr * 2 + cc] + bv[j][cc];
+                    v = conv_epi::plain_value<Epi, Fast>(v, p.min_clip, p.max_clip, p.epilogue,
+                                                         p.ep_alpha, p.ep_beta);
+                    *reinterpret_cast<Elem*>(static_cast<Elem*>(p.output) + row_base +
+                                             int64_t(n) * p.out_c) = Elem(v);
+                }
+            }
+        }
+    }
+}
+
+/// A split block writes its raw f32 accumulator into the plane [batch·group]
+/// [split][OH·OW][OC/G], indexed by the dense output pixel (oh, ow) so the
+/// class decomposition disappears and the reduce pass sees one contiguous
+/// image. The host only cuts a split when the output is dense NHWC.
+template <class Elem, class S>
+__device__ inline void tconv_store_partial_h(const ConvParams& pin, const ConvParams& p,
+                                             const TClassGeom& geom, float* __restrict__ part,
+                                             const float (&acc)[S::MA][S::NA][4], int M, int m0,
+                                             int n0, int warp_m, int warp_n, int cm, int cn)
+{
+    const int64_t px0 = geom.out_off / pin.out_w;
+    const int oh0 = int(px0 / pin.ow);
+    const int ow0 = int(px0 - int64_t(oh0) * pin.ow);
+    const int N = p.ocg;
+    const int OW = pin.ow;
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+            if (m >= M) {
+                continue;
+            }
+            const int rc = m / p.ow;
+            const int co = m - rc * p.ow;
+            const int64_t pix = int64_t(oh0 + pin.sh * rc) * OW + (ow0 + pin.sw * co);
+            float* const row = part + pix * N;
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int n = gn + cc;
+                    if (n < N) {
+                        row[n] = acc[i][j][rr * 2 + cc];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sum the split planes and run the epilogue once, over the dense base output
+/// geometry (p is the un-classed parameter block).
+template <class Elem>
+__global__ void tconv_splitk_reduce_kernel(ConvParams p)
+{
+    const int64_t N = p.ocg;
+    const int64_t P = int64_t(p.oh) * p.ow;
+    const int64_t plane = P * N;
+    const int64_t zg_n = int64_t(p.batch) * p.groups;
+    const int64_t total = zg_n * plane;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    int64_t r = idx;
+    const int n = int(r % N);
+    r /= N;
+    const int64_t pix = r % P;
+    const int zg = int(r / P);
+    const int zb = zg / p.groups;
+    const int g = zg - zb * p.groups;
+    const float* const base = p.partial + int64_t(zg) * p.k_splits * plane + pix * N + n;
+    float sum = 0.0f;
+    for (int s = 0; s < p.k_splits; ++s) {
+        sum += base[int64_t(s) * plane];
+    }
+    Elem* const out = static_cast<Elem*>(p.output) + int64_t(zb) * p.out_batch +
+                      pix * p.out_w + int64_t(g) * p.ocg + n;
+    const Elem* const bias =
+        p.bias != nullptr ? static_cast<const Elem*>(p.bias) + int64_t(g) * p.ocg : nullptr;
+    tconv_store<Elem>(p, out, sum, n, bias, int64_t(g) * p.ocg + n);
+}
+
 // ============================================================
 // f16 tensor-core kernel
 // ============================================================
 
-/// Conv2D's tile, for its reasons: 64 pixels by 64 channels, 64 halves of k,
-/// two stages — the depth that keeps three blocks resident per SM, which is
-/// what the shallow upsampler grids need. A wider n tile is the tempting lever
-/// and it is worse here for the same reason it is worse there.
-using ConvShapeH = F16TileShape<32, 32, 2, 2, 64, 2, 1, false, 1>;
+/// Conv2D's production f16 tile, for its reasons: 64 pixels by 64 channels from
+/// eight 32x16 warps, 64 halves of k, two stages — 80 registers and 32 KB of
+/// panels leave three blocks an SM (24 warps), where the old four-warp 32x32
+/// tile held 160 registers and twelve warps.
+using ConvShapeH = F16TileShape<32, 16, 2, 4, 64, 2, 1, false, 3>;
 
 /// The gather's (row, col, stage) indexer over the k-major swizzled panel.
 template <class S, class Elem> using TConvHPanel = conv::KMajorPanel<S, Elem>;
 
-template <class Elem>
+template <class Elem, bool Split>
 __global__ __launch_bounds__(ConvShapeH::threads, ConvShapeH::MinBlocks)
-void tconv_gemm_h_kernel(ConvParams pin)
+void tconv_gemm_h_kernel(ConvParams pin, TClassTable tab)
 {
     using S = ConvShapeH;
     constexpr int BM = S::BM;
@@ -194,17 +312,34 @@ void tconv_gemm_h_kernel(ConvParams pin)
     /// f16 accumulates in the tensor core's f16 form; bf16 has only f32.
     constexpr bool Acc16 = std::is_same_v<Elem, __half>;
 
-    const int cls = int(blockIdx.z) % pin.classes;
-    const int zg = int(blockIdx.z) / pin.classes;
-    const TClass tc = tconv_class(pin, cls);
-    if (tc.empty) {
+    int zd = int(blockIdx.z);
+    int split = 0;
+    if constexpr (Split) {
+        split = zd % pin.k_splits;
+        zd /= pin.k_splits;
+    }
+    const int cls = zd % pin.classes;
+    const int zg = zd / pin.classes;
+    const int tid = int(threadIdx.x);
+    // The host built the per-class geometry table once; a class count past the
+    // table (only depthwise routes) recomputes it here.
+    const TClassGeom s_geom =
+        tab.valid ? tab.g[cls] : tconv_geom(tconv_class(pin, cls));
+    if (s_geom.empty) {
         return;
     }
 
-    const ConvParams p = tc.q;
+    const ConvParams p = tconv_apply_geom(pin, s_geom);
     const int M = p.oh * p.ow;
     const int N = p.ocg;
     const int K = p.icg * p.kh * p.kw;
+    int kt_begin = 0, kt_count = 0;
+    if constexpr (Split) {
+        conv_split_range(K, BK, pin.k_splits, split, kt_begin, kt_count);
+    } else {
+        kt_count = (K + BK - 1) / BK;
+    }
+    const int kt_end = kt_begin + kt_count;
     const int m0 = int(blockIdx.x) * BM;
     if (m0 >= M) {
         return;
@@ -215,17 +350,17 @@ void tconv_gemm_h_kernel(ConvParams pin)
     const int g = zg - zb * p.groups;
 
     const int64_t in_base = int64_t(zb) * p.in_batch + int64_t(g) * p.icg * p.in_c;
-    const int64_t out_base = int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + tc.out_off;
+    const int64_t out_base =
+        int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + s_geom.out_off;
 
     // A group owns IC/G consecutive input channels, so its weight slice starts
-    // at g·IC/G·w_ic -- the input axis, not the output one.
-    Elem const* W = static_cast<Elem const*>(p.weight) + int64_t(g) * p.icg * p.w_ic + tc.w_off;
+    // at g·IC/G·w_ic -- or the packed blob's own group stride.
+    Elem const* W = static_cast<Elem const*>(p.weight) + tconv_group_off(p, g) + s_geom.w_off;
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
     // keeps every offset it forms inside int).
     Elem const* in = static_cast<Elem const*>(p.input) + in_base;
     const ConvRows rows = conv_rows<Elem, S::threads, BM, BK, false>(p, m0);
 
-    const int tid = int(threadIdx.x);
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int warp_m = warp / S::wn;
@@ -241,7 +376,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
     // One call is one committed group, whether or not it copies anything: the
     // wait's group count has to stay uniform when the reduction runs dry.
     auto fill = [&](int kt, int stage) {
-        if (kt >= k_tiles) {
+        if (kt >= kt_end) {
             cp_async_commit_group();
             return;
         }
@@ -249,12 +384,15 @@ void tconv_gemm_h_kernel(ConvParams pin)
         Elem* const sA = sAbase + stage * S::kAMax;
         Elem* const sB = sBbase + stage * S::kBMax;
         if (p.fill_vec) {
-            conv_fill_a_vec<Elem, BK>(p, TConvHPanel<S, Elem>{sA}, stage, in, rows, k0);
+            conv_fill_a_vec<Elem, S::threads, BM, BK>(p, TConvHPanel<S, Elem>{sA}, stage, in,
+                                                      rows, k0);
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, TConvHPanel<S, Elem>{sA}, stage, in, m0, k0);
         }
-        // One weight column per thread into the n-major panel. The output
-        // channel sits inside the reduction, so no vector is contiguous here.
+        // One weight column per thread into the n-major panel. A packed HWIO
+        // weight (weight_vec) has its output channels contiguous, so a k row is
+        // kNVec 16 B copies through `cp.async`; the raw [IC][OC/G][KH][KW] order
+        // still pays the scalar gather.
         const int col = tid % BK;
         const int k = k0 + col;
         const int tap = k / p.icg;
@@ -263,10 +401,27 @@ void tconv_gemm_h_kernel(ConvParams pin)
         const int kw = tap - kh * p.kw;
         const bool k_ok = k < K;
         const Elem* wc = W + int64_t(ic) * p.w_ic + int64_t(kh) * p.w_kh + int64_t(kw) * p.w_kw;
-        for (int row = tid / BK; row < BN; row += per) {
-            const int n = n0 + row;
-            sB[f16_swz_n<S>(col, row)] =
-                (k_ok && n < N) ? wc[int64_t(n) * p.w_n] : gemm_zero<Elem>();
+        if (p.weight_vec) {
+            constexpr int kNVec = BN / 8;
+            constexpr int kPer = S::threads / BK;
+            for (int nv = tid / BK; nv < kNVec; nv += kPer) {
+                const int n = n0 + nv * 8;
+                Elem* const dst = &sB[f16_swz_n<S>(col, nv * 8)];
+                if (n + 8 <= N) {
+                    cp_async_ca_16B_pred(dst, k_ok ? wc + n : W, k_ok);
+                } else {
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        dst[c] = (k_ok && n + c < N) ? wc[n + c] : gemm_zero<Elem>();
+                    }
+                }
+            }
+        } else {
+            for (int row = tid / BK; row < BN; row += per) {
+                const int n = n0 + row;
+                sB[f16_swz_n<S>(col, row)] =
+                    (k_ok && n < N) ? wc[int64_t(n) * p.w_n] : gemm_zero<Elem>();
+            }
         }
         cp_async_commit_group();
     };
@@ -290,14 +445,14 @@ void tconv_gemm_h_kernel(ConvParams pin)
     // flight, so `wait_group<ST-2>` retires precisely the tile about to be read.
 #pragma unroll
     for (int t = 0; t < ST - 1; ++t) {
-        fill(t, t % ST);
+        fill(kt_begin + t, (kt_begin + t) % ST);
     }
     // The panels' ldmatrix addressing, resolved once (see `f16_lane_off`).
     const F16LaneOff<S, false, false> lane_off =
         f16_lane_off<S, false, false>(warp_m, warp_n, lane);
     const uint32_t sA_u32 = smem_addr_u32(sAbase);
     const uint32_t sB_u32 = smem_addr_u32(sBbase);
-    for (int kt = 0; kt < k_tiles; ++kt) {
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
         const int stage = kt % ST;
         // One barrier a tile: the wait retires this tile's group, the barrier
         // then publishes the gather's plain stores and retires every warp's
@@ -310,7 +465,7 @@ void tconv_gemm_h_kernel(ConvParams pin)
         if constexpr (Acc16) {
             f16_gemm_tile_acc16_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a,
                                                            lane_off.b, acc16);
-            if ((kt + 1) % kFoldTiles == 0) { f16_acc16_fold<S>(acc16, acc); }
+            if ((kt - kt_begin + 1) % kFoldTiles == 0) { f16_acc16_fold<S>(acc16, acc); }
         } else {
             f16_gemm_tile_u32<S, Elem, false, false>(sA_stage, sB_stage, lane_off.a, lane_off.b,
                                                      acc);
@@ -326,6 +481,34 @@ void tconv_gemm_h_kernel(ConvParams pin)
     // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row.
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
+    if constexpr (Split) {
+        const int64_t plane = int64_t(pin.oh) * pin.ow * N;
+        float* const part =
+            pin.partial + (int64_t(zg) * pin.k_splits + split) * plane;
+        tconv_store_partial_h<Elem, S>(pin, p, s_geom, part, acc, M, m0, n0, warp_m, warp_n, cm,
+                                       cn);
+        return;
+    }
+    // The bias depends on the column pair alone: read it once per lane here.
+    float bv[S::NA][2];
+#pragma unroll
+    for (int j = 0; j < S::NA; ++j) {
+        const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            const int n = gn + cc;
+            bv[j][cc] = (bias != nullptr && n < N) ? gemm_to_float(bias[n]) : 0.0f;
+        }
+    }
+    if (conv_epi::plain_of(p.add_to, p.qdq, p.ep_quant)) {
+        const int tag = conv_epi::tag_of(p.epilogue);
+#define NNOPS_TCONV_STORE_H(E)                                                                 \
+    tconv_store_plain_h<Elem, S, E, false>(p, out_base, acc, bv, M, m0, n0, warp_m, warp_n, \
+                                           cm, cn)
+        NNOPS_CONV_EPI_SWITCH(tag, NNOPS_TCONV_STORE_H);
+#undef NNOPS_TCONV_STORE_H
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < S::MA; ++i) {
         const int gm = m0 + warp_m * S::WM + i * 16 + cm;
@@ -363,7 +546,7 @@ using ConvShapeF = F32TileShape<4, 8, 2, 2, 16, 3>;
 using TConvFPanel = conv::PaddedPanel<ConvShapeF::LDA>;
 
 __global__ __launch_bounds__(ConvShapeF::threads, ConvShapeF::MinBlocks)
-void tconv_gemm_f_kernel(ConvParams pin)
+void tconv_gemm_f_kernel(ConvParams pin, TClassTable tab)
 {
     using S = ConvShapeF;
     using Elem = float;
@@ -374,12 +557,16 @@ void tconv_gemm_f_kernel(ConvParams pin)
 
     const int cls = int(blockIdx.z) % pin.classes;
     const int zg = int(blockIdx.z) / pin.classes;
-    const TClass tc = tconv_class(pin, cls);
-    if (tc.empty) {
+    const int tid = int(threadIdx.x);
+    // The host built the per-class geometry table once; a class count past the
+    // table (only depthwise routes) recomputes it here.
+    const TClassGeom s_geom =
+        tab.valid ? tab.g[cls] : tconv_geom(tconv_class(pin, cls));
+    if (s_geom.empty) {
         return;
     }
 
-    const ConvParams p = tc.q;
+    const ConvParams p = tconv_apply_geom(pin, s_geom);
     const int M = p.oh * p.ow;
     const int N = p.ocg;
     const int K = p.icg * p.kh * p.kw;
@@ -393,17 +580,17 @@ void tconv_gemm_f_kernel(ConvParams pin)
     const int g = zg - zb * p.groups;
 
     const int64_t in_base = int64_t(zb) * p.in_batch + int64_t(g) * p.icg * p.in_c;
-    const int64_t out_base = int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + tc.out_off;
+    const int64_t out_base =
+        int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + s_geom.out_off;
 
     // A group owns IC/G consecutive input channels, so its weight slice starts
-    // at g·IC/G·w_ic -- the input axis, not the output one.
-    Elem const* W = static_cast<Elem const*>(p.weight) + int64_t(g) * p.icg * p.w_ic + tc.w_off;
+    // at g·IC/G·w_ic -- or the packed blob's own group stride.
+    Elem const* W = static_cast<Elem const*>(p.weight) + tconv_group_off(p, g) + s_geom.w_off;
     // Shifted once so the gather's own arithmetic stays 32-bit (the launch gate
     // keeps every offset it forms inside int).
     Elem const* in = static_cast<Elem const*>(p.input) + in_base;
     const ConvRows rows = conv_rows<Elem, S::threads, BM, BK, false>(p, m0);
 
-    const int tid = int(threadIdx.x);
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int warp_m = warp / S::wn;
@@ -425,7 +612,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
         float* const sA = sAbase + stage * S::a_panel(false);
         float* const sB = sBbase + stage * S::b_panel(false);
         if (p.fill_vec) {
-            conv_fill_a_vec<Elem, BK>(p, TConvFPanel{sA}, stage, in, rows, k0);
+            conv_fill_a_vec<Elem, S::threads, BM, BK>(p, TConvFPanel{sA}, stage, in, rows, k0);
         } else {
             conv_fill_a<Elem, S::threads, BM, BK>(p, TConvFPanel{sA}, stage, in, m0, k0);
         }
@@ -567,21 +754,121 @@ template <class Elem> __global__ void tconv_plane_kernel(ConvParams p, int ow_ti
 // Launch
 // ============================================================
 
+/// Pack the [IC][OC/G][KH][KW] filter into the HWIO order [KH][KW][IC/G][OC/G]
+/// with the output channel innermost, so the f16/bf16 B fill copies one 16 B
+/// vector of eight output channels through `cp.async` instead of a strided
+/// scalar gather. One call per convolution; the workspace is stream-ordered.
 template <class Elem>
-void launch_tconv_gemm_h(const ConvParams& p, int m_max, cudaStream_t stream)
+__global__ void tconv_weight_pack_kernel(const Elem* __restrict__ src, Elem* __restrict__ dst,
+                                         int64_t total, int kh, int kw, int icg, int ocg,
+                                         int64_t s_ic, int64_t s_n, int64_t s_kh, int64_t s_kw)
+{
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += int64_t(gridDim.x) * blockDim.x) {
+        int64_t r = i;
+        const int n = int(r % ocg);
+        r /= ocg;
+        const int ic = int(r % icg);
+        r /= icg;
+        const int wkw = int(r % kw);
+        r /= kw;
+        const int wkh = int(r % kh);
+        r /= kh;
+        const int g = int(r);
+        dst[i] = src[int64_t(g) * icg * s_ic + int64_t(ic) * s_ic + int64_t(n) * s_n +
+                     int64_t(wkh) * s_kh + int64_t(wkw) * s_kw];
+    }
+}
+
+/// The dense-source pack as a 32x32 shared-memory transpose: each group's
+/// source is a [IC/G·OC/G][taps] matrix, the packed order its transpose. The
+/// scalar kernel above read one 2-byte weight per 32-byte sector on the big
+/// k4x4 filters (a 4 MB weight cost ~160 us); this reads along taps and writes
+/// along the packed row, both coalesced.
+template <class Elem>
+__global__ void tconv_weight_transpose_pack_kernel(const Elem* __restrict__ src,
+                                                   Elem* __restrict__ dst, int R, int taps,
+                                                   int64_t g_stride_src,
+                                                   int64_t g_stride_dst)
+{
+    __shared__ Elem tile[32][33];
+    const int tx = int(threadIdx.x);
+    const int ty = int(threadIdx.y);
+    const int col0 = int(blockIdx.x) * 32; // tap column
+    const int row0 = int(blockIdx.y) * 32; // packed row r = ic*OC/G + n
+    const int g = int(blockIdx.z);
+    const Elem* const s = src + int64_t(g) * g_stride_src;
+    for (int j = 0; j < 32; j += 8) {
+        const int r = row0 + ty + j;
+        const int c = col0 + tx;
+        tile[ty + j][tx] = (r < R && c < taps) ? s[int64_t(r) * taps + c] : Elem(0);
+    }
+    __syncthreads();
+    Elem* const d = dst + int64_t(g) * g_stride_dst;
+    for (int j = 0; j < 32; j += 8) {
+        const int tp = col0 + ty + j;
+        const int r = row0 + tx;
+        if (tp < taps && r < R) {
+            d[int64_t(tp) * R + r] = tile[tx][ty + j];
+        }
+    }
+}
+
+template <class Elem>
+void tconv_pack_weight(const ConvParams& p, Elem* dst, cudaStream_t stream)
+{
+    const int taps = p.kh * p.kw;
+    const int R = p.icg * p.ocg;
+    const bool dense_src =
+        p.w_kw == 1 && p.w_kh == p.kw && p.w_n == taps &&
+        p.w_ic == int64_t(p.ocg) * taps;
+    if (dense_src && p.groups > 0 && p.groups <= 65535) {
+        const dim3 block(32, 8);
+        const dim3 grid(unsigned((taps + 31) / 32), unsigned((R + 31) / 32),
+                        unsigned(p.groups));
+        tconv_weight_transpose_pack_kernel<Elem><<<grid, block, 0, stream>>>(
+            static_cast<const Elem*>(p.weight), dst, R, taps, int64_t(p.icg) * p.w_ic,
+            int64_t(taps) * R);
+        return;
+    }
+    const int64_t total = int64_t(p.groups) * taps * p.icg * p.ocg;
+    const int threads = 256;
+    const int64_t nb = (total + threads - 1) / threads;
+    const int blocks = int(nb > 65535 ? 65535 : nb);
+    tconv_weight_pack_kernel<Elem><<<blocks, threads, 0, stream>>>(
+        static_cast<const Elem*>(p.weight), dst, total, p.kh, p.kw, p.icg, p.ocg, p.w_ic,
+        p.w_n, p.w_kh, p.w_kw);
+}
+
+template <class Elem, bool Split>
+void launch_tconv_gemm_h_as(const ConvParams& p, const TClassTable& tab, int m_max,
+                            cudaStream_t stream)
 {
     using S = ConvShapeH;
     constexpr int smem = S::kSmemBytes;
-    auto kernel = tconv_gemm_h_kernel<Elem>;
+    auto kernel = tconv_gemm_h_kernel<Elem, Split>;
     static const cudaError_t cfg =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     (void)cfg;
 
-    dim3 grid(ceil_div(m_max, S::BM), ceil_div(p.ocg, S::BN), p.batch * p.groups * p.classes);
-    kernel<<<grid, S::threads, smem, stream>>>(p);
+    dim3 grid(ceil_div(m_max, S::BM), ceil_div(p.ocg, S::BN),
+              p.batch * p.groups * p.classes * (Split ? p.k_splits : 1));
+    kernel<<<grid, S::threads, smem, stream>>>(p, tab);
 }
 
-inline void launch_tconv_gemm_f(const ConvParams& p, int m_max, cudaStream_t stream)
+template <class Elem>
+void launch_tconv_gemm_h(const ConvParams& p, const TClassTable& tab, int m_max,
+                         cudaStream_t stream)
+{
+    if (p.k_splits > 1) {
+        launch_tconv_gemm_h_as<Elem, true>(p, tab, m_max, stream);
+    } else {
+        launch_tconv_gemm_h_as<Elem, false>(p, tab, m_max, stream);
+    }
+}
+
+inline void launch_tconv_gemm_f(const ConvParams& p, const TClassTable& tab, int m_max,
+                                cudaStream_t stream)
 {
     using S = ConvShapeF;
     constexpr int smem = S::panel_bytes(false, false);
@@ -591,7 +878,7 @@ inline void launch_tconv_gemm_f(const ConvParams& p, int m_max, cudaStream_t str
     (void)cfg;
 
     dim3 grid(ceil_div(m_max, S::BM), ceil_div(p.ocg, S::BN), p.batch * p.groups * p.classes);
-    kernel<<<grid, S::threads, smem, stream>>>(p);
+    kernel<<<grid, S::threads, smem, stream>>>(p, tab);
 }
 
 template <class Elem> void launch_tconv_plane(const ConvParams& p, cudaStream_t stream)
@@ -1409,13 +1696,109 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     if (!is_ok(qst)) {
         return qst;
     }
+    detail::GemmWorkspace wpack;
+    detail::GemmWorkspace sk_ws;
+    const int64_t zg_bg = int64_t(p.batch) * p.groups;
+    if (gemm && esz == 2) {
+        // Split-K for a starved grid: the class's M is small enough that the
+        // plane leaves most SMs idle, so cut the reduction into the largest
+        // count that still fills the resident blocks once. Only a dense NHWC
+        // output qualifies (the reduce pass indexes by the base pixel).
+        const bool dense_out =
+            p.out_c == 1 && p.out_w == p.oc && p.out_h == int64_t(p.ow) * p.oc;
+        const TClassTable tab0 = tconv_class_table(p);
+        if (dense_out && tab0.valid) {
+            int min_kt = 0;
+            for (int cls = 0; cls < p.classes; ++cls) {
+                const TClassGeom& cg = tab0.g[cls];
+                if (cg.empty) {
+                    continue;
+                }
+                const int kt = (p.icg * cg.kh * cg.kw + int(ConvShapeH::BK) - 1) /
+                               int(ConvShapeH::BK);
+                if (kt > 0 && (min_kt == 0 || kt < min_kt)) {
+                    min_kt = kt;
+                }
+            }
+            // Only a deep reduction pays for the cut: the split adds a f32
+            // plane write/read and a launch, which a 5-18 k-tile layer cannot
+            // buy back (measured 0.80-0.97x on those), while the 32-tile 512
+            // channel upsamplers gain 1.3x.
+            if (min_kt >= 24) {
+                const int64_t gx = ceil_div(m_max, ConvShapeH::BM);
+                const int64_t gy = ceil_div(int64_t(p.ocg), int64_t(ConvShapeH::BN));
+                const int64_t blocks = gx * gy * zg;
+                const int capacity = detail::device_sm_count() * ConvShapeH::MinBlocks;
+                int splits = blocks > 0 ? int(capacity / blocks) : 1;
+                if (splits > min_kt / 2) {
+                    splits = min_kt / 2;
+                }
+                if (splits > detail::kSplitKMaxSplits) {
+                    splits = detail::kSplitKMaxSplits;
+                }
+                const int64_t plane = int64_t(p.oh) * p.ow * p.ocg;
+                const int64_t bytes_per_split = zg_bg * plane * int64_t(sizeof(float));
+                while (splits > 1 && (int64_t(zg) * splits > 65535 ||
+                                      bytes_per_split * splits > detail::kSplitKMaxBytes)) {
+                    splits /= 2;
+                }
+                if (splits > 1) {
+                    if (conv_splitk_log()) {
+                        std::fprintf(stderr,
+                                     "tconv splitk: m_max=%d ocg=%d classes=%d Kmin_tiles=%d "
+                                     "blocks=%lld cap=%d -> %d split(s)\n",
+                                     m_max, p.ocg, p.classes, min_kt, (long long)blocks,
+                                     capacity, splits);
+                    }
+                    sk_ws = detail::gemm_workspace_alloc(bytes_per_split * splits, stream);
+                    if (sk_ws.ptr != nullptr) {
+                        p.k_splits = splits;
+                        p.partial = static_cast<float*>(sk_ws.ptr);
+                    }
+                }
+            }
+        }
+    }
+    if (gemm && esz == 2) {
+        const int64_t total = int64_t(p.groups) * p.kh * p.kw * p.icg * p.ocg;
+        wpack = detail::gemm_workspace_alloc(total * esz, stream);
+        if (wpack.ptr != nullptr) {
+            if (dt == DataType::f16) {
+                tconv_pack_weight<__half>(p, static_cast<__half*>(wpack.ptr), stream);
+            } else {
+                tconv_pack_weight<__nv_bfloat16>(p, static_cast<__nv_bfloat16*>(wpack.ptr),
+                                                 stream);
+            }
+            p.weight = wpack.ptr;
+            p.w_ic = p.ocg;
+            p.w_n = 1;
+            p.w_kw = int64_t(p.icg) * p.ocg;
+            p.w_kh = int64_t(p.kw) * p.icg * p.ocg;
+            p.w_group = int64_t(p.kh) * p.kw * p.icg * p.ocg;
+            p.weight_vec = (p.ocg % 8 == 0);
+            p.w_k_dense = false;
+        }
+    }
+    Status st = Status::ok;
     if (gemm) {
+        const TClassTable tab = tconv_class_table(p);
         if (dt == DataType::bf16) {
-            launch_tconv_gemm_h<__nv_bfloat16>(p, m_max, stream);
+            launch_tconv_gemm_h<__nv_bfloat16>(p, tab, m_max, stream);
         } else if (esz == 2) {
-            launch_tconv_gemm_h<__half>(p, m_max, stream);
+            launch_tconv_gemm_h<__half>(p, tab, m_max, stream);
         } else {
-            launch_tconv_gemm_f(p, m_max, stream);
+            launch_tconv_gemm_f(p, tab, m_max, stream);
+        }
+        if (p.k_splits > 1) {
+            const int64_t plane = int64_t(p.oh) * p.ow * p.ocg;
+            const int64_t total = zg_bg * plane;
+            const int threads = 256;
+            const unsigned rb = unsigned((total + threads - 1) / threads);
+            if (dt == DataType::bf16) {
+                tconv_splitk_reduce_kernel<__nv_bfloat16><<<rb, threads, 0, stream>>>(p);
+            } else if (esz == 2) {
+                tconv_splitk_reduce_kernel<__half><<<rb, threads, 0, stream>>>(p);
+            }
         }
     } else if (tconv::transpose_conv2d_depthwise_cuda(p, th_max, tw_max, dt, stream)) {
         // launched by the depthwise route
@@ -1428,7 +1811,16 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
             launch_tconv_plane<float>(p, stream);
         }
     } else {
-        return Status::unsupported;
+        st = Status::unsupported;
+    }
+    if (wpack.ptr != nullptr) {
+        detail::gemm_workspace_free(wpack, stream);
+    }
+    if (sk_ws.ptr != nullptr) {
+        detail::gemm_workspace_free(sk_ws, stream);
+    }
+    if (!is_ok(st)) {
+        return st;
     }
     return cuda_launch_status();
 }

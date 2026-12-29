@@ -24,6 +24,7 @@
 
 #include "deformable_conv2d_cuda.h"
 #include "conv2d_common.cuh"
+#include "conv_epilogue.cuh"
 #include "conv_panel.cuh"
 #include "../matmul/matmul_f16.cuh"
 #include "../matmul/matmul_f32.cuh"
@@ -193,10 +194,14 @@ __device__ inline bool dcn_sample_state(const DcnParams& p, const DcnRows& rows,
     s.w10 = ly * hx * mask_v;
     s.w11 = ly * lx * mask_v;
     const int inh = int(p.in_h), inw = int(p.in_w);
-    s.o00 = s.v00 ? (y0 * inh + x0 * inw) : 0;
-    s.o01 = s.v01 ? (y0 * inh + x1 * inw) : 0;
-    s.o10 = s.v10 ? (y1 * inh + x0 * inw) : 0;
-    s.o11 = s.v11 ? (y1 * inh + x1 * inw) : 0;
+    // One multiply-add for the top-left corner; +1 column / +1 row are the
+    // other three offsets. An invalid corner's offset is never dereferenced
+    // (its weight is zero and the partial path tests its flag first).
+    const int obase = y0 * inh + x0 * inw;
+    s.o00 = obase;
+    s.o01 = obase + inw;
+    s.o10 = obase + inh;
+    s.o11 = obase + inh + inw;
     s.all = s.v00 && s.v01 && s.v10 && s.v11;
     return true;
 }
@@ -235,6 +240,14 @@ __device__ inline void dcn_store_zero(Elem* dst)
 // and four HFMA2 per pair replace the f32 widen/blend/narrow chain (a tensor
 // core tile does an element of A for a fraction of a HMMA, so the fill's
 // instruction count is the f16 route's ceiling).
+union DcnH2Bits {
+    __half2 h;
+    uint32_t u;
+};
+
+/// Load eight halves as four half2 words through one 16 B uint4 move. (The
+/// shift/mask reconstruction is kept on purpose: the union-punned form grew
+/// the tiles' register pressure into spills and measured 4-8% slower.)
 __device__ inline void dcn_load_h8(const __half* p, __half2 (&o)[4])
 {
     const uint4 raw = *reinterpret_cast<const uint4*>(p);
@@ -247,11 +260,6 @@ __device__ inline void dcn_load_h8(const __half* p, __half2 (&o)[4])
     o[3] = __halves2half2(__ushort_as_half(static_cast<unsigned short>(raw.w)),
                           __ushort_as_half(static_cast<unsigned short>(raw.w >> 16)));
 }
-
-union DcnH2Bits {
-    __half2 h;
-    uint32_t u;
-};
 
 __device__ inline uint32_t dcn_h2_bits(__half2 h)
 {
@@ -587,6 +595,42 @@ __device__ inline void dcn_store_out(const DcnParams& p, int64_t row_base, int n
     s_store(dst, v);
 }
 
+/// The f16/bf16 tile's straight-line epilogue: the row offset once an output
+/// row, the bias already in registers, then clip and the tagged activation.
+template <class Elem, class S, int Epi, bool Fast>
+__device__ inline void dcn_store_plain_h(const DcnParams& p, int64_t out_base,
+                                         const float (&acc)[S::MA][S::NA][4],
+                                         const float (&bv)[S::NA][2], int M, int N, int m0,
+                                         int n0, int warp_m, int warp_n, int cm, int cn)
+{
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+            if (m >= M) {
+                continue;
+            }
+            const int64_t row_base = conv_pixel_base(p, out_base, m);
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int n = gn + cc;
+                    if (n >= N) {
+                        continue;
+                    }
+                    float v = acc[i][j][rr * 2 + cc] + bv[j][cc];
+                    v = conv_epi::plain_value<Epi, Fast>(v, p.min_clip, p.max_clip, p.epilogue,
+                                                         p.ep_alpha, p.ep_beta);
+                    s_store(static_cast<Elem*>(p.output) + row_base + int64_t(n) * p.out_c, v);
+                }
+            }
+        }
+    }
+}
+
 // ============================================================
 // f16 tensor-core tile
 // ============================================================
@@ -768,6 +812,27 @@ void dcn_gemm_h_kernel(DcnParams p)
 
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
+    const bool plain_epi = part == nullptr && p.epi_quant == 0 &&
+                           conv_epi::plain_of(p.add_to, p.qdq, EpilogueQuantType::None);
+    if (plain_epi) {
+        float bv[S::NA][2];
+#pragma unroll
+        for (int j = 0; j < S::NA; ++j) {
+            const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                const int n = gn + cc;
+                bv[j][cc] = (bias != nullptr && n < N) ? float(bias[n]) : 0.0f;
+            }
+        }
+        const int tag = conv_epi::tag_of(p.epilogue);
+#define NNOPS_DCN_STORE_H(E)                                                                  \
+    dcn_store_plain_h<Elem, S, E, false>(p, out_base, acc, bv, M, N, m0, n0, warp_m, warp_n, \
+                                         cm, cn)
+        NNOPS_CONV_EPI_SWITCH(tag, NNOPS_DCN_STORE_H);
+#undef NNOPS_DCN_STORE_H
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < S::MA; ++i) {
         const int gm = m0 + warp_m * S::WM + i * 16 + cm;
@@ -1081,8 +1146,9 @@ inline void dcn_launch_tile(Kernel kernel, DcnParams& p, cudaStream_t stream, in
     // larger share of its faster kernel, so its wave cut takes a steeper
     // penalty than f32's.
     constexpr double kPenalty = std::is_same_v<Elem, float> ? 0.05 : 0.10;
+    const int min_tiles = std::is_same_v<Elem, float> ? 4 : 2;
     const detail::GemmWorkspace ws =
-        dcn_split_workspace<S>(p, smem, stream, kPenalty);
+        dcn_split_workspace<S>(p, smem, stream, kPenalty, min_tiles);
     const dim3 grid(ceil_div(p.oh * p.ow, S::BM), ceil_div(p.ocg, S::BN),
                     p.batch * p.groups * p.k_splits);
     kernel<<<grid, S::threads, smem, stream>>>(p);

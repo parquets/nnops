@@ -64,18 +64,41 @@ __device__ inline void dw_store(const ConvParams& p, Elem* dst, const float* acc
     *reinterpret_cast<V*>(dst) = out;
 }
 
-/// Depthwise on one class: one output per thread on a 16 B channel lane.
-template <class Elem, int Vec>
-__global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
+/// The straight-line store: bias already in registers, then clip and the tagged
+/// activation, written as one 16 B vector.
+template <class Elem, int Vec, int Epi, bool Fast>
+__device__ inline void dw_store_plain(const ConvParams& p, Elem* dst, const float* acc,
+                                      const float (&bv)[Vec])
 {
     using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
+    V out;
+    Elem* os = reinterpret_cast<Elem*>(&out);
+#pragma unroll
+    for (int v = 0; v < Vec; ++v) {
+        os[v] = Elem(conv_epi::plain_value<Epi, Fast>(acc[v] + bv[v], p.min_clip, p.max_clip,
+                                                      p.epilogue, p.ep_alpha, p.ep_beta));
+    }
+    *reinterpret_cast<V*>(dst) = out;
+}
+
+/// Depthwise on one class: one output per thread on a 16 B channel lane.
+/// `SharedW` stages the class's per-block weight chunk transposed into shared
+/// memory once per block, so the tap loop reads one 16 B vector a tap instead
+/// of `Vec` strided scalar loads (and every y thread shares that chunk).
+template <class Elem, int Vec, bool SharedW>
+__global__ void dw_kernel(ConvParams pin, TClassTable tab, int th_max, int col_blocks)
+{
+    using V = std::conditional_t<sizeof(Elem) == 2, uint4, float4>;
+    extern __shared__ __align__(16) unsigned char dw_smem[];
+    Elem* const sw = reinterpret_cast<Elem*>(dw_smem);
     const int cls = int(blockIdx.z) / col_blocks;
-    const TClass tc = tconv_class(pin, cls);
-    if (tc.empty) {
+    const TClassGeom geom =
+        tab.valid ? tab.g[cls] : tconv_geom(tconv_class(pin, cls));
+    if (geom.empty) {
         return;
     }
 
-    const ConvParams p = tc.q;
+    const ConvParams p = tconv_apply_geom(pin, geom);
     // Copied out: ConvParams is too wide to stay in registers as one object, and
     // a spilled field costs a local-memory load inside the tap loop.
     const int KH = p.kh, KW = p.kw, DH = p.dh, DW = p.dw, PH = p.ph, PW = p.pw;
@@ -85,13 +108,34 @@ __global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
     const int img = int(blockIdx.x) / th_max;
     const int th = int(blockIdx.x) - img * th_max;
     const int c0 = (int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x)) * Vec;
+    const int blockC = int(blockDim.x) * Vec;
+    if constexpr (SharedW) {
+        const int c_base = int(blockIdx.y) * blockC;
+        const int validC = min(blockC, p.oc - c_base);
+        if (validC > 0) {
+            const int taps = KH * KW;
+            const int nthr = int(blockDim.x * blockDim.y);
+            const int tid = int(threadIdx.y * blockDim.x + threadIdx.x);
+            const Elem* w0 = static_cast<const Elem*>(p.weight) +
+                             int64_t(c_base) * p.w_ic + geom.w_off;
+            for (int i = tid; i < taps * validC; i += nthr) {
+                const int t = i / blockC;
+                const int c = i - t * blockC;
+                const int kh = t / KW;
+                const int kw = t - kh * KW;
+                sw[t * blockC + c] =
+                    w0[int64_t(c) * p.w_ic + int64_t(kh) * p.w_kh + int64_t(kw) * p.w_kw];
+            }
+        }
+        __syncthreads();
+    }
     if (th >= p.oh || ow >= p.ow || c0 >= p.oc) {
         return;
     }
 
     const Elem* in = static_cast<const Elem*>(p.input) + int64_t(img) * p.in_batch + c0;
     // The class starts at tap k0 of the original kernel, on both axes.
-    const Elem* w = static_cast<const Elem*>(p.weight) + int64_t(c0) * p.w_ic + tc.w_off;
+    const Elem* w = static_cast<const Elem*>(p.weight) + int64_t(c0) * p.w_ic + geom.w_off;
 
     // The taps walk by pointer: DW and W_KW are constants of the class, so each
     // step is one add where an index would be a 64-bit multiply.
@@ -112,12 +156,22 @@ __global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
             if (unsigned(iw) < unsigned(IW)) {
                 const V x = *reinterpret_cast<const V*>(xp);
                 const Elem* xs = reinterpret_cast<const Elem*>(&x);
-                // Group == output channel here, so lane v's channel is c0 + v.
-                const Elem* wv = wp;
+                if constexpr (SharedW) {
+                    const V f = *reinterpret_cast<const V*>(
+                        sw + (kh * KW + kw) * blockC + int(threadIdx.x) * Vec);
+                    const Elem* fs = reinterpret_cast<const Elem*>(&f);
 #pragma unroll
-                for (int v = 0; v < Vec; ++v) {
-                    acc[v] = fmaf(float(wv[0]), float(xs[v]), acc[v]);
-                    wv += W_IC;
+                    for (int v = 0; v < Vec; ++v) {
+                        acc[v] = fmaf(float(fs[v]), float(xs[v]), acc[v]);
+                    }
+                } else {
+                    // Group == output channel here, so lane v's channel is c0 + v.
+                    const Elem* wv = wp;
+#pragma unroll
+                    for (int v = 0; v < Vec; ++v) {
+                        acc[v] = fmaf(float(wv[0]), float(xs[v]), acc[v]);
+                        wv += W_IC;
+                    }
                 }
             }
             xp += in_step;
@@ -126,13 +180,24 @@ __global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
         }
     }
 
-    Elem* dst = static_cast<Elem*>(p.output) + int64_t(img) * p.out_batch + tc.out_off +
+    Elem* dst = static_cast<Elem*>(p.output) + int64_t(img) * p.out_batch + geom.out_off +
                 int64_t(th) * p.out_h + int64_t(ow) * p.out_w + c0;
     if (p.add_to) {
         const Elem* bias = static_cast<const Elem*>(p.bias);
         for (int v = 0; v < Vec; ++v) {
             tconv_store<Elem>(p, dst + v, acc[v], c0 + v, bias, int64_t(c0) + v);
         }
+    } else if (conv_epi::plain_of(false, p.qdq, p.ep_quant)) {
+        const Elem* bias = static_cast<const Elem*>(p.bias);
+        float bv[Vec];
+#pragma unroll
+        for (int v = 0; v < Vec; ++v) {
+            bv[v] = bias != nullptr ? float(bias[c0 + v]) : 0.0f;
+        }
+        const int tag = conv_epi::tag_of(p.epilogue);
+#define NNOPS_DW_STORE(E) dw_store_plain<Elem, Vec, E, false>(p, dst, acc, bv)
+        NNOPS_CONV_EPI_SWITCH(tag, NNOPS_DW_STORE);
+#undef NNOPS_DW_STORE
     } else {
         dw_store<Elem, Vec>(p, dst, acc, c0);
     }
@@ -143,14 +208,21 @@ __global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
 // ============================================================
 
 template <class Elem>
-void launch_impl(const ConvParams& p, int th_max, int col_blocks, int by, cudaStream_t stream)
+void launch_impl(const ConvParams& p, const TClassTable& tab, int th_max, int col_blocks,
+                 int by, bool shared_w, int smem_bytes, cudaStream_t stream)
 {
     constexpr int Vec = 16 / int(sizeof(Elem));
     const int chunks = p.oc / Vec;
     const int bx = chunks < 32 ? chunks : 32;
     dim3 grid(unsigned(p.batch * th_max), unsigned((chunks + bx - 1) / bx),
               unsigned(p.classes * col_blocks));
-    dw_kernel<Elem, Vec><<<grid, dim3(bx, by), 0, stream>>>(p, th_max, col_blocks);
+    if (shared_w) {
+        dw_kernel<Elem, Vec, true>
+            <<<grid, dim3(bx, by), smem_bytes, stream>>>(p, tab, th_max, col_blocks);
+    } else {
+        dw_kernel<Elem, Vec, false>
+            <<<grid, dim3(bx, by), 0, stream>>>(p, tab, th_max, col_blocks);
+    }
 }
 
 template <class Elem>
@@ -185,8 +257,24 @@ bool run_impl(const ConvParams& p, int th_max, int tw_max, cudaStream_t stream)
     if (int64_t(p.classes) * col_blocks > 65535) {
         return false;
     }
-
-    launch_impl<Elem>(p, th_max, col_blocks, by, stream);
+    const TClassTable tab = tconv_class_table(p);
+    int taps_max = 0;
+    if (tab.valid) {
+        for (int cls = 0; cls < p.classes; ++cls) {
+            const TClassGeom& g = tab.g[cls];
+            if (!g.empty) {
+                const int t = g.kh * g.kw;
+                if (t > taps_max) {
+                    taps_max = t;
+                }
+            }
+        }
+    }
+    const int blockC = bx * Vec;
+    const int64_t sw_bytes = int64_t(taps_max) * blockC * int64_t(sizeof(Elem));
+    const bool shared_w = tab.valid && taps_max > 0 && sw_bytes <= 16384;
+    launch_impl<Elem>(p, tab, th_max, col_blocks, by, shared_w,
+                      shared_w ? int(sw_bytes) : 0, stream);
     return true;
 }
 

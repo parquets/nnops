@@ -52,6 +52,7 @@
 #include "backend/cuda/matmul/matmul_f32.cuh"
 #include "backend/cuda/matmul/ptx.h"
 #include "backend/cuda/epi_quant.h"
+#include "backend/cuda/conv/conv_epilogue.cuh"
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/detail/padding.hpp"
@@ -150,6 +151,9 @@ struct C3Params {
 
     const void* in = nullptr;
     const void* w = nullptr;
+    /// A prepacked 16-bit B panel blob ([group][k tile][n block][BK x BN] in
+    /// the shared panel's swizzled order), or null for the raw weight gather.
+    const void* w_panel = nullptr;
     void* out = nullptr;
     const void* bias = nullptr;
 
@@ -706,6 +710,116 @@ __device__ __forceinline__ void c3_fill_b(const C3Params& p, At at, int n0, int6
     }
 }
 
+/// Pack the weight once a call into B panels in the shared-memory swizzled
+/// order: [group][k tile][n block][BK x BN]. A block's B fill then becomes a
+/// linear 16 B copy instead of a per-k tap decode and stride walk, which is what
+/// the raw weight pays on every block and every stage. `p.w_*` still describe
+/// the source order, so both poses (DHWIO and the transposed filter) pack
+/// through the same kernel.
+template <class S, class Elem>
+__global__ void c3_pack_weight_panel_kernel(C3Params p, Elem* __restrict__ dst)
+{
+    static_assert(sizeof(Elem) == 2, "the swizzled B panel is the 16-bit layout");
+    constexpr int BK = S::BK, BN = S::BN;
+    constexpr int CH = 16 / int(sizeof(Elem));
+    constexpr int kCols = BN / CH;
+    const int64_t K = int64_t(p.icg) * p.kd * p.kh * p.kw;
+    const int k_tiles = int((K + BK - 1) / BK);
+    const int nblk = (p.ocg + BN - 1) / BN;
+    const int64_t total = int64_t(p.groups) * k_tiles * nblk * int64_t(BK) * kCols;
+    const Elem* src = static_cast<const Elem*>(p.w);
+    for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += int64_t(gridDim.x) * blockDim.x) {
+        int64_t r = idx;
+        const int nc = int(r % kCols);
+        r /= kCols;
+        const int krow = int(r % BK);
+        r /= BK;
+        const int nb = int(r % nblk);
+        r /= nblk;
+        const int kt = int(r % k_tiles);
+        r /= k_tiles;
+        const int g = int(r);
+        const int64_t k = int64_t(kt) * BK + krow;
+        const int n = nb * BN + nc * CH;
+        Elem v[CH];
+        if (k < K && n < p.ocg) {
+            const int tap = int(k / p.icg);
+            const int ic = int(k - int64_t(tap) * p.icg);
+            const int kd = tap / (p.kh * p.kw);
+            const int rh = tap - kd * p.kh * p.kw;
+            const int kh = rh / p.kw;
+            const int kw = rh - kh * p.kw;
+            const int64_t so = int64_t(g) * p.w_group + int64_t(ic) * p.w_ic +
+                               int64_t(kd) * p.w_kd + int64_t(kh) * p.w_kh +
+                               int64_t(kw) * p.w_kw + int64_t(n) * p.w_oc;
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                v[c] = (n + c < p.ocg) ? src[so + int64_t(c) * p.w_oc] : Elem(0);
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                v[c] = Elem(0);
+            }
+        }
+        Elem* out = dst + ((int64_t(g) * k_tiles + kt) * nblk + nb) * (int64_t(BK) * BN) +
+                    f16_swz_n<S>(krow, nc * CH);
+        *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(v);
+    }
+}
+
+/// Elements in the prepacked panel blob for a tile shape.
+template <class S>
+inline int64_t c3_weight_panel_elems(const C3Params& p)
+{
+    const int64_t K = int64_t(p.icg) * p.kd * p.kh * p.kw;
+    const int64_t k_tiles = (K + S::BK - 1) / S::BK;
+    const int64_t nblk = (p.ocg + S::BN - 1) / S::BN;
+    return int64_t(p.groups) * k_tiles * nblk * S::BK * S::BN;
+}
+
+template <class S, class Elem>
+inline void c3_pack_weight_panel(const C3Params& p, Elem* dst, cudaStream_t stream)
+{
+    constexpr int CH = 16 / int(sizeof(Elem));
+    constexpr int kCols = S::BN / CH;
+    const int64_t K = int64_t(p.icg) * p.kd * p.kh * p.kw;
+    const int k_tiles = int((K + S::BK - 1) / S::BK);
+    const int nblk = (p.ocg + S::BN - 1) / S::BN;
+    const int64_t total = int64_t(p.groups) * k_tiles * nblk * int64_t(S::BK) * kCols;
+    const int threads = 256;
+    const int64_t nb = (total + threads - 1) / threads;
+    const unsigned blocks = static_cast<unsigned>(nb > 4096 ? 4096 : nb);
+    c3_pack_weight_panel_kernel<S, Elem><<<blocks, threads, 0, stream>>>(p, dst);
+}
+
+/// Allocate and fill the panel blob for the chosen 16-bit tile. Returns the
+/// workspace (stream-ordered); `q` carries the panel pointer when `ws.ptr` is
+/// non-null.
+template <class Elem>
+inline detail::GemmWorkspace c3_pack_for_tile(const C3Params& p, int tile, C3Params& q,
+                                              cudaStream_t stream)
+{
+    const int64_t elems = tile == 1 ? c3_weight_panel_elems<C3ShapeHW>(p)
+                            : tile == 2 ? c3_weight_panel_elems<C3ShapeHBD>(p)
+                                        : c3_weight_panel_elems<C3ShapeH>(p);
+    detail::GemmWorkspace ws =
+        detail::gemm_workspace_alloc(elems * int64_t(sizeof(Elem)), stream);
+    if (ws.ptr != nullptr) {
+        if (tile == 1) {
+            c3_pack_weight_panel<C3ShapeHW, Elem>(p, static_cast<Elem*>(ws.ptr), stream);
+        } else if (tile == 2) {
+            c3_pack_weight_panel<C3ShapeHBD, Elem>(p, static_cast<Elem*>(ws.ptr), stream);
+        } else {
+            c3_pack_weight_panel<C3ShapeH, Elem>(p, static_cast<Elem*>(ws.ptr), stream);
+        }
+        q = p;
+        q.w_panel = ws.ptr;
+    }
+    return ws;
+}
+
 /// The f32 kernel: the SIMT tile over a padded panel ring.
 template <class S, bool TRANS>
 __global__ __launch_bounds__(S::threads, S::MinBlocks)
@@ -855,6 +969,44 @@ void conv3d_kernel_f(C3Params p)
     }
 }
 
+/// The 16-bit tile's straight-line epilogue: the row offset and the channel
+/// bounds once an output row, the bias already in registers, then clip and the
+/// tagged activation. The generic chain stays the fallback for a residual, a
+/// QDQ round trip or an epilogue quant stage.
+template <class S, class Elem, int Epi, bool Fast>
+__device__ inline void c3_store_plain_h(const C3Params& p, Elem* out, int64_t g,
+                                        const float (&acc)[S::MA][S::NA][4],
+                                        const float (&bv)[S::NA][2], int m0, int n0,
+                                        int warp_m, int warp_n, int cm, int cn)
+{
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int m = m0 + warp_m * S::WM + i * 16 + cm + rr * 8;
+            if (m >= p.m) {
+                continue;
+            }
+            const int64_t base = c3_obase(p, m);
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int n = gn + cc;
+                    if (n >= p.ocg) {
+                        continue;
+                    }
+                    float v = acc[i][j][rr * 2 + cc] + bv[j][cc];
+                    v = conv_epi::plain_value<Epi, Fast>(v, p.min_clip, p.max_clip, p.ep,
+                                                         p.ep_alpha, p.ep_beta);
+                    s_store(out + base + int64_t(n) * p.out_c, v);
+                }
+            }
+        }
+    }
+}
+
 /// The 16-bit kernel: the m16n8k16 tile over a swizzled panel ring.
 template <class S, class Elem, bool TRANS>
 __global__ __launch_bounds__(S::threads, S::MinBlocks)
@@ -891,7 +1043,9 @@ void conv3d_kernel_h(C3Params p)
     C3Walk walk;
     c3_walk_init(p, c3_fill_k_offset<Elem, BK>(p, tid), BK, walk);
     C3Walk walkb[c3_b_walks<Elem, BK, BN, S::threads>()];
-    c3_walk_b_init<Elem, BK, BN, S::threads>(p, walkb, tid);
+    if (p.w_panel == nullptr) {
+        c3_walk_b_init<Elem, BK, BN, S::threads>(p, walkb, tid);
+    }
     __syncthreads();
 
     // The block's padding verdict, once: every row this block gathers reads
@@ -930,7 +1084,30 @@ void conv3d_kernel_h(C3Params p)
             walk = c3_fill_a<Elem, BK, BM, S::threads, TRANS, false, false>(
                 p, C3PanelA<S, Elem>{sAbase + stage * S::kAMax}, rows, tab, walk, k0, in, tid, K);
         }
-        if (K % BK == 0) {
+        if (p.w_panel != nullptr) {
+            // The prepacked panel is the shared panel verbatim: two 16 B copies
+            // a thread, no tap decode. A pipeline overrun stage clamps to the
+            // last real panel; the mainloop never reads it.
+            const Elem* wpan = static_cast<const Elem*>(p.w_panel);
+            const int k_tiles = int((K + BK - 1) / BK);
+            const int nblk = (int(p.ocg) + BN - 1) / BN;
+            int kt_p = int(k0 / BK);
+            if (kt_p >= k_tiles) {
+                kt_p = k_tiles - 1;
+            }
+            const Elem* src = wpan + ((int64_t(g) * k_tiles + kt_p) * nblk + int(blockIdx.y)) *
+                                         (int64_t(BK) * BN);
+            Elem* const sB = sBbase + stage * S::kBMax;
+            constexpr int kChunks = BK * BN * int(sizeof(Elem)) / 16;
+            static_assert(kChunks % S::threads == 0, "the panel copy must divide evenly");
+            constexpr int kPer = kChunks / S::threads;
+#pragma unroll
+            for (int i = 0; i < kPer; ++i) {
+                const int c = tid + i * S::threads;
+                cp_async_ca_16B(reinterpret_cast<uint4*>(sB) + c,
+                                reinterpret_cast<const uint4*>(src) + c);
+            }
+        } else if (K % BK == 0) {
             c3_fill_b<Elem, BK, BN, S::threads, TRANS, true>(
                 p, C3PanelB<S, Elem>{sBbase + stage * S::kBMax}, n0, k0, W, tab, walkb, tid, K);
         } else {
@@ -959,6 +1136,18 @@ void conv3d_kernel_h(C3Params p)
     // C: lane l holds (m = l/4, n = 2*(l%4)), plus the +1 column and the +8 row.
     const int cm = lane / 4;
     const int cn = 2 * (lane % 4);
+    // The bias depends on the column pair alone: read it once per lane here
+    // instead of once per output element.
+    float bv[S::NA][2];
+#pragma unroll
+    for (int j = 0; j < S::NA; ++j) {
+        const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            const int n = gn + cc;
+            bv[j][cc] = (bias != nullptr && n < p.ocg) ? s_load(bias + n) : 0.0f;
+        }
+    }
 
     /// One lane's element: the bias, the residual, the clip and the epilogue.
     auto emit = [&](int i, int j, int rr, int cc, float v) {
@@ -970,7 +1159,7 @@ void conv3d_kernel_h(C3Params p)
         const int64_t base = c3_obase(p, m);
         Elem* dst = out + base + int64_t(n) * p.out_c;
         if (bias != nullptr) {
-            v += s_load(bias + n);
+            v += bv[j][cc];
         }
         if (p.add_to && p.pre_act) {
             v += s_load(dst);
@@ -1016,6 +1205,14 @@ void conv3d_kernel_h(C3Params p)
         f16_acc16_fold<S>(acc16, acc);
     }
 
+    if (conv_epi::plain_of(p.add_to != 0, p.qdq, p.ep_quant)) {
+        const int tag = conv_epi::tag_of(p.ep);
+#define NNOPS_C3_STORE_H(E)                                                                    \
+    c3_store_plain_h<S, Elem, E, true>(p, out, g, acc, bv, m0, n0, warp_m, warp_n, cm, cn)
+        NNOPS_CONV_EPI_SWITCH(tag, NNOPS_C3_STORE_H);
+#undef NNOPS_C3_STORE_H
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < S::MA; ++i) {
 #pragma unroll
