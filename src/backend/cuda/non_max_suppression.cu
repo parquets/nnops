@@ -264,6 +264,11 @@ Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_o
     const bool max_is_s32 = has_max && inputs[2].data_type() == DataType::s32;
     const bool has_iou = inputs.size() >= 4 && !inputs[3].is_empty();
     const bool has_score = inputs.size() >= 5 && !inputs[4].is_empty();
+    if ((has_max || has_iou || has_score) && stream_is_capturing(stream)) {
+        // Sizing needs the optional scalar thresholds on the host; their
+        // device-to-host readback cannot run inside a CUDA graph capture.
+        return Status::unsupported;
+    }
     bool copied = true;
     if (has_max) {
         copied = max_is_s32 ? cudaMemcpyAsync(&max_out32, inputs[2].ptr<int32_t>(),

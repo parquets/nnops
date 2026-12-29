@@ -371,6 +371,11 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
                 blocks = batch;
             }
             if (need_host_start) {
+                if (stream_is_capturing(stream)) {
+                    // Dynamic scaling needs the first-row positions on the host
+                    // to choose the table pivot; not available during capture.
+                    return Status::unsupported;
+                }
                 const int64_t n = inputs[5].numel();
                 std::vector<int64_t> host(static_cast<size_t>(n));
                 CUDA_CHECK(cudaMemcpyAsync(host.data(), inputs[5].ptr<int64_t>(),

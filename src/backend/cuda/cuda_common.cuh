@@ -32,6 +32,18 @@ namespace nnops::backend::cuda {
 constexpr int kCudaBlockSize = 256;
 constexpr int kCudaWarpSize = 32;
 
+/// True while @p stream is being captured into a CUDA graph. Data-dependent
+/// host round trips must bail out with Status::unsupported instead of calling
+/// a synchronizing API that is illegal during capture.
+inline bool stream_is_capturing(cudaStream_t stream) noexcept {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return status != cudaStreamCaptureStatusNone;
+}
+
 /// Dynamic shared memory a kernel may ask for without opting in to the larger
 /// carveout and without dropping the occupancy that keeps a row's blocks in
 /// flight. A kernel that keeps its whole row resident has to fit under it.

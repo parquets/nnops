@@ -836,7 +836,9 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
             wr.k_ch = Hq * Dk;
             wr.v_ch = Hq * Dk + Hk * Dk;
             wr.scale = attrs.scale != 0.0f ? attrs.scale : 1.0f / std::sqrt(static_cast<float>(Dk));
-            if (la_wy_route_cuda(wr, static_cast<cudaStream_t>(ctx.cuda_stream))) {
+            if (!stream_is_capturing(
+                    static_cast<cudaStream_t>(ctx.cuda_stream)) &&
+                la_wy_route_cuda(wr, static_cast<cudaStream_t>(ctx.cuda_stream))) {
                 return Status::ok;
             }
         }

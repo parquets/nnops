@@ -65,6 +65,13 @@ inline Status check_index_view(const TensorView& indices, int64_t limit,
     if (total <= 0) {
         return Status::ok;
     }
+    if (stream_is_capturing(stream)) {
+        // A CUDA graph cannot run the host-side index validation (it would
+        // synchronize the captured stream). Valid-index inference proceeds
+        // with the gather/scatter kernel captured directly; an out-of-range
+        // index is the caller's responsibility in the graph-capture mode.
+        return Status::ok;
+    }
     const int64_t rank = indices.rank();
     if (rank <= 0 || rank > 8) {
         return Status::ok;

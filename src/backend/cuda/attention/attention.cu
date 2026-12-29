@@ -1063,6 +1063,11 @@ inline TensorView packed_row_view(const TensorView& parent, int64_t row_off, int
 Status attention_varlen(const AttentionConfig& cfg, TensorView& out,
                         std::span<const TensorView> in, cudaStream_t stream)
 {
+    if (stream_is_capturing(stream)) {
+        // Varlen attention reads segment offsets back to the host to drive a
+        // host-side loop; that readback/synchronize is illegal under capture.
+        return Status::unsupported;
+    }
     if (cfg.position_offset >= 0) {
         return Status::invalid_argument;
     }
