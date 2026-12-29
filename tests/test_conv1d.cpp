@@ -374,5 +374,283 @@ NNOPS_TEST(cuda_conv1d_padded_activation)
     c.padded = true;
     run_case(c, "cuda_conv1d_padded");
 }
+
+// ---- quantized Conv1D ----
+
+namespace {
+
+struct Q1Case {
+    int64_t n = 2, l = 15, ic = 8, oc = 16, k = 3, s = 1, d = 1, p = 1, groups = 1;
+    DataType act = DataType::u8;
+    DataType out = DataType::f32;
+    DataType act_q = DataType::s8;
+    bool bias = false;
+    bool asym_w = false;
+    float s_x = 0.0078125f;
+    int32_t zp_x = 0;
+    float s_out = 0.03125f;
+    int32_t zp_out = 0;
+    EpilogueActivateType ep = EpilogueActivateType::None;
+    Conv1DAttributes::AutoPad auto_pad = Conv1DAttributes::AutoPad::NOTSET;
+    uint64_t seed = 1;
+};
+
+inline float q1_as_float(float v) { return v; }
+inline float q1_as_float(nnops::backend::cpu::half v) { return half_to_float(v); }
+inline float q1_as_float(int8_t v) { return float(v); }
+inline float q1_as_float(uint8_t v) { return float(v); }
+inline size_t q1_esz(DataType dt) { return size_t(data_type_size(dt)); }
+
+inline QuantParams q1_per_tensor(float s, int32_t z) {
+    QuantParams q;
+    q.scale = s;
+    q.zero_point = z;
+    return q;
+}
+inline QuantParams q1_per_channel(const float* s, const int32_t* z, int64_t n) {
+    QuantParams q;
+    q.granularity = QuantGranularity::PerChannel;
+    q.scale_data = s;
+    q.zero_point_data = z;
+    q.num_scales = n;
+    return q;
+}
+inline int32_t q1_quant(float x, float inv, int32_t zp, bool u8) {
+    const int32_t lo = u8 ? 0 : -128;
+    const int32_t hi = u8 ? 255 : 127;
+    int32_t q = int32_t(std::nearbyintf(x * inv)) + zp;
+    return std::min(std::max(q, lo), hi);
+}
+
+std::string run_q_case_cuda(const Q1Case& c) {
+    using namespace nnops::backend::cpu;
+    const int64_t icg = c.ic / c.groups;
+    const int64_t in_n = c.n * c.l * c.ic;
+    const bool act_u8 = c.act == DataType::u8;
+    std::vector<uint8_t> act_buf(static_cast<size_t>(in_n) * q1_esz(c.act));
+    {
+        test::XorShift128 rng(c.seed);
+        const float inv = 1.0f / c.s_x;
+        for (int64_t i = 0; i < in_n; ++i) {
+            const float v = rng.next_float(-1.0f, 1.0f);
+            if (c.act == DataType::f32) {
+                reinterpret_cast<float*>(act_buf.data())[i] = v;
+            } else if (c.act == DataType::f16) {
+                reinterpret_cast<half*>(act_buf.data())[i] = float_to_half(v);
+            } else if (act_u8) {
+                act_buf[size_t(i)] = uint8_t(q1_quant(v, inv, c.zp_x, true));
+            } else {
+                reinterpret_cast<int8_t*>(act_buf.data())[i] =
+                    int8_t(q1_quant(v, inv, c.zp_x, false));
+            }
+        }
+    }
+    const int64_t wn = c.k * icg * c.oc;
+    std::vector<int8_t> w_buf(static_cast<size_t>(wn));
+    {
+        test::XorShift128 rng(c.seed + 1);
+        for (auto& v : w_buf) {
+            v = int8_t(q1_quant(rng.next_float(-1.0f, 1.0f), 127.0f, 0, false));
+        }
+    }
+    std::vector<float> w_s(size_t(c.oc));
+    std::vector<int32_t> w_zp(size_t(c.oc));
+    for (int64_t o = 0; o < c.oc; ++o) {
+        w_s[size_t(o)] = 0.01f * float(1 + o % 5);
+        w_zp[size_t(o)] = c.asym_w ? int32_t(-40 + (o * 7) % 60) : 0;
+    }
+    const QuantParams qa = q1_per_tensor(c.s_x, c.zp_x);
+    const QuantParams qw = q1_per_channel(w_s.data(), w_zp.data(), c.oc);
+
+    Conv1DAttributes attrs;
+    attrs.kernel_size = c.k;
+    attrs.stride = c.s;
+    attrs.dilation = c.d;
+    attrs.padding = c.p;
+    attrs.groups = c.groups;
+    attrs.epilogue.type = c.ep;
+    attrs.output_dtype = c.out;
+    attrs.act_quant_dtype = c.act_q;
+    attrs.auto_pad = c.auto_pad;
+
+    const int64_t ash[] = {c.n, c.l, c.ic};
+    const int64_t wsh[] = {c.k, icg, c.oc};
+    TensorView av(ash, c.act, act_buf.data(), TensorLayout::NHWC, qa);
+    TensorView wv(wsh, DataType::s8, w_buf.data(), TensorLayout::HWIO, qw);
+    const TensorDesc base_d[] = {av.desc(), wv.desc()};
+    TensorDesc od;
+    if (!is_ok(conv1d_output_desc(attrs, base_d, od))) {
+        return "output_desc failed";
+    }
+    const bool int_out = od.dtype == DataType::s8 || od.dtype == DataType::u8;
+    std::vector<uint8_t> bias_buf;
+    if (c.bias) {
+        bias_buf.resize(size_t(c.oc) * (int_out ? sizeof(int32_t) : q1_esz(od.dtype)));
+        test::XorShift128 rng(c.seed + 2);
+        for (int64_t o = 0; o < c.oc; ++o) {
+            if (int_out) {
+                reinterpret_cast<int32_t*>(bias_buf.data())[o] =
+                    int32_t(rng.next_float(-1500.0f, 1500.0f));
+            } else if (od.dtype == DataType::f16) {
+                reinterpret_cast<half*>(bias_buf.data())[o] =
+                    float_to_half(rng.next_float(-0.5f, 0.5f));
+            } else {
+                reinterpret_cast<float*>(bias_buf.data())[o] =
+                    rng.next_float(-0.5f, 0.5f);
+            }
+        }
+    }
+    const DataType bdt = int_out ? DataType::s32 : od.dtype;
+    const int64_t bsh[] = {c.oc};
+    TensorView bv(bsh, bdt, bias_buf.empty() ? nullptr : bias_buf.data());
+    const QuantParams qo = int_out ? q1_per_tensor(c.s_out, c.zp_out) : QuantParams{};
+    const int64_t ol = od.dims[1];
+    const int64_t osh[] = {c.n, ol, c.oc};
+    const size_t obytes = size_t(od.numel()) * q1_esz(od.dtype);
+    std::vector<uint8_t> ref_buf(obytes, 0), dev_buf(obytes, 0);
+
+    TensorView rv(osh, od.dtype, ref_buf.data(), TensorLayout::NHWC, qo);
+    const Status cst = conv1d(attrs, rv, av, wv, c.bias ? bv : TensorView{}, ComputeContext{});
+    if (!is_ok(cst)) return std::string("cpu returned ") + to_string(cst);
+
+    CudaBuffer da(act_buf.size()), dw(w_buf.size()), dout(obytes);
+    da.upload(act_buf.data(), act_buf.size());
+    dw.upload(w_buf.data(), w_buf.size());
+    dout.zero();
+    TensorView dav(ash, c.act, da.data(), TensorLayout::NHWC, qa);
+    TensorView dwv(wsh, DataType::s8, dw.data(), TensorLayout::HWIO, qw);
+    CudaBuffer db;
+    TensorView dbv;
+    if (c.bias) {
+        db = CudaBuffer(bias_buf.size());
+        db.upload(bias_buf.data(), bias_buf.size());
+        dbv = TensorView(bsh, bdt, db.data(), TensorLayout::Dense);
+    }
+    TensorView dv(osh, od.dtype, dout.data(), TensorLayout::NHWC, qo);
+    const Status ust = conv1d(attrs, dv, dav, dwv, c.bias ? dbv : TensorView{}, cuda_context());
+    if (!is_ok(ust)) return std::string("cuda returned ") + to_string(ust);
+    CudaBuffer::sync();
+    dout.download(dev_buf.data(), dev_buf.size());
+
+    auto compare = [&](auto tag) -> std::string {
+        using T = decltype(tag);
+        const T* got = reinterpret_cast<const T*>(dev_buf.data());
+        const T* want = reinterpret_cast<const T*>(ref_buf.data());
+        for (int64_t i = 0; i < od.numel(); ++i) {
+            const float a = q1_as_float(got[i]);
+            const float b = q1_as_float(want[i]);
+            const bool same = int_out ? (a == b)
+                                      : (std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)));
+            if (!same) {
+                char msg[160];
+                std::snprintf(msg, sizeof(msg), "elem %lld: cuda %.9g vs cpu %.9g",
+                              (long long)i, double(a), double(b));
+                return msg;
+            }
+        }
+        return {};
+    };
+    if (od.dtype == DataType::f32) return compare(float{});
+    if (od.dtype == DataType::f16) return compare(half{});
+    if (od.dtype == DataType::s8) return compare(int8_t{});
+    return compare(uint8_t{});
+}
+
+}  // namespace
+
+NNOPS_TEST(cuda_conv1d_int8_matches_cpu) {
+    Q1Case base;
+    std::vector<Q1Case> cases;
+    cases.push_back(base); // u8 -> f32
+    {
+        Q1Case c = base;
+        c.act = DataType::s8;
+        c.zp_x = -7;
+        c.out = DataType::f16;
+        c.asym_w = true;
+        c.bias = true;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::u8;
+        c.zp_x = 128;
+        c.out = DataType::u8;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu;
+        c.asym_w = true;
+        c.s = 2;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::f32;
+        c.act_q = DataType::u8;
+        c.zp_x = 128;
+        c.out = DataType::f32;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu6;
+        c.groups = 2;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::f16;
+        c.act_q = DataType::s8;
+        c.zp_x = -3;
+        c.out = DataType::f16;
+        c.asym_w = true;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Sigmoid;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::f32;
+        c.act_q = DataType::u8;
+        c.zp_x = 117;
+        c.out = DataType::s8;
+        c.s_out = 0.03125f;
+        c.zp_out = -5;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu;
+        c.k = 5;
+        c.s = 2;
+        c.d = 2;
+        c.p = 2;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::s8;
+        c.zp_x = 0;
+        c.out = DataType::u8;
+        c.bias = true;
+        c.asym_w = true;
+        c.ic = 12;
+        c.oc = 12;
+        c.groups = 12;
+        cases.push_back(c);
+    }
+    {
+        Q1Case c = base;
+        c.act = DataType::u8;
+        c.zp_x = 128;
+        c.out = DataType::f32;
+        c.auto_pad = Conv1DAttributes::AutoPad::SAME_UPPER;
+        c.k = 3;
+        c.s = 2;
+        c.p = 0;
+        c.l = 11;
+        cases.push_back(c);
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const std::string diff = run_q_case_cuda(cases[i]);
+        if (!diff.empty()) {
+            throw std::runtime_error("cuda conv1d int8 case " + std::to_string(i) + ": " + diff);
+        }
+    }
+}
+
 }  // namespace cuda_merged_merged_conv1d
 #endif  // NNOPS_HAS_CUDA

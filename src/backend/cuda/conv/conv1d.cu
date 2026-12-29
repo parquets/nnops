@@ -44,12 +44,13 @@ bool is_fp(DataType dtype) noexcept
 
 /// A rank-3 NWC signal as the 2D kernel's [N, 1, L, C] view. A row is L·C
 /// either way, so the pitch carries over untouched, and the fabricated H axis
-/// has stride L·C, which the gather reads only when h moves (it cannot).
+/// has stride L·C, which the gather reads only when h moves (it cannot). The
+/// quantization parameters ride along so the 2D int8 route sees them.
 TensorView lift_wide(const TensorView& v)
 {
     const int64_t s[4] = {v.shape(0), 1, v.shape(1), v.shape(2)};
     return TensorView(std::span<const int64_t>(s, 4), v.data_type(), raw(v), v.pitch(),
-                      v.layout());
+                      v.layout(), v.quant_params());
 }
 
 /// An HWIO [K, IC/G, OC] weight as [1, K, IC/G, OC]. The innermost row is OC
@@ -58,7 +59,7 @@ TensorView lift_weight_wide(const TensorView& w)
 {
     const int64_t s[4] = {1, w.shape(0), w.shape(1), w.shape(2)};
     return TensorView(std::span<const int64_t>(s, 4), w.data_type(), raw(w), w.pitch(),
-                      w.layout());
+                      w.layout(), w.quant_params());
 }
 
 /// The lifted weight is the 2D HWIO order, so this is Conv2D's predicate
@@ -79,12 +80,15 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
 
-    // The quantized route and the prepacked blob have no 1D CUDA form: the
-    // packed blob describes a 2D kernel, and conv2d_cuda refuses it anyway.
-    if (is_quantized_conv1d(weight.data_type()) || !is_fp(input.data_type()) ||
-        !is_fp(weight.data_type()) || input.data_type() != weight.data_type() ||
-        output.data_type() != input.data_type()) {
-        return Status::unsupported;
+    // The floating-point route is one element type throughout. A quantized
+    // weight takes the 2D int8 route, which validates its activation, output,
+    // bias and quantization parameters itself.
+    if (!is_quantized_conv1d(weight.data_type())) {
+        if (!is_fp(input.data_type()) || !is_fp(weight.data_type()) ||
+            input.data_type() != weight.data_type() ||
+            output.data_type() != input.data_type()) {
+            return Status::unsupported;
+        }
     }
     if (output.numel() == 0) {
         return Status::ok;
@@ -125,7 +129,8 @@ Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
     }
     const std::span<const TensorView> ins(operands, n_in);
 
-    if (is_depthwise_geometry(a, w4)) {
+    if (is_fp(input.data_type()) && is_fp(weight.data_type()) &&
+        is_depthwise_geometry(a, w4)) {
         DepthwiseConvAttributes dw;
         dw.kernel_size = {1, 1, attrs.kernel_size};
         dw.stride = {1, 1, attrs.stride};

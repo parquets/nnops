@@ -45,8 +45,8 @@
 
 namespace nnops {
 
-/// True when the weight dtype selects the quantized route; the CPU backend
-/// dispatches on this predicate.
+/// True when the weight dtype selects the quantized route; both backends
+/// dispatch on this predicate.
 inline constexpr bool is_quantized_conv1d(DataType weight_dtype) noexcept {
     return weight_dtype == DataType::s8;
 }
