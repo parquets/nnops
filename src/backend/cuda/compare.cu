@@ -242,10 +242,10 @@ Status compare_cuda(const CompareAttributes& attrs, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    const int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
-                                                             : inputs[1].rank();
+    int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
+                                                        : inputs[1].rank();
     if (rank <= 0) {
-        return Status::ok;
+        rank = 1; // a rank-0 scalar output is one element
     }
     const DataType dt = inputs[0].data_type();
     if (dt == DataType::f32 || dt == DataType::f16 || dt == DataType::bf16 ||
@@ -266,10 +266,7 @@ Status logical_cuda(const LogicalAttributes& attrs, TensorView& output,
 {
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     if (attrs.type == LogicalType::Not) {
-        const int64_t rank = inputs[0].rank();
-        if (rank <= 0) {
-            return Status::ok;
-        }
+        const int64_t rank = inputs[0].rank() <= 0 ? 1 : inputs[0].rank();
         return dispatch_dtype(inputs[0].data_type(), [&](auto tag) {
             using T = typename decltype(tag)::type;
             if constexpr (std::is_integral_v<T>) {
@@ -278,10 +275,10 @@ Status logical_cuda(const LogicalAttributes& attrs, TensorView& output,
             return Status::unsupported;
         });
     }
-    const int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
-                                                             : inputs[1].rank();
+    int64_t rank = inputs[0].rank() > inputs[1].rank() ? inputs[0].rank()
+                                                        : inputs[1].rank();
     if (rank <= 0) {
-        return Status::ok;
+        rank = 1;
     }
     return dispatch_dtype(inputs[0].data_type(), [&](auto tag) {
         using T = typename decltype(tag)::type;

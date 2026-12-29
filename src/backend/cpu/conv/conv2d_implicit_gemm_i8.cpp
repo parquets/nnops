@@ -1038,8 +1038,10 @@ void i8_epilogue(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t ocn, int64_t
         ip.zp_out = quant_zp_at(*c.qc, 0);
         if (c.attrs->epilogue.quant == EpilogueQuantType::Requantize &&
             c.attrs->epilogue.quant_param_count > 0) {
-            ip.row_out_scales = c.attrs->epilogue.quant_scales;
-            ip.row_out_zps = c.attrs->epilogue.quant_zero_points;
+            if (c.attrs->epilogue.quant_param_count > 1) {
+                ip.row_out_scales = c.attrs->epilogue.quant_scales;
+                ip.row_out_zps = c.attrs->epilogue.quant_zero_points;
+            }
             ip.out_scale = epilogue_quant_scale(c.attrs->epilogue, 0);
             ip.zp_out = epilogue_quant_zero(c.attrs->epilogue, 0);
         }

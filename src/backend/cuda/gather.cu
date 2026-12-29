@@ -17,14 +17,16 @@
 /// The row coordinate is decoded once per block, not once per element, and the
 /// output offset is a fixed stride per row.
 ///
-/// Unlike the CPU, an out-of-range index is clamped rather than reported: a
-/// device kernel cannot fail mid-stream, and a pre-pass would need a host sync
-/// on every call. Indices inside the range — including the negative wrap — read
-/// exactly what the CPU reads.
+/// An out-of-range index is reported as `invalid_argument`, matching the CPU:
+/// a small pre-pass checks every index on the device, copies its one-flag
+/// result back and synchronises (see index_check.cuh). In-range indices —
+/// including the negative wrap — read exactly what the CPU reads.
 ///
 /// Data f32/f16/s8/u8/s32/s64, indices s64/s32.
 
+#include "index_check.cuh"
 #include "move_common.cuh"
+#include "nnops/detail/validate.hpp"
 #include "nnops/ops/gather.hpp"
 
 namespace nnops::backend::cuda {
@@ -429,6 +431,7 @@ Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_dispatch<float>(data, indices, output, axis, false, stream);
@@ -456,6 +459,7 @@ Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& o
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_dispatch<float>(data, indices, output, axis, true, stream);
@@ -483,6 +487,12 @@ Status gather_nd_cuda(const GatherNDAttributes& attrs, TensorView& output,
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t batch = attrs.batch_dims;
+    int64_t limits[8] = {};
+    const int64_t k = indices.rank() > 0 ? indices.shape(indices.rank() - 1) : 0;
+    for (int64_t j = 0; j < k && j < 8; ++j) {
+        limits[j] = data.shape(batch + j);
+    }
+    NNOPS_TRY(check_index_view(indices, 0, limits, stream));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_nd_dispatch<float>(data, indices, output, batch, stream);

@@ -178,6 +178,11 @@ Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView&
     // lanes the channel and walks the taps' stride classes; it declines with a
     // false, and everything else falls through to the GEMM below.
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, p, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        return qst;
+    }
     if (transpose_conv3d_depthwise_cuda(p, int64_t(act.shape(0)), fp32, stream)) {
         return cuda_launch_status();
     }

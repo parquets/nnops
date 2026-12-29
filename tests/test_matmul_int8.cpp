@@ -26,6 +26,9 @@
 #include "common/cpu_pool.hpp"
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
+#ifdef NNOPS_HAS_CUDA
+#include "common/cuda_test_helper.hpp"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -1259,3 +1262,61 @@ NNOPS_TEST(matmul_int8_per_tensor_weight_zp_matches_ref) {
         }
     }
 }
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace {
+using namespace nnops::test;
+
+NNOPS_TEST(cuda_matmul_i8_epilogue_requant_override) {
+    // Epilogue::quant == Requantize replaces the output's own scale/zp with
+    // the epilogue table: one entry per output row when the count is M, or
+    // index 0 for a single-entry table. Compare bit for bit with the CPU route.
+    const int64_t M = 9, K = 17, N = 7;
+    I8Inputs in = make_i8_inputs(M, K, N, /*transpose_b=*/false, 0x51a7);
+
+    static float row_s[9];
+    static int32_t row_z[9];
+    for (int i = 0; i < 9; ++i) {
+        row_s[i] = 0.015f + 0.002f * float(i % 7);
+        row_z[i] = (i % 5) - 2;
+    }
+    Epilogue epi;
+    epi.type = EpilogueActivateType::Relu;
+    epi.quant = EpilogueQuantType::Requantize;
+    epi.quant_scales = row_s;
+    epi.quant_zero_points = row_z;
+
+    for (int64_t count : {M, int64_t(1)}) {
+        epi.quant_param_count = count;
+        MatMulAttributes attrs{};
+        attrs.output_dtype = DataType::s8;
+        attrs.epilogue = epi;
+
+        const TensorView ins_cpu[] = {in.a, in.b};
+        const TensorDesc arr[] = {in.a.desc(), in.b.desc()};
+        auto descs = matmul_out_desc(attrs, arr);
+        NNOPS_EXPECT_TRUE(!descs.empty());
+        const int64_t n_out = M * N;
+        const QuantParams qo = per_tensor(0.25f, -7);
+        std::vector<int8_t> out_cpu(static_cast<size_t>(n_out));
+        std::vector<int8_t> out_dev(static_cast<size_t>(n_out));
+        TensorView cv = make_q(M, N, DataType::s8, out_cpu.data(), qo);
+        NNOPS_EXPECT_EQ(matmul_run(attrs, cv, ins_cpu), Status::ok);
+
+        CudaBuffer da(in.a_buf.size()), db(in.b_buf.size()), dout(static_cast<size_t>(n_out));
+        da.upload(in.a_buf.data(), in.a_buf.size());
+        db.upload(in.b_buf.data(), in.b_buf.size());
+        dout.zero();
+        TensorView av = make_q(M, K, DataType::s8, da.data(), in.a.quant_params());
+        TensorView bv = make_q(K, N, DataType::s8, db.data(), in.b.quant_params());
+        TensorView dv = make_q(M, N, DataType::s8, dout.data(), qo);
+        const TensorView ins_dev[] = {av, bv};
+        NNOPS_EXPECT_EQ(matmul_run(attrs, dv, ins_dev, cuda_context()), Status::ok);
+        dout.download(out_dev.data(), out_dev.size());
+
+        NNOPS_EXPECT_TRUE(out_cpu == out_dev);
+    }
+}
+}  // namespace
+#endif  // NNOPS_HAS_CUDA

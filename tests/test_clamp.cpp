@@ -302,3 +302,27 @@ NNOPS_TEST(cuda_clamp_and_residual) {
 
 }  // namespace cuda_merged_general_test_clamp_cpp
 #endif  // NNOPS_HAS_CUDA
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_clamp_nan {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+NNOPS_TEST(cuda_clamp_nan_matches_cpu) {
+    HostTensor x = make_host_random(std::vector<int64_t>{4, 17}, DataType::f32, false, 71,
+                                    -2.0f, 2.0f);
+    auto* p = reinterpret_cast<float*>(x.bytes.data());
+    p[0] = std::nanf("");
+    p[23] = -std::nanf("");
+    ClampAttributes a;
+    a.min_val = -0.5f;
+    a.max_val = 0.75f;
+    cg_check(free_op(a, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return clamp_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return clamp(a, o[0], i[0], c); }),
+             {&x}, 0.0, "clamp NaN f32");
+}
+
+}  // namespace cuda_merged_general_test_clamp_nan
+#endif

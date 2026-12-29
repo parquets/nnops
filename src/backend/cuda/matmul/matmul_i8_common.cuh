@@ -21,6 +21,7 @@
 
 #include "gemm_common.cuh"
 #include "matmul_epilogue.cuh" // the GeluExact Phi table the fp engines share
+#include "../epi_quant.h"
 #include "nnops/core/data_type.hpp"
 
 #include <cuda_bf16.h>
@@ -116,6 +117,14 @@ struct GemmI8Params {
     /// The requant destination's per-tensor parameters (s8/u8 output only).
     float out_scale = 1.0f;
     int32_t out_zp = 0;
+    /// The epilogue's per-row Requantize stage (s8/u8 output): the host
+    /// overrides the destination grid with it, matching the CPU.
+    EpilogueQuantType ep_quant = EpilogueQuantType::None;
+    const float* ep_quant_scales = nullptr;
+    const int32_t* ep_quant_zp = nullptr;
+    int ep_quant_count = 0;
+    float ep_quant_scale0 = 1.0f;
+    int32_t ep_quant_zp0 = 0;
 
     I8OutKind out = I8OutKind::S32;
     const void* bias = nullptr; ///< [N]; int32 for an integer destination
@@ -223,9 +232,12 @@ __device__ inline int32_t i8_requant_value(const GemmI8Params& q, int32_t v, int
 {
     const float s_am = q.sc_a != nullptr ? q.sc_a[m] : q.sc_a_scalar;
     const float s_bn = q.sc_b != nullptr ? q.sc_b[n] : q.sc_b_scalar;
-    const float mult = (s_am * s_bn) / q.out_scale;
-    return q.out == I8OutKind::S8 ? int32_t(i8_requant<int8_t>(v, mult, float(q.out_zp))) :
-                                    int32_t(i8_requant<uint8_t>(v, mult, float(q.out_zp)));
+    const bool ep_rq = q.ep_quant == EpilogueQuantType::Requantize;
+    const float scale = ep_rq ? epi_quant_scale_at(q, m) : q.out_scale;
+    const int32_t zp = ep_rq ? epi_quant_zp_at(q, m) : q.out_zp;
+    const float mult = (s_am * s_bn) / scale;
+    return q.out == I8OutKind::S8 ? int32_t(i8_requant<int8_t>(v, mult, float(zp))) :
+                                    int32_t(i8_requant<uint8_t>(v, mult, float(zp)));
 }
 
 /// The epilogue chain in its contract order, with GeluExact on the same Phi
@@ -277,7 +289,10 @@ __device__ inline int32_t i8_fp_requant_value(const GemmI8Params& q, int32_t raw
         }
     }
     f = i8_finish_value(q.g, f);
-    int32_t qi = int32_t(nearbyintf(f * (1.0f / q.out_scale))) + q.out_zp;
+    const bool ep_rq = q.ep_quant == EpilogueQuantType::Requantize;
+    const float scale = ep_rq ? epi_quant_scale_at(q, 0) : q.out_scale;
+    const int32_t zp = ep_rq ? epi_quant_zp_at(q, 0) : q.out_zp;
+    int32_t qi = int32_t(nearbyintf(f * (1.0f / scale))) + zp;
     if (q.out == I8OutKind::U8) {
         qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
     } else {

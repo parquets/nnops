@@ -93,16 +93,14 @@ struct AttentionConfig {
     /// Value a key_padding_mask uses for a padded key (onnxruntime's
     /// mask_filter_value, default -10000 — not -inf).
     float mask_filter_value = -10000.0f;
-    /// Dynamic int8 quantization of the query for Q·Kᵀ (the CPU flash route's
-    /// integer product). No CUDA kernel implements it yet.
+    /// Dynamic int8 quantization of the query for Q·Kᵀ (the flash route's
+    /// integer product).
     bool quantize_q = false;
-    /// int8 probabilities in P·V (the CPU flash route's second integer
-    /// product). No CUDA kernel implements it yet.
+    /// int8 probabilities in P·V (the flash route's second integer product).
     bool quantize_pv = false;
-    /// The explicit form's K/V arrive fp and the CPU flash route quantizes
-    /// both per row into s8 scratch, so Q·Kᵀ runs on the integer MMA (the
-    /// full-attention twin of quantize_q; P·V stays fp — see the attribute's
-    /// doc for why). No CUDA kernel implements it yet.
+    /// The explicit form's K/V arrive fp and are quantized per row into s8
+    /// scratch, so Q·Kᵀ runs on the integer MMA (the full-attention twin of
+    /// quantize_q; P·V stays fp — see the attribute's doc for why).
     bool quantize_kv = false;
 
     int64_t kv_heads() const noexcept { return num_kv_heads > 0 ? num_kv_heads : num_heads; }

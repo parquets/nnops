@@ -30,6 +30,13 @@ namespace nnops::backend::cuda {
 // Operator helpers
 // ============================================================
 
+__device__ __forceinline__ float eltwise_logaddexp(float x, float y) noexcept
+{
+    const float hi = x > y ? x : y;
+    const float lo = x > y ? y : x;
+    return hi + log1pf(expf(lo - hi));
+}
+
 /// Vector-path operator: min/max use the NaN-aware device intrinsics.
 template <EltwiseType Op>
 __device__ __forceinline__ float eltwise_vec_op(float a, float b) noexcept
@@ -46,8 +53,18 @@ __device__ __forceinline__ float eltwise_vec_op(float a, float b) noexcept
         return fminf(a, b);
     } else if constexpr (Op == EltwiseType::Max) {
         return fmaxf(a, b);
-    } else {
+    } else if constexpr (Op == EltwiseType::Pow) {
         return powf(a, b);
+    } else if constexpr (Op == EltwiseType::Atan2) {
+        return atan2f(a, b);
+    } else if constexpr (Op == EltwiseType::Fmod) {
+        return fmodf(a, b);
+    } else if constexpr (Op == EltwiseType::LogAddExp) {
+        return eltwise_logaddexp(a, b);
+    } else if constexpr (Op == EltwiseType::FloorDivide) {
+        return floorf(a / b);
+    } else {
+        return remainderf(a, b);
     }
 }
 
@@ -77,6 +94,11 @@ __device__ __forceinline__ float eltwise_apply_f(EltwiseType t, float a, float b
     case EltwiseType::Min: return a < b ? a : b;
     case EltwiseType::Max: return a > b ? a : b;
     case EltwiseType::Pow: return powf(a, b);
+    case EltwiseType::Atan2: return atan2f(a, b);
+    case EltwiseType::Fmod: return fmodf(a, b);
+    case EltwiseType::LogAddExp: return eltwise_logaddexp(a, b);
+    case EltwiseType::FloorDivide: return floorf(a / b);
+    case EltwiseType::Remainder: return remainderf(a, b);
     }
     return a;
 }
@@ -310,6 +332,11 @@ Status eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
     case EltwiseType::Min: NNOPS_ELTWISE_LAUNCH(EltwiseType::Min); break;
     case EltwiseType::Max: NNOPS_ELTWISE_LAUNCH(EltwiseType::Max); break;
     case EltwiseType::Pow: NNOPS_ELTWISE_LAUNCH(EltwiseType::Pow); break;
+    case EltwiseType::Atan2: NNOPS_ELTWISE_LAUNCH(EltwiseType::Atan2); break;
+    case EltwiseType::Fmod: NNOPS_ELTWISE_LAUNCH(EltwiseType::Fmod); break;
+    case EltwiseType::LogAddExp: NNOPS_ELTWISE_LAUNCH(EltwiseType::LogAddExp); break;
+    case EltwiseType::FloorDivide: NNOPS_ELTWISE_LAUNCH(EltwiseType::FloorDivide); break;
+    case EltwiseType::Remainder: NNOPS_ELTWISE_LAUNCH(EltwiseType::Remainder); break;
     }
 #undef NNOPS_ELTWISE_LAUNCH
     return cuda_launch_status();

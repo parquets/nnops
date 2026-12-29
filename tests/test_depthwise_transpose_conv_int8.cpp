@@ -29,6 +29,9 @@
 #include "common/test_helpers.hpp"
 #include "common/random_tensor.hpp"
 #include "common/channel_last.hpp"
+#ifdef NNOPS_HAS_CUDA
+#include "common/cuda_test_helper.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -732,3 +735,190 @@ NNOPS_TEST(dwt_i8_refusals) {
 }
 
 }  // namespace
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace {
+using namespace nnops::test;
+
+void run_cuda_case(const Case& c, int idx) {
+    Fixture f(c);
+    const int64_t N = c.ishape[0];
+    const int64_t C = c.ishape[1];
+    const int64_t IH = c.ishape[2];
+    const int64_t IW = c.ishape[3];
+    const bool int_out = c.out == DataType::s8 || c.out == DataType::u8;
+    std::vector<uint8_t> act_cl = to_cl(f.act, elem_size(c.act), N, C, IH, IW);
+    const int64_t ishape_cl[] = {N, IH, IW, C};
+    TensorView in_cl(std::span<const int64_t>(ishape_cl, 4), c.act, act_cl.data(),
+                     TensorLayout::NHWC, f.qa);
+    const std::vector<int8_t> w_cl = test::depthwise_to_hwcm<int8_t>(
+        std::span<const int8_t>(f.w.data(), f.w.size()), C, c.kh * c.kw);
+    const int64_t wshape_cl[] = {c.kh, c.kw, C};
+    TensorView w_cl_v(std::span<const int64_t>(wshape_cl, 3), DataType::s8,
+                      const_cast<int8_t*>(w_cl.data()), TensorLayout::HWCM, f.qw);
+    std::vector<TensorDesc> cl_ins = {in_cl.desc(), w_cl_v.desc()};
+    if (c.bias) {
+        cl_ins.push_back(f.ins.back().desc());
+    }
+    TensorDesc od;
+    NNOPS_EXPECT_EQ(depthwise_transpose_conv2d_output_desc(f.attrs, cl_ins, od), Status::ok);
+    const int64_t OH = od.dims[1], OW = od.dims[2];
+    const size_t esz = elem_size(od.dtype);
+
+    Result ref;
+    ref.desc = od;
+    ref.desc.layout = TensorLayout::Dense;
+    const int64_t dense_dims[] = {N, C, OH, OW};
+    ref.desc.dims = std::span<const int64_t>(dense_dims, 4);
+    ref.buf.assign(static_cast<size_t>(N * C * OH * OW) * esz, 0);
+    {
+        TensorView out(std::span<const int64_t>(dense_dims, 4), od.dtype, ref.buf.data(),
+                       TensorLayout::Dense, f.out_q);
+        nnops::backend::cpu::reference::depthwise_transpose_conv_int8_ref(
+            f.attrs, out, f.ins, {});
+    }
+    std::vector<uint8_t> ref_cl = to_cl(ref.buf, esz, N, C, OH, OW);
+
+    CudaBuffer dact(act_cl.size()), dwgt(w_cl.size()), dout(static_cast<size_t>(od.numel()) * esz);
+    dact.upload(act_cl.data(), act_cl.size());
+    dwgt.upload(w_cl.data(), w_cl.size());
+    dout.zero();
+    TensorView din(std::span<const int64_t>(ishape_cl, 4), c.act, dact.data(),
+                   TensorLayout::NHWC, f.qa);
+    TensorView dwv(std::span<const int64_t>(wshape_cl, 3), DataType::s8,
+                   dwgt.data(), TensorLayout::HWCM, f.qw);
+    CudaBuffer dbias;
+    TensorView dbias_v;
+    if (c.bias) {
+        const int64_t bshape[] = {C};
+        const DataType bdt = int_out ? DataType::s32 : c.out;
+        dbias = CudaBuffer(f.bias.size());
+        dbias.upload(f.bias.data(), f.bias.size());
+        dbias_v = TensorView(std::span<const int64_t>(bshape, 1), bdt, dbias.data(),
+                             TensorLayout::Dense);
+    }
+    TensorView dout_v(std::span<const int64_t>(od.dims.data(), 4), od.dtype, dout.data(),
+                      TensorLayout::NHWC, f.out_q);
+    const Status st = depthwise_transpose_conv2d(f.attrs, dout_v, din, dwv, dbias_v,
+                                                 cuda_context());
+    if (!is_ok(st)) {
+        throw std::runtime_error(std::string("cuda dwt int8 returned ") + to_string(st));
+    }
+    CudaBuffer::sync();
+    std::vector<uint8_t> got(static_cast<size_t>(od.numel()) * esz, 0);
+    dout.download(got.data(), got.size());
+    if (got != ref_cl) {
+        throw std::runtime_error(
+            std::string("cuda depthwise_transpose_conv2d int8 mismatch on case ") +
+            std::to_string(idx));
+    }
+}
+
+NNOPS_TEST(cuda_depthwise_transpose_conv_int8_matches_ref) {
+    std::vector<Case> cases;
+    {
+        Case c;
+        c.ishape = {1, 4, 8, 8};
+        c.kh = c.kw = 3;
+        c.ph = c.pw = 1;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 6, 9, 9};
+        c.kh = c.kw = 3;
+        c.sh = c.sw = 2;
+        c.ph = c.pw = 1;
+        c.zp_x = -7;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {2, 8, 7, 7};
+        c.kh = c.kw = 3;
+        c.act = DataType::u8;
+        c.zp_x = 128;
+        c.out = DataType::u8;
+        c.zp_out = 128;
+        c.bias = true;
+        c.asym_w = true;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 16, 6, 6};
+        c.kh = c.kw = 3;
+        c.ph = c.pw = 1;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu6;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 8, 8, 8};
+        c.kh = c.kw = 3;
+        c.ph = c.pw = 1;
+        c.act = DataType::f32;
+        c.act_q = DataType::u8;
+        c.out = DataType::f32;
+        c.zp_x = 128;
+        c.bias = true;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 24, 9, 9};
+        c.kh = c.kw = 3;
+        c.ph = c.pw = 1;
+        c.act = DataType::f16;
+        c.out = DataType::f16;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 8, 8, 8};
+        c.kh = c.kw = 3;
+        c.ph = c.pw = 1;
+        c.out = DataType::s8;
+        c.s_out = 0.125f;
+        c.zp_out = -3;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {1, 8, 7, 7};
+        c.kh = c.kw = 3;
+        c.dh = c.dw = 2;
+        c.ph = c.pw = 2;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {2, 3, 6, 7};
+        c.kh = c.kw = 5;
+        c.sh = c.sw = 2;
+        c.ph = c.pw = 2;
+        c.out_pad_h = c.out_pad_w = 1;
+        c.asym_w = true;
+        cases.push_back(c);
+    }
+    {
+        Case c;
+        c.ishape = {2, 5, 9, 9};
+        c.kh = c.kw = 1;
+        c.sh = c.sw = 2;
+        c.bias = true;
+        c.ep = EpilogueActivateType::Relu6;
+        cases.push_back(c);
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        run_cuda_case(cases[i], static_cast<int>(i));
+    }
+}
+}  // namespace
+#endif  // NNOPS_HAS_CUDA

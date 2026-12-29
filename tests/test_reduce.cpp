@@ -1517,3 +1517,53 @@ NNOPS_TEST(cuda_reduce_axes) {
 
 }  // namespace cuda_merged_general_test_reduce_cpp
 #endif  // NNOPS_HAS_CUDA
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_reduce_graph {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+NNOPS_TEST(cuda_reduce_graph_support_types_and_coeff) {
+    const ReduceType types[] = {ReduceType::Prod, ReduceType::L1, ReduceType::L2,
+                                ReduceType::SumSq, ReduceType::LogSum,
+                                ReduceType::LogSumExp};
+    for (const auto& shape : {std::vector<int64_t>{5, 7}, std::vector<int64_t>{3, 4, 5}}) {
+        for (ReduceType type : types) {
+            for (float coeff : {1.0f, 2.5f, -1.0f}) {
+                HostTensor a = make_host_random(shape, DataType::f32, false, 501, 0.2f, 1.8f);
+                for (int64_t axis = 0; axis < static_cast<int64_t>(shape.size()); ++axis) {
+                    ReduceAttributes attrs;
+                    attrs.type = type;
+                    attrs.axes.push_back(axis);
+                    attrs.coeff = coeff;
+                    char what[96];
+                    std::snprintf(what, sizeof(what), "reduce graph t%d r%lld ax%lld c%.1f",
+                                  static_cast<int>(type),
+                                  static_cast<long long>(shape.size()),
+                                  static_cast<long long>(axis), coeff);
+                    cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                                      [](auto& a, auto o, auto i, auto& c) {
+                                          return reduce(a, o[0], i[0], c);
+                                      }), {&a}, 1e-4, what);
+                }
+            }
+        }
+    }
+    // f16 row and the empty reduced axis's identity values.
+    HostTensor h = make_host_random(std::vector<int64_t>{4, 9}, DataType::f16, false, 503,
+                                    0.2f, 1.8f);
+    for (ReduceType type : types) {
+        ReduceAttributes attrs;
+        attrs.type = type;
+        attrs.axes.push_back(1);
+        attrs.coeff = 0.5f;
+        cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return reduce_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) { return reduce(a, o[0], i[0], c); }),
+                 {&h}, 2e-2, "reduce graph f16");
+    }
+}
+
+}  // namespace cuda_merged_general_test_reduce_graph
+#endif

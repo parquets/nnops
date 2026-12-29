@@ -739,3 +739,44 @@ NNOPS_TEST(cuda_unary_quant_per_token_u8) {
 
 }  // namespace cuda_merged_elem_test_unary_cpp
 #endif  // NNOPS_HAS_CUDA
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_unary_graph {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+NNOPS_TEST(cuda_unary_square_rsqrt_trunc_expm1_log1p) {
+    const UnaryType types[] = {UnaryType::Square, UnaryType::Rsqrt, UnaryType::Trunc,
+                               UnaryType::Expm1, UnaryType::Log1p};
+    for (UnaryType t : types) {
+        const bool positive = t == UnaryType::Rsqrt || t == UnaryType::Log1p;
+        HostTensor x = make_host_random(std::vector<int64_t>{7, 37}, DataType::f32, true, 411,
+                                        positive ? 0.05f : -2.0f, positive ? 3.0f : 2.0f,
+                                        TensorLayout::Dense);
+        UnaryAttributes attrs;
+        attrs.type = t;
+        const HostTensor ins[] = {x};
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
+                     ins, 1e-4f, 1e-4f, "cuda unary graph type f32");
+        attrs.add_to = true;
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return unary_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return unary(a, o[0], i[0], c); }),
+                     ins, 1e-4f, 1e-4f, "cuda unary graph type f32 add_to");
+    }
+    // Trunc has no quantized meaning and must be refused like Round/Ceil/Floor.
+    HostTensor q = make_host_int(std::vector<int64_t>{8}, DataType::s8, 413, -128, 127);
+    const QuantParams qp = per_tensor(0.02f, 0);
+    const TensorView qv = with_quant_params(q.view, qp);
+    std::vector<int8_t> obuf(8);
+    TensorView ov = with_quant_params(TensorView(std::vector<int64_t>{8}, DataType::s8,
+                                                 obuf.data()),
+                                      qp);
+    UnaryAttributes ta;
+    ta.type = UnaryType::Trunc;
+    NNOPS_EXPECT_TRUE(unary(ta, ov, qv, cuda_context()) == Status::unsupported);
+}
+
+}  // namespace cuda_merged_elem_test_unary_graph
+#endif

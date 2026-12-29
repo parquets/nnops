@@ -535,6 +535,88 @@ inline bool launch_mla(const AttnParams<T, false>& p, cudaStream_t stream)
     return ok;
 }
 
+/// Dynamic int8 K/V for explicit attention's `quantize_kv`: one block a row,
+/// the symmetric per-row scale (absmax/127, 1 when the row is zero) and the
+/// s8 copy into dense [B, H_kv, Sk, D]. The query then runs the s8-cache
+/// route exactly as a stored cache would, with P·V left fp.
+template <class T>
+__global__ void attention_kv_quant_kernel(const T* __restrict__ K, int64_t kb, int64_t kh,
+                                          int64_t krs, const T* __restrict__ V, int64_t vb,
+                                          int64_t vh, int64_t vrs, int8_t* __restrict__ k8,
+                                          int8_t* __restrict__ v8, float* __restrict__ ksc,
+                                          float* __restrict__ vsc, int64_t rows, int64_t Hkv,
+                                          int64_t Sk, int64_t Dqk, int64_t Dv)
+{
+    __shared__ float smem[32];
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = (int(blockDim.x) + 31) >> 5;
+    for (int64_t row = int64_t(blockIdx.x); row < rows; row += gridDim.x) {
+        const int64_t r = row % Sk;
+        const int64_t bh = row / Sk;
+        const int64_t h = bh % Hkv;
+        const int64_t b = bh / Hkv;
+        {
+            const T* src = K + b * kb + h * kh + r * krs;
+            float amax = 0.0f;
+            for (int64_t d = tid; d < Dqk; d += blockDim.x) {
+                amax = fmaxf(amax, fabsf(elem_to_float(src[d])));
+            }
+            amax = warp_reduce_max(amax);
+            if (lane == 0) {
+                smem[wid] = amax;
+            }
+            __syncthreads();
+            float mx = 0.0f;
+            for (int i = 0; i < nwarps; ++i) {
+                mx = fmaxf(mx, smem[i]);
+            }
+            __syncthreads();
+            const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+            if (tid == 0) {
+                ksc[row] = scale;
+            }
+            const float inv = 1.0f / scale;
+            int8_t* dst = k8 + row * Dqk;
+            for (int64_t d = tid; d < Dqk; d += blockDim.x) {
+                int q = __float2int_rn(elem_to_float(src[d]) * inv);
+                q = q < -128 ? -128 : (q > 127 ? 127 : q);
+                dst[d] = static_cast<int8_t>(q);
+            }
+        }
+        {
+            const T* src = V + b * vb + h * vh + r * vrs;
+            float amax = 0.0f;
+            for (int64_t d = tid; d < Dv; d += blockDim.x) {
+                amax = fmaxf(amax, fabsf(elem_to_float(src[d])));
+            }
+            amax = warp_reduce_max(amax);
+            if (lane == 0) {
+                smem[wid] = amax;
+            }
+            __syncthreads();
+            float mx = 0.0f;
+            for (int i = 0; i < nwarps; ++i) {
+                mx = fmaxf(mx, smem[i]);
+            }
+            __syncthreads();
+            const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+            if (tid == 0) {
+                vsc[row] = scale;
+            }
+            const float inv = 1.0f / scale;
+            int8_t* dst = v8 + row * Dv;
+            for (int64_t d = tid; d < Dv; d += blockDim.x) {
+                int q = __float2int_rn(elem_to_float(src[d]) * inv);
+                q = q < -128 ? -128 : (q > 127 ? 127 : q);
+                dst[d] = static_cast<int8_t>(q);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /// The dtype/route gate plus the parameter fill. Returns unsupported (rather
 /// than a wrong answer) for a value width above the register bound, a shared
 /// tile that cannot fit, or an integer route this kernel does not carry.
@@ -577,6 +659,83 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
         return Status::unsupported; // the per-thread value accumulator is 32 wide
     }
 
+    // Explicit attention's dynamic int8 K/V: quantize the fp run once into a
+    // dense s8 cache with per-token scales and recurse into the s8-cache route
+    // (Q·Kᵀ on the integer tile, P·V kept fp, matching the attribute contract).
+    // Eligibility is the CUDA integer tile's own long-run flash set; anything
+    // else keeps the fp route as a hint, not a contract.
+    if constexpr (!KV8) {
+        const bool dyn_shape = Dv == Dqk && ((Dqk == 128 && Dv == 128) ||
+                                             (Dqk == 64 && Dv == 64));
+        const bool dyn_ok = cfg.quantize_kv && !std::is_same_v<T, float> && !has_past &&
+                            !cfg.v_is_k && !cfg.causal && dyn_shape &&
+                            Sq * Sk >= (int64_t(1) << 16) && in.size() > 2 &&
+                            !in[2].is_empty() && in[2].data_type() == Q.data_type();
+        if (dyn_ok) {
+            const int64_t rows = B * Hkv * Sk;
+            const int64_t kbytes = rows * Dqk;
+            const int64_t vbytes = rows * Dv;
+            const int64_t scbytes = rows * int64_t(sizeof(float));
+            const int64_t off_k = 0;
+            const int64_t off_v = (kbytes + 15) & ~int64_t(15);
+            const int64_t off_ks = (off_v + vbytes + 15) & ~int64_t(15);
+            const int64_t off_vs = (off_ks + scbytes + 15) & ~int64_t(15);
+            const int64_t total = off_vs + scbytes;
+            DeviceScratch buf;
+            if (rows > 0 && buf.alloc(total, stream)) {
+                char* base = static_cast<char*>(buf.ptr);
+                int8_t* k8 = reinterpret_cast<int8_t*>(base + off_k);
+                int8_t* v8 = reinterpret_cast<int8_t*>(base + off_v);
+                float* ksc = reinterpret_cast<float*>(base + off_ks);
+                float* vsc = reinterpret_cast<float*>(base + off_vs);
+                const HeadLayout kl = hs.kv_layout;
+                const int64_t kb = K.stride_elems(0);
+                const int64_t kh = head_step(K, kl, Dqk);
+                const int64_t krs = head_seq_step(K, kl);
+                const int64_t vb = V.stride_elems(0);
+                const int64_t vh = head_step(V, kl, Dv);
+                const int64_t vrs = head_seq_step(V, kl);
+                const int64_t blocks = std::min<int64_t>(rows, 65535);
+                attention_kv_quant_kernel<T><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+                    static_cast<const T*>(K.ptr<void>()), kb, kh, krs,
+                    static_cast<const T*>(V.ptr<void>()), vb, vh, vrs, k8, v8, ksc, vsc, rows,
+                    Hkv, Sk, Dqk, Dv);
+                if (cudaGetLastError() == cudaSuccess) {
+                    const int64_t kdims[4] = {B, Hkv, Sk, Dqk};
+                    const int64_t vdims[4] = {B, Hkv, Sk, Dv};
+                    const int64_t sdims[3] = {B, Hkv, Sk};
+                    TensorView k8v(std::span<const int64_t>(kdims, 4), DataType::s8, k8,
+                                   TensorLayout::Dense);
+                    TensorView v8v(std::span<const int64_t>(vdims, 4), DataType::s8, v8,
+                                   TensorLayout::Dense);
+                    TensorView ksv(std::span<const int64_t>(sdims, 3), DataType::f32, ksc,
+                                   TensorLayout::Dense);
+                    TensorView vsv(std::span<const int64_t>(sdims, 3), DataType::f32, vsc,
+                                   TensorLayout::Dense);
+                    std::vector<TensorView> in2(in.begin(), in.end());
+                    if (in2.size() < 11) {
+                        in2.resize(11);
+                    }
+                    in2[1] = k8v;
+                    in2[2] = v8v;
+                    in2[9] = ksv;
+                    in2[10] = vsv;
+                    AttentionConfig cfg2 = cfg;
+                    cfg2.kv_bshd = false;
+                    cfg2.quantize_q = true;
+                    cfg2.quantize_pv = false;
+                    cfg2.quantize_kv = false;
+                    cfg2.k_scale_slot = 9;
+                    cfg2.v_scale_slot = 10;
+                    const Status st = launch_typed<T, true>(cfg2, out, in2, stream);
+                    if (is_ok(st)) {
+                        return st;
+                    }
+                }
+            }
+        }
+    }
+
     // The tiled kernel walks 16 lane groups, so its tile is at most 32 keys
     // (two per thread); shrink until it fits the shared-memory budget.
     const int bc = [&] {
@@ -602,7 +761,7 @@ Status launch_typed(const AttentionConfig& cfg, TensorView& out,
     p.Sk = Sk;
     p.Sk_past = Sk_past;
     p.group = H / Hkv;
-    p.scale = cfg.scale > 0.0f ? cfg.scale : 1.0f / std::sqrt(static_cast<float>(Dqk));
+    p.scale = cfg.scale != 0.0f ? cfg.scale : 1.0f / std::sqrt(static_cast<float>(Dqk));
     p.bc = bc;
 
     p.q_b = Q.stride_elems(0);

@@ -33,6 +33,7 @@
 #include "conv2d_i8.cuh"
 #include "../matmul/matmul_i8_common.cuh"
 #include "../matmul/matmul_i8.cuh" // I8TileShape + the PTX helpers
+#include "../epi_quant.h"
 #include "../quant_activation.cuh"
 
 namespace nnops::backend::cuda {
@@ -391,8 +392,10 @@ __device__ inline int32_t conv_i8_out_code(const ConvParams& p, int gi, int n, i
     }
     f = gemm_finish_epilogue(p.qdq, p.epilogue, p.ep_alpha, p.ep_beta, p.min_clip,
                              p.max_clip, f);
-    int32_t qi =
-        int32_t(nearbyintf(f * (1.0f / p.out_scale))) + p.out_zp;
+    const bool ep_rq = p.ep_quant == EpilogueQuantType::Requantize;
+    const float oscale = ep_rq ? epi_quant_scale_at(p, 0) : p.out_scale;
+    const int32_t ozp = ep_rq ? epi_quant_zp_at(p, 0) : p.out_zp;
+    int32_t qi = int32_t(nearbyintf(f * (1.0f / oscale))) + ozp;
     if (p.out_kind == int(I8OutKind::U8)) {
         qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
     } else {
@@ -712,12 +715,16 @@ void conv_gemm_i8_kernel(ConvParams p)
                             // (s_a * s_w) / s_out, ORT's QLinearConv
                             // association. Folding differently rounds to a
                             // different f32 and flips a code at a tie.
-                            const float mult = (p.sc_x * s_w) / p.out_scale;
+                            const bool ep_rq = p.ep_quant == EpilogueQuantType::Requantize;
+                            const float oscale =
+                                ep_rq ? epi_quant_scale_at(p, m) : p.out_scale;
+                            const int32_t ozp = ep_rq ? epi_quant_zp_at(p, m) : p.out_zp;
+                            const float mult = (p.sc_x * s_w) / oscale;
                             code = kind == I8OutKind::S8
                                        ? int32_t(detail::i8_requant<int8_t>(
-                                             v, mult, float(p.out_zp)))
+                                             v, mult, float(ozp)))
                                        : int32_t(detail::i8_requant<uint8_t>(
-                                             v, mult, float(p.out_zp)));
+                                             v, mult, float(ozp)));
                         }
                         if (kind == I8OutKind::S8) {
                             reinterpret_cast<int8_t*>(srow)[cs + cc] = int8_t(code);
@@ -885,10 +892,13 @@ __global__ void conv_i8_splitk_reduce_kernel(ConvParams p)
             const int32_t q = conv_i8_out_int(p, n, v, bias32);
             const float s_w = p.sc_w != nullptr ? p.sc_w[gi + n] : p.sc_w_scalar;
             // (s_a * s_w) / s_out, ORT's QLinearConv association.
-            const float mult = (p.sc_x * s_w) / p.out_scale;
+            const bool ep_rq = p.ep_quant == EpilogueQuantType::Requantize;
+            const float oscale = ep_rq ? epi_quant_scale_at(p, pixel) : p.out_scale;
+            const int32_t ozp = ep_rq ? epi_quant_zp_at(p, pixel) : p.out_zp;
+            const float mult = (p.sc_x * s_w) / oscale;
             code = kind == I8OutKind::S8
-                       ? int32_t(detail::i8_requant<int8_t>(q, mult, float(p.out_zp)))
-                       : int32_t(detail::i8_requant<uint8_t>(q, mult, float(p.out_zp)));
+                       ? int32_t(detail::i8_requant<int8_t>(q, mult, float(ozp)))
+                       : int32_t(detail::i8_requant<uint8_t>(q, mult, float(ozp)));
         }
         if (kind == I8OutKind::S8) {
             *conv_out_addr<int8_t>(p, out_base, pixel, n) = int8_t(code);
@@ -1109,6 +1119,11 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     }
 
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, p, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        return qst;
+    }
     const detail::GemmWorkspace ws =
         cursor > 0 ? detail::gemm_workspace_alloc(cursor, stream) : detail::GemmWorkspace{};
     if (cursor > 0 && ws.ptr == nullptr) {

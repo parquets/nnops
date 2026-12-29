@@ -55,6 +55,11 @@ __device__ inline float unary_asinh(float x) { return asinhf(x); }
 __device__ inline float unary_acosh(float x) { return acoshf(x); }
 __device__ inline float unary_atanh(float x) { return atanhf(x); }
 __device__ inline float unary_erfc(float x) { return erfcf(x); }
+__device__ inline float unary_square(float x) { return x * x; }
+__device__ inline float unary_rsqrt(float x) { return 1.0f / sqrtf(x); }
+__device__ inline float unary_trunc(float x) { return truncf(x); }
+__device__ inline float unary_expm1(float x) { return expm1f(x); }
+__device__ inline float unary_log1p(float x) { return log1pf(x); }
 
 // ============================================================
 // Function pointer type for unary
@@ -119,6 +124,16 @@ __device__ UnaryFn get_unary_fn(UnaryType type)
         return unary_atanh;
     case UnaryType::Erfc:
         return unary_erfc;
+    case UnaryType::Square:
+        return unary_square;
+    case UnaryType::Rsqrt:
+        return unary_rsqrt;
+    case UnaryType::Trunc:
+        return unary_trunc;
+    case UnaryType::Expm1:
+        return unary_expm1;
+    case UnaryType::Log1p:
+        return unary_log1p;
     }
     return unary_exp;
 }
@@ -158,7 +173,12 @@ template <UnaryType Type> struct UnaryApply {
         else if constexpr (Type == UnaryType::Asinh) return unary_asinh(x);
         else if constexpr (Type == UnaryType::Acosh) return unary_acosh(x);
         else if constexpr (Type == UnaryType::Atanh) return unary_atanh(x);
-        else return unary_erfc(x);
+        else if constexpr (Type == UnaryType::Erfc) return unary_erfc(x);
+        else if constexpr (Type == UnaryType::Square) return unary_square(x);
+        else if constexpr (Type == UnaryType::Rsqrt) return unary_rsqrt(x);
+        else if constexpr (Type == UnaryType::Trunc) return unary_trunc(x);
+        else if constexpr (Type == UnaryType::Expm1) return unary_expm1(x);
+        else return unary_log1p(x);
     }
 };
 
@@ -245,6 +265,11 @@ Status unary_cuda_impl(const UnaryAttributes& attrs, TensorView& output,
     case UnaryType::Acosh: NNOPS_UNARY_LAUNCH(UnaryType::Acosh); break;
     case UnaryType::Atanh: NNOPS_UNARY_LAUNCH(UnaryType::Atanh); break;
     case UnaryType::Erfc: NNOPS_UNARY_LAUNCH(UnaryType::Erfc); break;
+    case UnaryType::Square: NNOPS_UNARY_LAUNCH(UnaryType::Square); break;
+    case UnaryType::Rsqrt: NNOPS_UNARY_LAUNCH(UnaryType::Rsqrt); break;
+    case UnaryType::Trunc: NNOPS_UNARY_LAUNCH(UnaryType::Trunc); break;
+    case UnaryType::Expm1: NNOPS_UNARY_LAUNCH(UnaryType::Expm1); break;
+    case UnaryType::Log1p: NNOPS_UNARY_LAUNCH(UnaryType::Log1p); break;
     }
 #undef NNOPS_UNARY_LAUNCH
     return cuda_launch_status();
@@ -267,9 +292,10 @@ Status unary_quant_cuda(const UnaryAttributes& attrs, TensorView& output, const 
     if (attrs.add_to) {
         return Status::unsupported;
     }
-    // Round/Ceil/Floor have no quantized meaning; refuse rather than fall through.
+    // Round/Ceil/Floor/Trunc have no quantized meaning; refuse rather than fall
+    // through, matching the CPU contract.
     if (attrs.type == UnaryType::Round || attrs.type == UnaryType::Ceil ||
-        attrs.type == UnaryType::Floor) {
+        attrs.type == UnaryType::Floor || attrs.type == UnaryType::Trunc) {
         return Status::unsupported;
     }
     return qelem::launch_quant_unary<InT, OutT>(input, output, UnaryQuantOp{attrs.type}, stream);

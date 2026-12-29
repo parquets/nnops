@@ -18,6 +18,15 @@ namespace {
 
 constexpr int kThreads = 256;
 
+/// The CPU's scalar and SIMD clamp order: `min(max, x)` then `max(min, t)`.
+/// Written with comparisons, NaN takes the upper bound `max_val` exactly as the
+/// CPU's std::min/std::max pair does (fminf/fmaxf would return lo instead).
+__device__ inline float clamp_nan_order(float x, float lo, float hi) noexcept
+{
+    const float t = (x < hi) ? x : hi;
+    return (t > lo) ? t : lo;
+}
+
 template <class T>
 __global__ void clamp_kernel(const T* __restrict__ in, T* __restrict__ out, int64_t rows,
                              int64_t cols, int64_t in_ld, int64_t out_ld, float lo, float hi,
@@ -39,7 +48,7 @@ __global__ void clamp_kernel(const T* __restrict__ in, T* __restrict__ out, int6
                 const float a[4] = {o.x, o.y, o.z, o.w};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    f[k] = fminf(fmaxf(f[k], lo), hi);
+                    f[k] = clamp_nan_order(f[k], lo, hi);
                     if (add_to) {
                         f[k] += a[k];
                     }
@@ -51,7 +60,7 @@ __global__ void clamp_kernel(const T* __restrict__ in, T* __restrict__ out, int6
                 float f[8];
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    f[k] = fminf(fmaxf(elem_to_float(v.data[k]), lo), hi);
+                    f[k] = clamp_nan_order(elem_to_float(v.data[k]), lo, hi);
                     if (add_to) {
                         f[k] += elem_to_float(o.data[k]);
                     }
@@ -61,7 +70,7 @@ __global__ void clamp_kernel(const T* __restrict__ in, T* __restrict__ out, int6
             }
         }
         for (int64_t i = vec_end + tid; i < cols; i += stride) {
-            float f = fminf(fmaxf(elem_to_float(irow[i]), lo), hi);
+            float f = clamp_nan_order(elem_to_float(irow[i]), lo, hi);
             if (add_to) {
                 f += elem_to_float(orow[i]);
             }

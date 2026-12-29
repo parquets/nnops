@@ -202,7 +202,7 @@ void dwtconv_impl(const DwtConvGeom& gm, TensorView& output,
                 for (int64_t c0 = 0; c0 < C; c0 += kChunk) {
                     const int64_t cend = std::min(C, c0 + kChunk);
                     int64_t c = c0;
-                    for (; c + L <= cend; c += L) {
+                    for (; gm.epilogue.quant == EpilogueQuantType::None && c + L <= cend; c += L) {
                         vec_for<T> acc = v_zero(tag);
                         for (int64_t a = 0; a < rt.n; ++a) {
                             const T* xrow = in_np + rt.b[a] * in_row;
@@ -236,7 +236,7 @@ void dwtconv_impl(const DwtConvGeom& gm, TensorView& output,
                 for (int64_t c0 = 0; c0 < C; c0 += kChunk) {
                     const int64_t cend = std::min(C, c0 + kChunk);
                     int64_t c = c0;
-                    for (; c + L <= cend; c += L) {
+                    for (; gm.epilogue.quant == EpilogueQuantType::None && c + L <= cend; c += L) {
                         vec_for<T> a0 = v_zero(tag);
                         vec_for<T> a1 = v_zero(tag);
                         vec_for<T> a2 = v_zero(tag);

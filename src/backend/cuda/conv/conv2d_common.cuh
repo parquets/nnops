@@ -58,6 +58,14 @@ struct ConvParams {
     float max_clip = std::numeric_limits<float>::infinity();
     QdqStage qdq;
     bool add_to = false;
+    /// The epilogue's per-channel quantize/dequantize stage; the host stages a
+    /// multi-entry table and the wrote-back channel selects it.
+    EpilogueQuantType ep_quant = EpilogueQuantType::None;
+    const float* ep_quant_scales = nullptr;
+    const int32_t* ep_quant_zp = nullptr;
+    int ep_quant_count = 0;
+    float ep_quant_scale0 = 1.0f;
+    int32_t ep_quant_zp0 = 0;
     /// An add_to whose residual is folded into the sum *before* the epilogue:
     /// the ResNet block's `relu(conv + identity)` against MobileNetV2's
     /// `relu6(conv) + identity`. The destination holds the residual either way;

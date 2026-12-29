@@ -348,4 +348,90 @@ NNOPS_BENCH(cuda_transpose_conv3d)
     run_tconv3d(small);
 }
 
+
+namespace {
+
+/// Quantized Conv3D timing on the same geometry as the f16 table.
+double run_conv3d_i8(const C3Bench& c, DataType odt, bool print = true)
+{
+    Conv3DAttributes attrs;
+    attrs.kernel_size = {c.kd, c.kh, c.kw};
+    attrs.stride = {c.sd, c.sh, c.sw};
+    attrs.padding = {c.pd, c.ph, c.pw};
+    attrs.groups = c.groups;
+    attrs.output_dtype = odt;
+
+    HostTensor act = make_host_zeroed(
+        std::vector<int64_t>{c.n, c.id, c.ih, c.iw, c.ic}, DataType::u8, false,
+        TensorLayout::NDHWC);
+    HostTensor wgt = make_host_zeroed(
+        std::vector<int64_t>{c.kd, c.kh, c.kw, c.ic / c.groups, c.oc}, DataType::s8, false,
+        TensorLayout::DHWIO);
+    HostTensor out = make_host_zeroed(
+        std::vector<int64_t>{c.n, c.od(), c.oh(), c.ow(), c.oc}, odt, false,
+        TensorLayout::NDHWC);
+    {
+        XorShift128 rng(23);
+        for (auto& b : act.bytes) { b = std::byte(uint8_t(rng.next_u64() & 0xFFu)); }
+        for (auto& b : wgt.bytes) { b = std::byte(uint8_t(rng.next_u64() & 0xFFu)); }
+    }
+    QuantParams qa;
+    qa.scale = 0.0078125f;
+    qa.zero_point = 128;
+    std::vector<float> ws(static_cast<size_t>(c.oc));
+    std::vector<int32_t> wzp(static_cast<size_t>(c.oc), 0);
+    for (int64_t i = 0; i < c.oc; ++i) { ws[static_cast<size_t>(i)] = 0.01f * float(1 + i % 5); }
+    QuantParams qw;
+    qw.granularity = QuantGranularity::PerChannel;
+    qw.scale_data = ws.data();
+    qw.zero_point_data = wzp.data();
+    qw.num_scales = c.oc;
+    qw.scale = 0.01f;
+    QuantParams qo;
+    qo.scale = 0.03f;
+    qo.zero_point = 0;
+
+    DeviceTensor dact = to_device(act);
+    DeviceTensor dwgt = to_device(wgt);
+    DeviceTensor dout = to_device(out);
+    TensorView av = with_quant_params(dact.view, qa);
+    TensorView wv = with_quant_params(dwgt.view, qw);
+    TensorView ov = with_quant_params(dout.view, qo);
+    const TensorView ins[] = {av, wv};
+    const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return conv3d(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{}, cctx);
+    };
+    const double ms = cuda_median_ms([&] { cuda_launch_fn(call, ov, ins); }, 3, 11, 8);
+    if (print) {
+        std::string label = c3_geometry(c, "int8");
+        if (odt != DataType::u8) { label += odt == DataType::f32 ? " ->f32" : " ->f16"; }
+        print_cuda_row("conv3d", label, ms, cuda_gflops(ms, c.flops()));
+    }
+    return cuda_gflops(ms, c.flops());
+}
+
+}  // namespace
+
+NNOPS_BENCH(cuda_conv3d_int8)
+{
+    print_cuda_header("CUDA Conv3D int8 vs f16 (u8 in, s8 weight, u8 out)");
+    C3Bench embed;
+    embed.ic = 8; embed.oc = 96; embed.id = embed.ih = embed.iw = 16;
+    C3Bench video;
+    video.ic = 128; video.oc = 128; video.id = 8; video.ih = video.iw = 32;
+    C3Bench g = video; g.groups = 4;
+    for (const C3Bench& b : {embed, video, g}) {
+        C3Bench bf = b;
+        bf.dtype = DataType::f16;
+        const double f16_gf = run_conv3d(bf, false);
+        const double i8_gf = run_conv3d_i8(b, DataType::u8, false);
+        const double f16_ms = f16_gf > 0 ? b.flops() / (f16_gf * 1e6) : 0.0;
+        const double i8_ms = i8_gf > 0 ? b.flops() / (i8_gf * 1e6) : 0.0;
+        std::printf("    %-38s f16 %8.3f ms %8.0f GF | int8 %8.3f ms %8.0f GF | speedup %.2fx\n",
+                    c3_geometry(bf, "ndhwc").c_str(), f16_ms, f16_gf, i8_ms, i8_gf,
+                    i8_ms > 0 ? f16_ms / i8_ms : 0.0);
+    }
+}
+
 #endif // NNOPS_HAS_CUDA

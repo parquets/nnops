@@ -2,8 +2,10 @@
 /// @brief CUDA implementation of activation functions.
 ///
 /// Element-wise operations — flat grid, each thread strides over the tensor.
-/// All 8 activation types supported: Relu, LeakyRelu, Sigmoid, Tanh,
-/// Gelu, Silu (Swish), HardSwish, Elu.
+/// Every activation type is supported except PRelu (which needs a slope
+/// tensor): Relu, LeakyRelu, Sigmoid, Tanh, Gelu, Silu (Swish), HardSwish,
+/// Elu, HardSigmoid, Softplus, Selu, Mish, GeluExact, QuickGelu, CELU,
+/// Shrink, Threshold and BNLL.
 ///
 /// The op moves two elements per unit of work and does one scalar function on
 /// each, so it is a bandwidth kernel and the loads are 128-bit lanes: a 2-byte
@@ -85,6 +87,26 @@ __device__ inline float activation_quick_gelu(float x, float alpha, float)
     return act_quick_gelu(x, alpha);
 }
 
+__device__ inline float activation_celu(float x, float alpha, float)
+{
+    return x < 0.0f ? alpha * (expf(x / alpha) - 1.0f) : x;
+}
+
+__device__ inline float activation_shrink(float x, float alpha, float beta)
+{
+    return x < -beta ? x + alpha : (x > beta ? x - alpha : 0.0f);
+}
+
+__device__ inline float activation_threshold(float x, float alpha, float)
+{
+    return x > alpha ? 1.0f : 0.0f;
+}
+
+__device__ inline float activation_bnll(float x, float, float)
+{
+    return act_softplus(x, 1.0f);
+}
+
 // ============================================================
 // Function pointer type for activation
 // ============================================================
@@ -122,6 +144,14 @@ __device__ ActivationFn get_activation_fn(ActivationType type)
         return activation_gelu_exact;
     case ActivationType::QuickGelu:
         return activation_quick_gelu;
+    case ActivationType::CELU:
+        return activation_celu;
+    case ActivationType::Shrink:
+        return activation_shrink;
+    case ActivationType::Threshold:
+        return activation_threshold;
+    case ActivationType::BNLL:
+        return activation_bnll;
     case ActivationType::PRelu:
         return activation_relu; // rejected on entry
     }
@@ -165,6 +195,14 @@ __device__ inline float activation_apply(float x, float alpha, float beta)
         return activation_gelu_exact(x, alpha, beta);
     } else if constexpr (Type == ActivationType::QuickGelu) {
         return activation_quick_gelu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::CELU) {
+        return activation_celu(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Shrink) {
+        return activation_shrink(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::Threshold) {
+        return activation_threshold(x, alpha, beta);
+    } else if constexpr (Type == ActivationType::BNLL) {
+        return activation_bnll(x, alpha, beta);
     } else {
         return x;
     }
@@ -258,6 +296,10 @@ Status activation_cuda_impl(const ActivationAttributes& attrs, TensorView& outpu
     case ActivationType::Mish: NNOPS_ACT_LAUNCH(ActivationType::Mish); break;
     case ActivationType::GeluExact: NNOPS_ACT_LAUNCH(ActivationType::GeluExact); break;
     case ActivationType::QuickGelu: NNOPS_ACT_LAUNCH(ActivationType::QuickGelu); break;
+    case ActivationType::CELU: NNOPS_ACT_LAUNCH(ActivationType::CELU); break;
+    case ActivationType::Shrink: NNOPS_ACT_LAUNCH(ActivationType::Shrink); break;
+    case ActivationType::Threshold: NNOPS_ACT_LAUNCH(ActivationType::Threshold); break;
+    case ActivationType::BNLL: NNOPS_ACT_LAUNCH(ActivationType::BNLL); break;
     case ActivationType::PRelu:
         return Status::unsupported;
     }

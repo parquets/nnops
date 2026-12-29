@@ -220,10 +220,12 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
             // activation, a clip, a real-valued bias): dequantize, run the
             // epilogue, then requantize on the store — the conv route's epi_fp.
             int8_t* const ce = static_cast<int8_t*>(gp.c) + c_off;
-            const float inv_out = 1.0f / q.out_scale;
-            const int32_t out_zp = q.out_zp;
+            const bool ep_rq = q.ep_quant == EpilogueQuantType::Requantize;
             const bool as_u8 = q.out == I8OutKind::U8;
-            const auto requant = [&](float f) {
+            const auto requant = [&](float f, int row) {
+                const float inv_out =
+                    1.0f / (ep_rq ? epi_quant_scale_at(q, row) : q.out_scale);
+                const int32_t out_zp = ep_rq ? epi_quant_zp_at(q, row) : q.out_zp;
                 int32_t qi = int32_t(nearbyintf(f * inv_out)) + out_zp;
                 if (as_u8) {
                     qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
@@ -257,7 +259,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 const I8RowFactors r0 = i8_row_factors(q, r_a_b, gm);
                 const I8RowFactors r8 = lo8 ? i8_row_factors(q, r_a_b, gm + 8) : I8RowFactors{};
                 const auto code = [&](int32_t raw, const I8RowFactors& rr,
-                                      const I8ColFactors& cc, float b, int32_t bi) {
+                                      const I8ColFactors& cc, float b, int32_t bi,
+                                      int row) {
                     const int32_t v = raw - rr.P * cc.sum - rr.Q * cc.zp;
                     float f = float(v) * (rr.scale * cc.scale);
                     if (q.bias_int) {
@@ -265,7 +268,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                     } else if (b != 0.0f) {
                         f += b;
                     }
-                    return requant(detail::i8_finish_value(gp, f));
+                    return requant(detail::i8_finish_value(gp, f), row);
                 };
 #pragma unroll
                 for (int j = 0; j < NA; ++j) {
@@ -282,14 +285,14 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                         q.bias_int ? static_cast<const int32_t*>(q.bias)[gn] : 0;
                     const int32_t bi1 =
                         (q.bias_int && hi) ? static_cast<const int32_t*>(q.bias)[gn + 1] : 0;
-                    rowp[gn] = code(acc[i][j][0], r0, c0, b0, bi0);
+                    rowp[gn] = code(acc[i][j][0], r0, c0, b0, bi0, gm);
                     if (hi) {
-                        rowp[gn + 1] = code(acc[i][j][1], r0, c1, b1, bi1);
+                        rowp[gn + 1] = code(acc[i][j][1], r0, c1, b1, bi1, gm);
                     }
                     if (lo8) {
-                        row8p[gn] = code(acc[i][j][2], r8, c0, b0, bi0);
+                        row8p[gn] = code(acc[i][j][2], r8, c0, b0, bi0, gm + 8);
                         if (hi) {
-                            row8p[gn + 1] = code(acc[i][j][3], r8, c1, b1, bi1);
+                            row8p[gn + 1] = code(acc[i][j][3], r8, c1, b1, bi1, gm + 8);
                         }
                     }
                 }
@@ -325,8 +328,7 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
         // The requant's two scale factors are per row and per column as well.
         // A division, not a reciprocal multiply: the CPU oracle divides, and
         // the two are not bit-identical.
-        const float rq_out = q.out_scale;
-        const float rq_zp = float(q.out_zp);
+        const bool ep_rq = q.ep_quant == EpilogueQuantType::Requantize;
         const bool s8out = q.out == I8OutKind::S8;
 #pragma unroll
         for (int i = 0; i < MA; ++i) {
@@ -334,9 +336,15 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
             if (gm >= M) {
                 continue;
             }
+            const float rq_out = ep_rq ? epi_quant_scale_at(q, gm) : q.out_scale;
+            const float rq_zp = float(ep_rq ? epi_quant_zp_at(q, gm) : q.out_zp);
             int32_t* const r32 = wide ? c32 + int64_t(gm) * gp.ldc : nullptr;
             int8_t* const rb = wide ? nullptr : c8 + int64_t(gm) * gp.ldc;
             const bool lo8 = gm + 8 < M;
+            const float rq_out8 =
+                ep_rq ? epi_quant_scale_at(q, gm + 8) : q.out_scale;
+            const float rq_zp8 =
+                float(ep_rq ? epi_quant_zp_at(q, gm + 8) : q.out_zp);
             const I8RowFactors r0 = i8_row_factors(q, r_a_b, gm);
             const I8RowFactors r8 = lo8 ? i8_row_factors(q, r_a_b, gm + 8) : I8RowFactors{};
 #pragma unroll
@@ -353,8 +361,8 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 // (s_a * s_b) / s_out, ORT's QLinearConv association.
                 const float m00 = (r0.scale * c0.scale) / rq_out;
                 const float m01 = (r0.scale * c1.scale) / rq_out;
-                const float m80 = (r8.scale * c0.scale) / rq_out;
-                const float m81 = (r8.scale * c1.scale) / rq_out;
+                const float m80 = (r8.scale * c0.scale) / rq_out8;
+                const float m81 = (r8.scale * c1.scale) / rq_out8;
                 if (wide) {
                     const int32_t v0 = vint(acc[i][j][0], r0, c0, B0, q.relu);
                     const int32_t v1 = hi ? vint(acc[i][j][1], r0, c1, B1, q.relu) : 0;
@@ -382,19 +390,19 @@ __global__ __launch_bounds__(S::threads, S::MinBlocks) void i8_gemm_kernel(GemmI
                 } else {
                     // Same factoring, and the requant's per-row and per-column
                     // scales are already resolved above.
-                    const auto rq = [&](int32_t value, float mult) {
+                    const auto rq = [&](int32_t value, float mult, float zp) {
                         return uint8_t(s8out ? int32_t(detail::i8_requant<int8_t>(
-                                                  value, mult, rq_zp)) :
+                                                  value, mult, zp)) :
                                                int32_t(detail::i8_requant<uint8_t>(
-                                                  value, mult, rq_zp)));
+                                                  value, mult, zp)));
                     };
-                    const uint8_t b0 = rq(vint(acc[i][j][0], r0, c0, B0, q.relu), m00);
+                    const uint8_t b0 = rq(vint(acc[i][j][0], r0, c0, B0, q.relu), m00, rq_zp);
                     const uint8_t b1 =
-                        hi ? rq(vint(acc[i][j][1], r0, c1, B1, q.relu), m01) : uint8_t(0);
+                        hi ? rq(vint(acc[i][j][1], r0, c1, B1, q.relu), m01, rq_zp) : uint8_t(0);
                     const uint8_t b2 =
-                        lo8 ? rq(vint(acc[i][j][2], r8, c0, B0, q.relu), m80) : uint8_t(0);
+                        lo8 ? rq(vint(acc[i][j][2], r8, c0, B0, q.relu), m80, rq_zp8) : uint8_t(0);
                     const uint8_t b3 = (lo8 && hi) ?
-                                           rq(vint(acc[i][j][3], r8, c1, B1, q.relu), m81) :
+                                           rq(vint(acc[i][j][3], r8, c1, B1, q.relu), m81, rq_zp8) :
                                            uint8_t(0);
                     int8_t* const row8 = rb + 8 * gp.ldc;
                     if (pair2 && hi) {

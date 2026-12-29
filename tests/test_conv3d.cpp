@@ -1371,5 +1371,258 @@ NNOPS_TEST(cuda_conv3d_batched)
     c.use_bias = true;
     run_case(c, "cuda_conv3d_batched");
 }
+
+NNOPS_TEST(cuda_conv3d_epilogue_quant)
+{
+    static const float scales[16] = {0.05f, 0.07f, 0.06f, 0.08f, 0.04f, 0.09f, 0.055f, 0.065f,
+                                     0.045f, 0.075f, 0.05f, 0.085f, 0.06f, 0.07f, 0.08f, 0.055f};
+    static const int32_t zps[16] = {3, -2, 1, 0, 4, -5, 2, 1, -1, 3, 0, 2, -3, 4, 1, -2};
+    for (EpilogueQuantType qt : {EpilogueQuantType::Requantize,
+                                 EpilogueQuantType::Dequantize}) {
+        for (int count : {0, 16}) {
+            Epilogue ep;
+            ep.type = EpilogueActivateType::Relu;
+            ep.quant = qt;
+            ep.quant_scales = scales;
+            ep.quant_zero_points = zps;
+            ep.quant_param_count = count;
+            C3Case c;
+            c.use_bias = true;
+            c.add_to = true;
+            c.epilogue = ep;
+            run_case(c, "cuda_conv3d_epilogue_quant");
+        }
+    }
+    // Per-tensor fallback: null tables take scale 1 / zero 0 (identity).
+    {
+        Epilogue ep;
+        ep.quant = EpilogueQuantType::Requantize;
+        ep.quant_scales = nullptr;
+        ep.quant_zero_points = nullptr;
+        ep.quant_param_count = 0;
+        C3Case c;
+        c.use_bias = true;
+        c.epilogue = ep;
+        run_case(c, "cuda_conv3d_epilogue_quant_identity");
+    }
+}
 }  // namespace cuda_merged_merged_conv3d
+#endif  // NNOPS_HAS_CUDA
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace {
+using namespace nnops::test;
+
+// Run one QCase3 on the CUDA backend and compare with the CPU reference.
+std::string run_q_case_cuda(const QCase3& c) {
+    const int64_t in_n = c.n * c.id * c.ih * c.iw * c.ic;
+    const int64_t icg = c.icg;
+    const int64_t OC = c.oc;
+    const bool is_u8 = c.act == DataType::u8;
+    const bool int_out = c.out == DataType::s8 || c.out == DataType::u8;
+
+    const size_t aesz = q_elem_size(c.act);
+    std::vector<uint8_t> act_buf(static_cast<size_t>(in_n) * aesz);
+    {
+        test::XorShift128 rng(c.seed);
+        const float inv = 1.0f / c.s_x;
+        for (int64_t i = 0; i < in_n; ++i) {
+            const float v = rng.next_float(-1.0f, 1.0f);
+            if (c.act == DataType::f32) {
+                reinterpret_cast<float*>(act_buf.data())[i] = v;
+            } else if (c.act == DataType::f16) {
+                reinterpret_cast<qhalf*>(act_buf.data())[i] = float_to_half(v);
+            } else if (is_u8) {
+                act_buf[static_cast<size_t>(i)] = static_cast<uint8_t>(q_quant(v, inv, c.zp_x, true));
+            } else {
+                reinterpret_cast<int8_t*>(act_buf.data())[i] =
+                    static_cast<int8_t>(q_quant(v, inv, c.zp_x, false));
+            }
+        }
+    }
+    const int64_t wn = OC * icg * c.k[0] * c.k[1] * c.k[2];
+    std::vector<int8_t> w_buf(static_cast<size_t>(wn));
+    {
+        test::XorShift128 rng(c.seed + 1);
+        for (auto& v : w_buf) {
+            v = static_cast<int8_t>(q_quant(rng.next_float(-1.0f, 1.0f), 127.0f, 0, false));
+        }
+    }
+    std::vector<float> w_s(static_cast<size_t>(OC));
+    std::vector<int32_t> w_zp(static_cast<size_t>(OC));
+    for (int64_t oc = 0; oc < OC; ++oc) {
+        w_s[static_cast<size_t>(oc)] = 0.01f * static_cast<float>(1 + oc % 5);
+        w_zp[static_cast<size_t>(oc)] =
+            c.asym_w ? static_cast<int32_t>(-40 + (oc * 7) % 60) : 0;
+    }
+    std::vector<uint8_t> bias_buf;
+    if (c.bias) {
+        bias_buf.resize(static_cast<size_t>(OC) * (int_out ? sizeof(int32_t) : q_elem_size(c.out)));
+        test::XorShift128 rng(c.seed + 2);
+        for (int64_t oc = 0; oc < OC; ++oc) {
+            if (int_out) {
+                reinterpret_cast<int32_t*>(bias_buf.data())[oc] =
+                    static_cast<int32_t>(rng.next_float(-1500.0f, 1500.0f));
+            } else if (c.out == DataType::f16) {
+                reinterpret_cast<qhalf*>(bias_buf.data())[oc] =
+                    float_to_half(rng.next_float(-0.5f, 0.5f));
+            } else {
+                reinterpret_cast<float*>(bias_buf.data())[oc] = rng.next_float(-0.5f, 0.5f);
+            }
+        }
+    }
+    const QuantParams qa = q_per_tensor(c.s_x, c.zp_x);
+    const QuantParams qw = q_per_channel(w_s.data(), w_zp.data(), OC);
+    const QuantParams qo = int_out ? q_per_tensor(c.s_out, c.zp_out) : QuantParams{};
+    Conv3DAttributes attrs;
+    attrs.kernel_size = c.k;
+    attrs.stride = c.s;
+    attrs.dilation = c.d;
+    attrs.padding = c.p;
+    attrs.groups = c.groups;
+    attrs.epilogue.type = c.ep;
+    attrs.output_dtype = c.out;
+    attrs.act_quant_dtype = c.act_q;
+
+    const int64_t ish[] = {c.n, c.id, c.ih, c.iw, c.ic};
+    const int64_t wsh[] = {c.k[0], c.k[1], c.k[2], icg, OC};
+    const int64_t bsh[] = {OC};
+    TensorView in(ish, c.act, act_buf.data(), TensorLayout::NDHWC, qa);
+    TensorView wt(wsh, DataType::s8, w_buf.data(), TensorLayout::DHWIO, qw);
+    const DataType bdt = int_out ? DataType::s32 : c.out;
+    TensorView bv(bsh, bdt, bias_buf.empty() ? nullptr : bias_buf.data());
+    std::vector<TensorView> ins = {in, wt};
+    if (c.bias) {
+        ins.push_back(bv);
+    }
+    std::vector<TensorDesc> descs;
+    for (const auto& v : ins) {
+        descs.push_back(v.desc());
+    }
+    TensorDesc od;
+    if (!is_ok(conv3d_output_desc(attrs, descs, od))) {
+        return "output_desc failed";
+    }
+    const int64_t out_n = od.numel();
+    std::vector<uint8_t> ref_buf(static_cast<size_t>(od.nbytes()), 0);
+    {
+        TensorView ref_out(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)),
+                           od.dtype, ref_buf.data(), TensorLayout::NDHWC, qo);
+        nnops::backend::cpu::reference::conv3d_int8_ref(attrs, ref_out, ins, {});
+    }
+    CudaBuffer dact(act_buf.size()), dwgt(w_buf.size()), dout(static_cast<size_t>(od.nbytes()));
+    dact.upload(act_buf.data(), act_buf.size());
+    dwgt.upload(w_buf.data(), w_buf.size());
+    dout.zero();
+    TensorView din(ish, c.act, dact.data(), TensorLayout::NDHWC, qa);
+    TensorView dwt(wsh, DataType::s8, dwgt.data(), TensorLayout::DHWIO, qw);
+    CudaBuffer dbias;
+    std::vector<TensorView> dins = {din, dwt};
+    if (c.bias) {
+        dbias = CudaBuffer(bias_buf.size());
+        dbias.upload(bias_buf.data(), bias_buf.size());
+        dins.push_back(TensorView(bsh, bdt, dbias.data()));
+    }
+    TensorView doutv(std::span<const int64_t>(od.dims.data(), static_cast<size_t>(od.rank)), od.dtype,
+                     dout.data(), TensorLayout::NDHWC, qo);
+    const Status st = conv3d(attrs, doutv, dins[0], dins[1],
+                             c.bias ? dins[2] : TensorView{}, cuda_context());
+    if (!is_ok(st)) {
+        return std::string("cuda returned ") + to_string(st);
+    }
+    CudaBuffer::sync();
+    std::vector<uint8_t> op_buf(static_cast<size_t>(od.nbytes()), 0);
+    dout.download(op_buf.data(), op_buf.size());
+
+    auto compare = [&](auto tag) -> std::string {
+        using T = decltype(tag);
+        const T* got = reinterpret_cast<const T*>(op_buf.data());
+        const T* want = reinterpret_cast<const T*>(ref_buf.data());
+        for (int64_t i = 0; i < out_n; ++i) {
+            const float a = q_as_float(got[i]);
+            const float b = q_as_float(want[i]);
+            const bool same = int_out ? (a == b)
+                                      : (std::abs(a - b) <= 1e-5f * std::max(1.0f, std::abs(b)));
+            if (!same) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "elem %lld (pixel %lld ch %lld): cuda %.9g vs ref %.9g",
+                              (long long)i, (long long)(i / OC), (long long)(i % OC),
+                              double(a), double(b));
+                return msg;
+            }
+        }
+        return {};
+    };
+    if (od.dtype == DataType::f32) { return compare(float{}); }
+    if (od.dtype == DataType::f16) { return compare(qhalf{}); }
+    if (od.dtype == DataType::s8) { return compare(int8_t{}); }
+    return compare(uint8_t{});
+}
+
+NNOPS_TEST(cuda_conv3d_int8_matches_ref) {
+    QCase3 base;
+    base.n = 2;
+    base.id = 4;
+    base.ih = 6;
+    base.iw = 6;
+    base.ic = 16;
+    base.icg = 16;
+    base.oc = 16;
+    base.bias = true;
+    base.ep = EpilogueActivateType::Relu;
+
+    std::vector<QCase3> cases;
+    cases.push_back(base); // u8 -> u8, Relu
+    {
+        QCase3 c = base;
+        c.act = DataType::s8;
+        c.zp_x = -5;
+        c.out = DataType::f32;
+        cases.push_back(c);
+    }
+    {
+        QCase3 c = base;
+        c.act = DataType::u8;
+        c.zp_x = 132;
+        c.out = DataType::f16;
+        c.asym_w = true;
+        cases.push_back(c);
+    }
+    {
+        QCase3 c = base;
+        c.act = DataType::f32;
+        c.act_q = DataType::u8;
+        c.out = DataType::f32;
+        c.ep = EpilogueActivateType::None;
+        cases.push_back(c);
+    }
+    {
+        QCase3 c = base;
+        c.act = DataType::f16;
+        c.act_q = DataType::s8;
+        c.out = DataType::f16;
+        c.asym_w = true;
+        cases.push_back(c);
+    }
+    {
+        QCase3 c = base;
+        c.groups = 2;
+        c.icg = 8;
+        c.asym_w = true;
+        c.out = DataType::s8;
+        c.s = {2, 1, 1};
+        c.p = {0, 1, 1};
+        c.d = {1, 2, 1};
+        cases.push_back(c);
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const std::string diff = run_q_case_cuda(cases[i]);
+        if (!diff.empty()) {
+            throw std::runtime_error("cuda conv3d int8 case " + std::to_string(i) + ": " + diff);
+        }
+    }
+}
+}  // namespace
 #endif  // NNOPS_HAS_CUDA

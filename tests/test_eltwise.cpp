@@ -1185,3 +1185,43 @@ NNOPS_TEST(cuda_eltwise_quant) {
 
 }  // namespace cuda_merged_elem_test_eltwise_cpp
 #endif  // NNOPS_HAS_CUDA
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_eltwise_graph {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+NNOPS_TEST(cuda_eltwise_atan2_fmod_logaddexp_floordivide_remainder) {
+    const EltwiseType types[] = {EltwiseType::Atan2, EltwiseType::Fmod,
+                                 EltwiseType::LogAddExp, EltwiseType::FloorDivide,
+                                 EltwiseType::Remainder};
+    for (EltwiseType t : types) {
+        const bool denom = t == EltwiseType::Fmod || t == EltwiseType::FloorDivide ||
+                           t == EltwiseType::Remainder;
+        HostTensor a = make_host_random(std::vector<int64_t>{7, 37}, DataType::f32, true, 421,
+                                        -2.0f, 2.0f, TensorLayout::Dense);
+        HostTensor b = denom
+                           ? make_host_random(std::vector<int64_t>{7, 37}, DataType::f32, true,
+                                              422, 0.5f, 2.5f, TensorLayout::Dense)
+                           : make_host_random(std::vector<int64_t>{7, 37}, DataType::f32, true,
+                                              422, -2.0f, 2.0f, TensorLayout::Dense);
+        EltwiseAttributes attrs;
+        attrs.type = t;
+        const HostTensor ins[] = {a, b};
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
+                     ins, 1e-4f, 1e-4f, "cuda eltwise graph type same");
+        // Broadcast path uses the scalar apply.
+        HostTensor br = make_host_random(std::vector<int64_t>{37}, DataType::f32, false, 423,
+                                         denom ? 0.5f : -2.0f, denom ? 2.5f : 2.0f);
+        const HostTensor bins[] = {a, br};
+        attrs.add_to = true;
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return eltwise_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return eltwise(a, o[0], i[0], i[1], c); }),
+                     bins, 1e-4f, 1e-4f, "cuda eltwise graph type broadcast");
+    }
+}
+
+}  // namespace cuda_merged_elem_test_eltwise_graph
+#endif

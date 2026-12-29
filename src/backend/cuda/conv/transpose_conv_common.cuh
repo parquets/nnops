@@ -23,6 +23,7 @@
 #pragma once
 
 #include "../cuda_common.cuh"
+#include "../epi_quant.h"
 #include "../matmul/gemm_common.cuh"
 #include "conv2d_common.cuh"
 #include "nnops/core/data_type.hpp"
@@ -139,7 +140,8 @@ __device__ inline TClass tconv_class(const ConvParams& p, int cls)
 /// the pre-activation form folds the residual into the sum, the default one
 /// lands after the activation.
 template <class Elem>
-__device__ inline void tconv_store(const ConvParams& p, Elem* dst, float v, int n, const Elem* bias)
+__device__ inline void tconv_store(const ConvParams& p, Elem* dst, float v, int n, const Elem* bias,
+                                   int64_t channel)
 {
     if (bias != nullptr) {
         v += gemm_to_float(bias[n]);
@@ -150,6 +152,7 @@ __device__ inline void tconv_store(const ConvParams& p, Elem* dst, float v, int 
     v = gemm_apply_qdq(p.qdq, v);
     v = fminf(fmaxf(v, p.min_clip), p.max_clip);
     v = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, v);
+    v = epi_quant_apply(p, v, channel);
     if (p.add_to && !p.pre_act) {
         v += float(*dst);
     }

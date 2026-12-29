@@ -427,6 +427,11 @@ Status i8_gemm_route(const TensorView& a, const TensorView& b, TensorView& outpu
         q.bias = q.epi_fp ? bias->ptr<void>() : bias->ptr<int32_t>();
     }
     q.relu = int_out && !q.epi_fp && epi.type == EpilogueActivateType::Relu;
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(epi, q, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        return qst;
+    }
 
     // A packed blob is the k-contiguous [N, K] pose whatever the operator's own
     // transpose flag says.

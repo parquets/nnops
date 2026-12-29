@@ -78,7 +78,7 @@ std::string tconv_geometry(const TConvBenchCase& c, const char* layout)
 
 /// Build the case's three device tensors and the operator, upload once, and
 /// return the median GPU milliseconds of a single compute().
-double measure(const TConvBenchCase& c)
+double measure(const TConvBenchCase& c, int inner = 1)
 {
     TransposeConv2DAttributes attrs;
     attrs.kernel_size = {c.kh, c.kw};
@@ -112,7 +112,7 @@ double measure(const TConvBenchCase& c)
                                 i.size() > 2 ? i[2] : TensorView{}, cctx);
     };
     auto launch = [&] { cuda_launch_fn(call, o, ins); };
-    return cuda_median_ms(launch);
+    return cuda_median_ms(launch, 3, 11, inner);
 }
 
 double run_tconv(const TConvBenchCase& c, const char* label)
@@ -197,6 +197,84 @@ NNOPS_BENCH(cuda_transpose_conv2d_small) {
     p.ic = p.oc = 64; p.ih = p.iw = 16; p.sh = p.sw = 2;
     p.oph = p.opw = 1;
     run_tconv(p, "nhwc");
+}
+
+
+namespace {
+
+double measure_i8(const TConvBenchCase& c, DataType odt, int inner = 1)
+{
+    TransposeConv2DAttributes attrs;
+    attrs.kernel_size = {c.kh, c.kw};
+    attrs.stride = {c.sh, c.sw};
+    attrs.dilation = {c.dh, c.dw};
+    attrs.padding = {c.ph, c.pw};
+    attrs.output_padding = {c.oph, c.opw};
+    attrs.groups = c.groups;
+    attrs.output_dtype = odt;
+
+    const TensorLayout lay = TensorLayout::NHWC;
+    HostTensor act = make_host_zeroed(std::vector<int64_t>{c.n, c.ih, c.iw, c.ic},
+                                      DataType::u8, false, lay);
+    HostTensor wgt = make_host_zeroed(std::vector<int64_t>{c.ic, c.ocg(), c.kh, c.kw},
+                                      DataType::s8, false, TensorLayout::Dense);
+    HostTensor out = make_host_zeroed(std::vector<int64_t>{c.n, c.oh(), c.ow(), c.oc},
+                                      odt, false, lay);
+    {
+        XorShift128 rng(23);
+        for (auto& b : act.bytes) { b = std::byte(uint8_t(rng.next_u64() & 0xFFu)); }
+        for (auto& b : wgt.bytes) { b = std::byte(uint8_t(rng.next_u64() & 0xFFu)); }
+    }
+    QuantParams qa;
+    qa.scale = 0.0078125f;
+    qa.zero_point = 128;
+    std::vector<float> ws(static_cast<size_t>(c.oc));
+    std::vector<int32_t> wzp(static_cast<size_t>(c.oc), 0);
+    for (int64_t i = 0; i < c.oc; ++i) { ws[static_cast<size_t>(i)] = 0.01f * float(1 + i % 5); }
+    QuantParams qw;
+    qw.granularity = QuantGranularity::PerChannel;
+    qw.scale_data = ws.data();
+    qw.zero_point_data = wzp.data();
+    qw.num_scales = c.oc;
+    qw.scale = 0.01f;
+    QuantParams qo;
+    qo.scale = 0.03f;
+    qo.zero_point = 0;
+
+    DeviceTensor dact = to_device(act);
+    DeviceTensor dwgt = to_device(wgt);
+    DeviceTensor dout = to_device(out);
+    TensorView av = with_quant_params(dact.view, qa);
+    TensorView wv = with_quant_params(dwgt.view, qw);
+    TensorView ov = with_quant_params(dout.view, qo);
+    const TensorView ins[] = {av, wv};
+    const auto call = [&](TensorView& o, std::span<const TensorView> i,
+                          const ComputeContext& cctx) {
+        return transpose_conv2d(attrs, o, i[0], i[1], i.size() > 2 ? i[2] : TensorView{},
+                                cctx);
+    };
+    return cuda_median_ms([&] { cuda_launch_fn(call, ov, ins); }, 3, 11, inner);
+}
+
+}  // namespace
+
+NNOPS_BENCH(cuda_transpose_conv2d_int8)
+{
+    print_cuda_header("CUDA TransposeConv2D int8 vs f16");
+    std::printf("    %-52s %9s %9s %9s %9s %7s\n", "layer", "f16 ms", "i8u8 ms",
+                "i8f16 ms", "GF/s", "vs f16");
+    for (TConvBenchCase b : decoder_layers()) {
+        b.dtype = DataType::f16;
+        const double f16_ms = measure(b, 8);
+        const double i8u8 = measure_i8(b, DataType::u8, 8);
+        const double i8f16 = measure_i8(b, DataType::f16, 8);
+        const char* lay = (b.groups > 1 && b.ocg() == 1) ? "dw" : "int8";
+        char geom[256];
+        std::snprintf(geom, sizeof(geom), "%s", tconv_geometry(b, lay).c_str());
+        const double best = i8u8 < i8f16 ? i8u8 : i8f16;
+        std::printf("    %-52s %9.4f %9.4f %9.4f %9.0f %6.2fx\n", geom, f16_ms, i8u8, i8f16,
+                    cuda_gflops(i8u8, b.flops()), f16_ms / (best > 0 ? best : 1e-9));
+    }
 }
 
 #endif  // NNOPS_HAS_CUDA

@@ -342,3 +342,45 @@ NNOPS_TEST(cuda_cumsum_modes) {
 
 }  // namespace cuda_merged_general_test_cumsum_cpp
 #endif  // NNOPS_HAS_CUDA
+
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_general_test_cumsum_pitch {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::cg;
+
+NNOPS_TEST(cuda_cumsum_pitched_and_non_adjacent) {
+    // A pitched row on axis 1: the outer slice strides and the input/output
+    // axis strides all differ, and both backends must walk their own.
+    {
+        HostTensor a = make_host_random(std::vector<int64_t>{4, 5, 6}, DataType::f32, true, 341,
+                                        -1.0f, 1.0f, TensorLayout::Dense);
+        for (int64_t axis : {int64_t{1}, int64_t{2}}) {
+            for (bool rev : {false, true}) {
+                CumSumAttributes attrs;
+                attrs.axis = axis;
+                attrs.reverse = rev;
+                cg_check(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return cumsum_output_desc(at, d, o); },
+                    [](auto& a, auto o, auto i, auto& c) { return cumsum(a, o[0], i[0], c); }), {&a}, 4e-4,
+                      "cumsum pitched");
+            }
+        }
+    }
+    // Axis 0 over pitched rows has a non-adjacent lower axis: both refuse.
+    {
+        HostTensor a = make_host_random(std::vector<int64_t>{2, 4, 5}, DataType::f32, true, 343,
+                                        -1.0f, 1.0f, TensorLayout::Dense);
+        const std::vector<int64_t> shape = {2, 4, 5};
+        HostTensor out = make_host_zeroed(shape, DataType::f32, true, TensorLayout::Dense);
+        CumSumAttributes attrs;
+        attrs.axis = 0;
+        TensorView ov = out.view;
+        const TensorView ins[] = {a.view};
+        NNOPS_EXPECT_EQ(cumsum(attrs, ov, ins[0]), Status::unsupported);
+        NNOPS_EXPECT_EQ(cumsum(attrs, ov, ins[0], cuda_context()), Status::unsupported);
+    }
+}
+
+}  // namespace cuda_merged_general_test_cumsum_pitch
+#endif

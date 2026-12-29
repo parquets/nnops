@@ -331,6 +331,7 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/gather.cu
         backend/cuda/pad.cu
         backend/cuda/scatter.cu
+        backend/cuda/attention/attention.cu
         PROPERTIES COMPILE_OPTIONS "--split-compile=1")
 
     # The 256x256 megatile (menu row 3) never won a measured shape -- it is

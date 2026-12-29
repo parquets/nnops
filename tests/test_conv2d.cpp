@@ -4273,6 +4273,21 @@ NNOPS_TEST(cuda_conv2d_i8) {
     qdq_epi.max_clip = 2.0f;
     qdq_epi.type = EpilogueActivateType::HardSwish;
 
+    static float eq_scales[64];
+    static int32_t eq_zps[64];
+    for (int i = 0; i < 64; ++i) {
+        eq_scales[i] = 0.02f + 0.001f * float(i % 11);
+        eq_zps[i] = (i % 9) - 4;
+    }
+    Epilogue eq_row_epi;
+    eq_row_epi.type = EpilogueActivateType::Relu;
+    eq_row_epi.quant = EpilogueQuantType::Requantize;
+    eq_row_epi.quant_scales = eq_scales;
+    eq_row_epi.quant_zero_points = eq_zps;
+    eq_row_epi.quant_param_count = 64;
+    Epilogue eq_tensor_epi = eq_row_epi;
+    eq_tensor_epi.quant_param_count = 1;
+
     // Every (activation, destination) pair the quantized route resolves,
     // (NHWC activation + HWIO filter).
     const I8Conv cases[] = {
@@ -4335,6 +4350,11 @@ NNOPS_TEST(cuda_conv2d_i8) {
         // The MobileNetV2 divergence first showed up on exactly this pose at
         // 14x14x576, so it gets its own row at the model's geometry.
         {1, 576, 14, 14, 96, 1, 1, 1, 1, 1, 1, 0, 0, 1, DataType::u8, DataType::u8, true, false, 407, true, 126, false, Epilogue{}, true},
+
+        // The epilogue's per-row and per-tensor Requantize stage overriding the
+        // destination grid (an integer output; 8x8 output pixels = 64 rows).
+        {1, 16, 8, 8, 8, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::s8, true, false, 421, true, 0, true, eq_row_epi},
+        {1, 16, 8, 8, 8, 3, 3, 1, 1, 1, 1, 1, 1, 1, DataType::s8, DataType::s8, true, false, 423, true, 0, true, eq_tensor_epi},
     };
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {

@@ -522,3 +522,63 @@ NNOPS_TEST(cuda_gather_nd_batch) {
 
 }  // namespace cuda_merged_gs_test_gather_cpp
 #endif  // NNOPS_HAS_CUDA
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_gs_test_gather_range {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+namespace {
+template <class Op> Status run_op_cuda(Op&& op, std::initializer_list<const HostTensor*> ins)
+{
+    std::vector<TensorDesc> descs;
+    for (const HostTensor* t : ins) {
+        descs.push_back(t->view.desc());
+    }
+    const auto odescs = op.out_desc(descs, Backend::CUDA);
+    if (odescs.empty()) {
+        return Status::invalid_argument;
+    }
+    HostTensor out = make_host_zeroed(odescs[0].dims, odescs[0].dtype, false, odescs[0].layout);
+    std::vector<DeviceTensor> dins;
+    std::vector<TensorView> dviews;
+    for (const HostTensor* t : ins) {
+        dins.push_back(to_device(*t));
+        dviews.push_back(dins.back().view);
+    }
+    DeviceTensor dout = alloc_like(out.view, out);
+    TensorView ov = dout.view;
+    return op.compute(Backend::CUDA, std::span<TensorView>(&ov, 1),
+                      std::span<const TensorView>(dviews.data(), dviews.size()));
+}
+}  // namespace
+
+NNOPS_TEST(cuda_gather_rejects_out_of_range) {
+    HostTensor d = mv_rnd({3}, DataType::f32);
+    HostTensor i = mv_idxs({1}, DataType::s64, {3});
+    const HostTensor ins[] = {d, i};
+    auto op = free_op(GatherAttributes{0},
+                      [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_output_desc(at, d, o); },
+                      [](auto& a, auto o, auto i, auto& c) { return gather(a, o[0], i[0], i[1], c); });
+    NNOPS_EXPECT_EQ(run_op_cuda(op, {&ins[0], &ins[1]}), Status::invalid_argument);
+
+    HostTensor d2 = mv_rnd({2, 3}, DataType::f32);
+    HostTensor i2 = mv_idxs({2, 1}, DataType::s32, {3, 1});
+    const HostTensor ins2[] = {d2, i2};
+    auto eop = free_op(GatherElementsAttributes{1},
+                       [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_elements_output_desc(at, d, o); },
+                       [](auto& a, auto o, auto i, auto& c) { return gather_elements(a, o[0], i[0], i[1], c); });
+    NNOPS_EXPECT_EQ(run_op_cuda(eop, {&ins2[0], &ins2[1]}), Status::invalid_argument);
+
+    HostTensor dnd = mv_rnd({3, 2, 4}, DataType::f32);
+    HostTensor ind = mv_idxs({1, 2}, DataType::s64, {3, 1});
+    const HostTensor insnd[] = {dnd, ind};
+    auto nop = free_op(GatherNDAttributes{0},
+                       [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return gather_nd_output_desc(at, d, o); },
+                       [](auto& a, auto o, auto i, auto& c) { return gather_nd(a, o[0], i[0], i[1], c); });
+    NNOPS_EXPECT_EQ(run_op_cuda(nop, {&insnd[0], &insnd[1]}), Status::invalid_argument);
+}
+
+}  // namespace cuda_merged_gs_test_gather_range
+#endif

@@ -270,7 +270,8 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
                 const auto pixel = [&](int64_t t, int64_t c_begin) {
                     T* dst = orow_base + (r + t * SW) * OC + g * OC_span;
                     int64_t c0 = c_begin;
-                    for (; c0 + L <= OC_span; c0 += L) {
+                    for (; epilogue.quant == EpilogueQuantType::None && c0 + L <= OC_span;
+                         c0 += L) {
                         vec_for<T> acc = v_zero(type_tag);
 
                         for (int64_t a = 0; a < nt; ++a) {
@@ -328,7 +329,8 @@ void tconv2d_impl(const ConvChannels& gm, TensorView& output, std::span<const Te
                 const auto tile = [&](int64_t t0) {
                     T* d0 = orow_base + (r + t0 * SW) * OC + g * OC_span;
                     int64_t c0 = 0;
-                    for (; c0 + 2 * L <= OC_span; c0 += 2 * L) {
+                    for (; epilogue.quant == EpilogueQuantType::None && c0 + 2 * L <= OC_span;
+                         c0 += 2 * L) {
                         vec_for<T> a0[kPix];
                         vec_for<T> a1[kPix];
                         for (int64_t j = 0; j < kPix; ++j) {

@@ -422,8 +422,10 @@ Status matmul_dispatch_tiled(const MatMulAttributes& attrs, TensorView& output,
                 // overrides the destination's per-tensor parameters.
                 if (attrs.epilogue.quant == EpilogueQuantType::Requantize &&
                     attrs.epilogue.quant_param_count > 0) {
-                    ip.row_out_scales = attrs.epilogue.quant_scales;
-                    ip.row_out_zps = attrs.epilogue.quant_zero_points;
+                    if (attrs.epilogue.quant_param_count > 1) {
+                        ip.row_out_scales = attrs.epilogue.quant_scales;
+                        ip.row_out_zps = attrs.epilogue.quant_zero_points;
+                    }
                     ip.out_scale = epilogue_quant_scale(attrs.epilogue, 0);
                     ip.zp_out = epilogue_quant_zero(attrs.epilogue, 0);
                 }

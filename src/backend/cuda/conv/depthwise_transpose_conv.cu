@@ -34,6 +34,7 @@
 /// of this to DepthwiseTransposeConv2D.
 
 #include "transpose_conv_common.cuh"
+#include "conv_i8_common.cuh"
 #include "nnops/ops/depthwise_transpose_conv.hpp"
 
 namespace nnops::backend::cuda::tconv {
@@ -57,6 +58,7 @@ __device__ inline void dw_store(const ConvParams& p, Elem* dst, const float* acc
         x = gemm_apply_qdq(p.qdq, x);
         x = fminf(fmaxf(x, p.min_clip), p.max_clip);
         x = gemm_apply_epilogue(p.epilogue, p.ep_alpha, p.ep_beta, x);
+        x = epi_quant_apply(p, x, int64_t(c0) + v);
         os[v] = Elem(x);
     }
     *reinterpret_cast<V*>(dst) = out;
@@ -129,7 +131,7 @@ __global__ void dw_kernel(ConvParams pin, int th_max, int col_blocks)
     if (p.add_to) {
         const Elem* bias = static_cast<const Elem*>(p.bias);
         for (int v = 0; v < Vec; ++v) {
-            tconv_store<Elem>(p, dst + v, acc[v], c0 + v, bias);
+            tconv_store<Elem>(p, dst + v, acc[v], c0 + v, bias, int64_t(c0) + v);
         }
     } else {
         dw_store<Elem, Vec>(p, dst, acc, c0);
@@ -240,7 +242,7 @@ template <class Elem> __global__ void dw_scalar_kernel(ConvParams p)
 
         Elem* dst = static_cast<Elem*>(p.output) + int64_t(n) * p.out_batch + c +
                     int64_t(oh) * p.out_h + int64_t(ow) * p.out_w;
-        tconv_store<Elem>(p, dst, acc, c, static_cast<const Elem*>(p.bias));
+        tconv_store<Elem>(p, dst, acc, c, static_cast<const Elem*>(p.bias), c);
     }
 }
 
@@ -277,6 +279,422 @@ bool transpose_conv2d_depthwise_cuda(const ConvParams& p, int th_max, int tw_max
 
 namespace nnops::backend::cuda {
 
+Status depthwise_transpose_conv_i8_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
+                                             TensorView& output,
+                                             std::span<const TensorView> inputs,
+                                             const ComputeContext& ctx);
+
+
+namespace {
+
+// ============================================================
+// Quantized DepthwiseTransposeConv2D — int8 channel lanes
+// ============================================================
+
+struct DwTconvI8Geom {
+    int N, IH, IW, C, OH, OW;
+    int KH, KW, SH, SW, DH, DW, PH, PW;
+    int gh, gw;
+    int64_t in_batch, in_h, in_w, in_c;
+    int64_t out_batch, out_h, out_w, out_c;
+    int64_t w_kh, w_kw, w_c;
+    const void* input;
+    const void* weight;
+    void* output;
+    const void* bias;
+    ConvParams epi;
+    ConvI8Aux aux;
+    int use_fixed_scale;
+    int use_fixed_zp;
+    float fixed_ws[128];
+    int32_t fixed_wzp[128];
+};
+
+template <int Vec> struct DwVec;
+template <> struct DwVec<16> { using T = uint4; };
+template <> struct DwVec<8> { using T = uint2; };
+template <> struct DwVec<4> { using T = uint32_t; };
+template <> struct DwVec<1> { using T = uint8_t; };
+
+template <class AElem, int Vec, bool Unit, bool Sym, bool K3, bool S2>
+__global__ __launch_bounds__(256) void dwtconv_i8_kernel(const DwTconvI8Geom g) {
+    extern __shared__ __align__(16) int32_t sw[];
+    const int chunk = int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x);
+    const int chunks = (g.C + Vec - 1) / Vec;
+    const int ow = int(blockIdx.z) * int(blockDim.y) + int(threadIdx.y);
+    const bool active = chunk < chunks && ow < g.OW;
+    const int row = int(blockIdx.x);
+    const int n = row / g.OH;
+    const int oh = row - n * g.OH;
+    const int c0 = chunk * Vec;
+    const int8_t* const wt = static_cast<const int8_t*>(g.weight);
+    const int blk_c0 = int(blockIdx.y) * int(blockDim.x) * Vec;
+    const int blk_ch = int(blockDim.x) * Vec;
+
+    // Stage the block's centered weights in shared memory: one copy per block
+    // instead of one strided byte load per lane per tap per pixel.
+    {
+        const int taps = g.KH * g.KW;
+        const int lc0 = int(threadIdx.x) * Vec;
+        const int gc0 = blk_c0 + lc0;
+        for (int tap = int(threadIdx.y); tap < taps; tap += int(blockDim.y)) {
+            const int kh = tap / g.KW;
+            const int kw = tap - kh * g.KW;
+            int32_t wvals[Vec];
+#pragma unroll
+            for (int v = 0; v < Vec; ++v) {
+                const int gc = gc0 + v;
+                int32_t wv = 0;
+                if (gc < g.C) {
+                    const int val = int32_t(wt[int64_t(gc) * g.w_c +
+                                               int64_t(kh) * g.w_kh + int64_t(kw) * g.w_kw]);
+                    const int z = g.use_fixed_zp ? g.fixed_wzp[gc] : conv_i8_w_zp(g.aux, gc);
+                    wv = val - z;
+                }
+                wvals[v] = wv;
+            }
+            int32_t* const dst = sw + int64_t(tap) * blk_ch + lc0;
+            if constexpr (Vec == 16) {
+                *reinterpret_cast<int4*>(dst) = int4{wvals[0], wvals[1], wvals[2], wvals[3]};
+                *reinterpret_cast<int4*>(dst + 4) =
+                    int4{wvals[4], wvals[5], wvals[6], wvals[7]};
+                *reinterpret_cast<int4*>(dst + 8) =
+                    int4{wvals[8], wvals[9], wvals[10], wvals[11]};
+                *reinterpret_cast<int4*>(dst + 12) =
+                    int4{wvals[12], wvals[13], wvals[14], wvals[15]};
+            } else if constexpr (Vec == 8) {
+                *reinterpret_cast<int4*>(dst) = int4{wvals[0], wvals[1], wvals[2], wvals[3]};
+                *reinterpret_cast<int4*>(dst + 4) = int4{wvals[4], wvals[5], wvals[6], wvals[7]};
+            } else if constexpr (Vec == 4) {
+                *reinterpret_cast<int4*>(dst) = int4{wvals[0], wvals[1], wvals[2], wvals[3]};
+            } else {
+                dst[0] = wvals[0];
+            }
+        }
+    }
+    __syncthreads();
+    const bool ok = active && n < g.N;
+    const AElem* const in = static_cast<const AElem*>(g.input) + g.in_batch * n;
+
+    int32_t acc[Vec];
+#pragma unroll
+    for (int v = 0; v < Vec; ++v) {
+        acc[v] = 0;
+    }
+
+    const int KH = g.KH, KW = g.KW;
+    const int IH = g.IH, IW = g.IW;
+    const int SH = g.SH, SW = g.SW, DH = g.DH, DW = g.DW;
+    const int PH = g.PH, PW = g.PW;
+    constexpr bool unit_stride = Unit;
+    int kh0 = KH, kh_step = 1, kw0 = KW, kw_step = 1;
+    int ih_base = 0, iw_base = 0, ih_dec = 0, iw_dec = 0;
+    if constexpr (!Unit && !S2) {
+        const int rh = ((oh + PH) % SH + SH) % SH;
+        if (rh % g.gh == 0) {
+            for (int k = 0; k < SH; ++k) {
+                if ((k * DH) % SH == rh) { kh0 = k; break; }
+            }
+            kh_step = SH / g.gh;
+            if (kh0 < KH) {
+                ih_base = (oh + PH - kh0 * DH) / SH;
+                ih_dec = DH / g.gh;
+            }
+        }
+        const int rw = ((ow + PW) % SW + SW) % SW;
+        if (rw % g.gw == 0) {
+            for (int k = 0; k < SW; ++k) {
+                if ((k * DW) % SW == rw) { kw0 = k; break; }
+            }
+            kw_step = SW / g.gw;
+            if (kw0 < KW) {
+                iw_base = (ow + PW - kw0 * DW) / SW;
+                iw_dec = DW / g.gw;
+            }
+        }
+    }
+
+    using VT = typename DwVec<Vec>::T;
+    auto load_w = [&](int tap, int32_t (&bw)[Vec]) {
+        const int32_t* const wsp = sw + int64_t(tap) * blk_ch + int(threadIdx.x) * Vec;
+        if constexpr (Vec == 16) {
+            const int4 a = *reinterpret_cast<const int4*>(wsp);
+            const int4 b = *reinterpret_cast<const int4*>(wsp + 4);
+            const int4 c = *reinterpret_cast<const int4*>(wsp + 8);
+            const int4 d = *reinterpret_cast<const int4*>(wsp + 12);
+            bw[0] = a.x; bw[1] = a.y; bw[2] = a.z; bw[3] = a.w;
+            bw[4] = b.x; bw[5] = b.y; bw[6] = b.z; bw[7] = b.w;
+            bw[8] = c.x; bw[9] = c.y; bw[10] = c.z; bw[11] = c.w;
+            bw[12] = d.x; bw[13] = d.y; bw[14] = d.z; bw[15] = d.w;
+        } else if constexpr (Vec == 8) {
+            const int4 a = *reinterpret_cast<const int4*>(wsp);
+            const int4 b = *reinterpret_cast<const int4*>(wsp + 4);
+            bw[0] = a.x; bw[1] = a.y; bw[2] = a.z; bw[3] = a.w;
+            bw[4] = b.x; bw[5] = b.y; bw[6] = b.z; bw[7] = b.w;
+        } else if constexpr (Vec == 4) {
+            const int4 a = *reinterpret_cast<const int4*>(wsp);
+            bw[0] = a.x; bw[1] = a.y; bw[2] = a.z; bw[3] = a.w;
+        } else {
+            bw[0] = wsp[0];
+        }
+    };
+    auto tap_body = [&](int ih, int iw, const int32_t* bwv) {
+        const AElem* const xp = in + int64_t(ih) * g.in_h + int64_t(iw) * g.in_w + c0;
+        VT xv;
+        if constexpr (Vec == 16) {
+            xv = *reinterpret_cast<const uint4*>(xp);
+        } else if constexpr (Vec == 8) {
+            xv = *reinterpret_cast<const uint2*>(xp);
+        } else if constexpr (Vec == 4) {
+            xv = *reinterpret_cast<const uint32_t*>(xp);
+        } else {
+            xv = *reinterpret_cast<const uint8_t*>(xp);
+        }
+        uint32_t xw[Vec == 16 ? 4 : Vec == 8 ? 2 : 1];
+        if constexpr (Vec == 16) {
+            xw[0] = xv.x; xw[1] = xv.y; xw[2] = xv.z; xw[3] = xv.w;
+        } else if constexpr (Vec == 8) {
+            xw[0] = xv.x; xw[1] = xv.y;
+        } else {
+            xw[0] = uint32_t(xv);
+        }
+        if constexpr (Sym && std::is_same_v<AElem, uint8_t>) {
+            constexpr int NWX = (Vec + 3) / 4;
+#pragma unroll
+            for (int q = 0; q < NWX; ++q) {
+                xw[q] ^= 0x80808080u;
+            }
+        }
+        constexpr int NW = (Vec + 3) / 4;
+#pragma unroll
+        for (int q = 0; q < NW; ++q) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int v = q * 4 + b;
+                if (v >= Vec) {
+                    continue;
+                }
+                if constexpr (Sym) {
+                    const int32_t bx = int32_t(int8_t((xw[q] >> (8 * b)) & 0xFFu));
+                    acc[v] += bx * bwv[v];
+                } else {
+                    int32_t bx;
+                    if constexpr (std::is_same_v<AElem, uint8_t>) {
+                        bx = int32_t((xw[q] >> (8 * b)) & 0xFFu);
+                    } else {
+                        bx = int32_t(int8_t((xw[q] >> (8 * b)) & 0xFFu));
+                    }
+                    acc[v] += (bx - g.aux.zp_x) * bwv[v];
+                }
+            }
+        }
+    };
+
+    if (ok) {
+    if constexpr (K3) {
+        const int ih0 = oh + PH;
+        const int ih1 = ih0 - DH;
+        const int ih2 = ih1 - DH;
+        const int iw0 = ow + PW;
+        const int iw1 = iw0 - DW;
+        const int iw2 = iw1 - DW;
+        const bool interior =
+            unsigned(ih0) < unsigned(IH) && unsigned(ih1) < unsigned(IH) &&
+            unsigned(ih2) < unsigned(IH) && unsigned(iw0) < unsigned(IW) &&
+            unsigned(iw1) < unsigned(IW) && unsigned(iw2) < unsigned(IW);
+        if (interior) {
+#pragma unroll
+            for (int kh = 0; kh < 3; ++kh) {
+                const int ih = ih0 - kh * DH;
+#pragma unroll
+                for (int kw = 0; kw < 3; ++kw) {
+                    const int iw = iw0 - kw * DW;
+                    int32_t bwv[Vec];
+                    load_w(kh * 3 + kw, bwv);
+                    tap_body(ih, iw, bwv);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kh = 0; kh < 3; ++kh) {
+                const int ih = ih0 - kh * DH;
+                if (unsigned(ih) >= unsigned(IH)) {
+                    continue;
+                }
+#pragma unroll
+                for (int kw = 0; kw < 3; ++kw) {
+                    const int iw = iw0 - kw * DW;
+                    if (unsigned(iw) >= unsigned(IW)) {
+                        continue;
+                    }
+                    int32_t bwv[Vec];
+                    load_w(kh * 3 + kw, bwv);
+                    tap_body(ih, iw, bwv);
+                }
+            }
+        }
+    } else if constexpr (S2) {
+        const int rh = ((oh + PH) % 2 + 2) % 2;
+        const int rw = ((ow + PW) % 2 + 2) % 2;
+        int ih = (oh + PH - rh) >> 1;
+#pragma unroll
+        for (int th = 0; th < 2; ++th) {
+            const int kh = rh + 2 * th;
+            if (kh < 3 && unsigned(ih) < unsigned(IH)) {
+                int iw = (ow + PW - rw) >> 1;
+#pragma unroll
+                for (int tw = 0; tw < 2; ++tw) {
+                    const int kw = rw + 2 * tw;
+                    if (kw < 3 && unsigned(iw) < unsigned(IW)) {
+                        int32_t bwv[Vec];
+                        load_w(kh * 3 + kw, bwv);
+                        tap_body(ih, iw, bwv);
+                    }
+                    iw -= 1;
+                }
+            }
+            ih -= 1;
+        }
+    } else {
+        if constexpr (Unit) {
+            for (int kh = kh0; kh < KH; kh += kh_step) {
+                const int nh = oh + PH - kh * DH;
+                if (nh < 0 || nh >= IH) {
+                    continue;
+                }
+                for (int kw = kw0; kw < KW; kw += kw_step) {
+                    const int nw = ow + PW - kw * DW;
+                    if (nw < 0 || nw >= IW) {
+                        continue;
+                    }
+                    int32_t bwv[Vec];
+                    load_w(kh * g.KW + kw, bwv);
+                    tap_body(nh, nw, bwv);
+                }
+            }
+        } else {
+            int ih = ih_base;
+            for (int kh = kh0; kh < KH; kh += kh_step, ih -= ih_dec) {
+                if (ih < 0 || ih >= IH) {
+                    continue;
+                }
+                int iw = iw_base;
+                for (int kw = kw0; kw < KW; kw += kw_step, iw -= iw_dec) {
+                    if (iw < 0 || iw >= IW) {
+                        continue;
+                    }
+                    int32_t bwv[Vec];
+                    load_w(kh * g.KW + kw, bwv);
+                    tap_body(ih, iw, bwv);
+                }
+            }
+        }
+    }
+    }
+
+    if (!ok) {
+        return;
+    }
+
+    const int64_t esz = g.aux.out_kind == 0 ? 4 : (g.aux.out_kind == 1 ? 2 : 1);
+    char* const obase_p = static_cast<char*>(g.output) +
+                          (int64_t(n) * g.out_batch + int64_t(oh) * g.out_h +
+                           int64_t(ow) * g.out_w + int64_t(c0) * g.out_c) * esz;
+    const bool has_bias = g.bias != nullptr;
+    const bool relu = g.epi.epilogue == EpilogueActivateType::Relu;
+    const int out_kind = g.aux.out_kind;
+    if (out_kind == 2 || out_kind == 3) {
+        uint32_t words[Vec == 16 ? 4 : Vec == 8 ? 2 : 1] = {};
+#pragma unroll
+        for (int v = 0; v < Vec; ++v) {
+            const int c = c0 + v;
+            const float sw = g.use_fixed_scale ? g.fixed_ws[c] : conv_i8_w_scale(g.aux, c);
+            const int32_t code = conv_i8_int_code(g.aux, acc[v], sw, g.bias, c, has_bias, relu);
+            words[v >> 2] |= uint32_t(uint8_t(code)) << (8 * (v & 3));
+        }
+        if constexpr (Vec == 16) {
+            *reinterpret_cast<uint4*>(obase_p) = uint4{words[0], words[1], words[2], words[3]};
+        } else if constexpr (Vec == 8) {
+            *reinterpret_cast<uint2*>(obase_p) = uint2{words[0], words[1]};
+        } else if constexpr (Vec == 4) {
+            *reinterpret_cast<uint32_t*>(obase_p) = words[0];
+        } else {
+            *reinterpret_cast<uint8_t*>(obase_p) = uint8_t(words[0]);
+        }
+    } else if (out_kind == 1) {
+        if constexpr (Vec == 1) {
+            const int c = c0;
+            const float sw = g.use_fixed_scale ? g.fixed_ws[c] : conv_i8_w_scale(g.aux, c);
+            const float f = conv_i8_fp_value(g.epi, g.aux, acc[0], sw, g.bias, c, has_bias);
+            *reinterpret_cast<uint16_t*>(obase_p) = __half_as_ushort(__float2half(f));
+        } else {
+            uint32_t words[(Vec + 1) / 2] = {};
+#pragma unroll
+            for (int v = 0; v < Vec; ++v) {
+                const int c = c0 + v;
+                const float sw = g.use_fixed_scale ? g.fixed_ws[c] : conv_i8_w_scale(g.aux, c);
+                const float f = conv_i8_fp_value(g.epi, g.aux, acc[v], sw, g.bias, c, has_bias);
+                const uint32_t hb = uint32_t(__half_as_ushort(__float2half(f)));
+                words[v >> 1] |= hb << (16 * (v & 1));
+            }
+            if constexpr (Vec == 16) {
+                *reinterpret_cast<uint4*>(obase_p) = uint4{words[0], words[1], words[2], words[3]};
+                *reinterpret_cast<uint4*>(obase_p + 16) =
+                    uint4{words[4], words[5], words[6], words[7]};
+            } else if constexpr (Vec == 8) {
+                *reinterpret_cast<uint4*>(obase_p) = uint4{words[0], words[1], words[2], words[3]};
+            } else if constexpr (Vec == 4) {
+                *reinterpret_cast<uint2*>(obase_p) = uint2{words[0], words[1]};
+            }
+        }
+    } else {
+        if constexpr (Vec >= 4) {
+#pragma unroll
+            for (int base = 0; base < Vec; base += 4) {
+                float vals[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int v = base + i;
+                    if (v < Vec) {
+                        const int c = c0 + v;
+                        const float sw =
+                            g.use_fixed_scale ? g.fixed_ws[c] : conv_i8_w_scale(g.aux, c);
+                        vals[i] = conv_i8_fp_value(g.epi, g.aux, acc[v], sw, g.bias, c,
+                                                   has_bias);
+                    } else {
+                        vals[i] = 0.0f;
+                    }
+                }
+                if (base + 4 <= Vec) {
+                    *reinterpret_cast<float4*>(obase_p + int64_t(base) * 4) =
+                        make_float4(vals[0], vals[1], vals[2], vals[3]);
+                }
+            }
+        } else {
+            const int c = c0;
+            const float sw = g.use_fixed_scale ? g.fixed_ws[c] : conv_i8_w_scale(g.aux, c);
+            const float f = conv_i8_fp_value(g.epi, g.aux, acc[0], sw, g.bias, c, has_bias);
+            *reinterpret_cast<float*>(obase_p) = f;
+        }
+    }
+}
+
+__global__ void dwtconv_i8_pack_weight_kernel(const int8_t* __restrict__ src,
+                                              int8_t* __restrict__ dst, int C, int KH, int KW,
+                                              int64_t skh, int64_t skw, int64_t sc) {
+    const int64_t total = int64_t(KH) * KW * C;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += int64_t(gridDim.x) * blockDim.x) {
+        const int c = int(i % C);
+        int64_t r = i / C;
+        const int kw = int(r % KW);
+        const int kh = int(r / KW);
+        dst[i] = src[int64_t(kh) * skh + int64_t(kw) * skw + int64_t(c) * sc];
+    }
+}
+
+} // anonymous namespace
+
 Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
                                      TensorView& output, std::span<const TensorView> inputs,
                                      const ComputeContext& ctx)
@@ -285,10 +703,13 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
+    if (wgt.data_type() == DataType::s8) {
+        return depthwise_transpose_conv_i8_cuda(attrs, output, inputs, ctx);
+    }
     const DataType dt = act.data_type();
     if ((dt != DataType::f32 && dt != DataType::f16 && dt != DataType::bf16) ||
         wgt.data_type() != dt || output.data_type() != dt) {
-        return Status::unsupported; // the quantized route is CPU-only
+        return Status::unsupported;
     }
     if (output.numel() == 0) {
         return Status::ok;
@@ -364,6 +785,11 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
     const int tw_max = (p.ow + p.sw - 1) / p.sw;
     const bool half_elem = (dt != DataType::f32);
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, p, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        return qst;
+    }
 
     if (!tconv::transpose_conv2d_depthwise_cuda(p, th_max, tw_max, dt, stream)) {
         // The class view declines a geometry or a grid it cannot hold; the
@@ -377,6 +803,331 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
         }
     }
     return cuda_launch_status();
+}
+
+
+namespace {
+
+Status depthwise_transpose_conv_i8_cuda_impl(const DepthwiseTransposeConv2DAttributes& attrs,
+                                             TensorView& output,
+                                             std::span<const TensorView> inputs,
+                                             const ComputeContext& ctx) {
+    const TensorView& act = inputs[0];
+    const TensorView& wgt = inputs[1];
+    const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
+    const DataType adt = act.data_type();
+    const DataType odt = output.data_type();
+    const bool fp_act = adt == DataType::f32 || adt == DataType::f16;
+    const bool int_out = odt == DataType::s8 || odt == DataType::u8;
+    if (wgt.data_type() != DataType::s8) {
+        return Status::unsupported;
+    }
+    if (!fp_act && adt != DataType::s8 && adt != DataType::u8) {
+        return Status::unsupported;
+    }
+    if (!int_out && odt != DataType::f32 && odt != DataType::f16) {
+        return Status::unsupported;
+    }
+    if (!int_out && fp_act && odt != adt) {
+        return Status::unsupported;
+    }
+    if (attrs.add_to) {
+        return Status::unsupported;
+    }
+    if (bias != nullptr) {
+        const DataType bdt = bias->data_type();
+        if (bdt != (int_out ? DataType::s32 : odt)) {
+            return Status::unsupported;
+        }
+    }
+    if (!is_channel_last(act.layout()) || !is_channel_last(output.layout())) {
+        return Status::unsupported;
+    }
+    if (act.rank() != 4 || output.rank() != 4) {
+        return Status::unsupported;
+    }
+    const QuantParams& qa = act.quant_params();
+    const float sc_x = qa.scale_data != nullptr ? qa.scale_data[0] : qa.scale;
+    const int32_t zp_x = qa.zero_point_data != nullptr ? qa.zero_point_data[0] : qa.zero_point;
+    if (fp_act) {
+        if (!(qa.is_active() &&
+              (qa.granularity == QuantGranularity::PerTensor ||
+               qa.granularity == QuantGranularity::PerToken))) {
+            return Status::invalid_argument;
+        }
+        if (!(sc_x > 0.0f)) {
+            return Status::invalid_argument;
+        }
+        if (attrs.act_quant_dtype != DataType::s8 && attrs.act_quant_dtype != DataType::u8) {
+            return Status::unsupported;
+        }
+    }
+    if (output.numel() == 0) {
+        return Status::ok;
+    }
+    const int N = int(act.shape(0));
+    const int IH = int(act.shape(1));
+    const int IW = int(act.shape(2));
+    const int C = int(act.shape(3));
+    const int OH = int(output.shape(1));
+    const int OW = int(output.shape(2));
+    if (C <= 0 || output.shape(3) != C) {
+        return Status::unsupported;
+    }
+    const int KH = int(attrs.kernel_size[0]);
+    const int KW = int(attrs.kernel_size[1]);
+    if (KH <= 0 || KW <= 0) {
+        return Status::unsupported;
+    }
+    if (wgt.rank() != 3 && wgt.rank() != 4) {
+        return Status::unsupported;
+    }
+    int64_t w_kh, w_kw, w_c;
+    if (wgt.rank() == 3) {
+        w_kh = wgt.stride_elems(0);
+        w_kw = wgt.stride_elems(1);
+        w_c = wgt.stride_elems(2);
+    } else {
+        w_c = wgt.stride_elems(0);
+        w_kh = wgt.stride_elems(2);
+        w_kw = wgt.stride_elems(3);
+    }
+
+    const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceWorkspace act_ws, pack_ws, arr_ws;
+    void* a_dev = const_cast<void*>(act.ptr<void>());
+    int in_c = int(act.stride_elems(3));
+    int64_t in_batch = act.stride_elems(0);
+    int64_t in_h = act.stride_elems(1);
+    int64_t in_w = act.stride_elems(2);
+    const DataType plane_dt = fp_act ? attrs.act_quant_dtype : adt;
+    const bool a_u8 = plane_dt == DataType::u8;
+    if (fp_act) {
+        const int64_t bytes = act.numel();
+        act_ws = workspace_alloc(bytes, stream);
+        if (act_ws.ptr == nullptr) {
+            return Status::internal;
+        }
+        const Status qst = conv_i8_quant_plane(act, plane_dt, sc_x, zp_x, act_ws.ptr, bytes, stream);
+        if (!is_ok(qst)) {
+            workspace_free(act_ws, stream);
+            return qst;
+        }
+        a_dev = act_ws.ptr;
+        in_batch = int64_t(IH) * IW * C;
+        in_h = int64_t(IW) * C;
+        in_w = C;
+        in_c = 1;
+    }
+
+    void* w_dev = const_cast<void*>(wgt.ptr<void>());
+
+    const QuantParams& qw = wgt.quant_params();
+    const bool fixed_params = C <= 128;
+    const float* d_sc = nullptr;
+    const int32_t* d_zp = nullptr;
+    if (!fixed_params) {
+        const int64_t arr_bytes =
+            ((qw.scale_data != nullptr ? int64_t(C) * 4 : 0) + 15) / 16 * 16 +
+            ((qw.zero_point_data != nullptr ? int64_t(C) * 4 : 0) + 15) / 16 * 16;
+        if (arr_bytes > 0) {
+            arr_ws = workspace_alloc(arr_bytes, stream);
+            if (arr_ws.ptr == nullptr) {
+                workspace_free(pack_ws, stream);
+                workspace_free(act_ws, stream);
+                return Status::internal;
+            }
+            char* ap = static_cast<char*>(arr_ws.ptr);
+            int64_t cur = 0;
+            if (qw.scale_data != nullptr) {
+                cudaMemcpyAsync(ap + cur, qw.scale_data, size_t(C) * 4, cudaMemcpyHostToDevice,
+                                stream);
+                d_sc = reinterpret_cast<const float*>(ap + cur);
+                cur += (int64_t(C) * 4 + 15) / 16 * 16;
+            }
+            if (qw.zero_point_data != nullptr) {
+                cudaMemcpyAsync(ap + cur, qw.zero_point_data, size_t(C) * 4,
+                                cudaMemcpyHostToDevice, stream);
+                d_zp = reinterpret_cast<const int32_t*>(ap + cur);
+            }
+        }
+    }
+
+    DwTconvI8Geom g{};
+    g.N = N; g.IH = IH; g.IW = IW; g.C = C; g.OH = OH; g.OW = OW;
+    g.KH = KH; g.KW = KW;
+    g.SH = int(attrs.stride[0]); g.SW = int(attrs.stride[1]);
+    g.DH = int(attrs.dilation[0]); g.DW = int(attrs.dilation[1]);
+    g.PH = int(attrs.padding[0]); g.PW = int(attrs.padding[1]);
+    auto gcd_i = [](int a, int b) { while (b != 0) { const int t = a % b; a = b; b = t; } return a; };
+    g.gh = gcd_i(g.DH, g.SH);
+    g.gw = gcd_i(g.DW, g.SW);
+    g.in_batch = in_batch; g.in_h = in_h; g.in_w = in_w; g.in_c = in_c;
+    g.out_batch = output.stride_elems(0);
+    g.out_h = output.stride_elems(1);
+    g.out_w = output.stride_elems(2);
+    g.out_c = output.stride_elems(3);
+    g.w_kh = w_kh; g.w_kw = w_kw; g.w_c = w_c;
+    g.input = a_dev;
+    g.weight = w_dev;
+    g.output = output.ptr<void>();
+    g.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+    if (fixed_params) {
+        for (int c = 0; c < C; ++c) {
+            g.fixed_ws[c] = qw.scale_data != nullptr ? qw.scale_data[c] : qw.scale;
+            g.fixed_wzp[c] = qw.zero_point_data != nullptr ? qw.zero_point_data[c] : qw.zero_point;
+        }
+        g.use_fixed_scale = 1;
+        g.use_fixed_zp = 1;
+    } else {
+        g.use_fixed_scale = 0;
+        g.use_fixed_zp = 0;
+    }
+
+    ConvI8Aux ax{};
+    if (int_out) {
+        const QuantParams& qc = output.quant_params();
+        ax.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;
+        ax.out_zp = qc.zero_point_data != nullptr ? qc.zero_point_data[0] : qc.zero_point;
+    }
+    ax.out_kind = odt == DataType::f32 ? 0 : odt == DataType::f16 ? 1 : odt == DataType::s8 ? 2 : 3;
+    ax.w_scale = d_sc;
+    ax.w_zp = d_zp;
+    ax.w_scale_scalar = qw.scale;
+    ax.w_zp_scalar = qw.zero_point;
+    ax.sc_x = sc_x;
+    ax.zp_x = zp_x;
+    g.aux = ax;
+    g.epi.epilogue = attrs.epilogue.type;
+    g.epi.ep_alpha = attrs.epilogue.alpha;
+    g.epi.ep_beta = attrs.epilogue.beta;
+    g.epi.min_clip = attrs.epilogue.min_clip;
+    g.epi.max_clip = attrs.epilogue.max_clip;
+    g.epi.qdq = make_qdq_stage(attrs.epilogue);
+    g.epi.add_to = false;
+    g.epi.pre_act = false;
+    g.epi.ep_quant = EpilogueQuantType::None;
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, g.epi, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        workspace_free(arr_ws, stream);
+        workspace_free(pack_ws, stream);
+        workspace_free(act_ws, stream);
+        return qst;
+    }
+
+    auto pick_vec = [&](int v) {
+        if (C % v != 0) {
+            return false;
+        }
+        if (in_c != 1 || g.out_c != 1) {
+            return false;
+        }
+        if ((reinterpret_cast<uintptr_t>(a_dev) % unsigned(v)) != 0) {
+            return false;
+        }
+        if ((in_w % v) != 0 || (in_h % v) != 0) {
+            return false;
+        }
+        if (g.out_c != 1) {
+            return false;
+        }
+        const int64_t out_esz = odt == DataType::f32 ? 4 : (odt == DataType::f16 ? 2 : 1);
+        if ((reinterpret_cast<uintptr_t>(output.ptr<void>()) % 16u) != 0) {
+            return false;
+        }
+        if ((g.out_w % v) != 0 || (g.out_h % v) != 0) {
+            return false;
+        }
+        if ((int64_t(v) * out_esz % 16) != 0 && v >= 4) {
+            // small vectors still only need natural alignment
+            if ((reinterpret_cast<uintptr_t>(output.ptr<void>()) % unsigned(v * out_esz)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    int vec = 1;
+    if (pick_vec(8)) {
+        vec = 8;
+    } else if (pick_vec(4)) {
+        vec = 4;
+    }
+    const int chunks = C / vec;
+    const int bx = chunks < 32 ? chunks : 32;
+    const bool unit_stride = (g.SH == 1 && g.SW == 1);
+    const bool k3 = unit_stride && KH == 3 && KW == 3;
+    const bool s2 = !unit_stride && g.SH == 2 && g.SW == 2 && g.DH == 1 && g.DW == 1 &&
+                    KH == 3 && KW == 3;
+    const int max_by = 256 / bx > 0 ? 256 / bx : 1;
+    const int by = OW < max_by ? OW : max_by;
+    const int ppb = by;
+    const int col_blocks = (OW + ppb - 1) / ppb;
+    if (int64_t(N) * OH > 0x7fffffff || col_blocks > 65535 || C > 65535) {
+        workspace_free(arr_ws, stream);
+        workspace_free(pack_ws, stream);
+        workspace_free(act_ws, stream);
+        return Status::unsupported;
+    }
+    if (bx <= 0 || by <= 0 || ppb <= 0) {
+        workspace_free(arr_ws, stream);
+        workspace_free(pack_ws, stream);
+        workspace_free(act_ws, stream);
+        return Status::unsupported;
+    }
+    const dim3 grid(unsigned(N * OH), unsigned((chunks + bx - 1) / bx), unsigned(col_blocks));
+    const dim3 block(unsigned(bx), unsigned(by), 1);
+    int64_t smem_bytes =
+        int64_t(KH) * KW * (int64_t(bx) * vec) * int64_t(sizeof(int32_t));
+    if (smem_bytes > 48 * 1024) {
+        workspace_free(arr_ws, stream);
+        workspace_free(pack_ws, stream);
+        workspace_free(act_ws, stream);
+        return Status::unsupported;
+    }
+    const bool sym = (a_u8 && zp_x == 128) || (!a_u8 && zp_x == 0);
+    auto launch = [&](auto tag_a, auto vec_tag) {
+        using AElem = decltype(tag_a);
+        constexpr int V = decltype(vec_tag)::value;
+        const size_t smem = static_cast<size_t>(smem_bytes);
+        if (k3) {
+            if (sym) dwtconv_i8_kernel<AElem, V, true, true, true, false><<<grid, block, smem, stream>>>(g);
+            else dwtconv_i8_kernel<AElem, V, true, false, true, false><<<grid, block, smem, stream>>>(g);
+        } else if (s2) {
+            if (sym) dwtconv_i8_kernel<AElem, V, false, true, false, true><<<grid, block, smem, stream>>>(g);
+            else dwtconv_i8_kernel<AElem, V, false, false, false, true><<<grid, block, smem, stream>>>(g);
+        } else if (unit_stride) {
+            if (sym) dwtconv_i8_kernel<AElem, V, true, true, false, false><<<grid, block, smem, stream>>>(g);
+            else dwtconv_i8_kernel<AElem, V, true, false, false, false><<<grid, block, smem, stream>>>(g);
+        } else {
+            if (sym) dwtconv_i8_kernel<AElem, V, false, true, false, false><<<grid, block, smem, stream>>>(g);
+            else dwtconv_i8_kernel<AElem, V, false, false, false, false><<<grid, block, smem, stream>>>(g);
+        }
+    };
+    const int vsel = vec;
+    if (a_u8) {
+        if (vsel == 8) launch(uint8_t{}, std::integral_constant<int, 8>{});
+        else if (vsel == 4) launch(uint8_t{}, std::integral_constant<int, 4>{});
+        else launch(uint8_t{}, std::integral_constant<int, 1>{});
+    } else {
+        if (vsel == 8) launch(int8_t{}, std::integral_constant<int, 8>{});
+        else if (vsel == 4) launch(int8_t{}, std::integral_constant<int, 4>{});
+        else launch(int8_t{}, std::integral_constant<int, 1>{});
+    }
+    const Status st = cuda_launch_status();
+    workspace_free(arr_ws, stream);
+    workspace_free(pack_ws, stream);
+    workspace_free(act_ws, stream);
+    return st;
+}
+
+} // anonymous namespace
+
+Status depthwise_transpose_conv_i8_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
+                                        TensorView& output,
+                                        std::span<const TensorView> inputs,
+                                        const ComputeContext& ctx) {
+    return depthwise_transpose_conv_i8_cuda_impl(attrs, output, inputs, ctx);
 }
 
 } // namespace nnops::backend::cuda

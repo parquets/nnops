@@ -3008,5 +3008,27 @@ NNOPS_TEST(cuda_mla_matches_cpu) {
     deep.dt = DataType::f16;
     expect_mla(1, 40, 40, 4, 2, 128, 64, deep, kF16AccumTol, 5e-2f, "mla deep f16");
 }
+
+NNOPS_TEST(cuda_gqa_quantize_kv_matches_cpu) {
+    // Dynamic int8 K/V on the explicit form: above the flash threshold, an
+    // f16 query and a 64x64 head pair the CUDA integer tile carries.
+    AttentionAttributes attrs;
+    attrs.num_heads = 4;
+    attrs.kv_num_heads = 2;
+    attrs.quantize_kv = true;
+    auto in = build_explicit({1, 256, 4 * 64}, 256, 4, 2, ExplicitOpt{}, DataType::f16, 101);
+    run_op_close(test::attention_op(attrs, /*causal=*/false), in, 5e-2f, 5e-2f,
+                 "quantize_kv f16");
+}
+
+NNOPS_TEST(cuda_gqa_negative_scale_matches_cpu) {
+    AttentionAttributes attrs;
+    attrs.num_heads = 4;
+    attrs.kv_num_heads = 2;
+    attrs.scale = -0.125f;
+    auto in = build_explicit({1, 8, 4 * 16}, 8, 4, 2, ExplicitOpt{}, DataType::f32, 103);
+    run_op_close(test::attention_op(attrs, /*causal=*/false), in, 1e-4f, 1e-3f,
+                 "negative scale");
+}
 }  // namespace cuda_merged_merged_attention
 #endif  // NNOPS_HAS_CUDA

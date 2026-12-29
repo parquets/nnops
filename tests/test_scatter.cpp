@@ -343,3 +343,97 @@ NNOPS_TEST(cuda_scatter_nd_add_and_f16) {
 
 }  // namespace cuda_merged_gs_test_scatter_cpp
 #endif  // NNOPS_HAS_CUDA
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_gs_test_scatter_range {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::mv;
+
+namespace {
+template <class Op> Status run_op_cuda(Op&& op, std::initializer_list<const HostTensor*> ins)
+{
+    std::vector<TensorDesc> descs;
+    for (const HostTensor* t : ins) {
+        descs.push_back(t->view.desc());
+    }
+    const auto odescs = op.out_desc(descs, Backend::CUDA);
+    if (odescs.empty()) {
+        return Status::invalid_argument;
+    }
+    HostTensor out = make_host_zeroed(odescs[0].dims, odescs[0].dtype, false, odescs[0].layout);
+    std::vector<DeviceTensor> dins;
+    std::vector<TensorView> dviews;
+    for (const HostTensor* t : ins) {
+        dins.push_back(to_device(*t));
+        dviews.push_back(dins.back().view);
+    }
+    DeviceTensor dout = alloc_like(out.view, out);
+    TensorView ov = dout.view;
+    return op.compute(Backend::CUDA, std::span<TensorView>(&ov, 1),
+                      std::span<const TensorView>(dviews.data(), dviews.size()));
+}
+}  // namespace
+
+NNOPS_TEST(cuda_scatter_rejects_out_of_range) {
+    {
+        HostTensor d = mv_rnd({3}, DataType::f32);
+        HostTensor i = mv_idxs({1}, DataType::s64, {3});
+        HostTensor u = mv_rnd({1}, DataType::f32, false, 71);
+        const HostTensor ins[] = {d, i, u};
+        auto op = free_op(ScatterElementsAttributes{0},
+                          [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); });
+        NNOPS_EXPECT_EQ(run_op_cuda(op, {&ins[0], &ins[1], &ins[2]}), Status::invalid_argument);
+    }
+    {
+        HostTensor d = mv_rnd({3}, DataType::f32);
+        HostTensor i = mv_idxs({1, 1}, DataType::s32, {5});
+        HostTensor u = mv_rnd({1}, DataType::f32, false, 73);
+        const HostTensor ins[] = {d, i, u};
+        auto op = free_op(ScatterNDAttributes{ScatterReduction::None},
+                          [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_nd_output_desc(at, d, o); },
+                          [](auto& a, auto o, auto i, auto& c) { return scatter_nd(a, o[0], i[0], i[1], i[2], c); });
+        NNOPS_EXPECT_EQ(run_op_cuda(op, {&ins[0], &ins[1], &ins[2]}), Status::invalid_argument);
+    }
+}
+
+NNOPS_TEST(cuda_scatter_all_dtype_reductions) {
+    // Add on the narrow integers and Mul on half: previously refused; the
+    // generic word/64-bit CAS covers them.
+    for (ScatterReduction red : {ScatterReduction::Add, ScatterReduction::Mul}) {
+        {
+            HostTensor d = mv_raw({2, 3}, DataType::s8);
+            HostTensor i = mv_idxs({2, 2}, DataType::s64, {2, 0, 1, 2});
+            HostTensor u = mv_raw({2, 2}, DataType::s8);
+            const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
+            run_op_both(free_op(ScatterElementsAttributes{1, red},
+                                [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
+                                [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }),
+                         std::span<const HostTensor>(in), "cuda_scatter s8 reduction");
+        }
+        {
+            HostTensor d = mv_raw({2, 3}, DataType::u8);
+            HostTensor i = mv_idxs({2, 2}, DataType::s32, {2, 0, 1, 2});
+            HostTensor u = mv_raw({2, 2}, DataType::u8);
+            const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
+            run_op_both(free_op(ScatterElementsAttributes{1, red},
+                                [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
+                                [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }),
+                         std::span<const HostTensor>(in), "cuda_scatter u8 reduction");
+        }
+        {
+            HostTensor d = mv_rnd({2, 3}, DataType::f16);
+            HostTensor i = mv_idxs({2, 2}, DataType::s64, {2, 0, 1, 2});
+            HostTensor u = mv_rnd({2, 2}, DataType::f16, false, 79);
+            const HostTensor in[] = {std::move(d), std::move(i), std::move(u)};
+            run_op_both(free_op(ScatterElementsAttributes{1, red},
+                                [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return scatter_elements_output_desc(at, d, o); },
+                                [](auto& a, auto o, auto i, auto& c) { return scatter_elements(a, o[0], i[0], i[1], i[2], c); }),
+                         std::span<const HostTensor>(in), "cuda_scatter f16 reduction");
+        }
+    }
+}
+
+}  // namespace cuda_merged_gs_test_scatter_range
+#endif

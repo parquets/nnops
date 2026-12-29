@@ -702,3 +702,50 @@ NNOPS_TEST(cuda_activation_quant_pairs_and_tokens) {
 
 }  // namespace cuda_merged_elem_test_activation_cpp
 #endif  // NNOPS_HAS_CUDA
+
+#ifdef NNOPS_HAS_CUDA
+namespace cuda_merged_elem_test_activation_graph {
+using namespace nnops;
+using namespace nnops::test;
+using namespace nnops::test::ce;
+
+NNOPS_TEST(cuda_activation_celu_shrink_threshold_bnll) {
+    const ActivationType types[] = {ActivationType::CELU, ActivationType::Shrink,
+                                    ActivationType::Threshold, ActivationType::BNLL};
+    for (ActivationType t : types) {
+        // Non-neutral parameters as the CPU tests use them: CELU alpha, Shrink
+        // bias/lambda, Threshold cutoff.
+        ActivationAttributes attrs;
+        attrs.type = t;
+        attrs.alpha = t == ActivationType::Threshold ? 0.3f : 0.7f;
+        attrs.beta = 0.5f;
+        HostTensor x = make_host_random(std::vector<int64_t>{7, 37}, DataType::f32, true, 401,
+                                        -2.0f, 2.0f, TensorLayout::NHWC);
+        const HostTensor ins[] = {x};
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     ins, kF32Abs, kF32Rel, "cuda activation graph type f32");
+
+        HostTensor h = make_host_random(std::vector<int64_t>{7, 37}, DataType::f16, false, 403,
+                                        -2.0f, 2.0f, TensorLayout::NHWC);
+        const HostTensor hins[] = {h};
+        run_op_close(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     hins, kF16Abs, kF16Rel, "cuda activation graph type f16");
+
+        HostTensor q = make_host_int(std::vector<int64_t>{3, 32}, DataType::s8, 405, -128, 127);
+        const QuantParams xq = per_tensor(0.02f, 1);
+        const QuantParams yq = per_tensor(0.03f, -2);
+        const TensorView qv = with_quant_params(q.view, xq);
+        const TensorView qins[] = {qv};
+        const HostTensor* owners[] = {&q};
+        run_quant_op(free_op(attrs, [](const auto& at, std::span<const TensorDesc> d, TensorDesc& o) { return activation_output_desc(at, d, o); },
+                        [](auto& a, auto o, auto i, auto& c) { return activation(a, o[0], i[0], {}, c); }),
+                     std::span<const TensorView>(qins, 1),
+                     std::span<const HostTensor* const>(owners, 1), yq, 1.0f,
+                     "cuda activation graph type quantized");
+    }
+}
+
+}  // namespace cuda_merged_elem_test_activation_graph
+#endif

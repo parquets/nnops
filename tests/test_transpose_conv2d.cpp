@@ -1481,5 +1481,32 @@ NNOPS_TEST(cuda_transpose_conv2d_epilogue) {
         }
     }
 }
+
+NNOPS_TEST(cuda_transpose_conv2d_epilogue_quant) {
+    static const float scales[16] = {0.05f, 0.07f, 0.06f, 0.08f, 0.04f, 0.09f, 0.055f, 0.065f,
+                                     0.045f, 0.075f, 0.05f, 0.085f, 0.06f, 0.07f, 0.08f, 0.055f};
+    static const int32_t zps[16] = {3, -2, 1, 0, 4, -5, 2, 1, -1, 3, 0, 2, -3, 4, 1, -2};
+    for (EpilogueQuantType qt : {EpilogueQuantType::Requantize,
+                                 EpilogueQuantType::Dequantize}) {
+        Epilogue ep;
+        ep.type = EpilogueActivateType::Relu;
+        ep.quant = qt;
+        ep.quant_scales = scales;
+        ep.quant_zero_points = zps;
+        ep.quant_param_count = 16;
+        TConvCase c;
+        c.ic = 8; c.oc = 16; c.ih = c.iw = 9;
+        c.use_bias = true;
+        c.add_to = true;
+        c.epilogue = ep;
+        run_case(c, "cuda_tconv_epilogue_quant");
+        // Depthwise-shaped geometry goes through the class-view route.
+        TConvCase d;
+        d.ic = 16; d.oc = 16; d.groups = 16; d.ih = d.iw = 9;
+        d.use_bias = true;
+        d.epilogue = ep;
+        run_case(d, "cuda_tconv_epilogue_quant_depthwise");
+    }
+}
 }  // namespace cuda_merged_merged_transpose_conv2d
 #endif  // NNOPS_HAS_CUDA

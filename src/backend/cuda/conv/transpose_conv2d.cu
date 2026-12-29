@@ -40,6 +40,8 @@
 #include "../matmul/matmul_f32.cuh"
 #include "conv_panel.cuh"
 #include "transpose_conv_common.cuh"
+#include "conv_i8_common.cuh"
+#include "nnops/ops/depthwise_transpose_conv.hpp"
 #include "nnops/ops/transpose_conv2d.hpp"
 #include "nnops/detail/padding.hpp"
 
@@ -49,6 +51,11 @@ using tconv::ConvParams;
 using tconv::TClass;
 using tconv::tconv_class;
 using tconv::tconv_store;
+
+Status depthwise_transpose_conv_i8_cuda(const DepthwiseTransposeConv2DAttributes& attrs,
+                                        TensorView& output,
+                                        std::span<const TensorView> inputs,
+                                        const ComputeContext& ctx);
 
 namespace {
 
@@ -338,7 +345,8 @@ void tconv_gemm_h_kernel(ConvParams pin)
                         continue;
                     }
                     Elem* dst = tconv_out_addr<Elem>(p, out_base, m, n);
-                    tconv_store<Elem>(p, dst, acc[i][j][rr * 2 + cc], n, bias);
+                    tconv_store<Elem>(p, dst, acc[i][j][rr * 2 + cc], n, bias,
+                                      int64_t(g) * p.ocg + n);
                 }
             }
         }
@@ -481,7 +489,7 @@ void tconv_gemm_f_kernel(ConvParams pin)
                 continue;
             }
             Elem* dst = tconv_out_addr<Elem>(p, out_base, m, n);
-            tconv_store<Elem>(p, dst, acc[r][c], n, bias);
+            tconv_store<Elem>(p, dst, acc[r][c], n, bias, int64_t(g) * p.ocg + n);
         }
     }
 }
@@ -552,7 +560,7 @@ template <class Elem> __global__ void tconv_plane_kernel(ConvParams p, int ow_ti
         p.bias != nullptr ? static_cast<const Elem*>(p.bias) + int64_t(g) * p.ocg : nullptr;
     Elem* dst = static_cast<Elem*>(p.output) + int64_t(zb) * p.out_batch + int64_t(oc) * p.out_c +
                 int64_t(oh) * p.out_h + int64_t(ow) * p.out_w;
-    tconv_store<Elem>(p, dst, acc, n, bias);
+    tconv_store<Elem>(p, dst, acc, n, bias, oc);
 }
 
 // ============================================================
@@ -597,6 +605,749 @@ template <class Elem> void launch_tconv_plane(const ConvParams& p, cudaStream_t 
 
 } // namespace
 
+
+// ============================================================
+// Quantized TransposeConv2D — the int8 tile on the class view
+// ============================================================
+
+struct TConvI8Aux {
+    ConvI8Aux a;
+    int classes = 1;
+    int kt_max = 0;
+    int w_nblk = 0;
+    const int8_t* w_panel = nullptr;
+    int use_fixed_w = 0;
+    float fixed_ws[256];
+    int32_t fixed_wzp[256];
+};
+
+template <int V> struct TConvVecOps;
+template <> struct TConvVecOps<16> {
+    using T = uint4;
+    static __device__ __forceinline__ T splat(uint8_t b) {
+        const uint32_t w = uint32_t(b) * 0x01010101u;
+        return uint4{w, w, w, w};
+    }
+    static __device__ __forceinline__ T zero() { return uint4{0, 0, 0, 0}; }
+    static __device__ __forceinline__ T load(const void* p) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    static __device__ __forceinline__ void store(void* p, T v) {
+        *reinterpret_cast<uint4*>(p) = v;
+    }
+    static __device__ __forceinline__ int32_t sum_word(uint32_t w, bool u8) {
+        return u8 ? (__dp4a(int(w ^ 0x80808080u), 0x01010101, 0) + 512)
+                  : __dp4a(int(w), 0x01010101, 0);
+    }
+    static __device__ __forceinline__ int32_t sum(T v, bool u8) {
+        return sum_word(v.x, u8) + sum_word(v.y, u8) + sum_word(v.z, u8) +
+               sum_word(v.w, u8);
+    }
+};
+template <> struct TConvVecOps<8> {
+    using T = uint2;
+    static __device__ __forceinline__ T splat(uint8_t b) {
+        const uint32_t w = uint32_t(b) * 0x01010101u;
+        return uint2{w, w};
+    }
+    static __device__ __forceinline__ T zero() { return uint2{0, 0}; }
+    static __device__ __forceinline__ T load(const void* p) {
+        return *reinterpret_cast<const uint2*>(p);
+    }
+    static __device__ __forceinline__ void store(void* p, T v) {
+        *reinterpret_cast<uint2*>(p) = v;
+    }
+    static __device__ __forceinline__ int32_t sum_word(uint32_t w, bool u8) {
+        return u8 ? (__dp4a(int(w ^ 0x80808080u), 0x01010101, 0) + 512)
+                  : __dp4a(int(w), 0x01010101, 0);
+    }
+    static __device__ __forceinline__ int32_t sum(T v, bool u8) {
+        return sum_word(v.x, u8) + sum_word(v.y, u8);
+    }
+};
+template <> struct TConvVecOps<4> {
+    using T = uint32_t;
+    static __device__ __forceinline__ T splat(uint8_t b) {
+        return uint32_t(b) * 0x01010101u;
+    }
+    static __device__ __forceinline__ T zero() { return 0u; }
+    static __device__ __forceinline__ T load(const void* p) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    static __device__ __forceinline__ void store(void* p, T v) {
+        *reinterpret_cast<uint32_t*>(p) = v;
+    }
+    static __device__ __forceinline__ int32_t sum(T v, bool u8) {
+        return u8 ? (__dp4a(int(v ^ 0x80808080u), 0x01010101, 0) + 512)
+                  : __dp4a(int(v), 0x01010101, 0);
+    }
+};
+template <> struct TConvVecOps<1> {
+    using T = uint8_t;
+    static __device__ __forceinline__ T splat(uint8_t b) { return b; }
+    static __device__ __forceinline__ T zero() { return 0u; }
+    static __device__ __forceinline__ T load(const void* p) {
+        return *reinterpret_cast<const uint8_t*>(p);
+    }
+    static __device__ __forceinline__ void store(void* p, T v) {
+        *reinterpret_cast<uint8_t*>(p) = v;
+    }
+    static __device__ __forceinline__ int32_t sum(T v, bool u8) {
+        return u8 ? int32_t(v) : int32_t(int8_t(v));
+    }
+};
+
+__global__ void tconv_i8_pack_kernel(const ConvParams pin, const int8_t* __restrict__ W,
+                                     int8_t* __restrict__ panels, int32_t* __restrict__ rb,
+                                     int kt_max, int nblk, int panel_blocks) {
+    constexpr int BN = 64, BK = 64, LD = 80, KV = 16, VC = BK / KV;
+    const int64_t panel = int64_t(BN) * LD;
+    const int64_t chunks = int64_t(pin.batch == 0 ? 0 : 0); // silence unused warning
+    (void)chunks;
+    const int64_t total_chunks =
+        int64_t(pin.groups) * pin.classes * kt_max * nblk * BN * VC;
+    if (int(blockIdx.x) >= panel_blocks) {
+        const int warps_per_block = int(blockDim.x) / 32;
+        const int64_t total_warps = int64_t(pin.groups) * pin.classes * pin.ocg;
+        const int warp = (int(blockIdx.x) - panel_blocks) * warps_per_block +
+                         int(threadIdx.x) / 32;
+        if (warp >= total_warps) {
+            return;
+        }
+        int64_t r = warp;
+        const int n = int(r % pin.ocg);
+        r /= pin.ocg;
+        const int cls = int(r % pin.classes);
+        const int g = int(r / pin.classes);
+        const TClass tc = tconv_class(pin, cls);
+        const int Kcls = pin.icg * tc.q.kh * tc.q.kw;
+        const int8_t* const Wg =
+            W + int64_t(g) * pin.icg * pin.w_ic + tc.w_off + int64_t(n) * pin.w_n;
+        const int lane = int(threadIdx.x) & 31;
+        int32_t sum = 0;
+        for (int k = lane; k < Kcls; k += 32) {
+            const int tap = k / pin.icg;
+            const int ic = k - tap * pin.icg;
+            const int kh = tap / tc.q.kw;
+            const int kw = tap - kh * tc.q.kw;
+            sum += int32_t(Wg[int64_t(ic) * pin.w_ic + int64_t(kh) * tc.q.w_kh +
+                              int64_t(kw) * tc.q.w_kw]);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        }
+        if (lane == 0) {
+            rb[(int64_t(g) * pin.classes + cls) * pin.ocg + n] = sum;
+        }
+        return;
+    }
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total_chunks;
+         i += int64_t(panel_blocks) * blockDim.x) {
+        int64_t r = i;
+        const int c = int(r % VC);
+        r /= VC;
+        const int row = int(r % BN);
+        r /= BN;
+        const int nb = int(r % nblk);
+        r /= nblk;
+        const int kti = int(r % kt_max);
+        r /= kt_max;
+        const int cls = int(r % pin.classes);
+        const int g = int(r / pin.classes);
+        const TClass tc = tconv_class(pin, cls);
+        if (tc.empty) {
+            continue;
+        }
+        const int Kcls = pin.icg * tc.q.kh * tc.q.kw;
+        const int kt_cls = (Kcls + BK - 1) / BK;
+        if (kti >= kt_cls) {
+            continue;
+        }
+        const int n = nb * BN + row;
+        int8_t* const dst =
+            panels + ((int64_t(g) * pin.classes + cls) * kt_max + kti) * nblk * panel +
+            int64_t(nb) * panel + row * LD + c * KV;
+        if (n >= pin.ocg) {
+            *reinterpret_cast<uint4*>(dst) = uint4{};
+            continue;
+        }
+        const int8_t* const row_w =
+            W + int64_t(g) * pin.icg * pin.w_ic + tc.w_off + int64_t(n) * pin.w_n;
+        int k = kti * BK + c * KV;
+        int tap = k / pin.icg;
+        int ic = k - tap * pin.icg;
+        int kh = tap / tc.q.kw;
+        int kw = tap - kh * tc.q.kw;
+        int64_t off = int64_t(ic) * pin.w_ic + int64_t(kh) * tc.q.w_kh +
+                      int64_t(kw) * tc.q.w_kw;
+        uint8_t bytes[KV];
+#pragma unroll
+        for (int j = 0; j < KV; ++j) {
+            bytes[j] = static_cast<uint8_t>((k < Kcls) ? row_w[off] : int8_t(0));
+            ++k;
+            off += pin.w_ic;
+            if (++ic == pin.icg) {
+                ic = 0;
+                off -= int64_t(pin.icg) * pin.w_ic;
+                ++kw;
+                off += tc.q.w_kw;
+                if (kw == tc.q.kw) {
+                    kw = 0;
+                    off -= int64_t(tc.q.kw) * tc.q.w_kw;
+                    ++kh;
+                    off += tc.q.w_kh;
+                }
+            }
+        }
+        uint4 v;
+        uint8_t* vb = reinterpret_cast<uint8_t*>(&v);
+#pragma unroll
+        for (int j = 0; j < KV; ++j) {
+            vb[j] = bytes[j];
+        }
+        *reinterpret_cast<uint4*>(dst) = v;
+    }
+}
+
+template <class S, class AElem, int KVec>
+__global__ __launch_bounds__(S::threads, S::MinBlocks)
+void tconv_gemm_i8_kernel(const ConvParams pin, const TConvI8Aux tax) {
+    constexpr int BM = S::BM;
+    constexpr int BN = S::BN;
+    constexpr int BK = S::BK;
+    constexpr int ST = S::stages;
+    constexpr int LD = S::LD;
+    using VO = TConvVecOps<KVec>;
+    using V = typename VO::T;
+    constexpr bool kU8 = std::is_same_v<AElem, uint8_t>;
+    constexpr int vecs_per_row = BK / KVec;
+    constexpr int passes = (BM * vecs_per_row) / S::threads;
+    static_assert(passes >= 1 && (BM * vecs_per_row) % S::threads == 0, "bad A fill");
+
+    const int cls = int(blockIdx.z) % pin.classes;
+    const int zg = int(blockIdx.z) / pin.classes;
+    const TClass tc = tconv_class(pin, cls);
+    if (tc.empty) {
+        return;
+    }
+    const ConvParams p = tc.q;
+    const int M = p.oh * p.ow;
+    const int N = p.ocg;
+    const int K = p.icg * p.kh * p.kw;
+    const int m0 = int(blockIdx.x) * BM;
+    if (m0 >= M) {
+        return;
+    }
+    const int n0 = int(blockIdx.y) * BN;
+    const int zb = zg / p.groups;
+    const int g = zg - zb * p.groups;
+    const int gi = g * p.ocg;
+    const ConvI8Aux& ax = tax.a;
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    int8_t* const sAbase = reinterpret_cast<int8_t*>(smem);
+    int8_t* const sBbase = sAbase + ST * S::kABytes;
+    __shared__ int32_t s_ra[BM];
+    const int tid = int(threadIdx.x);
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int warp_m = warp / S::wn;
+    const int warp_n = warp - warp_m * S::wn;
+    if (tid < BM) {
+        s_ra[tid] = 0;
+    }
+    __syncthreads();
+
+    const AElem* const in =
+        static_cast<const AElem*>(p.input) + zb * p.in_batch + int64_t(g) * p.icg * p.in_c;
+    const int k_tiles = K > 0 ? (K + BK - 1) / BK : 0;
+    int32_t ra_acc[passes];
+#pragma unroll
+    for (int ps = 0; ps < passes; ++ps) {
+        ra_acc[ps] = 0;
+    }
+
+    auto fill = [&](int kt, int stage) {
+        if (kt >= k_tiles) {
+            cp_async_commit_group();
+            return;
+        }
+        const int k0 = kt * BK;
+        int8_t* const sA = sAbase + stage * S::kABytes;
+        int8_t* const sB = sBbase + stage * S::kBBytes;
+        {
+            constexpr int chunks_per_row = BK / 16;
+            const int row = tid / chunks_per_row;
+            const int cc = (tid % chunks_per_row) * 16;
+            const int8_t* const panel =
+                tax.w_panel +
+                ((int64_t(g) * tax.classes + cls) * tax.kt_max + kt) * tax.w_nblk *
+                    (int64_t(BN) * LD) +
+                (int64_t(blockIdx.y) * (int64_t(BN) * LD)) + row * LD + cc;
+            cp_async_ca_16B(sB + row * LD + cc, panel);
+        }
+#pragma unroll
+        for (int ps = 0; ps < passes; ++ps) {
+            const int slot = tid + ps * S::threads;
+            const int row = slot / vecs_per_row;
+            const int cv = slot - row * vecs_per_row;
+            const int col0 = cv * KVec;
+            const int k = k0 + col0;
+            const int pixel = m0 + row;
+            if (pixel >= M || k >= K) {
+                VO::store(sA + row * LD + col0, VO::zero());
+                continue;
+            }
+            const int th = pixel / p.ow;
+            const int tw = pixel - th * p.ow;
+            const int tap = k / p.icg;
+            const int ic = k - tap * p.icg;
+            const int kh = tap / p.kw;
+            const int kw = tap - kh * p.kw;
+            const int ih = th - p.ph + kh * p.dh;
+            const int iw = tw - p.pw + kw * p.dw;
+            const bool valid = unsigned(ih) < unsigned(p.ih) &&
+                               unsigned(iw) < unsigned(p.iw);
+            if (valid) {
+                const int64_t off = int64_t(ih) * p.in_h + int64_t(iw) * p.in_w +
+                                    int64_t(ic) * p.in_c;
+                const V v = VO::load(in + off);
+                VO::store(sA + row * LD + col0, v);
+                ra_acc[ps] += VO::sum(v, kU8);
+            } else {
+                const uint8_t rep = static_cast<uint8_t>(static_cast<AElem>(ax.zp_x));
+                VO::store(sA + row * LD + col0, VO::splat(rep));
+                ra_acc[ps] += ax.zp_x * KVec;
+            }
+        }
+        cp_async_commit_group();
+    };
+
+    int32_t acc[S::MA][S::NA][4];
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+#pragma unroll
+        for (int j = 0; j < S::NA; ++j) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                acc[i][j][t] = 0;
+            }
+        }
+    }
+    if (k_tiles > 0) {
+#pragma unroll
+        for (int t = 0; t < ST - 1; ++t) {
+            fill(t, t % ST);
+        }
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const int stage = kt % ST;
+            cp_async_wait_group<ST - 2>();
+            __syncthreads();
+            fill(kt + ST - 1, (kt + ST - 1) % ST);
+            i8_gemm_tile<S, AElem>(sAbase + stage * S::kABytes, sBbase + stage * S::kBBytes,
+                                   warp_m, warp_n, lane, acc);
+        }
+    }
+#pragma unroll
+    for (int ps = 0; ps < passes; ++ps) {
+        if (ra_acc[ps] != 0) {
+            const int slot = tid + ps * S::threads;
+            const int row = slot / vecs_per_row;
+            atomicAdd(&s_ra[row], ra_acc[ps]);
+        }
+    }
+    __syncthreads();
+
+    const int cm = lane / 4;
+    const int cn = 2 * (lane % 4);
+    const int64_t esz = ax.out_kind == 0 ? 4 : (ax.out_kind == 1 ? 2 : 1);
+    const int64_t out_base =
+        int64_t(zb) * p.out_batch + int64_t(g) * p.ocg * p.out_c + tc.out_off;
+    const int32_t* const rb_base = ax.r_b + (int64_t(g) * tax.classes + cls) * N;
+#pragma unroll
+    for (int i = 0; i < S::MA; ++i) {
+        const int gm = m0 + warp_m * S::WM + i * 16 + cm;
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int m = gm + rr * 8;
+            if (m >= M) {
+                continue;
+            }
+            const int oh = m / p.ow;
+            const int ow = m - oh * p.ow;
+            const int32_t ra_row = s_ra[m - m0];
+#pragma unroll
+            for (int j = 0; j < S::NA; ++j) {
+                const int gn = n0 + warp_n * S::WN + j * 8 + cn;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int n = gn + cc;
+                    if (n >= N) {
+                        continue;
+                    }
+                    const int64_t oc = int64_t(gi) + n;
+                    const float sw = tax.use_fixed_w ? tax.fixed_ws[oc]
+                                                     : conv_i8_w_scale(ax, oc);
+                    const int32_t zw = tax.use_fixed_w ? tax.fixed_wzp[oc]
+                                                       : conv_i8_w_zp(ax, oc);
+                    const int32_t v = acc[i][j][rr * 2 + cc] - ax.zp_x * rb_base[n] -
+                                      (ra_row - K * ax.zp_x) * zw;
+                    const int64_t obase = out_base + int64_t(oh) * p.out_h +
+                                          int64_t(ow) * p.out_w + int64_t(n) * p.out_c;
+                    auto store = [&](auto val) {
+                        using T = decltype(val);
+                        char* const dp = static_cast<char*>(p.output) + obase * esz;
+                        if constexpr (std::is_same_v<T, int32_t>) {
+                            if (ax.out_kind == 2) {
+                                *reinterpret_cast<int8_t*>(dp) = int8_t(val);
+                            } else {
+                                *reinterpret_cast<uint8_t*>(dp) = uint8_t(val);
+                            }
+                        } else {
+                            if (ax.out_kind == 1) {
+                                *reinterpret_cast<__half*>(dp) = __float2half(val);
+                            } else {
+                                *reinterpret_cast<float*>(dp) = val;
+                            }
+                        }
+                    };
+                    conv_i8_finish(p, ax, v, sw, p.bias, oc, p.bias != nullptr, store);
+                }
+            }
+        }
+    }
+}
+
+template <class S, class AElem, int KVec>
+Status launch_tconv_i8(const ConvParams& p, const TConvI8Aux& tax, dim3 grid,
+                       cudaStream_t stream) {
+    const size_t smem = S::kSmemBytes;
+    static const cudaError_t attr = cudaFuncSetAttribute(
+        tconv_gemm_i8_kernel<S, AElem, KVec>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        smem);
+    (void)attr;
+    tconv_gemm_i8_kernel<S, AElem, KVec><<<grid, S::threads, smem, stream>>>(p, tax);
+    return cuda_launch_status();
+}
+
+namespace {
+
+Status transpose_conv2d_i8_cuda_impl(const TransposeConv2DAttributes& attrs, TensorView& output,
+                                     std::span<const TensorView> inputs,
+                                     const ComputeContext& ctx) {
+    const TensorView& act = inputs[0];
+    const TensorView& wgt = inputs[1];
+    const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
+    const DataType adt = act.data_type();
+    const DataType odt = output.data_type();
+    const bool fp_act = adt == DataType::f32 || adt == DataType::f16;
+    const bool int_out = odt == DataType::s8 || odt == DataType::u8;
+    if (wgt.data_type() != DataType::s8 || wgt.rank() != 4) {
+        return Status::unsupported;
+    }
+    if (!fp_act && adt != DataType::s8 && adt != DataType::u8) {
+        return Status::unsupported;
+    }
+    if (!int_out && odt != DataType::f32 && odt != DataType::f16) {
+        return Status::unsupported;
+    }
+    if (!int_out && fp_act && odt != adt) {
+        return Status::unsupported;
+    }
+    if (attrs.add_to) {
+        return Status::unsupported;
+    }
+    if (bias != nullptr) {
+        const DataType bdt = bias->data_type();
+        if (bdt != (int_out ? DataType::s32 : odt)) {
+            return Status::unsupported;
+        }
+    }
+    if (!is_channel_last(act.layout()) || !is_channel_last(output.layout())) {
+        return Status::unsupported;
+    }
+    const QuantParams& qa = act.quant_params();
+    const float sc_x = qa.scale_data != nullptr ? qa.scale_data[0] : qa.scale;
+    const int32_t zp_x = qa.zero_point_data != nullptr ? qa.zero_point_data[0] : qa.zero_point;
+    if (fp_act) {
+        if (!(qa.is_active() &&
+              (qa.granularity == QuantGranularity::PerTensor ||
+               qa.granularity == QuantGranularity::PerToken))) {
+            return Status::invalid_argument;
+        }
+        if (!(sc_x > 0.0f)) {
+            return Status::invalid_argument;
+        }
+        if (attrs.act_quant_dtype != DataType::s8 && attrs.act_quant_dtype != DataType::u8) {
+            return Status::unsupported;
+        }
+    }
+    if (output.numel() == 0) {
+        return Status::ok;
+    }
+
+    const int N = int(act.shape(0));
+    const int IH = int(act.shape(1));
+    const int IW = int(act.shape(2));
+    const int IC = int(act.shape(3));
+    const int OH = int(output.shape(1));
+    const int OW = int(output.shape(2));
+    const int OC = int(output.shape(3));
+    const int G = int(attrs.groups);
+    const int icg = IC / G;
+    const int ocg = OC / G;
+
+    if (icg == 1 && ocg == 1) {
+        DepthwiseTransposeConv2DAttributes dw;
+        dw.kernel_size = attrs.kernel_size;
+        dw.stride = attrs.stride;
+        dw.dilation = attrs.dilation;
+        dw.padding = attrs.padding;
+        dw.output_padding = attrs.output_padding;
+        dw.epilogue = attrs.epilogue;
+        dw.add_to = attrs.add_to;
+        dw.residual_pre_activation = attrs.residual_pre_activation;
+        dw.output_dtype = attrs.output_dtype;
+        dw.act_quant_dtype = attrs.act_quant_dtype;
+        return depthwise_transpose_conv_i8_cuda(dw, output, inputs, ctx);
+    }
+
+    const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceWorkspace act_ws, arr_ws;
+    void* a_dev = const_cast<void*>(act.ptr<void>());
+    int in_c = int(act.stride_elems(3));
+    int64_t in_batch = act.stride_elems(0);
+    int64_t in_h = act.stride_elems(1);
+    int64_t in_w = act.stride_elems(2);
+    const DataType plane_dt = fp_act ? attrs.act_quant_dtype : adt;
+    const bool a_u8 = plane_dt == DataType::u8;
+    if (fp_act) {
+        const int64_t bytes = act.numel();
+        act_ws = workspace_alloc(bytes, stream);
+        if (act_ws.ptr == nullptr) {
+            return Status::internal;
+        }
+        const Status qst = conv_i8_quant_plane(act, plane_dt, sc_x, zp_x, act_ws.ptr, bytes, stream);
+        if (!is_ok(qst)) {
+            workspace_free(act_ws, stream);
+            return qst;
+        }
+        a_dev = act_ws.ptr;
+        in_batch = int64_t(IH) * IW * IC;
+        in_h = int64_t(IW) * IC;
+        in_w = IC;
+        in_c = 1;
+    }
+
+    const QuantParams& qw = wgt.quant_params();
+    const int classes = int(attrs.stride[0] * attrs.stride[1]);
+    const int64_t rb_count = int64_t(G) * classes * ocg;
+    const int w_nblk = (ocg + 63) / 64;
+    auto gcd_i = [](int a, int b) {
+        while (b != 0) { const int t = a % b; a = b; b = t; }
+        return a;
+    };
+    auto class_k = [&](int cls) {
+        const int sh = int(attrs.stride[0]), sw = int(attrs.stride[1]);
+        const int dh = int(attrs.dilation[0]), dw = int(attrs.dilation[1]);
+        const int kh = int(attrs.kernel_size[0]), kw = int(attrs.kernel_size[1]);
+        const int ch = cls / sw, cw = cls - ch * sw;
+        const int gh = gcd_i(dh, sh), gw = gcd_i(dw, sw);
+        int k0h = -1, k0w = -1;
+        if (ch % gh == 0) {
+            for (int k = 0; k < sh; ++k) {
+                if ((k * dh) % sh == ch) { k0h = k; break; }
+            }
+        }
+        if (cw % gw == 0) {
+            for (int k = 0; k < sw; ++k) {
+                if ((k * dw) % sw == cw) { k0w = k; break; }
+            }
+        }
+        const int steph = sh / gh, stepw = sw / gw;
+        const int jch = k0h >= 0 && k0h < kh ? (kh - k0h + steph - 1) / steph : 0;
+        const int jcw = k0w >= 0 && k0w < kw ? (kw - k0w + stepw - 1) / stepw : 0;
+        return icg * jch * jcw;
+    };
+    int kt_max = 0;
+    for (int cls = 0; cls < classes; ++cls) {
+        const int kc = class_k(cls);
+        const int kt = (kc + 63) / 64;
+        if (kt > kt_max) { kt_max = kt; }
+    }
+    const int64_t pack_bytes = int64_t(G) * classes * kt_max * w_nblk * 64 * 80;
+    const int64_t w_bytes = int64_t(OC) * 4;
+    TConvI8Aux tax{};
+    const bool fixed_w = OC <= 256;
+    long long sc_off = -1, zp_off = -1;
+    int64_t rb_off = 0;
+    if (fixed_w) {
+        for (int64_t i = 0; i < OC; ++i) {
+            tax.fixed_ws[i] = qw.scale_data != nullptr ? qw.scale_data[i] : qw.scale;
+            tax.fixed_wzp[i] =
+                qw.zero_point_data != nullptr ? qw.zero_point_data[i] : qw.zero_point;
+        }
+        tax.use_fixed_w = 1;
+    } else {
+        sc_off = 0;
+        zp_off = qw.scale_data != nullptr ? (w_bytes + 15) / 16 * 16 : 0;
+        rb_off = zp_off +
+                 (qw.zero_point_data != nullptr ? (w_bytes + 15) / 16 * 16 : 0);
+    }
+    if (fixed_w) { rb_off = 0; }
+    const int64_t pack_off = (rb_off + rb_count * 4 + 15) / 16 * 16;
+    const int64_t arr_bytes = pack_off + pack_bytes;
+    arr_ws = workspace_alloc(arr_bytes, stream);
+    if (arr_ws.ptr == nullptr) {
+        workspace_free(act_ws, stream);
+        return Status::internal;
+    }
+    char* const ap = static_cast<char*>(arr_ws.ptr);
+    const float* d_sc = nullptr;
+    const int32_t* d_zp = nullptr;
+    if (!fixed_w) {
+        if (qw.scale_data != nullptr) {
+            cudaMemcpyAsync(ap + sc_off, qw.scale_data, size_t(w_bytes), cudaMemcpyHostToDevice,
+                            stream);
+            d_sc = reinterpret_cast<const float*>(ap + sc_off);
+        }
+        if (qw.zero_point_data != nullptr) {
+            cudaMemcpyAsync(ap + zp_off, qw.zero_point_data, size_t(w_bytes),
+                            cudaMemcpyHostToDevice, stream);
+            d_zp = reinterpret_cast<const int32_t*>(ap + zp_off);
+        }
+    }
+    int32_t* const d_rb = reinterpret_cast<int32_t*>(ap + rb_off);
+    int8_t* const d_panels = reinterpret_cast<int8_t*>(ap + pack_off);
+
+    ConvParams p{};
+    p.batch = N;
+    p.ic = IC; p.ih = IH; p.iw = IW;
+    p.oc = OC; p.oh = OH; p.ow = OW;
+    p.groups = G; p.icg = icg; p.ocg = ocg;
+    p.kh = int(attrs.kernel_size[0]);
+    p.kw = int(attrs.kernel_size[1]);
+    p.sh = int(attrs.stride[0]);
+    p.sw = int(attrs.stride[1]);
+    p.dh = int(attrs.dilation[0]);
+    p.dw = int(attrs.dilation[1]);
+    p.ph = int(attrs.padding[0]);
+    p.pw = int(attrs.padding[1]);
+    p.in_batch = in_batch;
+    p.in_c = in_c; p.in_h = in_h; p.in_w = in_w;
+    p.out_batch = output.stride_elems(0);
+    p.out_c = output.stride_elems(3);
+    p.out_h = output.stride_elems(1);
+    p.out_w = output.stride_elems(2);
+    p.w_ic = wgt.stride_elems(0);
+    p.w_n = wgt.stride_elems(1);
+    p.w_kh = wgt.stride_elems(2);
+    p.w_kw = wgt.stride_elems(3);
+    p.input = a_dev;
+    p.weight = wgt.ptr<void>();
+    p.output = output.ptr<void>();
+    p.bias = bias != nullptr ? bias->ptr<void>() : nullptr;
+    p.epilogue = attrs.epilogue.type;
+    p.ep_alpha = attrs.epilogue.alpha;
+    p.ep_beta = attrs.epilogue.beta;
+    p.min_clip = attrs.epilogue.min_clip;
+    p.max_clip = attrs.epilogue.max_clip;
+    p.qdq = make_qdq_stage(attrs.epilogue);
+    p.add_to = false;
+    p.pre_act = false;
+    p.ep_quant = EpilogueQuantType::None;
+    p.classes = classes;
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, p, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        workspace_free(arr_ws, stream);
+        workspace_free(act_ws, stream);
+        return qst;
+    }
+
+    // Pack the per-class weight panels and reduce R_b in one launch.
+    {
+        const int64_t chunks = int64_t(G) * classes * kt_max * w_nblk * 64 * 4;
+        unsigned panel_blocks = unsigned((chunks + 255) / 256);
+        if (panel_blocks > 65535) { panel_blocks = 65535; }
+        if (panel_blocks == 0) { panel_blocks = 1; }
+        const int64_t rb_warps = int64_t(G) * classes * ocg;
+        const unsigned rb_blocks = unsigned((rb_warps + 7) / 8);
+        tconv_i8_pack_kernel<<<panel_blocks + rb_blocks, 256, 0, stream>>>(
+            p, static_cast<const int8_t*>(wgt.ptr<void>()), d_panels, d_rb, kt_max,
+            w_nblk, int(panel_blocks));
+    }
+
+    ConvI8Aux& ax = tax.a;
+    tax.classes = classes;
+    tax.kt_max = kt_max;
+    tax.w_nblk = w_nblk;
+    tax.w_panel = d_panels;
+    if (int_out) {
+        const QuantParams& qc = output.quant_params();
+        ax.out_scale = qc.scale_data != nullptr ? qc.scale_data[0] : qc.scale;
+        ax.out_zp = qc.zero_point_data != nullptr ? qc.zero_point_data[0] : qc.zero_point;
+    }
+    ax.out_kind = odt == DataType::f32 ? 0 : odt == DataType::f16 ? 1 : odt == DataType::s8 ? 2 : 3;
+    ax.w_scale = d_sc;
+    ax.w_zp = d_zp;
+    ax.w_scale_scalar = qw.scale;
+    ax.w_zp_scalar = qw.zero_point;
+    ax.sc_x = sc_x;
+    ax.zp_x = zp_x;
+    ax.r_b = d_rb;
+
+    using S = ConvShapeI8;
+    const int m_max = int((int64_t(OH) + p.sh - 1) / p.sh) *
+                      int((int64_t(OW) + p.sw - 1) / p.sw);
+    const dim3 grid(static_cast<unsigned>((m_max + S::BM - 1) / S::BM),
+                    static_cast<unsigned>((ocg + S::BN - 1) / S::BN),
+                    static_cast<unsigned>(N * G * classes));
+    if (grid.z > 65535 || m_max > 0x7fffffff) {
+        workspace_free(arr_ws, stream);
+        workspace_free(act_ws, stream);
+        return Status::unsupported;
+    }
+    int kv = 1;
+    {
+        auto ok = [&](int v) {
+            if (v > 1) {
+                if (icg % v != 0 || in_c != 1) { return false; }
+                if ((reinterpret_cast<uintptr_t>(a_dev) % unsigned(v)) != 0) { return false; }
+                if ((in_batch % v) != 0 || (in_h % v) != 0 || (in_w % v) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (ok(16)) { kv = 16; }
+        else if (ok(8)) { kv = 8; }
+        else if (ok(4)) { kv = 4; }
+    }
+    Status st;
+    if (a_u8) {
+        switch (kv) {
+        case 16: st = launch_tconv_i8<S, uint8_t, 16>(p, tax, grid, stream); break;
+        case 8: st = launch_tconv_i8<S, uint8_t, 8>(p, tax, grid, stream); break;
+        case 4: st = launch_tconv_i8<S, uint8_t, 4>(p, tax, grid, stream); break;
+        default: st = launch_tconv_i8<S, uint8_t, 1>(p, tax, grid, stream); break;
+        }
+    } else {
+        switch (kv) {
+        case 16: st = launch_tconv_i8<S, int8_t, 16>(p, tax, grid, stream); break;
+        case 8: st = launch_tconv_i8<S, int8_t, 8>(p, tax, grid, stream); break;
+        case 4: st = launch_tconv_i8<S, int8_t, 4>(p, tax, grid, stream); break;
+        default: st = launch_tconv_i8<S, int8_t, 1>(p, tax, grid, stream); break;
+        }
+    }
+    workspace_free(arr_ws, stream);
+    workspace_free(act_ws, stream);
+    return st;
+}
+
+} // anonymous namespace
+
 Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
@@ -604,12 +1355,12 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
 
+    if (is_quantized_transpose_conv2d(wgt.data_type())) {
+        return transpose_conv2d_i8_cuda_impl(attrs, output, inputs, ctx);
+    }
     const DataType dt = act.data_type();
     if ((dt != DataType::f32 && dt != DataType::f16 && dt != DataType::bf16) ||
         wgt.data_type() != dt || output.data_type() != dt) {
-        return Status::unsupported;
-    }
-    if (is_quantized_transpose_conv2d(wgt.data_type())) {
         return Status::unsupported;
     }
     if (output.numel() == 0) {
@@ -653,6 +1404,11 @@ Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView&
     const bool plane_ok = int64_t(((p.ow + 31) / 32)) * p.batch * p.oc < (int64_t(1) << 31);
 
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    DeviceScratch quant_sc, quant_zp;
+    const Status qst = stage_epi_quant(attrs.epilogue, p, stream, quant_sc, quant_zp);
+    if (!is_ok(qst)) {
+        return qst;
+    }
     if (gemm) {
         if (dt == DataType::bf16) {
             launch_tconv_gemm_h<__nv_bfloat16>(p, m_max, stream);

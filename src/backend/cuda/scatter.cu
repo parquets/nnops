@@ -10,14 +10,15 @@
 /// its data slice as one run.
 ///
 /// Duplicates. Under Reduction::None two writers to the same element race, and
-/// the contract already calls that unordered. Add uses the ISA's atomics, so it
-/// accumulates exactly like the CPU; Mul has no atomic form, so it is built from
-/// a compare-and-swap loop on the 32-bit dtypes and reported unsupported on the
-/// others — the CPU route keeps covering those.
+/// the contract already calls that unordered. Add and Mul use the ISA's atomics
+/// (native where available, a masked compare-and-swap on the aligned word
+/// otherwise), so every reduction dtype the CPU carries runs here too; the
+/// summation order of duplicate floating updates is still unordered.
 ///
-/// An out-of-range index is clamped rather than reported, for the reason in
-/// gather.cu.
+/// An out-of-range index is reported as `invalid_argument`, matching the CPU,
+/// through the same pre-pass gather.cu uses (index_check.cuh).
 
+#include "index_check.cuh"
 #include "move_common.cuh"
 #include "nnops/detail/validate.hpp"
 #include "nnops/ops/scatter.hpp"
@@ -72,25 +73,117 @@ template <class T> constexpr bool scatter_add_supported()
            std::is_same_v<T, int64_t>;
 }
 
-template <class T> constexpr bool scatter_mul_supported() { return std::is_same_v<T, float>; }
+template <class T> constexpr bool scatter_mul_supported() { return true; }
+
+template <class T> __device__ inline T scatter_bits_to_T(uint32_t bits) noexcept
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return __uint_as_float(bits);
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return static_cast<int32_t>(bits);
+    } else if constexpr (std::is_same_v<T, __half>) {
+        return __ushort_as_half(static_cast<unsigned short>(bits));
+    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        return __ushort_as_bfloat16(static_cast<unsigned short>(bits));
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return static_cast<int8_t>(static_cast<uint8_t>(bits));
+    } else {
+        return static_cast<uint8_t>(bits);
+    }
+}
+
+template <class T> __device__ inline uint32_t scatter_T_to_bits(T v) noexcept
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return __float_as_uint(v);
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return static_cast<uint32_t>(v);
+    } else if constexpr (std::is_same_v<T, __half>) {
+        return static_cast<uint32_t>(__half_as_ushort(v));
+    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        return static_cast<uint32_t>(__bfloat16_as_ushort(v));
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return static_cast<uint32_t>(static_cast<uint8_t>(v));
+    } else {
+        return static_cast<uint32_t>(v);
+    }
+}
+
+template <class T>
+__device__ inline T scatter_combine(T old, T v, ScatterReduction red) noexcept
+{
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
+                  std::is_same_v<T, __nv_bfloat16>) {
+        const float a = elem_to_float(old);
+        const float b = elem_to_float(v);
+        return float_to_elem<T>(red == ScatterReduction::Add ? a + b : a * b);
+    } else {
+        using U = std::make_unsigned_t<T>;
+        const U ua = static_cast<U>(old);
+        const U ub = static_cast<U>(v);
+        const U ur = red == ScatterReduction::Add ? static_cast<U>(ua + ub)
+                                                   : static_cast<U>(ua * ub);
+        return static_cast<T>(ur);
+    }
+}
+
+/// Read-modify-write through an aligned 32- or 64-bit compare-and-swap. The
+/// sub-word cases mask the typed field inside its containing 32-bit word, so a
+/// byte or half at any element alignment is updated without touching the
+/// neighbours in that word.
+template <class T>
+__device__ inline void scatter_cas(T* dst, T v, ScatterReduction red) noexcept
+{
+    if constexpr (sizeof(T) == 8) {
+        unsigned long long* const w = reinterpret_cast<unsigned long long*>(dst);
+        unsigned long long old = atomicCAS(w, 0ull, 0ull);
+        for (;;) {
+            const int64_t cur = static_cast<int64_t>(old);
+            const int64_t nxt = scatter_combine<int64_t>(cur, static_cast<int64_t>(v), red);
+            const unsigned long long want = static_cast<unsigned long long>(nxt);
+            const unsigned long long prev = atomicCAS(w, old, want);
+            if (prev == old) {
+                return;
+            }
+            old = prev;
+        }
+    } else {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+        uint32_t* const word = reinterpret_cast<uint32_t*>(addr & ~uintptr_t(3));
+        const unsigned shift = (sizeof(T) == 4) ? 0u : unsigned(addr & 3u) * 8u;
+        constexpr uint32_t kField =
+            sizeof(T) == 4 ? 0xFFFFFFFFu : (sizeof(T) == 2 ? 0xFFFFu : 0xFFu);
+        uint32_t old = atomicCAS(word, 0u, 0u);
+        for (;;) {
+            const uint32_t cur_bits = (old >> shift) & kField;
+            const T cur = scatter_bits_to_T<T>(cur_bits);
+            const T nxt = scatter_combine<T>(cur, v, red);
+            const uint32_t next_bits = scatter_T_to_bits<T>(nxt) & kField;
+            const uint32_t want = (old & ~(kField << shift)) | (next_bits << shift);
+            const uint32_t prev = atomicCAS(word, old, want);
+            if (prev == old) {
+                return;
+            }
+            old = prev;
+        }
+    }
+}
 
 template <class T> __device__ inline void scatter_apply(T* dst, const T* src, ScatterReduction red)
 {
-    // The host rejects the (dtype, reduction) pairs the ISA cannot do, so the
-    // unreachable branches are there only to keep the template well-formed.
     if (red == ScatterReduction::None) {
         scatter_none(dst, *src);
     } else if (red == ScatterReduction::Add) {
         if constexpr (scatter_add_supported<T>()) {
             scatter_add(dst, *src);
         } else {
-            scatter_none(dst, *src);
+            scatter_cas(dst, *src, ScatterReduction::Add);
         }
     } else {
-        if constexpr (scatter_mul_supported<T>()) {
+        if constexpr (std::is_same_v<T, float>) {
             scatter_mul(dst, *src);
         } else {
-            scatter_none(dst, *src);
+            scatter_cas(dst, *src, ScatterReduction::Mul);
         }
     }
 }
@@ -339,14 +432,8 @@ Status run_scatter_nd(TensorView& output, const TensorView& data, const TensorVi
 
 template <class T> bool reduction_supported(ScatterReduction red)
 {
-    switch (red) {
-    case ScatterReduction::None:
-        return true;
-    case ScatterReduction::Add:
-        return scatter_add_supported<T>();
-    default:
-        return scatter_mul_supported<T>();
-    }
+    (void)red;
+    return true;
 }
 
 template <class T>
@@ -389,6 +476,8 @@ Status scatter_elements_cuda(const ScatterElementsAttributes& attrs, TensorView&
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
+    const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
 
 #define NNOPS_TRY_ELEM(T, ...)                                                              \
     if (data.data_type() == dtype_of<T>()) {                                                \
@@ -449,6 +538,12 @@ Status scatter_nd_cuda(const ScatterNDAttributes& attrs, TensorView& output,
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
+    int64_t limits[8] = {};
+    const int64_t k = indices.rank() > 0 ? indices.shape(indices.rank() - 1) : 0;
+    for (int64_t j = 0; j < k && j < 8; ++j) {
+        limits[j] = data.shape(j);
+    }
+    NNOPS_TRY(check_index_view(indices, 0, limits, stream));
     switch (data.data_type()) {
     case DataType::f32:
         if (!reduction_supported<float>(attrs.reduction)) {

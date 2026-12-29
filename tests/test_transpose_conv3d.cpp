@@ -666,5 +666,32 @@ NNOPS_TEST(cuda_transpose_conv3d_batched)
     c.use_bias = true;
     run_case(c, "cuda_tconv3d_batched");
 }
+
+NNOPS_TEST(cuda_transpose_conv3d_epilogue_quant)
+{
+    static const float scales[16] = {0.05f, 0.07f, 0.06f, 0.08f, 0.04f, 0.09f, 0.055f, 0.065f,
+                                     0.045f, 0.075f, 0.05f, 0.085f, 0.06f, 0.07f, 0.08f, 0.055f};
+    static const int32_t zps[16] = {3, -2, 1, 0, 4, -5, 2, 1, -1, 3, 0, 2, -3, 4, 1, -2};
+    for (EpilogueQuantType qt : {EpilogueQuantType::Requantize,
+                                 EpilogueQuantType::Dequantize}) {
+        Epilogue ep;
+        ep.type = EpilogueActivateType::Relu;
+        ep.quant = qt;
+        ep.quant_scales = scales;
+        ep.quant_zero_points = zps;
+        ep.quant_param_count = 16;
+        T3Case c;
+        c.use_bias = true;
+        c.add_to = true;
+        c.epilogue = ep;
+        run_case(c, "cuda_tconv3d_epilogue_quant");
+        T3Case dw;
+        dw.ic = 16; dw.oc = 16; dw.groups = 16;
+        dw.id = dw.ih = dw.iw = 3;
+        dw.use_bias = true;
+        dw.epilogue = ep;
+        run_case(dw, "cuda_tconv3d_epilogue_quant_depthwise");
+    }
+}
 }  // namespace cuda_merged_merged_transpose_conv3d
 #endif  // NNOPS_HAS_CUDA

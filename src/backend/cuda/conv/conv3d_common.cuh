@@ -51,6 +51,7 @@
 #include "backend/cuda/matmul/matmul_f16.cuh"
 #include "backend/cuda/matmul/matmul_f32.cuh"
 #include "backend/cuda/matmul/ptx.h"
+#include "backend/cuda/epi_quant.h"
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
 #include "nnops/detail/padding.hpp"
@@ -156,6 +157,12 @@ struct C3Params {
     QdqStage qdq;
     float ep_alpha = 0.0f, ep_beta = 1.0f;
     EpilogueActivateType ep = EpilogueActivateType::None;
+    EpilogueQuantType ep_quant = EpilogueQuantType::None;
+    const float* ep_quant_scales = nullptr;
+    const int32_t* ep_quant_zp = nullptr;
+    int ep_quant_count = 0;
+    float ep_quant_scale0 = 1.0f;
+    int32_t ep_quant_zp0 = 0;
     int add_to = 0, pre_act = 0;
     /// 16 B copies are legal: the activation's tap run and the weight's output
     /// channel run are each contiguous and aligned.
@@ -839,6 +846,7 @@ void conv3d_kernel_f(C3Params p)
             v = gemm_apply_qdq(p.qdq, v);
             v = fminf(fmaxf(v, p.min_clip), p.max_clip);
             v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
+            v = epi_quant_apply(p, v, int64_t(g) * p.ocg + n);
             if (p.add_to && !p.pre_act) {
                 v += *dst;
             }
@@ -970,6 +978,7 @@ void conv3d_kernel_h(C3Params p)
         v = gemm_apply_qdq(p.qdq, v);
         v = fminf(fmaxf(v, p.min_clip), p.max_clip);
         v = gemm_apply_activation(p.ep, p.ep_alpha, p.ep_beta, v);
+        v = epi_quant_apply(p, v, int64_t(g) * p.ocg + n);
         if (p.add_to && !p.pre_act) {
             v += s_load(dst);
         }

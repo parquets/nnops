@@ -603,6 +603,7 @@ void run_case(const DwCase& c, const char* what)
     attrs.output_padding = {c.oph, c.opw};
     attrs.add_to = c.add_to;
     attrs.residual_pre_activation = c.pre_act;
+    attrs.epilogue = c.epilogue;
 
     const TensorLayout layout = TensorLayout::NHWC;
 
@@ -698,6 +699,28 @@ NNOPS_TEST(cuda_dwt_nhwc_filter_form) {
     DwCase c;
     c.c = 12; c.ih = c.iw = 6; c.filter_channel_first = true;
     run_case(c, "cuda_dwt_last_cf_filter");
+}
+
+NNOPS_TEST(cuda_dwt_epilogue_quant) {
+    static const float scales[16] = {0.05f, 0.07f, 0.06f, 0.08f, 0.04f, 0.09f, 0.055f, 0.065f,
+                                     0.045f, 0.075f, 0.05f, 0.085f, 0.06f, 0.07f, 0.08f, 0.055f};
+    static const int32_t zps[16] = {3, -2, 1, 0, 4, -5, 2, 1, -1, 3, 0, 2, -3, 4, 1, -2};
+    for (EpilogueQuantType qt : {EpilogueQuantType::Requantize,
+                                 EpilogueQuantType::Dequantize}) {
+        Epilogue ep;
+        ep.type = EpilogueActivateType::Relu;
+        ep.quant = qt;
+        ep.quant_scales = scales;
+        ep.quant_zero_points = zps;
+        ep.quant_param_count = 16;
+        DwCase c;
+        c.c = 16; c.ih = c.iw = 9; c.use_bias = true;
+        c.epilogue = ep;
+        run_case(c, "cuda_dwt_epilogue_quant");
+        c.add_to = true;
+        c.pre_act = true;
+        run_case(c, "cuda_dwt_epilogue_quant_add_to");
+    }
 }
 }  // namespace cuda_merged_merged_depthwise_transpose_conv
 #endif  // NNOPS_HAS_CUDA

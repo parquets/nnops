@@ -79,10 +79,8 @@ Status where_type(TensorView& output, std::span<const TensorView> inputs, cudaSt
     const TensorView& cond = inputs[0];
     const TensorView& x = inputs[1];
     const TensorView& y = inputs[2];
-    const int64_t rank = output.rank();
-    if (rank <= 0) {
-        return Status::ok;
-    }
+    // A rank-0 scalar output is one element; treat it as a single 1-wide row.
+    const int64_t rank = output.rank() <= 0 ? 1 : output.rank();
     int64_t dims[8];
     bcast_out_dims(output, dims);
     const int64_t cols = dims[rank - 1];
