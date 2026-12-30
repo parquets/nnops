@@ -510,6 +510,7 @@ template <class T>
 void resize_impl(const ResizeAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const int64_t rank = input.rank();
     const int64_t srank = ResizeAttributes::spatial_rank(rank);
@@ -591,6 +592,7 @@ void resize_impl(const ResizeAttributes& attrs, TensorView& output,
 Status resize_cuda(const ResizeAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     // Cubic is the 2D bicubic; PyTorch and ONNX Runtime stop there too.
     if (attrs.mode == ResizeMode::Cubic && ResizeAttributes::spatial_rank(inputs[0].rank()) != 2) {
         return Status::unsupported;

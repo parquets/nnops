@@ -203,6 +203,7 @@ Status cast_from(DataType dst, const TensorView& in, TensorView& out, const Cast
 Status cast_cuda(const CastAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     CastGeom g;
     if (!cast_geom(inputs[0], output, g)) {

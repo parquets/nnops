@@ -1230,6 +1230,7 @@ __global__ void dcn_pack_kernel(const Bits* __restrict__ src, Bits* __restrict__
 Status deformable_conv2d_cuda(const DeformableConv2DAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& X = inputs[0];
     const TensorView& W = inputs[1];
     const TensorView& off = inputs[2];
@@ -1448,6 +1449,7 @@ Status deformable_conv2d_prepack_weight_cuda(const DeformableConv2DAttributes& a
                                              const TensorView& weight, TensorView& dst,
                                              const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const DataType dt = weight.data_type();
     if (dt != DataType::f32 && dt != DataType::f16) {
         return Status::unsupported;

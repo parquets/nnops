@@ -759,6 +759,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
                              std::span<TensorView> outputs, std::span<const TensorView> inputs,
                              const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& Q = inputs[0];
     const TensorView& K = inputs[1];
     const TensorView& V = inputs[2];
@@ -931,6 +932,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
 Status linear_attention_cuda(const LinearAttentionAttributes& attrs, std::span<TensorView> outputs,
                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     switch (inputs[0].data_type()) {
     case DataType::f32:
         return linear_attention_impl<float>(attrs, outputs, inputs, ctx);

@@ -802,26 +802,6 @@ __global__ void __launch_bounds__(kThreads) la_wy_kernel(LaWyParams p)
     }
 }
 
-/// Scratch for the panels, through the shared private-pool workspace.
-inline void* wy_alloc(int64_t bytes, cudaStream_t stream)
-{
-    return workspace_alloc(bytes, stream).ptr;
-}
-
-inline void wy_free(void* ptr, cudaStream_t stream)
-{
-    if (ptr == nullptr) {
-        return;
-    }
-    // The allocation path used cudaMallocAsync for the pooled arm and plain
-    // cudaMalloc otherwise; the common pool's free handles either.
-    if (cudaFreeAsync(ptr, stream) == cudaSuccess) {
-        return;
-    }
-    cudaGetLastError();
-    cudaFree(ptr);
-}
-
 /// The recurrent kernel's launch, shared by the panel route and the panel-fed
 /// entry the bench and tests drive.
 bool wy_recurrent_launch(const LaWyParams& p, cudaStream_t stream)
@@ -931,7 +911,8 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
     const int64_t n = r.b * r.hv * l;
     const int64_t panel_elems = int64_t(kC) * kDk;
     const int64_t bytes = n * (4 * panel_elems * 2 + int64_t(kDk) * 4) + 16;
-    unsigned* const base = static_cast<unsigned*>(wy_alloc(bytes, stream));
+    const DeviceWorkspace ws = workspace_alloc(bytes, stream);
+    unsigned* const base = static_cast<unsigned*>(ws.ptr);
     if (base == nullptr) {
         return false;
     }
@@ -953,13 +934,13 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
 
     if (cudaMemsetAsync(flag, 0, sizeof(unsigned), stream) != cudaSuccess) {
         cudaGetLastError();
-        wy_free(base, stream);
+        workspace_free(ws, stream);
         return false;
     }
     const int panels_smem = int(sizeof(__half) * kPanelHalfs + sizeof(float) * kPanelFloats);
     la_wy_panels_kernel<<<unsigned(n), kThreads, panels_smem, stream>>>(pp);
     if (cudaGetLastError() != cudaSuccess) {
-        wy_free(base, stream);
+        workspace_free(ws, stream);
         return false;
     }
 
@@ -970,18 +951,18 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
     if (cudaMemcpyAsync(&peak, flag, sizeof(unsigned), cudaMemcpyDeviceToHost, stream) !=
         cudaSuccess) {
         cudaGetLastError();
-        wy_free(base, stream);
+        workspace_free(ws, stream);
         return false;
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
         cudaGetLastError();
-        wy_free(base, stream);
+        workspace_free(ws, stream);
         return false;
     }
     float peak_f = 0.0f;
     std::memcpy(&peak_f, &peak, sizeof(peak_f));
     if (!(peak_f <= kPanelMax)) { ///< also catches a NaN from a broken gate
-        wy_free(base, stream);
+        workspace_free(ws, stream);
         return false;
     }
 
@@ -1009,7 +990,7 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
     if (ok) {
         g_route_runs.fetch_add(1, std::memory_order_relaxed);
     }
-    wy_free(base, stream);
+    workspace_free(ws, stream);
     return ok;
 }
 

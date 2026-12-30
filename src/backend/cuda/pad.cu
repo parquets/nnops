@@ -183,6 +183,7 @@ Status pad_entry(const PadAttributes& attrs, TensorView& output, const TensorVie
 Status pad_cuda(const PadAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,
                 const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

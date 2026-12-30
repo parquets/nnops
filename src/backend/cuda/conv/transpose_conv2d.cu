@@ -1323,6 +1323,7 @@ namespace {
 Status transpose_conv2d_i8_cuda_impl(const TransposeConv2DAttributes& attrs, TensorView& output,
                                      std::span<const TensorView> inputs,
                                      const ComputeContext& ctx) {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -1638,6 +1639,7 @@ Status transpose_conv2d_i8_cuda_impl(const TransposeConv2DAttributes& attrs, Ten
 Status transpose_conv2d_cuda(const TransposeConv2DAttributes& attrs, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;

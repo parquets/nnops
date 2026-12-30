@@ -358,6 +358,7 @@ Status nms_cuda(const NonMaxSuppressionAttributes& attrs, TensorView& indices,
                 TensorView& num_selected, std::span<const TensorView> inputs,
                 const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

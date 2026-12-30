@@ -427,6 +427,7 @@ Status gather_nd_dispatch(const TensorView& data, const TensorView& indices, Ten
 Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -455,6 +456,7 @@ Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
 Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& output,
                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -483,6 +485,7 @@ Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& o
 Status gather_nd_cuda(const GatherNDAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
     const auto& indices = inputs[1];

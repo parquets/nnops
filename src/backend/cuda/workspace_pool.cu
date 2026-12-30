@@ -1,5 +1,11 @@
 /// @file workspace_pool.cu
-/// @brief Public API for the shared CUDA workspace memory pool.
+/// @brief Public APIs for the shared workspace pool.
+///
+/// CUDA operators take scratch from the caller allocator in
+/// ComputeContext::cuda_scratch when one is installed (for example the
+/// persistent arena used during CUDA graph capture). Without one they fall back
+/// to this private stream-ordered mempool, whose release threshold keeps pages
+/// resident on WDDM instead of returning them to the OS after every call.
 
 #include "common/workspace.hpp"
 #include "nnops/cuda/workspace_pool.hpp"

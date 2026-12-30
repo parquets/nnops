@@ -478,6 +478,7 @@ template <typename T>
 void softmax_cuda_impl(const SoftmaxAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& X = inputs[0];
     const int64_t rank = X.rank();
     NNOPS_ASSERT(rank >= 1);
@@ -619,6 +620,7 @@ void softmax_cuda_impl(const SoftmaxAttributes& attrs, TensorView& output,
 Status softmax_cuda(const SoftmaxAttributes& attrs, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto dtype = inputs[0].data_type();
     switch (dtype) {
     case DataType::f32:

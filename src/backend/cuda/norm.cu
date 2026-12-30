@@ -1490,6 +1490,7 @@ Status norm_quant_cuda(const NormAttributes& attrs, TensorView& output,
 Status norm_cuda(const NormAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& x = inputs[0];
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     if (is_quantized_dtype(x.data_type())) {

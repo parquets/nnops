@@ -187,6 +187,7 @@ template <class T>
 Status argminmax_entry(const ArgMinMaxAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const int64_t rank = input.rank();
     const int64_t ax = attrs.axis < 0 ? attrs.axis + rank : attrs.axis;
@@ -206,6 +207,7 @@ Status argminmax_entry(const ArgMinMaxAttributes& attrs, TensorView& output,
 Status argmax_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     switch (inputs[0].data_type()) {
     case DataType::f32:
         return argminmax_entry<float>(attrs, output, inputs, ctx);
@@ -221,6 +223,7 @@ Status argmax_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
 Status argmin_cuda(const ArgMinMaxAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     ArgMinMaxAttributes a = attrs;
     a.type = ArgMinMaxType::Min;
     return argmax_cuda(a, output, inputs, ctx);

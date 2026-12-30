@@ -1159,6 +1159,7 @@ int64_t attention_mla_runs() { return attn::g_mla_runs.load(std::memory_order_re
 Status attention_cuda(const AttentionConfig& cfg, std::span<TensorView> outputs,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     if (outputs.empty() || outputs[0].is_empty()) {
         return Status::invalid_argument;
     }
@@ -1173,12 +1174,14 @@ Status attention_op_cuda(const AttentionAttributes& attrs, bool causal,
                          std::span<TensorView> outputs, std::span<const TensorView> inputs,
                          const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     return attention_cuda(make_attention_config(attrs, causal), outputs, inputs, ctx);
 }
 
 Status multi_latent_attention_cuda(const MultiLatentAttentionAttributes& attrs, TensorView& output,
                                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     std::span<TensorView> outputs(&output, 1);
     return attention_cuda(make_attention_config(attrs), outputs, inputs, ctx);
 }

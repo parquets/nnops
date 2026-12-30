@@ -458,6 +458,7 @@ template <class T>
 Status moe_cuda_impl(const MoEAttributes& attrs, TensorView& output,
                      std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& input = inputs[0];
     const TensorView& router = inputs[1];
     const TensorView& fc1_w = inputs[2];
@@ -845,6 +846,7 @@ Status moe_cuda_impl(const MoEAttributes& attrs, TensorView& output,
 Status moe_cuda(const MoEAttributes& attrs, TensorView& output,
                 std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     switch (inputs[0].data_type()) {
     case DataType::f32:
         return moe_cuda_impl<float>(attrs, output, inputs, ctx);

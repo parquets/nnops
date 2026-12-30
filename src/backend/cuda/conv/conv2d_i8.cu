@@ -979,6 +979,7 @@ template <class AElem> void launch_conv_i8(ConvParams& p, cudaStream_t stream)
 Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     TensorView act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -1230,6 +1231,7 @@ TensorDesc conv_i8_packed_weight_desc(const Conv2DAttributes& attrs, const Tenso
 Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorView& weight,
                                   TensorView& out, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     int64_t oc = 0, icg = 0, kh = 0, kw = 0;
     if (!conv_i8_weight_geom(weight.desc(), oc, icg, kh, kw) ||
         attrs.groups <= 0 || oc % attrs.groups != 0) {

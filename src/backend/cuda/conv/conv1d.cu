@@ -77,6 +77,7 @@ bool is_depthwise_geometry(const Conv2DAttributes& attrs, const TensorView& w)
 Status conv1d_cuda(const Conv1DAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
 

@@ -188,6 +188,7 @@ template <typename T>
 Status cumsum_cuda_impl(const CumSumAttributes& attrs, TensorView& output,
                         std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const int64_t rank = input.rank();
     if (rank <= 0) {
@@ -283,6 +284,7 @@ Status cumsum_cuda_impl(const CumSumAttributes& attrs, TensorView& output,
 Status cumsum_cuda(const CumSumAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto dtype = inputs[0].data_type();
     switch (dtype) {
     case DataType::f32:

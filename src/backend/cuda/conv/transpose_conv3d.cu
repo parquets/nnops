@@ -127,6 +127,7 @@ Status tconv3d_impl(const C3Params& p, dim3 grid, int tile, cudaStream_t stream)
 Status transpose_conv3d_cuda(const TransposeConv3DAttributes& attrs, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;

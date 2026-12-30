@@ -261,6 +261,7 @@ template <typename T>
 Status activation_cuda_impl(const ActivationAttributes& attrs, TensorView& output,
                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     if (input.numel() == 0) {
         return Status::ok;
@@ -349,6 +350,7 @@ Status activation_quant_pair(const ActivationAttributes& attrs, TensorView& outp
 Status activation_cuda(const ActivationAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     // PRelu reads a per-channel slope tensor, which the scalar device-function
     // table has no room for.
     if (attrs.type == ActivationType::PRelu) {

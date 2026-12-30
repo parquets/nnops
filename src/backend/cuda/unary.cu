@@ -218,6 +218,7 @@ template <typename T>
 Status unary_cuda_impl(const UnaryAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     if (input.numel() == 0) {
         return Status::ok;
@@ -318,6 +319,7 @@ Status unary_quant_pair(const UnaryAttributes& attrs, TensorView& output,
 Status unary_cuda(const UnaryAttributes& attrs, TensorView& output,
                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const DataType dtype = inputs[0].data_type();
     const DataType out_dtype = output.data_type();
     const bool in_int = dtype == DataType::s8 || dtype == DataType::u8;

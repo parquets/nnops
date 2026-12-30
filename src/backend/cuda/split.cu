@@ -62,6 +62,7 @@ Status split_entry(const SplitAttributes& attrs, std::span<TensorView> outputs,
 Status split_cuda(const SplitAttributes& attrs, std::span<TensorView> outputs,
                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_move_dtype(inputs[0].data_type(), [&](auto tag) {
         using T = typename decltype(tag)::type;

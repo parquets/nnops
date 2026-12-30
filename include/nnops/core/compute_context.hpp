@@ -56,6 +56,26 @@ public:
     virtual void deallocate(void* ptr) noexcept = 0;
 };
 
+/// Caller-provided device scratch allocator for the CUDA operators.
+///
+/// allocate()/deallocate() are called from operator compute() paths on the
+/// thread driving the CUDA stream, with the opaque cudaStream_t as @p stream.
+/// allocate() returns a device pointer aligned to
+/// ComputeContext::cuda_scratch_alignment (nullptr on failure); deallocate()
+/// receives the exact @p bytes requested and must not throw. Both calls are
+/// stream-ordered on @p stream: a block returned by deallocate() may be reused
+/// by later work on the same stream, while work already enqueued on that stream
+/// must have finished with it before reuse. A caller-owned persistent arena
+/// can therefore serve graph capture/replay without stream-ordered allocations
+/// or CUDA graph memory nodes. Without an allocator the CUDA operators fall
+/// back to nnops' private stream-ordered pool (outside graph capture).
+class CudaScratchAllocator {
+public:
+    virtual ~CudaScratchAllocator() = default;
+    virtual void* allocate(size_t bytes, void* stream) = 0;
+    virtual void deallocate(void* ptr, size_t bytes, void* stream) noexcept = 0;
+};
+
 /// Execution context passed to operator compute() calls.
 struct ComputeContext {
     /// Backend every operator call routes to: the operator functions resolve
@@ -74,6 +94,10 @@ struct ComputeContext {
     /// Alignment guaranteed for every scratch block (matches the SIMD pack
     /// paths' 64-byte rows).
     static constexpr size_t scratch_alignment = 64;
+
+    /// Alignment guaranteed for CUDA scratch blocks (host-table staging and
+    /// vectorized kernel access).
+    static constexpr size_t cuda_scratch_alignment = 256;
 
     /// Allocate @p bytes of scratch (64-byte aligned); nullptr on failure.
     /// Safe to call from worker threads.
@@ -96,6 +120,29 @@ struct ComputeContext {
             scratch->deallocate(ptr);
         } else {
             ::operator delete(ptr, std::align_val_t{scratch_alignment});
+        }
+    }
+
+    /// Optional caller arena for CUDA operator scratch. Null selects nnops'
+    /// private stream-ordered pool; graph capture requires an arena (or a null
+    /// result fails the operator rather than recording a graph memory node).
+    CudaScratchAllocator* cuda_scratch = nullptr;
+
+    /// Allocate @p bytes of device scratch for the CUDA backend on cuda_stream;
+    /// nullptr when no caller allocator is installed or allocation failed.
+    void* cuda_allocate(size_t bytes) const
+    {
+        if (cuda_scratch == nullptr || bytes == 0) {
+            return nullptr;
+        }
+        return cuda_scratch->allocate(bytes, cuda_stream);
+    }
+
+    /// Release a block from cuda_allocate() on cuda_stream (nullptr is a no-op).
+    void cuda_deallocate(void* ptr, size_t bytes) const noexcept
+    {
+        if (ptr != nullptr && cuda_scratch != nullptr) {
+            cuda_scratch->deallocate(ptr, bytes, cuda_stream);
         }
     }
 
@@ -126,6 +173,52 @@ struct ComputeContext {
     const HexagonBuffer* hexagon_buffers = nullptr;
 
     int hexagon_buffers_count = 0;
+};
+
+namespace detail {
+
+/// Thread-local ComputeContext active for the current CUDA operator call.
+/// CUDA backend entry points install it with CudaScratchScope so helpers that
+/// only receive a raw stream still allocate through ComputeContext's CUDA
+/// allocate/deallocate interface.
+inline const ComputeContext*& cuda_context_slot() noexcept
+{
+    static thread_local const ComputeContext* slot = nullptr;
+    return slot;
+}
+
+}  // namespace detail
+
+/// The ComputeContext active on this thread for a CUDA operator call, or null
+/// outside operator dispatch.
+inline const ComputeContext* current_cuda_context() noexcept
+{
+    return detail::cuda_context_slot();
+}
+
+/// The caller allocator active on this thread, or null for nnops' fallback.
+inline CudaScratchAllocator* current_cuda_scratch() noexcept
+{
+    const ComputeContext* ctx = detail::cuda_context_slot();
+    return ctx != nullptr ? ctx->cuda_scratch : nullptr;
+}
+
+/// Scopes a ComputeContext to the current thread for the duration of one
+/// operator call (restoring any outer binding).
+class CudaScratchScope {
+public:
+    explicit CudaScratchScope(const ComputeContext& ctx) noexcept
+        : previous_(detail::cuda_context_slot())
+    {
+        detail::cuda_context_slot() = &ctx;
+    }
+    ~CudaScratchScope() noexcept { detail::cuda_context_slot() = previous_; }
+
+    CudaScratchScope(const CudaScratchScope&) = delete;
+    CudaScratchScope& operator=(const CudaScratchScope&) = delete;
+
+private:
+    const ComputeContext* previous_ = nullptr;
 };
 
 }  // namespace nnops

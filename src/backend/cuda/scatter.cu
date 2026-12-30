@@ -472,6 +472,7 @@ Status scatter_nd_dispatch(TensorView& output, const TensorView& data, const Ten
 Status scatter_elements_cuda(const ScatterElementsAttributes& attrs, TensorView& output,
                              std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
@@ -534,6 +535,7 @@ Status scatter_elements_cuda(const ScatterElementsAttributes& attrs, TensorView&
 Status scatter_nd_cuda(const ScatterNDAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const auto& data = inputs[0];
     const auto& indices = inputs[1];

@@ -264,6 +264,7 @@ template <typename InT, typename OutT>
 Status dw_i8_run(const DepthwiseConvAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
     const bool has_bias = inputs.size() > 2;
@@ -417,6 +418,7 @@ Status dw_i8_run(const DepthwiseConvAttributes& attrs, TensorView& output,
 Status depthwise_conv_i8_cuda(const DepthwiseConvAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;

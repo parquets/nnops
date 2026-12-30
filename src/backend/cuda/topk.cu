@@ -32,6 +32,7 @@
 /// densely. Workspace: the chunk route takes a stream-ordered scratch block.
 
 #include "cuda_common.cuh"
+#include "common/workspace.hpp"
 #include "nnops/ops/topk.hpp"
 #include "nnops/detail/axis_walk.hpp"
 
@@ -459,45 +460,6 @@ __global__ void topk_kernel(const T* __restrict__ x, T* __restrict__ v_out,
 }
 
 // ============================================================
-// The chunk route's scratch
-// ============================================================
-
-/// The chunk route's candidate scratch: a per-thread arena keyed by stream.
-///
-/// A cudaMallocAsync/cudaFreeAsync pair per selection measured ~0.1 ms on the
-/// default stream here, which is more than the route saves at small k. The
-/// arena is reused instead: a stream serializes its own launches, so a buffer
-/// that a later call on the same stream overwrites cannot be read early, and a
-/// second stream from the same thread gets its own block.
-struct Arena {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-    cudaStream_t stream = nullptr;
-};
-
-/// One cache entry per (thread, stream, size class); the block is never freed,
-/// so the cache stays bounded by the distinct streams a thread uses.
-void* arena_acquire(size_t bytes, cudaStream_t stream)
-{
-    constexpr size_t kMaxCached = size_t(4) << 20;
-    thread_local std::vector<Arena> arenas;
-    for (const Arena& a : arenas) {
-        if (a.stream == stream && a.bytes >= bytes) {
-            return a.ptr;
-        }
-    }
-    void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    if (bytes <= kMaxCached) {
-        arenas.push_back(Arena{p, bytes, stream});
-    }
-    return p;
-}
-
-// ============================================================
 // Entry point
 // ============================================================
 
@@ -559,9 +521,11 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
                                                  int64_t(1024));
         const int64_t chunk_len = (w.axis_dim + chunks - 1) / chunks;
         const size_t ncand = static_cast<size_t>(w.rows * chunks * w.k);
-        void* scratch = arena_acquire(ncand * (sizeof(float) + sizeof(int32_t)), stream);
-        if (scratch != nullptr) {
-            float* cv = static_cast<float*>(scratch);
+        const int64_t scratch_bytes =
+            static_cast<int64_t>(ncand * (sizeof(float) + sizeof(int32_t)));
+        DeviceWorkspace scratch = workspace_alloc(scratch_bytes, stream);
+        if (scratch.ptr != nullptr) {
+            float* cv = static_cast<float*>(scratch.ptr);
             int32_t* ci = reinterpret_cast<int32_t*>(cv + ncand);
             const dim3 grid(static_cast<unsigned>(chunks), static_cast<unsigned>(w.rows));
             if (want_max) {
@@ -581,6 +545,7 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
                 topk_merge_kernel<T, false><<<merge_blocks, kCudaBlockSize, 0, stream>>>(
                     cv, ci, vp, ip, chunks * w.k, w.k, w.inner);
             }
+            workspace_free(scratch, stream);
             return Status::ok;
         }
     }
@@ -657,6 +622,7 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
 Status topk_cuda(const TopKAttributes& attrs, TensorView& values, TensorView& indices,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

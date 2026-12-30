@@ -472,6 +472,7 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
 Status rope_cuda(const RoPEAttributes& attrs, TensorView& output,
                  std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_float_dtype(inputs[0].data_type(), [&](auto tag) {
         return rope_entry<typename decltype(tag)::type>(attrs, output, inputs, stream);

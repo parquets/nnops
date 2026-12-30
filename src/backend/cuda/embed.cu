@@ -160,6 +160,7 @@ Status embed_int(const TensorView& weight, const TensorView& indices, TensorView
 Status embed_cuda(const EmbedAttributes&, TensorView& output,
                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const TensorView& weight = inputs[0];
     const TensorView& indices = inputs[1];

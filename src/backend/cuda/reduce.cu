@@ -537,6 +537,7 @@ Status reduce_empty(TensorView& output, ReduceType type, float coeff, cudaStream
 Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const int64_t rank = input.rank();

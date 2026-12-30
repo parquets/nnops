@@ -269,6 +269,7 @@ template <typename T>
 Status eltwise_cuda_impl(const EltwiseAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& A = inputs[0];
     const auto& B = inputs[1];
     if (output.numel() == 0) {
@@ -386,6 +387,7 @@ Status eltwise_quant_pair(const EltwiseAttributes& attrs, TensorView& output,
 Status eltwise_cuda(const EltwiseAttributes& attrs, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const DataType dtype = inputs[0].data_type();
     const DataType out_dtype = output.data_type();
     const bool in_int = dtype == DataType::s8 || dtype == DataType::u8;

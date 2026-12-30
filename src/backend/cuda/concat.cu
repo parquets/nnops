@@ -110,6 +110,7 @@ Status concat_entry(const ConcatAttributes& attrs, TensorView& output,
 Status concat_cuda(const ConcatAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_move_dtype(inputs[0].data_type(), [&](auto tag) {
         using T = typename decltype(tag)::type;

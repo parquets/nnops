@@ -450,6 +450,7 @@ template <typename T>
 void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const auto& weight = inputs[1];
     const bool has_bias = inputs.size() > 2;
@@ -518,6 +519,7 @@ void depthwise_conv_impl(const DepthwiseConvAttributes& attrs, TensorView& outpu
 Status depthwise_conv_cuda(const DepthwiseConvAttributes& attrs, TensorView& output,
                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     switch (inputs[0].data_type()) {
     case DataType::f32:
         depthwise_conv_impl<float>(attrs, output, inputs, ctx);

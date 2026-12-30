@@ -240,6 +240,7 @@ Status pixel_shuffle_entry(const PixelShuffleAttributes& attrs, TensorView& outp
 Status space_to_depth_cuda(const SpaceToDepthAttributes& attrs, TensorView& output,
                            std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:
@@ -264,6 +265,7 @@ Status space_to_depth_cuda(const SpaceToDepthAttributes& attrs, TensorView& outp
 Status pixel_shuffle_cuda(const PixelShuffleAttributes& attrs, TensorView& output,
                           std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

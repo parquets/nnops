@@ -1016,6 +1016,7 @@ template <class T>
 Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const int64_t B = p.batch;
     const int64_t H = p.hidden;
     const int64_t I = p.input;
@@ -1577,6 +1578,7 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
 Status recurrent_cuda(const RecurrentParams& params, std::span<TensorView> outputs,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     if (inputs.size() < 3 || outputs.empty()) {
         return Status::invalid_argument;
     }

@@ -263,6 +263,7 @@ Status roi_align_entry(const RoiAlignAttributes& attrs, TensorView& output,
 Status roi_align_cuda(const RoiAlignAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

@@ -70,6 +70,7 @@ Status flatten_entry(const TensorView& input, TensorView& output, cudaStream_t s
 Status flatten_cuda(const FlattenAttributes&, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     switch (inputs[0].data_type()) {
     case DataType::f32:

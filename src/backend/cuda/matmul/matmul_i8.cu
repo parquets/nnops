@@ -131,6 +131,7 @@ TensorDesc matmul_packed_b_quant_desc(const MatMulAttributes& attrs, const Tenso
 Status matmul_packed_b_quant_pack(const MatMulAttributes& attrs, const TensorView& weight,
                                   TensorView& out, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorDesc pose = matmul_packed_b_quant_desc(attrs, weight.desc());
     if (pose.rank == 0 || out.layout() != pose.layout || out.rank() != 2 ||
         out.shape(0) != pose.dims[0] || out.shape(1) != pose.dims[1]) {

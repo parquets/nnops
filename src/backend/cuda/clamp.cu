@@ -110,6 +110,7 @@ Status clamp_entry(const ClampAttributes& attrs, TensorView& output,
 Status clamp_cuda(const ClampAttributes& attrs, TensorView& output,
                   std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     return dispatch_float_dtype(inputs[0].data_type(), [&](auto tag) {
         return clamp_entry<typename decltype(tag)::type>(attrs, output, inputs, stream);

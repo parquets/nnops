@@ -787,6 +787,7 @@ Status depthwise_transpose_conv_cuda(const DepthwiseTransposeConv2DAttributes& a
                                      TensorView& output, std::span<const TensorView> inputs,
                                      const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -900,6 +901,7 @@ Status depthwise_transpose_conv_i8_cuda_impl(const DepthwiseTransposeConv2DAttri
                                              TensorView& output,
                                              std::span<const TensorView> inputs,
                                              const ComputeContext& ctx) {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -1215,6 +1217,7 @@ Status depthwise_transpose_conv_i8_cuda(const DepthwiseTransposeConv2DAttributes
                                         TensorView& output,
                                         std::span<const TensorView> inputs,
                                         const ComputeContext& ctx) {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     return depthwise_transpose_conv_i8_cuda_impl(attrs, output, inputs, ctx);
 }
 

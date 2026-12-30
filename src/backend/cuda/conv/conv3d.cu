@@ -437,6 +437,7 @@ Status launch_conv3d_i8(const C3I8Geom& g, dim3 grid, cudaStream_t stream) {
 Status conv3d_cuda(const Conv3DAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -531,6 +532,7 @@ namespace {
 
 Status conv3d_i8_cuda_impl(const Conv3DAttributes& attrs, TensorView& output,
                            std::span<const TensorView> inputs, const ComputeContext& ctx) {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& act = inputs[0];
     const TensorView& wgt = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;
@@ -800,6 +802,7 @@ Status conv3d_i8_cuda_impl(const Conv3DAttributes& attrs, TensorView& output,
 
 Status conv3d_i8_cuda(const Conv3DAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx) {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     return conv3d_i8_cuda_impl(attrs, output, inputs, ctx);
 }
 

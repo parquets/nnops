@@ -58,6 +58,7 @@ inline MatMulDims matmul_dims(const MatMulAttributes& attrs, const TensorView& a
 Status matmul_cuda(const MatMulAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& a = inputs[0];
     const TensorView& b = inputs[1];
     const TensorView* bias = inputs.size() > 2 ? &inputs[2] : nullptr;

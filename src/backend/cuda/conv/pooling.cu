@@ -695,6 +695,7 @@ template <typename T>
 void pooling_impl(const PoolingAttributes& attrs, TensorView& output,
                        std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const PoolGeom g = pooling_geom(attrs, input, output);
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
@@ -741,6 +742,7 @@ template <typename T>
 void pooling_global_impl(const PoolingAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     const PoolGeom g = pooling_geom(attrs, input, output);
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
@@ -903,6 +905,7 @@ template <class InT, class OutT>
 void pooling_quant_impl(const PoolingAttributes& attrs, TensorView& output,
                         std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto& input = inputs[0];
     cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
 
@@ -952,6 +955,7 @@ template <class InT>
 Status pooling_quant_run(const PoolingAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     switch (output.data_type()) {
     case DataType::s8:
         pooling_quant_impl<InT, int8_t>(attrs, output, inputs, ctx);
@@ -972,6 +976,7 @@ template <typename T>
 void pooling_dispatch(const PoolingAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     if (attrs.global) {
         pooling_global_impl<T>(attrs, output, inputs, ctx);
     } else {
@@ -982,6 +987,7 @@ void pooling_dispatch(const PoolingAttributes& attrs, TensorView& output,
 Status pooling_cuda(const PoolingAttributes& attrs, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const DataType dtype = inputs[0].data_type();
     const bool in_int = dtype == DataType::s8 || dtype == DataType::u8;
     const bool out_int = output.data_type() == DataType::s8 || output.data_type() == DataType::u8;
@@ -1034,6 +1040,7 @@ TensorView lift_wide(const TensorView& v)
 Status pool1d_cuda(const Pool1DAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const TensorView& input = inputs[0];
     PoolingAttributes a{};
     a.type = attrs.type == Pool1DType::Max ? PoolingType::Max : PoolingType::Average;

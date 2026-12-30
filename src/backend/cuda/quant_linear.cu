@@ -212,6 +212,7 @@ Status dequantize_type(const QuantLinearAttributes& attrs, std::span<const Tenso
 Status quantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
                             std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     QGeom g;
     if (!q_geom(attrs, inputs[0], inputs[1], g)) {
@@ -232,6 +233,7 @@ Status quantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& outp
 Status dequantize_linear_cuda(const QuantLinearAttributes& attrs, TensorView& output,
                               std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
+    const ::nnops::CudaScratchScope cuda_scratch_scope(ctx);
     const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     QGeom g;
     if (!q_geom(attrs, inputs[0], inputs[1], g)) {
