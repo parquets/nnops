@@ -40,6 +40,7 @@ enum class DataType : uint8_t {
     q4_1    = 11, ///< llama.cpp Q4_1 block format (see file header)
     q4_0    = 12, ///< llama.cpp Q4_0 block format (see file header)
     q8_0    = 13, ///< llama.cpp Q8_0 block format (see file header)
+    q6_k    = 14, ///< llama.cpp Q6_K K-quant block format (256 values / 210 bytes)
 };
 
 /// Compile-time traits for each DataType.
@@ -144,6 +145,13 @@ struct DataTypeTraits<DataType::q8_0> {
     static constexpr const char* name = "q8_0";
 };
 
+template <>
+struct DataTypeTraits<DataType::q6_k> {
+    using ctype = uint8_t;   ///< block storage; 256 values per 210-byte block
+    static constexpr size_t size = 0;  ///< block-packed — use data_type_block_bytes
+    static constexpr const char* name = "q6_k";
+};
+
 // ---- Block-packed formats ----
 // No per-element storage unit: use data_type_row_bytes()/stride_unit(), not size.
 
@@ -158,6 +166,11 @@ inline constexpr size_t q4_0_block_bytes = 18;
 
 /// Bytes of one Q8_0 block: fp16 d, 32 signed bytes.
 inline constexpr size_t q8_0_block_bytes = 34;
+
+/// Elements covered by one Q6_K block.
+inline constexpr int64_t q6_k_block_elems = 256;
+/// Bytes of one Q6_K block: 128 ql, 64 qh, 16 int8 scales, fp16 d.
+inline constexpr size_t q6_k_block_bytes = 210;
 
 /// Back-compat aliases; every block format shares the 32-value block.
 inline constexpr int64_t q4_1_block_elems = q4_block_elems;
@@ -175,6 +188,7 @@ constexpr size_t data_type_block_bytes(DataType dt) noexcept {
     case DataType::q4_0: return q4_0_block_bytes;
     case DataType::q4_1: return q4_1_block_bytes;
     case DataType::q8_0: return q8_0_block_bytes;
+    case DataType::q6_k: return q6_k_block_bytes;
     default:             return 0;
     }
 }
@@ -185,6 +199,7 @@ constexpr int64_t data_type_block_elems(DataType dt) noexcept {
     case DataType::q4_0:
     case DataType::q4_1:
     case DataType::q8_0: return q4_block_elems;
+    case DataType::q6_k: return q6_k_block_elems;
     default:             return 0;
     }
 }
@@ -206,6 +221,7 @@ constexpr size_t data_type_size(DataType dt) noexcept {
     case DataType::q4_0: return 0;  // block-packed: 32 elems / 18-byte block
     case DataType::q4_1: return 0;  // block-packed: 32 elems / 20-byte block
     case DataType::q8_0: return 0;  // block-packed: 32 elems / 34-byte block
+    case DataType::q6_k: return 0;  // block-packed: 256 elems / 210-byte block
     }
     return 0;
 }
@@ -214,7 +230,8 @@ constexpr size_t data_type_size(DataType dt) noexcept {
 /// (q4_0 → 18, q4_1 → 20, q8_0 → 34 bytes); 0 for nibble types, which have no
 /// single-unit storage.
 constexpr size_t data_type_stride_unit(DataType dt) noexcept {
-    return is_block_packed_dtype(dt) ? data_type_block_bytes(dt) : data_type_size(dt);
+    const size_t bb = data_type_block_bytes(dt);
+    return bb != 0 ? bb : data_type_size(dt);
 }
 
 /// Bytes in one row of @p cols elements; sub-byte and block-packed round up.

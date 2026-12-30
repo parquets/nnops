@@ -27,6 +27,7 @@
 #include "matmul_f16_host.hpp"
 #include "detail/bench_knobs.hpp"
 #include "matmul_op.cuh"
+#include "matmul_q6k_host.hpp"
 #include "nnops/ops/matmul.hpp"
 
 namespace nnops::backend::cuda {
@@ -91,6 +92,18 @@ Status matmul_cuda(const MatMulAttributes& attrs, TensorView& output,
                    ? detail::dq_gemm_route(a, b, output, bias, attrs.transpose_a, attrs.transpose_b,
                                    attrs.act_quant_dtype, attrs.epilogue, stream)
                    : Status::invalid_argument;
+    }
+    if (b.data_type() == DataType::q6_k) {
+        if (output.numel() == 0) {
+            return Status::ok;
+        }
+        if (!attrs.transpose_b || attrs.transpose_a || attrs.alpha != 1.0f ||
+            attrs.beta != 0.0f || a.rank() != 2 || output.rank() != 2) {
+            return Status::unsupported;
+        }
+        return q6k_gemm_route(a, b, output, bias, a.shape(0), b.shape(0),
+                              a.shape(1), attrs.transpose_a, attrs.transpose_b,
+                              attrs.epilogue, nullptr, stream);
     }
     if (is_block_packed_dtype(b.data_type())) {
         if (output.numel() == 0) {

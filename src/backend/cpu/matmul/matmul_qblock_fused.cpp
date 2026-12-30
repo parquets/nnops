@@ -39,6 +39,11 @@ int qblock_fused_max_m_override = -1;
 namespace {
 
 constexpr int QBLOCK_FUSED_NTILE = 2 * arch::Q4_1Block::block_elems;
+// The transposed (Linear weight) kernel walks one N row at a time, so its
+// tile width only sets the task granularity. 64-row tiles left a 2048-wide
+// projection with 32 tasks on 20 threads (12 threads ran two tiles while the
+// rest idled); a narrower tile balances the pool and still streams whole rows.
+constexpr int QBLOCK_FUSED_NTILE_TRANS = 8;
 
 template <class BQ, class AC, bool ZERO, bool TRANS, int MR>
 inline void qblock_fused_rows(int mr, int nc, int K, AC* c, int ldc, const AC* a, int lda,
@@ -112,8 +117,8 @@ inline void qblock_fused_all(const MatMulAttributes& attrs, TensorView& output,
     const bool scale_c = !prime_c && beta != 0.0f && beta != 1.0f;
 
     const BatchWalk batch(a, b);
-    const int nt = QBLOCK_FUSED_NTILE;
-    const int64_t n_tiles = split_block_count(N, nt);
+    const int nt = trans ? QBLOCK_FUSED_NTILE_TRANS : QBLOCK_FUSED_NTILE;
+    const int64_t n_tiles = (N + nt - 1) / nt;
 
     ctx.cpu.run(0, batch.total * n_tiles, [&](int64_t task) {
         const int64_t bi = task / n_tiles;

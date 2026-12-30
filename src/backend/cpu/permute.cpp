@@ -169,7 +169,15 @@ void permute_impl(const PermuteAttributes& attrs, TensorView& output,
         }
     };
 
-    ctx.cpu.run(0, outer_total, body);
+    // Decode steps transpose tiny head slices ([1,S,H,D] with S = 1): waking
+    // workers costs more than the copy itself.
+    if (total <= 8192) {
+        for (int64_t i = 0; i < outer_total; ++i) {
+            body(i);
+        }
+    } else {
+        ctx.cpu.run(0, outer_total, body);
+    }
 }
 
 Status permute_cpu(const PermuteAttributes& attrs, TensorView& output,

@@ -890,7 +890,8 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
     // Four staged rows have to fit the block's shared budget: with fewer the
     // block is too small to fill the machine, and the block-per-row kernel (a
     // warp a lane) is already at bandwidth on the rows that deep.
-    if (gate == nullptr && flat && warp_row_bytes * 4 <= kCudaSmemBudget) {
+    if (gate == nullptr && flat && warp_row_bytes * 4 <= kCudaSmemBudget &&
+        w.rows >= int64_t(device_sm_count_or_one())) {
         // Rows a block: as many as the staged rows allow, but never so many
         // that the grid stops filling the device -- a 197-row plane at eight
         // rows a block is 25 blocks on 38 multiprocessors.

@@ -84,6 +84,31 @@ void compute_cos_sin_tables(ScratchArray<float>& cos_table, ScratchArray<float>&
         float* cos_row = cos_table.data() + i * half;
         float* sin_row = sin_table.data() + i * half;
 
+        if (!yarn && !llama3) {
+            // None / Linear / Dynamic: vector trig over eight pairs at a time.
+            float th[8];
+            alignas(32) float cs[8];
+            alignas(32) float sn[8];
+            const auto vscale = v_set1_f32x8(linear ? 1.0f / factor : 1.0f);
+            for (int64_t p0 = 0; p0 < half; p0 += 8) {
+                const int64_t n = std::min<int64_t>(8, half - p0);
+                for (int64_t j = 0; j < n; ++j) {
+                    th[j] = pos_f / pairs[static_cast<size_t>(p0 + j)].ratio;
+                }
+                for (int64_t j = n; j < 8; ++j) {
+                    th[j] = 0.0f;
+                }
+                const auto vt = v_mul(v_load(th), vscale);
+                v_store(cs, v_mul(v_cos(vt), v_set1_f32x8(magnitude)));
+                v_store(sn, v_mul(v_sin(vt), v_set1_f32x8(magnitude)));
+                for (int64_t j = 0; j < n; ++j) {
+                    cos_row[p0 + j] = cs[j];
+                    sin_row[p0 + j] = sn[j];
+                }
+            }
+            return;
+        }
+
         for (int64_t p = 0; p < half; ++p) {
             const RopePairPlan& pp = pairs[static_cast<size_t>(p)];
             const float extrap = pos_f / pp.ratio;
@@ -265,7 +290,14 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
         }
     };
 
-    ctx.cpu.run(0, outer_count * pos_tiles, process_tile);
+    const int64_t tasks = outer_count * pos_tiles;
+    if (X.numel() <= 8192) {
+        for (int64_t i = 0; i < tasks; ++i) {
+            process_tile(i);
+        }
+    } else {
+        ctx.cpu.run(0, tasks, process_tile);
+    }
 }
 
 Status rope_cpu(const RoPEAttributes& attrs, TensorView& output, std::span<const TensorView> inputs,

@@ -98,7 +98,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
         int64_t splits = 1;
         const int64_t nt = std::max<int64_t>(num_threads, 1);
         if (nt > 1 && units < nt) {
-            splits = std::min<int64_t>(kDecodeMaxSplits, (nt + units - 1) / units);
+            splits = std::min<int64_t>(kDecodeMaxSplits, (2 * nt + units - 1) / units);
             while (splits > 1 && (Sk + splits - 1) / splits < kDecodeMinSlice) {
                 --splits;
             }
@@ -212,7 +212,7 @@ AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const Ten
         // the unnormalized online-softmax states afterwards.
         int64_t splits = 1;
         if (nt > 1 && units < nt) {
-            splits = std::min<int64_t>(kFlashMaxSplits, (4 * nt + units - 1) / units);
+            splits = std::min<int64_t>(kFlashMaxSplits, (2 * nt + units - 1) / units);
             const int64_t min_slice = std::max<int64_t>(Bc, kFlashMinSlice);
             while (splits > 1 && (Sk + splits - 1) / splits < min_slice) {
                 --splits;

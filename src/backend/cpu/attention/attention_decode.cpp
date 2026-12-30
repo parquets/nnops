@@ -425,7 +425,53 @@ void attention_decode_impl(const AttentionConfig& cfg, TensorView& output,
                         const KV* r2 = r1 + rs;
                         const KV* r3 = r2 + rs;
                         const int64_t tt = t - t0;
-                        for (int64_t j = 0; j < nh; ++j) {
+                        int64_t j = 0;
+                        // Two query heads per pass: each V vector load and f16
+                        // widen feeds both heads' accumulators.
+                        for (; j + 1 < nh; j += 2) {
+                            const float* s0 = scores + j * kDecodeChunk;
+                            const float* s1 = s0 + kDecodeChunk;
+                            float* oa0 = o_acc + j * Dv;
+                            float* oa1 = oa0 + Dv;
+                            const auto p00 = simd::v_set1_f32x8(s0[tt + 0]);
+                            const auto p01 = simd::v_set1_f32x8(s0[tt + 1]);
+                            const auto p02 = simd::v_set1_f32x8(s0[tt + 2]);
+                            const auto p03 = simd::v_set1_f32x8(s0[tt + 3]);
+                            const auto p10 = simd::v_set1_f32x8(s1[tt + 0]);
+                            const auto p11 = simd::v_set1_f32x8(s1[tt + 1]);
+                            const auto p12 = simd::v_set1_f32x8(s1[tt + 2]);
+                            const auto p13 = simd::v_set1_f32x8(s1[tt + 3]);
+                            int64_t d = 0;
+                            for (; d + lanes <= Dv; d += lanes) {
+                                const auto v0 = kv_load_f32<KV>(r0 + d);
+                                const auto v1 = kv_load_f32<KV>(r1 + d);
+                                const auto v2 = kv_load_f32<KV>(r2 + d);
+                                const auto v3 = kv_load_f32<KV>(r3 + d);
+                                auto a0 = simd::v_load(oa0 + d);
+                                auto a1 = simd::v_load(oa1 + d);
+                                a0 = simd::v_fmadd(p00, v0, a0);
+                                a1 = simd::v_fmadd(p10, v0, a1);
+                                a0 = simd::v_fmadd(p01, v1, a0);
+                                a1 = simd::v_fmadd(p11, v1, a1);
+                                a0 = simd::v_fmadd(p02, v2, a0);
+                                a1 = simd::v_fmadd(p12, v2, a1);
+                                a0 = simd::v_fmadd(p03, v3, a0);
+                                a1 = simd::v_fmadd(p13, v3, a1);
+                                simd::v_store(oa0 + d, a0);
+                                simd::v_store(oa1 + d, a1);
+                            }
+                            for (; d < Dv; ++d) {
+                                const float k0 = kv_load_scalar<KV>(&r0[d]);
+                                const float k1 = kv_load_scalar<KV>(&r1[d]);
+                                const float k2 = kv_load_scalar<KV>(&r2[d]);
+                                const float k3 = kv_load_scalar<KV>(&r3[d]);
+                                oa0[d] += s0[tt + 0] * k0 + s0[tt + 1] * k1 +
+                                          s0[tt + 2] * k2 + s0[tt + 3] * k3;
+                                oa1[d] += s1[tt + 0] * k0 + s1[tt + 1] * k1 +
+                                          s1[tt + 2] * k2 + s1[tt + 3] * k3;
+                            }
+                        }
+                        for (; j < nh; ++j) {
                             const float* sj = scores + j * kDecodeChunk;
                             const auto vp0 = simd::v_set1_f32x8(sj[tt + 0]);
                             const auto vp1 = simd::v_set1_f32x8(sj[tt + 1]);

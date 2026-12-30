@@ -941,7 +941,7 @@ constexpr size_t kFlashScratchBudget = 16u << 20;
 constexpr int64_t kDecodeChunk = 1024;   ///< keys per decode softmax block
 constexpr int kDecodeHeadBatch = 8;      ///< query heads one decode task serves
 constexpr int kDecodeMaxSplits = 16;     ///< KV slices per decode unit, at most
-constexpr int64_t kDecodeMinSlice = 256; ///< shortest slice worth its merge pass
+constexpr int64_t kDecodeMinSlice = 128; ///< shortest slice worth its merge pass
 
 // ---- route entries -------------------------------------------------------
 // Each route file defines one; the dispatch in attention.cpp calls it after

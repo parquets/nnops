@@ -103,6 +103,8 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/matmul/matmul_helper.cpp
     backend/cpu/matmul/matmul_small.cpp
     backend/cpu/matmul/matmul_qblock_fused.cpp
+    backend/cpu/matmul/matmul_q4_dot.cpp
+    backend/cpu/matmul/matmul_q6k_dot.cpp
 
     # Linear is the MatMul GEMM with a transposed weight, a per-column bias and
     # an fp output for quantized operands; it drives matmul.cpp above. MoE is
@@ -211,6 +213,9 @@ if(NNOPS_BUILD_CUDA)
         # one index lookup per row or per element.
         backend/cuda/gather.cu
         backend/cuda/scatter.cu
+        # Device-side KV-cache append at a device-resident position (linear
+        # decoders' KVCacheUpdate; safe under CUDA graph capture).
+        backend/cuda/kv_cache_append.cu
         # Convolutions and the pooling that goes with them, one file an
         # operator family: Conv2D (the PTX implicit GEMM, split one file per
         # arithmetic family with the shared geometry in conv2d_common.cuh),
@@ -238,6 +243,7 @@ if(NNOPS_BUILD_CUDA)
         # w4a16: the same 16-bit tile with the weight panel decoded from a
         # llama.cpp Q4_0/Q4_1/Q8_0 block stream.
         backend/cuda/matmul/matmul_q4.cu
+        backend/cuda/matmul/matmul_q6k.cu
         backend/cuda/matmul/matmul_f32.cu
         backend/cuda/matmul/matmul_f32_reduce.cu
         backend/cuda/matmul/matmul_f32_tile9.cu

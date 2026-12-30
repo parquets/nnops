@@ -236,6 +236,15 @@ bool matmul_qblock_fused(const MatMulAttributes& attrs, TensorView& output,
                          int N, int K);
 #endif
 
+/// x86_64 AVX-VNNI q8-activation dot over raw Q4_0/Q4_1 transposed weights;
+/// returns false when the operands or shape are outside its route.
+bool matmul_q4_dot(const MatMulAttributes& attrs, TensorView& output,
+                   std::span<const TensorView> inputs, const ComputeContext& ctx);
+
+/// x86_64 Q6_K weight x q8 activation dot (token_embd / lm_head).
+bool matmul_q6k_dot(const MatMulAttributes& attrs, TensorView& output,
+                    std::span<const TensorView> inputs, const ComputeContext& ctx);
+
 /// The quantized family (matmul_i8.cpp): s8 weights, with an activation that is
 /// already integer or fp carrying the quantization to apply.
 Status matmul_dispatch_quant(const MatMulAttributes& attrs, TensorView& output,

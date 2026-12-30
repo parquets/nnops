@@ -384,6 +384,16 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
         return Status::ok;
     }
 
+    // Q6_K weights (token_embd / lm_head in Q4 models) have their own q8
+    // activation dot; no packed-panel form exists for a 256-value K block.
+    if (dt_b == DataType::q6_k) {
+        if (float_a && attrs.transpose_b && attrs.alpha == 1.0f &&
+            attrs.beta == 0.0f && matmul_q6k_dot(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
+        return Status::unsupported;
+    }
+
     // Past those, only f32/f16 have a fused kernel, plus a block-packed B, whose
     // blocks decode to A's type in the RHS pack.
     if (!float_a || (!same_type && !block_b)) {
@@ -420,6 +430,18 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
     if (b.layout() == TensorLayout::PackedBSme) {
         return Status::unsupported;
     }
+
+#if defined(NNOPS_ARCH_X86_64)
+    // Q4 weight x q8 activation dot over raw blocks, for all M: the decode is
+    // one VNNI instruction per 32 values and the activation is quantized once
+    // per call.
+    if (float_a && block_b && attrs.transpose_b && attrs.alpha == 1.0f &&
+        attrs.beta == 0.0f) {
+        if (matmul_q4_dot(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
+    }
+#endif
 
 #if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
     // Small-M block quant: decode straight into the product, before the plan
