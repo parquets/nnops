@@ -165,6 +165,15 @@ Status rope_output_desc(const RoPEAttributes& attrs, const RoPEInputsDesc& input
 Status rope(const RoPEAttributes& attrs, TensorView& out, const RoPEInputs& inputs,
             const ComputeContext& ctx = {});
 
+/// Fused Q path over a wider fused-QKV row: read the Q slice at
+/// `source_offset` from `qkv` [B, S, width] (`heads` heads of `head_dim`),
+/// rotate it with `attrs` at `position_ids[b] + s`, and write the dense BSHD
+/// output [B, S, heads, D]. CUDA only; callers fall back to slice+rope on CPU.
+Status rope_qkv_q_bshd(const RoPEAttributes& attrs, TensorView& out_q,
+                       const TensorView& qkv, const TensorView& position_ids,
+                       int64_t source_offset, int64_t heads, int64_t head_dim,
+                       const ComputeContext& ctx = {});
+
 /// In-place contract: outputs[0] may take the storage of an input with the same
 /// element geometry. The CPU kernel reads every element before storing it; the
 /// CUDA kernel marks its operands `__restrict__`, so the answer is no there.

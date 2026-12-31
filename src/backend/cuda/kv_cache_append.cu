@@ -2,6 +2,7 @@
 /// @brief CUDA KV-cache append: copy or quantize fresh rows at a device position.
 
 #include "nnops/ops/kv_cache_append.hpp"
+#include "backend/common/rope_plan.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -171,6 +172,117 @@ __global__ __launch_bounds__(128) void kv_append_q8_kernel(
 }
 
 template <typename T>
+__device__ __forceinline__ T store_from_float(float v);
+template <>
+__device__ __forceinline__ float store_from_float<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ __half store_from_float<__half>(float v) { return __float2half(v); }
+
+struct RopeCacheParams {
+    float4 plan[64];
+    int half = 0;
+    int rotary_dim = 0;
+    int interleaved = 0;
+    int scaling = 0; // 0 none, 1 linear, 2 yarn, 3 llama3
+    float factor = 1.0f;
+    float magnitude = 1.0f;
+};
+
+template <typename T, typename PosT>
+__global__ __launch_bounds__(128) void kv_append_rope_kernel(
+    T* __restrict__ cache, const T* __restrict__ source,
+    const PosT* __restrict__ position, int64_t src_b_stride,
+    int64_t src_s_stride, int64_t capacity, int64_t D, int64_t heads,
+    int64_t source_offset, RopeCacheParams rp)
+{
+    const int64_t s = int64_t(blockIdx.x);
+    const int64_t h = int64_t(blockIdx.y);
+    const int64_t b = int64_t(blockIdx.z);
+    const int64_t start = load_position(position + b);
+    const int64_t dst_tok = start + s;
+    if (dst_tok < 0 || dst_tok >= capacity || start < 0) {
+        return;
+    }
+    const T* const src_row = source + b * src_b_stride + s * src_s_stride +
+                             source_offset + h * D;
+    T* const dst_row = cache + ((b * heads + h) * capacity + dst_tok) * D;
+    const int tid = int(threadIdx.x);
+    const float posf = static_cast<float>(start + s);
+    for (int p = tid; p < rp.half; p += int(blockDim.x)) {
+        const float4 pl = rp.plan[p];
+        const float extrap = posf / pl.x;
+        float theta = extrap;
+        if (rp.scaling == 1) {
+            theta = extrap / rp.factor;
+        } else if (rp.scaling == 2) {
+            theta = (extrap / rp.factor) * pl.y + extrap * (1.0f - pl.y);
+        } else if (rp.scaling == 3) {
+            if (pl.w == 1.0f) {
+                theta = extrap / rp.factor;
+            } else if (pl.z >= 0.0f) {
+                theta = extrap * ((1.0f - pl.z) / rp.factor + pl.z);
+            }
+        }
+        const float c = cosf(theta) * rp.magnitude;
+        const float sn = sinf(theta) * rp.magnitude;
+        const int d0 = rp.interleaved ? 2 * p : p;
+        const int d1 = rp.interleaved ? d0 + 1 : p + rp.half;
+        const float x0 = load_as_float(&src_row[d0]);
+        const float x1 = load_as_float(&src_row[d1]);
+        dst_row[d0] = store_from_float<T>(x0 * c - x1 * sn);
+        dst_row[d1] = store_from_float<T>(x1 * c + x0 * sn);
+    }
+    for (int d = rp.rotary_dim + tid; d < D; d += int(blockDim.x)) {
+        dst_row[d] = src_row[d];
+    }
+}
+
+template <typename T, typename PosT>
+__global__ __launch_bounds__(128) void qkv_rope_q_kernel(
+    T* __restrict__ out, const T* __restrict__ source,
+    const PosT* __restrict__ position, int64_t src_b_stride,
+    int64_t src_s_stride, int64_t seq, int64_t D, int64_t heads,
+    int64_t source_offset, RopeCacheParams rp)
+{
+    const int64_t s = int64_t(blockIdx.x);
+    const int64_t h = int64_t(blockIdx.y);
+    const int64_t b = int64_t(blockIdx.z);
+    const T* const src_row = source + b * src_b_stride + s * src_s_stride +
+                             source_offset + h * D;
+    T* const dst_row = out + ((b * seq + s) * heads + h) * D;
+    const int tid = int(threadIdx.x);
+    const int64_t start = load_position(position + b);
+    const float posf = static_cast<float>(start + s);
+    for (int p = tid; p < rp.half; p += int(blockDim.x)) {
+        const float4 pl = rp.plan[p];
+        const float extrap = posf / pl.x;
+        float theta = extrap;
+        if (rp.scaling == 1) {
+            theta = extrap / rp.factor;
+        } else if (rp.scaling == 2) {
+            theta = (extrap / rp.factor) * pl.y + extrap * (1.0f - pl.y);
+        } else if (rp.scaling == 3) {
+            if (pl.w == 1.0f) {
+                theta = extrap / rp.factor;
+            } else if (pl.z >= 0.0f) {
+                theta = extrap * ((1.0f - pl.z) / rp.factor + pl.z);
+            }
+        }
+        const float c = cosf(theta) * rp.magnitude;
+        const float sn = sinf(theta) * rp.magnitude;
+        const int d0 = rp.interleaved ? 2 * p : p;
+        const int d1 = rp.interleaved ? d0 + 1 : p + rp.half;
+        const float x0 = load_as_float(&src_row[d0]);
+        const float x1 = load_as_float(&src_row[d1]);
+        dst_row[d0] = store_from_float<T>(x0 * c - x1 * sn);
+        dst_row[d1] = store_from_float<T>(x1 * c + x0 * sn);
+    }
+    for (int d = rp.rotary_dim + tid; d < D; d += int(blockDim.x)) {
+        dst_row[d] = src_row[d];
+    }
+}
+
+template <typename T>
 Status launch_typed(TensorView& cache, const TensorView& fresh,
                     const TensorView& position, const TensorView& scales,
                     bool quantized, cudaStream_t stream,
@@ -309,6 +421,238 @@ Status kv_cache_append_bshd(TensorView cache, TensorView fresh,
     return kv_cache_append_impl(std::move(cache), std::move(fresh),
                                 std::move(position), std::move(scales), ctx,
                                 true);
+}
+
+namespace {
+
+Status kv_append_fused_impl(TensorView cache, TensorView source,
+                            TensorView position, TensorView scales,
+                            const RoPEAttributes* attrs,
+                            int64_t source_offset, int64_t source_heads,
+                            int64_t source_head_dim, const ComputeContext& ctx)
+{
+    if (ctx.backend != Backend::CUDA) {
+        return Status::unsupported;
+    }
+    if (cache.rank() != 4 || source.rank() != 3 || position.rank() != 1 ||
+        cache.is_empty() || source.is_empty() || position.is_empty()) {
+        return Status::invalid_argument;
+    }
+    if (!scales.is_empty()) {
+        return Status::unsupported;
+    }
+    const int64_t batch = cache.shape(0);
+    const int64_t heads = cache.shape(1);
+    const int64_t capacity = cache.shape(2);
+    const int64_t D = cache.shape(3);
+    const int64_t seq = source.shape(1);
+    if (source.shape(0) != batch || source.shape(2) < source_offset + heads * D ||
+        source_heads != heads || source_head_dim != D || D <= 0 ||
+        capacity <= 0 || seq <= 0 || source_offset < 0) {
+        return Status::invalid_argument;
+    }
+    if (position.shape(0) != batch) {
+        return Status::invalid_argument;
+    }
+    if (position.data_type() != DataType::s32 &&
+        position.data_type() != DataType::s64) {
+        return Status::invalid_argument;
+    }
+    const DataType dt = cache.data_type();
+    if ((dt != DataType::f16 && dt != DataType::f32) || source.data_type() != dt) {
+        return Status::unsupported;
+    }
+    if ((data_type_size(dt) == 0) || (source.pitch() % data_type_size(dt)) != 0) {
+        return Status::invalid_argument;
+    }
+    const int64_t src_s_stride = source.row_stride_elems();
+    const int64_t src_b_stride = source.shape(1) * src_s_stride;
+    RopeCacheParams rp;
+    if (attrs != nullptr) {
+        const int64_t rotary_dim = attrs->rotary_dim > 0 ? attrs->rotary_dim : D;
+        if (rotary_dim < 2 || rotary_dim > D || (rotary_dim & 1) != 0 ||
+            rotary_dim / 2 > 64 || !attrs->mrope_section_dims.empty() ||
+            attrs->scaling_type == RoPEScalingType::Dynamic) {
+            return Status::unsupported;
+        }
+        const auto sections = backend::plan_rope_sections(*attrs, rotary_dim, seq, 0);
+        const auto pairs = backend::build_rope_pair_plans(sections, *attrs, rotary_dim / 2);
+        rp.half = static_cast<int>(rotary_dim / 2);
+        rp.rotary_dim = static_cast<int>(rotary_dim);
+        rp.interleaved = attrs->interleaved ? 1 : 0;
+        rp.scaling = attrs->scaling_type == RoPEScalingType::Linear
+                         ? 1
+                         : attrs->scaling_type == RoPEScalingType::YaRN
+                               ? 2
+                               : attrs->scaling_type == RoPEScalingType::Llama3 ? 3 : 0;
+        rp.factor = attrs->scaling_factor > 0.0f ? attrs->scaling_factor : 1.0f;
+        rp.magnitude = attrs->scaling_type == RoPEScalingType::YaRN
+                           ? backend::yarn_attention_scale(*attrs)
+                           : 1.0f;
+        for (size_t p = 0; p < pairs.size() && p < 64; ++p) {
+            rp.plan[p] = make_float4(pairs[p].ratio, pairs[p].ramp,
+                                     pairs[p].smooth, pairs[p].long_wl ? 1.0f : 0.0f);
+        }
+    } else {
+        rp.half = 0;
+        rp.rotary_dim = 0;
+    }
+    const unsigned gx = static_cast<unsigned>(seq);
+    const unsigned gy = static_cast<unsigned>(heads);
+    const unsigned gz = static_cast<unsigned>(batch);
+    if (gy > 65535u || gz > 65535u) {
+        return Status::unsupported;
+    }
+    const dim3 grid(gx, gy, gz);
+    const int threads = 128;
+    const bool pos64 = position.data_type() == DataType::s64;
+    auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    if (dt == DataType::f16) {
+        __half* cptr = static_cast<__half*>(cache.ptr<void>());
+        const __half* sptr = static_cast<const __half*>(source.ptr<void>());
+        if (pos64) {
+            kv_append_rope_kernel<__half, int64_t><<<grid, threads, 0, stream>>>(
+                cptr, sptr, static_cast<const int64_t*>(position.ptr<void>()),
+                src_b_stride, src_s_stride, capacity, D, heads, source_offset, rp);
+        } else {
+            kv_append_rope_kernel<__half, int32_t><<<grid, threads, 0, stream>>>(
+                cptr, sptr, static_cast<const int32_t*>(position.ptr<void>()),
+                src_b_stride, src_s_stride, capacity, D, heads, source_offset, rp);
+        }
+    } else {
+        float* cptr = static_cast<float*>(cache.ptr<void>());
+        const float* sptr = static_cast<const float*>(source.ptr<void>());
+        if (pos64) {
+            kv_append_rope_kernel<float, int64_t><<<grid, threads, 0, stream>>>(
+                cptr, sptr, static_cast<const int64_t*>(position.ptr<void>()),
+                src_b_stride, src_s_stride, capacity, D, heads, source_offset, rp);
+        } else {
+            kv_append_rope_kernel<float, int32_t><<<grid, threads, 0, stream>>>(
+                cptr, sptr, static_cast<const int32_t*>(position.ptr<void>()),
+                src_b_stride, src_s_stride, capacity, D, heads, source_offset, rp);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+}
+
+}  // namespace
+
+Status kv_cache_append_rope_bshd(TensorView cache, TensorView source,
+                                 TensorView position, TensorView scales,
+                                 const RoPEAttributes& attrs,
+                                 int64_t source_offset, int64_t source_heads,
+                                 int64_t source_head_dim,
+                                 const ComputeContext& ctx)
+{
+    return kv_append_fused_impl(std::move(cache), std::move(source),
+                                std::move(position), std::move(scales), &attrs,
+                                source_offset, source_heads, source_head_dim, ctx);
+}
+
+Status kv_cache_append_source_bshd(TensorView cache, TensorView source,
+                                   TensorView position, TensorView scales,
+                                   int64_t source_offset, int64_t source_heads,
+                                   int64_t source_head_dim,
+                                   const ComputeContext& ctx)
+{
+    return kv_append_fused_impl(std::move(cache), std::move(source),
+                                std::move(position), std::move(scales), nullptr,
+                                source_offset, source_heads, source_head_dim, ctx);
+}
+
+Status rope_qkv_q_bshd(const RoPEAttributes& attrs, TensorView& out_q,
+                       const TensorView& qkv, const TensorView& position_ids,
+                       int64_t source_offset, int64_t heads, int64_t head_dim,
+                       const ComputeContext& ctx)
+{
+    if (ctx.backend != Backend::CUDA) {
+        return Status::unsupported;
+    }
+    if (out_q.rank() != 4 || qkv.rank() != 3 || position_ids.rank() != 1 ||
+        out_q.is_empty() || qkv.is_empty() || position_ids.is_empty()) {
+        return Status::invalid_argument;
+    }
+    const int64_t batch = out_q.shape(0);
+    const int64_t seq = out_q.shape(1);
+    const int64_t D = out_q.shape(3);
+    if (qkv.shape(0) != batch || qkv.shape(1) != seq ||
+        qkv.shape(2) < source_offset + heads * D || out_q.shape(2) != heads ||
+        D != head_dim || D <= 0 || seq <= 0 || heads <= 0 || source_offset < 0 ||
+        position_ids.shape(0) != batch) {
+        return Status::invalid_argument;
+    }
+    if (position_ids.data_type() != DataType::s32 &&
+        position_ids.data_type() != DataType::s64) {
+        return Status::invalid_argument;
+    }
+    const DataType dt = out_q.data_type();
+    if ((dt != DataType::f16 && dt != DataType::f32) || qkv.data_type() != dt) {
+        return Status::unsupported;
+    }
+    if (data_type_size(dt) == 0 || (qkv.pitch() % data_type_size(dt)) != 0) {
+        return Status::invalid_argument;
+    }
+    const int64_t src_s_stride = qkv.row_stride_elems();
+    const int64_t src_b_stride = seq * src_s_stride;
+    const int64_t rotary_dim = attrs.rotary_dim > 0 ? attrs.rotary_dim : D;
+    if (rotary_dim < 2 || rotary_dim > D || (rotary_dim & 1) != 0 ||
+        rotary_dim / 2 > 64 || !attrs.mrope_section_dims.empty() ||
+        attrs.scaling_type == RoPEScalingType::Dynamic) {
+        return Status::unsupported;
+    }
+    const auto sections = backend::plan_rope_sections(attrs, rotary_dim, seq, 0);
+    const auto pairs = backend::build_rope_pair_plans(sections, attrs, rotary_dim / 2);
+    RopeCacheParams rp;
+    rp.half = static_cast<int>(rotary_dim / 2);
+    rp.rotary_dim = static_cast<int>(rotary_dim);
+    rp.interleaved = attrs.interleaved ? 1 : 0;
+    rp.scaling = attrs.scaling_type == RoPEScalingType::Linear
+                     ? 1
+                     : attrs.scaling_type == RoPEScalingType::YaRN
+                           ? 2
+                           : attrs.scaling_type == RoPEScalingType::Llama3 ? 3 : 0;
+    rp.factor = attrs.scaling_factor > 0.0f ? attrs.scaling_factor : 1.0f;
+    rp.magnitude = attrs.scaling_type == RoPEScalingType::YaRN
+                       ? backend::yarn_attention_scale(attrs)
+                       : 1.0f;
+    for (size_t p = 0; p < pairs.size() && p < 64; ++p) {
+        rp.plan[p] = make_float4(pairs[p].ratio, pairs[p].ramp,
+                                 pairs[p].smooth, pairs[p].long_wl ? 1.0f : 0.0f);
+    }
+    if (heads > 65535 || batch > 65535) {
+        return Status::unsupported;
+    }
+    const dim3 grid(static_cast<unsigned>(seq), static_cast<unsigned>(heads),
+                    static_cast<unsigned>(batch));
+    const int threads = 128;
+    const bool pos64 = position_ids.data_type() == DataType::s64;
+    auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+    if (dt == DataType::f16) {
+        __half* optr = static_cast<__half*>(out_q.ptr<void>());
+        const __half* sptr = static_cast<const __half*>(qkv.ptr<void>());
+        if (pos64) {
+            qkv_rope_q_kernel<__half, int64_t><<<grid, threads, 0, stream>>>(
+                optr, sptr, static_cast<const int64_t*>(position_ids.ptr<void>()),
+                src_b_stride, src_s_stride, seq, D, heads, source_offset, rp);
+        } else {
+            qkv_rope_q_kernel<__half, int32_t><<<grid, threads, 0, stream>>>(
+                optr, sptr, static_cast<const int32_t*>(position_ids.ptr<void>()),
+                src_b_stride, src_s_stride, seq, D, heads, source_offset, rp);
+        }
+    } else {
+        float* optr = static_cast<float*>(out_q.ptr<void>());
+        const float* sptr = static_cast<const float*>(qkv.ptr<void>());
+        if (pos64) {
+            qkv_rope_q_kernel<float, int64_t><<<grid, threads, 0, stream>>>(
+                optr, sptr, static_cast<const int64_t*>(position_ids.ptr<void>()),
+                src_b_stride, src_s_stride, seq, D, heads, source_offset, rp);
+        } else {
+            qkv_rope_q_kernel<float, int32_t><<<grid, threads, 0, stream>>>(
+                optr, sptr, static_cast<const int32_t*>(position_ids.ptr<void>()),
+                src_b_stride, src_s_stride, seq, D, heads, source_offset, rp);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
 }
 
 } // namespace nnops

@@ -664,11 +664,11 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
     extern __shared__ __align__(16) unsigned char smem[];
     int8_t* const sA = reinterpret_cast<int8_t*>(smem);
     int8_t* const sB = sA + ST * BM * LD;
-    uint32_t* const sRaw = reinterpret_cast<uint32_t*>(sB + BN * LD);
+    uint32_t* const sRaw = reinterpret_cast<uint32_t*>(sB + ST * BN * LD);
     float* const sASc = reinterpret_cast<float*>(sRaw + kRawStage);
     int32_t* const sASum = reinterpret_cast<int32_t*>(sASc + ST * kASize);
     float* const sBSc = reinterpret_cast<float*>(sASum + ST * kASize);
-    float* const sBMin = sBSc + kBSize;
+    float* const sBMin = sBSc + ST * kBSize;
 
     const GemmParams& gp = q.g;
     const int M = int(gp.m), N = int(gp.n), K = int(gp.k);
@@ -747,8 +747,8 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
         if (gn >= N) {
             // Invalid panel rows are never stored, but zero the scales so no
             // stale NaN can reach a stored tile row.
-            sBSc[bt] = 0.0f;
-            sBMin[bt] = 0.0f;
+            sBSc[stage * kBSize + bt] = 0.0f;
+            sBMin[stage * kBSize + bt] = 0.0f;
             return;
         }
         const int woff = int((int64_t(kt) * kPairBytes & 15) >> 2);
@@ -794,7 +794,7 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                 p2[0] = w[13]; p2[1] = w[14]; p2[2] = w[15]; p2[3] = w[16];
             }
         }
-        int8_t* const dst = sB + row * LD + kb * 32;
+        int8_t* const dst = sB + stage * BN * LD + row * LD + kb * 32;
         if constexpr (FMT == 2) {
             *reinterpret_cast<uint4*>(dst) = make_uint4(p[0], p[1], p[2], p[3]);
             *reinterpret_cast<uint4*>(dst + 16) = make_uint4(p2[0], p2[1], p2[2], p2[3]);
@@ -824,8 +824,10 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             *reinterpret_cast<uint4*>(dst) = lo;
             *reinterpret_cast<uint4*>(dst + 16) = hi;
         }
-        sBSc[bt] = dbits != 0 ? __half2float(__ushort_as_half(dbits)) : 0.0f;
-        sBMin[bt] = (FMT == 1 && mbits != 0) ? __half2float(__ushort_as_half(mbits)) : 0.0f;
+        sBSc[stage * kBSize + bt] =
+            dbits != 0 ? __half2float(__ushort_as_half(dbits)) : 0.0f;
+        sBMin[stage * kBSize + bt] =
+            (FMT == 1 && mbits != 0) ? __half2float(__ushort_as_half(mbits)) : 0.0f;
     };
 
     float accf[MA][NA][4];
@@ -850,12 +852,13 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             load_async(kt + 1, stage ^ 1);
         }
         const int8_t* const sAs = sA + stage * BM * LD;
+        const int8_t* const sBs = sB + stage * BN * LD;
         const int a_row = lane % 16;
         const int a_koff = (lane / 16) * 16;
         const int b_row = lane % 8;
         const int b_koff = ((lane / 8) & 1) * 16;
         const uint32_t sAl = smem_addr_u32(sAs + (warp_m * WM + a_row) * LD + a_koff);
-        const uint32_t sBl = smem_addr_u32(sB + (warp_n * WN + b_row) * LD + b_koff);
+        const uint32_t sBl = smem_addr_u32(sBs + (warp_n * WN + b_row) * LD + b_koff);
 #pragma unroll
         for (int ks = 0; ks < kKC; ++ks) {
             const int kc = ks * 32;
@@ -888,7 +891,7 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
 #pragma unroll
             for (int j = 0; j < NA; ++j) {
                 const int c0 = warp_n * WN + j * 8 + cn;
-                const int at = ks * BN;
+                const int at = stage * kBSize + ks * BN;
                 cw[j][0] = sBSc[at + c0];
                 cw[j][1] = sBSc[at + c0 + 1];
                 mw[j][0] = sBMin[at + c0];
@@ -920,8 +923,10 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             }
         }
         if (kt + 1 < k_tiles) {
+            // Double-buffered sB: decode the next tile into the other stage
+            // while other warps may still be finishing this tile's MMA; one
+            // barrier at the end publishes A and B for the next iteration.
             cp_async_wait_group<0>();
-            __syncthreads();
             decode_stage(kt + 1, stage ^ 1);
             __syncthreads();
         }
@@ -1010,11 +1015,12 @@ bool q4_launch_prefill_i8(const Q4Call& call, cudaStream_t stream)
     constexpr int BM = 64, BN = 128;
     const unsigned num_m = static_cast<unsigned>((M + BM - 1) / BM);
     const unsigned num_n = static_cast<unsigned>((N + BN - 1) / BN);
-    constexpr int kSmemBytes = 34816;
+    // Two B stages (int8 panel + scales/min) plus A, raw and A metadata.
+    constexpr int kSmemBytes = 47104;
     if (fmt == int(DataType::q4_0)) {
-        q4_prefill_i8_kernel<0><<<num_m * num_n, 256, 30720, stream>>>(pre);
+        q4_prefill_i8_kernel<0><<<num_m * num_n, 256, 43008, stream>>>(pre);
     } else if (fmt == int(DataType::q4_1)) {
-        q4_prefill_i8_kernel<1><<<num_m * num_n, 256, 30720, stream>>>(pre);
+        q4_prefill_i8_kernel<1><<<num_m * num_n, 256, 43008, stream>>>(pre);
     } else {
         q4_prefill_i8_kernel<2><<<num_m * num_n, 256, kSmemBytes, stream>>>(pre);
     }

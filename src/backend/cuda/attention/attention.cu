@@ -349,14 +349,99 @@ inline bool launch_i8(AttnParams<T, true> p, cudaStream_t stream)
     return ok;
 }
 
+template <class T>
+bool decode_gqa8_eligible(const AttnParams<T, false>& p)
+{
+    if (!p.causal || p.group != 8 || p.Dqk != 128 || p.Dv != 128 || p.Sq != 1 ||
+        p.B <= 0 || p.B > 65535 || p.Hkv <= 0 || p.Hkv > 65535) {
+        return false;
+    }
+    if (p.quantize_q || p.quantize_pv || p.softcap_on || p.window != 0 ||
+        p.sink_tokens != 0 || p.has_gate || p.has_bias || p.has_keep ||
+        p.Sk_past != 0 || p.pk != nullptr || p.pv != nullptr || p.v_is_k) {
+        return false;
+    }
+    if (p.k == nullptr || p.v == nullptr || p.q == nullptr || p.o == nullptr) {
+        return false;
+    }
+    // Dense rows and cache layout assumptions of the staged chunk loader.
+    if (p.k_s != 128 || p.v_s != 128 || p.q_h != 128 || p.o_h != 128 ||
+        p.q_b != p.H * 128 || p.o_b != p.H * 128 ||
+        p.k_h != p.Sk * 128 || p.k_b != p.Hkv * p.Sk * 128 ||
+        p.v_h != p.Sk * 128 || p.v_b != p.Hkv * p.Sk * 128) {
+        return false;
+    }
+    constexpr uintptr_t kAlign = std::is_same_v<T, float> ? 16u : 8u;
+    const auto aligned = [&](const void* ptr) {
+        return (reinterpret_cast<uintptr_t>(ptr) & (kAlign - 1)) == 0;
+    };
+    return aligned(p.q) && aligned(p.k) && aligned(p.v) && aligned(p.o);
+}
+
+template <class T>
+Status launch_decode_gqa8(const AttnParams<T, false>& p, cudaStream_t stream)
+{
+    const int64_t rows = p.B * p.H;
+    const int64_t blocks_per_split = p.B * p.Hkv;
+    // About five sixths of a wave filled: 16 splits on this 38-SM shape
+    // (2 KV heads) measured best against 8/19/24/32.
+    int64_t splits = (int64_t(device_sm_count_or_one()) * 5 / 6 + blocks_per_split - 1) /
+                     blocks_per_split;
+    splits = std::clamp<int64_t>(splits, 1, kMaxDecodeSplits);
+    splits = std::min<int64_t>(splits, std::max<int64_t>(1, p.Sk / 32));
+    DecodeSplits s;
+    detail::GemmWorkspace ws;
+    if (splits > 1) {
+        ws = detail::gemm_workspace_alloc(split_scratch_bytes(rows, splits, p.Dv), stream);
+        if (ws.ptr == nullptr) {
+            return Status::internal;
+        }
+        char* base = static_cast<char*>(ws.ptr);
+        s.splits = static_cast<int>(splits);
+        s.m = reinterpret_cast<float*>(base);
+        s.l = s.m + rows * splits;
+        s.o = reinterpret_cast<float*>(
+            base + rows * splits * 2 * static_cast<int64_t>(sizeof(float)));
+    }
+    const dim3 grid(static_cast<unsigned>(splits),
+                    static_cast<unsigned>(p.Hkv), static_cast<unsigned>(p.B));
+    attention_decode_gqa8_kernel<T><<<grid, 1024, 0, stream>>>(p, s);
+    if (cudaGetLastError() != cudaSuccess) {
+        detail::gemm_workspace_free(ws, stream);
+        return Status::internal;
+    }
+    if (splits > 1) {
+        DecodeMergeParams<T> mp;
+        mp.B = p.B;
+        mp.H = p.H;
+        mp.Dv = p.Dv;
+        mp.o_b = p.o_b;
+        mp.o_h = p.o_h;
+        mp.g_b = p.g_b;
+        mp.g_h = p.g_h;
+        mp.sink = p.sink;
+        mp.gate = p.gate;
+        mp.o = p.o;
+        mp.gate_act = p.gate_act;
+        mp.has_gate = p.has_gate;
+        const dim3 mgrid(static_cast<unsigned>(p.H), static_cast<unsigned>(p.B));
+        attention_decode_merge_kernel<T>
+            <<<mgrid, kThreads, kMaxDecodeSplits * sizeof(float), stream>>>(mp, s);
+        const bool ok = cudaGetLastError() == cudaSuccess;
+        detail::gemm_workspace_free(ws, stream);
+        return ok ? Status::ok : Status::internal;
+    }
+    return Status::ok;
+}
+
 /// The decode: one block per (head, batch, split) over `splits` spans of the
 /// run. A one-span call finishes in the kernel; more than one writes partials
 /// and a second block-per-(head, batch) kernel merges them.
-template <class T, bool KV8>
-Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
+template <class T, bool KV8, int HB>
+Status launch_decode_hb(const AttnParams<T, KV8>& p, cudaStream_t stream)
 {
     const int64_t rows = p.B * p.H;
-    const int hb = std::max(p.head_batch, 1);
+    constexpr int hb = HB;
     const size_t smem = static_cast<size_t>(decode_smem_bytes(p.Dqk, p.Dv, hb));
     // One output group covers 128 value columns; wider values take the four
     // group form, the narrower the single one. Both are compile-time so the
@@ -364,10 +449,10 @@ Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
     const bool vec = decode_vec_ok(p);
     const bool wide = (p.Dv + 127) / 128 > 1;
     const int resident =
-        vec ? (wide ? resident_blocks(attention_decode_kernel<T, KV8, true, 4>, smem)
-                    : resident_blocks(attention_decode_kernel<T, KV8, true, 1>, smem))
-            : (wide ? resident_blocks(attention_decode_kernel<T, KV8, false, 4>, smem)
-                    : resident_blocks(attention_decode_kernel<T, KV8, false, 1>, smem));
+        vec ? (wide ? resident_blocks(attention_decode_kernel<T, KV8, true, 4, HB>, smem)
+                    : resident_blocks(attention_decode_kernel<T, KV8, true, 1, HB>, smem))
+            : (wide ? resident_blocks(attention_decode_kernel<T, KV8, false, 4, HB>, smem)
+                    : resident_blocks(attention_decode_kernel<T, KV8, false, 1, HB>, smem));
     const int splits = choose_decode_splits(rows / hb, p.Sk, resident);
 
     DecodeSplits s;
@@ -389,14 +474,14 @@ Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
                      static_cast<unsigned>(splits));
     if (vec) {
         if (wide) {
-            attention_decode_kernel<T, KV8, true, 4><<<dgrid, kThreads, smem, stream>>>(p, s);
+            attention_decode_kernel<T, KV8, true, 4, HB><<<dgrid, kThreads, smem, stream>>>(p, s);
         } else {
-            attention_decode_kernel<T, KV8, true, 1><<<dgrid, kThreads, smem, stream>>>(p, s);
+            attention_decode_kernel<T, KV8, true, 1, HB><<<dgrid, kThreads, smem, stream>>>(p, s);
         }
     } else if (wide) {
-        attention_decode_kernel<T, KV8, false, 4><<<dgrid, kThreads, smem, stream>>>(p, s);
+        attention_decode_kernel<T, KV8, false, 4, HB><<<dgrid, kThreads, smem, stream>>>(p, s);
     } else {
-        attention_decode_kernel<T, KV8, false, 1><<<dgrid, kThreads, smem, stream>>>(p, s);
+        attention_decode_kernel<T, KV8, false, 1, HB><<<dgrid, kThreads, smem, stream>>>(p, s);
     }
     if (cudaGetLastError() != cudaSuccess) {
         detail::gemm_workspace_free(ws, stream);
@@ -425,6 +510,22 @@ Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
         return ok ? Status::ok : Status::internal;
     }
     return Status::ok;
+}
+
+template <class T, bool KV8>
+Status launch_decode(const AttnParams<T, KV8>& p, cudaStream_t stream)
+{
+    if constexpr (!KV8) {
+        if (decode_gqa8_eligible<T>(p)) {
+            return launch_decode_gqa8<T>(p, stream);
+        }
+    }
+    switch (std::max(p.head_batch, 1)) {
+    case 2: return launch_decode_hb<T, KV8, 2>(p, stream);
+    case 3: return launch_decode_hb<T, KV8, 3>(p, stream);
+    case 4: return launch_decode_hb<T, KV8, 4>(p, stream);
+    default: return launch_decode_hb<T, KV8, 1>(p, stream);
+    }
 }
 
 // ============================================================

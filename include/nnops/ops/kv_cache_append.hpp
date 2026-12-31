@@ -19,6 +19,7 @@
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
+#include "nnops/ops/rope.hpp"
 
 namespace nnops {
 
@@ -30,5 +31,24 @@ Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
 /// The kernel writes each token row into its head's cache slot directly.
 Status kv_cache_append_bshd(TensorView cache, TensorView fresh, TensorView position,
                             TensorView scales, const ComputeContext& ctx = {});
+
+/// Fused K path: read the key projection from a wider fused-QKV row
+/// (`source` [B, S, width], keys start at `source_offset`, one head every
+/// `source_head_dim`), apply RoPE in place of a separate slice+rope, and write
+/// the rotated rows straight into the BNSH K cache at `position[b] + s`.
+Status kv_cache_append_rope_bshd(TensorView cache, TensorView source,
+                                 TensorView position, TensorView scales,
+                                 const RoPEAttributes& attrs,
+                                 int64_t source_offset, int64_t source_heads,
+                                 int64_t source_head_dim,
+                                 const ComputeContext& ctx = {});
+
+/// Same fused source read without rotation (the V half of fused QKV): copy
+/// the [B,S,heads*D] slice at `source_offset` straight into the BNSH cache.
+Status kv_cache_append_source_bshd(TensorView cache, TensorView source,
+                                   TensorView position, TensorView scales,
+                                   int64_t source_offset, int64_t source_heads,
+                                   int64_t source_head_dim,
+                                   const ComputeContext& ctx = {});
 
 } // namespace nnops

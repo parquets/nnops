@@ -48,6 +48,7 @@
 
 #include "attention_common.cuh"
 #include "detail/bench_knobs.hpp"
+#include <algorithm>
 
 namespace nnops::backend::cuda::attn {
 
@@ -188,7 +189,7 @@ template <class P> inline bool decode_vec_ok(const P& p)
 // The kernel
 // ============================================================
 
-template <class T, bool KV8, bool VEC, int NQ>
+template <class T, bool KV8, bool VEC, int NQ, int HB>
 __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T, KV8> p,
                                                                   DecodeSplits s)
 {
@@ -201,7 +202,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
     const int slot = lane / kLanesPerKey;    // key slot inside the warp
     const int64_t b = blockIdx.y;
     const int64_t sp = blockIdx.z;
-    const int hb = p.head_batch;                  // query heads this block serves
+    constexpr int hb = HB;                        // query heads this block serves
     const int64_t h0 = blockIdx.x * hb;
     const int64_t hkv = h0 / p.group;
 
@@ -241,22 +242,22 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
 
     constexpr int nq = NQ; // four output columns a lane
     const int dv = static_cast<int>(p.Dv);
-    float o[kMaxHeadBatch][kMaxOutGroups][4];
+    float o[HB][NQ][4];
 #pragma unroll
-    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+    for (int hh = 0; hh < HB; ++hh) {
 #pragma unroll
-        for (int i = 0; i < kMaxOutGroups; ++i) {
+        for (int i = 0; i < NQ; ++i) {
             o[hh][i][0] = 0.0f;
             o[hh][i][1] = 0.0f;
             o[hh][i][2] = 0.0f;
             o[hh][i][3] = 0.0f;
         }
     }
-    float m_w[kMaxHeadBatch];
-    float l_w[kMaxHeadBatch];
-    float pv[kMaxHeadBatch];
+    float m_w[HB];
+    float l_w[HB];
+    float pv[HB];
 #pragma unroll
-    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+    for (int hh = 0; hh < HB; ++hh) {
         m_w[hh] = kNegInf;
         l_w[hh] = 0.0f;
         pv[hh] = 0.0f;
@@ -269,12 +270,12 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
         // One key per lane group, read straight from global and dotted against
         // every head of the block. A lane reads its quarter as 4-wide loads, so
         // the round leaves eight of them in flight.
-        float a0[kMaxHeadBatch];
-        float a1[kMaxHeadBatch];
-        float a2[kMaxHeadBatch];
-        float a3[kMaxHeadBatch];
+        float a0[HB];
+        float a1[HB];
+        float a2[HB];
+        float a3[HB];
 #pragma unroll
-        for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+        for (int hh = 0; hh < HB; ++hh) {
             a0[hh] = 0.0f;
             a1[hh] = 0.0f;
             a2[hh] = 0.0f;
@@ -296,7 +297,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                             const int d = ch << 2;
                             const float4 k4 = load_kv4<KVT>(row + d);
 #pragma unroll
-                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                            for (int hh = 0; hh < HB; ++hh) {
                                 if (hh >= hb) {
                                     continue;
                                 }
@@ -313,7 +314,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                         for (; d + 4 <= d1; d += 4) {
                             const float4 k4 = load_kv4<KVT>(row + d);
 #pragma unroll
-                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                            for (int hh = 0; hh < HB; ++hh) {
                                 if (hh >= hb) {
                                     continue;
                                 }
@@ -328,7 +329,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                         for (; d < d1; ++d) {
                             const float ke = kv_elem<AttnParams<T, KV8>>(row + d);
 #pragma unroll
-                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                            for (int hh = 0; hh < HB; ++hh) {
                                 if (hh >= hb) {
                                     continue;
                                 }
@@ -340,7 +341,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                     for (int d = d0; d < d1; ++d) {
                         const float ke = kv_elem<AttnParams<T, KV8>>(row + d);
 #pragma unroll
-                        for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                        for (int hh = 0; hh < HB; ++hh) {
                             if (hh >= hb) {
                                 continue;
                             }
@@ -354,9 +355,9 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
         // Fold the group, adjust each head's score, and run the round's online
         // softmax per head. Every lane runs the shuffles, so a partial round is
         // still a legal warp-wide exchange.
-        float sc[kMaxHeadBatch];
+        float sc[HB];
 #pragma unroll
-        for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+        for (int hh = 0; hh < HB; ++hh) {
             sc[hh] = kNegInf;
             if (hh >= hb) {
                 continue;
@@ -391,7 +392,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
         }
 
 #pragma unroll
-        for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+        for (int hh = 0; hh < HB; ++hh) {
             if (hh >= hb) {
                 continue;
             }
@@ -411,7 +412,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
             l_w[hh] = l_w[hh] * rs + sum;
             pv[hh] = p_own;
 #pragma unroll
-            for (int i = 0; i < kMaxOutGroups; ++i) {
+            for (int i = 0; i < NQ; ++i) {
                 o[hh][i][0] *= rs;
                 o[hh][i][1] *= rs;
                 o[hh][i][2] *= rs;
@@ -432,9 +433,9 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                     const int d = 4 * lane + 128 * i;
                     const bool wide = (d + 4 <= dv);
                     const bool tail = (!wide && d < dv);
-                    float4 a[kMaxHeadBatch];
+                    float4 a[HB];
 #pragma unroll
-                    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                    for (int hh = 0; hh < HB; ++hh) {
                         a[hh] = make_float4(o[hh][i][0], o[hh][i][1], o[hh][i][2], o[hh][i][3]);
                     }
                     // The probability broadcasts stay outside the column test:
@@ -443,15 +444,15 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
 #pragma unroll
                     for (int t = 0; t < kKeysPerWarp; ++t) {
                         const int src = t * kLanesPerKey;
-                        float pt[kMaxHeadBatch];
+                        float pt[HB];
 #pragma unroll
-                        for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                        for (int hh = 0; hh < HB; ++hh) {
                             pt[hh] = __shfl_sync(0xffffffffu, pv[hh], src);
                         }
                         if (wide) {
                             const float4 v4 = load_kv4<KVT>(vp[t] + d);
 #pragma unroll
-                            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                            for (int hh = 0; hh < HB; ++hh) {
                                 if (hh < hb) {
                                     a[hh].x += pt[hh] * v4.x;
                                     a[hh].y += pt[hh] * v4.y;
@@ -463,7 +464,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                             for (int e = 0; d + e < dv && e < 4; ++e) {
                                 const float ve = kv_elem<AttnParams<T, KV8>>(vp[t] + d + e);
 #pragma unroll
-                                for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                                for (int hh = 0; hh < HB; ++hh) {
                                     if (hh < hb) {
                                         o[hh][i][e] += pt[hh] * ve;
                                     }
@@ -472,7 +473,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                         }
                     }
 #pragma unroll
-                    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                    for (int hh = 0; hh < HB; ++hh) {
                         if (!wide) {
                             continue;
                         }
@@ -489,10 +490,10 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
         // aligned for a 4-wide load.
         for (int t = 0; t < kKeysPerWarp; ++t) {
             const int64_t jj = jb + t;
-            float pt[kMaxHeadBatch];
+            float pt[HB];
             const int src = t * kLanesPerKey;
 #pragma unroll
-            for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+            for (int hh = 0; hh < HB; ++hh) {
                 pt[hh] = __shfl_sync(0xffffffffu, pv[hh], src);
             }
             if (jj >= j_end) {
@@ -505,7 +506,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
             if constexpr (KV8) {
                 const float vs = kv_scale_at(p.vscale, p.vscale_per_token, b, hkv, jj, p.Hkv, p.Sk);
 #pragma unroll
-                for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                for (int hh = 0; hh < HB; ++hh) {
                     pt[hh] *= vs;
                 }
             }
@@ -515,7 +516,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
                 for (int e = 0; d + e < dv && e < 4; ++e) {
                     const float ve = kv_elem<AttnParams<T, KV8>>(vrow + d + e);
 #pragma unroll
-                    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+                    for (int hh = 0; hh < HB; ++hh) {
                         if (hh < hb) {
                             o[hh][i][e] += pt[hh] * ve;
                         }
@@ -527,7 +528,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
 
     // ---- publish this warp's partials, then fold the block's ----
 #pragma unroll
-    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+    for (int hh = 0; hh < HB; ++hh) {
         if (hh >= hb) {
             continue;
         }
@@ -547,7 +548,7 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
 
     const bool single = (s.splits == 1);
 #pragma unroll
-    for (int hh = 0; hh < kMaxHeadBatch; ++hh) {
+    for (int hh = 0; hh < HB; ++hh) {
         if (hh >= hb) {
             continue;
         }
@@ -616,6 +617,174 @@ __global__ void __launch_bounds__(kThreads) attention_decode_kernel(AttnParams<T
             }
         }
     }
+}
+
+// ============================================================
+// GQA-8 specialized decode: one warp per query head, block stages K/V
+// ============================================================
+//
+// Qwen-class decode shapes (G = H/H_kv == 8, head_dim 128, fp cache). Eight
+// warps of a block each own one query head sharing the same KV head; the K/V
+// rows of a key chunk are staged once in shared and every warp dots all its
+// keys from there. Unlike the general kernel this avoids re-reading each KV
+// row for every query-head subset and keeps the per-key work in a tight
+// register loop: one float4 Q per lane, five shuffle steps per score, and a
+// four-float output accumulator.
+
+template <class T>
+__global__ __launch_bounds__(1024) void attention_decode_gqa8_kernel(
+    AttnParams<T, false> p, DecodeSplits s)
+{
+    constexpr int kParts = 4;          // warps per query head (split the block span)
+    constexpr int kHeads = 8;          // query heads sharing one KV head
+    constexpr int kThreads = 1024;
+    constexpr int kWarps = kThreads / 32; // 32 = kHeads * kParts
+    constexpr int kD = 128;
+    constexpr int kChunk = 16;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int head = warp & (kHeads - 1);
+    const int part = warp >> 3;        // 0..3
+    const int64_t sp = blockIdx.x;
+    const int64_t hkv = blockIdx.y;
+    const int64_t b = blockIdx.z;
+
+    const int64_t run = run_length(p.run_ptr, b, p.Sk, p.run_plus_one);
+    const int64_t pos0 = p.pos_ids != nullptr ? p.pos_ids[b] : p.position_offset;
+    const int64_t q0 = attention_q0(pos0, run, p.Sq);
+    const int64_t hi = attention_causal_limit(true, q0, 0, run);
+    const int64_t so = s.splits;
+    const int64_t span = (hi + so - 1) / so;
+    const int64_t j_lo = sp * span;
+    const int64_t j_end = std::min(hi, j_lo + span);
+
+    const int64_t h = hkv * kHeads + head;
+    const T* const qrow = p.q + b * p.q_b + h * p.q_h;
+    const float4 qv = load_kv4<T>(qrow + 4 * lane);
+    const float scale = p.scale;
+
+    // K/V staging (2 * 16 * 128 floats) is reused for the per-head partials
+    // (4 parts * 8 heads * 128 floats + 2 * 4 * 8 m/l) after the key loop.
+    __shared__ float sBuf[2 * kChunk * kD + kParts * kHeads * 2];
+    float* const sK = sBuf;
+    float* const sV = sBuf + kChunk * kD;
+    constexpr int kOOffset = 0;
+    float* const sO = sBuf + kOOffset;                 // [part][head][D]
+    float* const sM = sBuf + kParts * kHeads * kD;     // [part][head]
+    float* const sL = sM + kParts * kHeads;
+
+    float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m = kNegInf;
+    float l = 0.0f;
+
+    for (int64_t base = j_lo; base < j_end; base += kChunk) {
+        const int cnt = static_cast<int>(std::min<int64_t>(kChunk, j_end - base));
+        // Warps 0..15 stage the K rows, warps 16..31 the V rows.
+        const int row = warp & (kChunk - 1);
+        const bool is_v = warp >= kChunk;
+        if (row < cnt) {
+            const int64_t j = base + row;
+            const T* const src = is_v ? v_row(p, b, hkv, j) : k_row(p, b, hkv, j);
+            const float4 f = src != nullptr ? load_kv4<T>(src + 4 * lane)
+                                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<float4*>(&(is_v ? sV : sK)[row * kD + 4 * lane]) = f;
+        }
+        __syncthreads();
+        const int r0 = part * (kChunk / kParts);
+        const int r1 = std::min(cnt, r0 + kChunk / kParts);
+        for (int r = r0; r < r1; ++r) {
+            const float4 k4 = *reinterpret_cast<const float4*>(&sK[r * kD + 4 * lane]);
+            float dot = qv.x * k4.x + qv.y * k4.y + qv.z * k4.z + qv.w * k4.w;
+            dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            const float sc = dot * scale;
+            const float4 v4 = *reinterpret_cast<const float4*>(&sV[r * kD + 4 * lane]);
+            if (sc > m) {
+                const float alpha = (m == kNegInf) ? 0.0f : __expf(m - sc);
+                m = sc;
+                l = l * alpha + 1.0f;
+                ov.x = ov.x * alpha + v4.x;
+                ov.y = ov.y * alpha + v4.y;
+                ov.z = ov.z * alpha + v4.z;
+                ov.w = ov.w * alpha + v4.w;
+            } else {
+                const float pv = __expf(sc - m);
+                l += pv;
+                ov.x = ov.x + pv * v4.x;
+                ov.y = ov.y + pv * v4.y;
+                ov.z = ov.z + pv * v4.z;
+                ov.w = ov.w + pv * v4.w;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Publish this partition's partial state, then merge the four partitions
+    // for each head in the first eight warps.
+    *reinterpret_cast<float4*>(&sO[(part * kHeads + head) * kD + 4 * lane]) = ov;
+    if (lane == 0) {
+        sM[part * kHeads + head] = m;
+        sL[part * kHeads + head] = l;
+    }
+    __syncthreads();
+    if (head != warp || warp >= kHeads) {
+        return;
+    }
+    // warp 0..7: one per head
+    const int idx0 = head;
+    float mm = kNegInf;
+#pragma unroll
+    for (int pt = 0; pt < kParts; ++pt) {
+        mm = fmaxf(mm, sM[pt * kHeads + idx0]);
+    }
+    float wgt[kParts];
+    float lsum = 0.0f;
+#pragma unroll
+    for (int pt = 0; pt < kParts; ++pt) {
+        const float mp = sM[pt * kHeads + idx0];
+        wgt[pt] = (mm == kNegInf) ? 0.0f : __expf(mp - mm);
+        lsum += wgt[pt] * sL[pt * kHeads + idx0];
+    }
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int pt = 0; pt < kParts; ++pt) {
+        const float4 op = *reinterpret_cast<const float4*>(
+            &sO[(pt * kHeads + idx0) * kD + 4 * lane]);
+        const float w = wgt[pt];
+        out.x += w * op.x;
+        out.y += w * op.y;
+        out.z += w * op.z;
+        out.w += w * op.w;
+    }
+
+    if (so == 1) {
+        const float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
+        const float4 res = make_float4(out.x * inv, out.y * inv, out.z * inv, out.w * inv);
+        T* const orow = p.o + b * p.o_b + h * p.o_h;
+        if constexpr (std::is_same_v<T, float>) {
+            *reinterpret_cast<float4*>(orow + 4 * lane) = res;
+        } else {
+            const __half2 a = __floats2half2_rn(res.x, res.y);
+            const __half2 c = __floats2half2_rn(res.z, res.w);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const unsigned*>(&a);
+            packed.y = *reinterpret_cast<const unsigned*>(&c);
+            *reinterpret_cast<uint2*>(orow + 4 * lane) = packed;
+        }
+        return;
+    }
+
+    const int64_t ml_index = (b * p.H + h) * so + sp;
+    if (lane == 0) {
+        s.m[ml_index] = mm;
+        s.l[ml_index] = lsum;
+    }
+    float* const op = s.o + ((sp * p.B + b) * p.H + h) * p.Dv;
+    *reinterpret_cast<float4*>(op + 4 * lane) = out;
 }
 
 // ============================================================

@@ -876,6 +876,46 @@ inline int block_for(int64_t size)
     return b;
 }
 
+template <class T>
+__global__ void norm_rms_1row_kernel(const T* __restrict__ x,
+                                     const T* __restrict__ scale,
+                                     T* __restrict__ y, int n, float eps,
+                                     bool one_plus)
+{
+    constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int base = tid * VEC;
+    float v[VEC];
+    load_channels<T, VEC>(x + base, v);
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VEC; ++k) {
+        ss += v[k] * v[k];
+    }
+    ss = warp_reduce_sum(ss);
+    __shared__ float red[32];
+    if (lane == 0) {
+        red[warp] = ss;
+    }
+    __syncthreads();
+    const int nwarps = (int(blockDim.x) + 31) / 32;
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) {
+        total += red[w];
+    }
+    const float inv = rsqrtf(total / static_cast<float>(n) + eps);
+    const float one = one_plus ? 1.0f : 0.0f;
+    float sv[VEC];
+    load_channels<T, VEC>(scale + base, sv);
+#pragma unroll
+    for (int k = 0; k < VEC; ++k) {
+        v[k] = v[k] * inv * (sv[k] + one);
+    }
+    store_channels<T, VEC>(y + base, v);
+}
+
 template <class T, bool HasMean, bool HasScale, bool HasBias, bool HasRes>
 void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const T* gate, T* y,
                  const RowWalk& w, float eps, EpilogueActivateType gate_act, bool scale_scalar,
@@ -886,6 +926,28 @@ void launch_rows(const T* x, const T* scale, const T* bias, const T* res, const 
     const bool flat = w.post.n == 0 && w.post.flat_step == 1 && w.out_post.n == 0 &&
                       w.out_post.flat_step == 1 &&
                       (!HasRes || (w.res_post.n == 0 && w.res_post.flat_step == 1));
+    if constexpr (HasScale && !HasMean) {
+        constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+        const auto align16 = [](const void* p) {
+            return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+        };
+        const bool ep_plain = ep.type == EpilogueActivateType::None &&
+                              ep.quant == EpilogueQuantType::None &&
+                              ep.min_clip == -std::numeric_limits<float>::infinity() &&
+                              ep.max_clip == std::numeric_limits<float>::infinity() &&
+                              !(ep.qdq.scale > 0.0f);
+        if (w.rows == 1 && flat && gate == nullptr && !HasBias && !HasRes &&
+            !add_to && ep_plain && scale != nullptr && !scale_scalar &&
+            align16(x) && align16(scale) && align16(y) &&
+            (w.size % VEC) == 0) {
+            const int64_t threads = w.size / VEC;
+            if (threads >= 32 && threads <= 1024 && (threads % 32) == 0) {
+                norm_rms_1row_kernel<T><<<1, static_cast<int>(threads), 0, stream>>>(
+                    x, scale, y, static_cast<int>(w.size), eps, one_plus);
+                return;
+            }
+        }
+    }
     const int64_t warp_row_bytes = w.size * static_cast<int64_t>(sizeof(float));
     // Four staged rows have to fit the block's shared budget: with fewer the
     // block is too small to fill the machine, and the block-per-row kernel (a
