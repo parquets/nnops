@@ -50,6 +50,152 @@ template <> __device__ __forceinline__ void q6k_store_elem<float>(float* p, floa
     *p = v;
 }
 
+/// Quantize one activation row to q8 per 32-value block: q[K] int8, d[K/32]
+/// f32 scales. One warp per block; the workspace is stream-ordered.
+template <class Elem>
+__global__ __launch_bounds__(128) void q6k_quantize_x_kernel(
+    const Elem* __restrict__ x, int64_t nb, int8_t* __restrict__ q,
+    float* __restrict__ d)
+{
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int64_t b = int64_t(blockIdx.x) * 4 + warp;
+    if (b >= nb) {
+        return;
+    }
+    const float xv = q6k_load_elem<Elem>(x + b * 32 + lane);
+    float amax = fabsf(xv);
+    const bool bad = !isfinite(xv);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    if (__any_sync(0xffffffffu, bad) || !(amax > 0.0f)) {
+        q[b * 32 + lane] = 0;
+        if (lane == 0) {
+            d[b] = 0.0f;
+        }
+        return;
+    }
+    const float inv = 127.0f / amax;
+    float qf = rintf(xv * inv);
+    qf = fmaxf(-127.0f, fminf(127.0f, qf));
+    q[b * 32 + lane] = static_cast<int8_t>(int(qf));
+    if (lane == 0) {
+        d[b] = amax / 127.0f;
+    }
+}
+
+__device__ __forceinline__ uint32_t q6k_ld32(const uint8_t* p)
+{
+    return uint32_t(*reinterpret_cast<const uint16_t*>(p)) |
+           (uint32_t(*reinterpret_cast<const uint16_t*>(p + 2)) << 16);
+}
+
+__device__ __forceinline__ uint32_t q6k_pack4(uint32_t ql, uint32_t qh,
+                                               bool high_nibble, int qh_shift)
+{
+    const uint32_t mask = 0x0F0F0F0Fu;
+    const uint32_t nib = high_nibble ? ((ql >> 4) & mask) : (ql & mask);
+    const uint32_t top = ((qh >> qh_shift) & 0x03030303u) << 4;
+    // q - 32 folds into a byte-wise subtract, giving signed int8 bytes.
+    return __vsub4(nib | top, 0x20202020u);
+}
+
+/// MMVQ-style Q6_K GEMV for one activation row: two output columns per CTA,
+/// 64 threads per column. Each Q6_K block (256 values, 210 bytes) is split
+/// across 8 threads: four threads per 128-value half, each owning 32 values
+/// (eight from each of the four 6-bit groups). A thread reads its ql/qh bytes
+/// straight from global memory, packs each 8-value group into two signed int8
+/// words with one byte-wise subtract, and feeds __dp4a with the q8 activation.
+template <class Elem>
+__global__ __launch_bounds__(128) void q6k_mmvq_kernel(
+    const int8_t* __restrict__ qx, const float* __restrict__ da,
+    const uint8_t* __restrict__ w, int64_t w_row_bytes, int64_t N, int64_t K,
+    Elem* __restrict__ out, int64_t ldc, const Elem* __restrict__ bias,
+    const Elem* __restrict__ residual, int64_t ldr, GemmEpilogue epi)
+{
+    const int tid = int(threadIdx.x);
+    const int row_sub = tid >> 6;
+    const int ltid = tid & 63;
+    const int64_t n = int64_t(blockIdx.x) * 2 + row_sub;
+    const int64_t nb256 = K >> 8;
+    float tmp = 0.0f;
+    if (n < N) {
+        const uint8_t* const row = w + n * w_row_bytes;
+        const uint32_t* const qxu = reinterpret_cast<const uint32_t*>(qx);
+        for (int64_t u = ltid; u < nb256 * 8; u += 64) {
+            const int64_t b = u >> 3;
+            const int sub = int(u & 7);
+            const int half = sub >> 2;
+            const int j = sub & 3;
+            const uint8_t* const blk = row + b * kQ6KBlockBytes;
+            const uint8_t* const ql = blk + half * 64;
+            const int l = j * 8;
+            const uint8_t* const qla = ql + l;
+            const uint8_t* const qlb = ql + 32 + l;
+            const uint8_t* const qhp = blk + 128 + half * 32 + l;
+            const uint32_t qa0 = q6k_ld32(qla);
+            const uint32_t qa1 = q6k_ld32(qla + 4);
+            const uint32_t qb0 = q6k_ld32(qlb);
+            const uint32_t qb1 = q6k_ld32(qlb + 4);
+            const uint32_t qh0 = q6k_ld32(qhp);
+            const uint32_t qh1 = q6k_ld32(qhp + 4);
+            const uint16_t dbits = *reinterpret_cast<const uint16_t*>(blk + 208);
+            const float dw = __half2float(__ushort_as_half(dbits));
+            const int8_t* const sc =
+                reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+            const int is = j >> 1;
+            const int64_t ab = b * 8 + half * 4;
+            const uint32_t* const act =
+                qxu + ((ab * 32 + l) >> 2);
+
+            // Group q1: qlA low nibble, qh bits 0-1, values l..l+7.
+            int32_t sum = __dp4a(int(q6k_pack4(qa0, qh0, false, 0)),
+                                 int(act[0]), 0);
+            sum = __dp4a(int(q6k_pack4(qa1, qh1, false, 0)), int(act[1]), sum);
+            tmp += float(sum) * (dw * float(sc[is]) * da[ab]);
+            // Group q2: qlB low nibble, qh bits 2-3, values l+32..l+39.
+            sum = __dp4a(int(q6k_pack4(qb0, qh0, false, 2)), int(act[8]), 0);
+            sum = __dp4a(int(q6k_pack4(qb1, qh1, false, 2)), int(act[9]), sum);
+            tmp += float(sum) * (dw * float(sc[is + 2]) * da[ab + 1]);
+            // Group q3: qlA high nibble, qh bits 4-5, values l+64..l+71.
+            sum = __dp4a(int(q6k_pack4(qa0, qh0, true, 4)), int(act[16]), 0);
+            sum = __dp4a(int(q6k_pack4(qa1, qh1, true, 4)), int(act[17]), sum);
+            tmp += float(sum) * (dw * float(sc[is + 4]) * da[ab + 2]);
+            // Group q4: qlB high nibble, qh bits 6-7, values l+96..l+103.
+            sum = __dp4a(int(q6k_pack4(qb0, qh0, true, 6)), int(act[24]), 0);
+            sum = __dp4a(int(q6k_pack4(qb1, qh1, true, 6)), int(act[25]), sum);
+            tmp += float(sum) * (dw * float(sc[is + 6]) * da[ab + 3]);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tmp += __shfl_down_sync(0xffffffffu, tmp, off);
+    }
+    __shared__ float warp_sum[4];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        warp_sum[warp] = tmp;
+    }
+    __syncthreads();
+    if (ltid != 0 || n >= N) {
+        return;
+    }
+    const int wb = row_sub * 2;
+    float v = warp_sum[wb] + warp_sum[wb + 1];
+    if (bias != nullptr) {
+        v += q6k_load_elem<Elem>(bias + n);
+    }
+    v = gemm_finish_epilogue(epi.qdq, epi.type, epi.ep_alpha, epi.ep_beta,
+                             epi.min_clip, epi.max_clip, v);
+    if (residual != nullptr) {
+        v += q6k_load_elem<Elem>(residual + n);
+    }
+    q6k_store_elem<Elem>(out + n, v);
+}
+
 template <class Elem>
 __global__ __launch_bounds__(kQ6KThreads) void q6k_gemv_kernel(
     const Elem* __restrict__ x, int64_t lda, const uint8_t* __restrict__ w,
@@ -222,6 +368,37 @@ Status q6k_gemm_route(const TensorView& a, const TensorView& b, TensorView& c,
     const void* bias_p = bias != nullptr ? bias->ptr<void>() : nullptr;
     const void* res_p = residual != nullptr ? residual->ptr<void>() : nullptr;
     const int64_t ldr = residual != nullptr ? residual->row_stride_elems() : 0;
+    if (rows == 1 && K % 32 == 0) {
+        const int64_t nb32 = K >> 5;
+        const detail::GemmWorkspace ws =
+            detail::gemm_workspace_alloc(K + nb32 * int64_t(sizeof(float)), stream);
+        if (ws.ptr == nullptr) {
+            return Status::out_of_memory;
+        }
+        int8_t* qx = static_cast<int8_t*>(ws.ptr);
+        float* da = reinterpret_cast<float*>(qx + K);
+        const dim3 qgrid(static_cast<unsigned>((nb32 + 3) / 4), 1, 1);
+        const dim3 vgrid(static_cast<unsigned>((N + 1) / 2), 1, 1);
+        if (dt == DataType::f16) {
+            q6k_quantize_x_kernel<__half><<<qgrid, 128, 0, stream>>>(
+                static_cast<const __half*>(a.ptr<void>()), nb32, qx, da);
+            q6k_mmvq_kernel<__half><<<vgrid, 128, 0, stream>>>(
+                qx, da, static_cast<const uint8_t*>(b.ptr<void>()), w_row_bytes,
+                N, K, static_cast<__half*>(c.ptr<void>()), c.row_stride_elems(),
+                static_cast<const __half*>(bias_p),
+                static_cast<const __half*>(res_p), ldr, ge);
+        } else {
+            q6k_quantize_x_kernel<float><<<qgrid, 128, 0, stream>>>(
+                static_cast<const float*>(a.ptr<void>()), nb32, qx, da);
+            q6k_mmvq_kernel<float><<<vgrid, 128, 0, stream>>>(
+                qx, da, static_cast<const uint8_t*>(b.ptr<void>()), w_row_bytes,
+                N, K, static_cast<float*>(c.ptr<void>()), c.row_stride_elems(),
+                static_cast<const float*>(bias_p),
+                static_cast<const float*>(res_p), ldr, ge);
+        }
+        detail::gemm_workspace_free(ws, stream);
+        return cuda_launch_status();
+    }
     const dim3 grid(
         static_cast<unsigned>((N + kQ6KWarps * kQ6KRows - 1) /
                               (kQ6KWarps * kQ6KRows)),
