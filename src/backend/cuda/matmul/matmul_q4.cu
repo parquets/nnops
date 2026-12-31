@@ -578,7 +578,7 @@ struct Q4PreParams {
     int64_t b_row_blocks = 0;
 };
 
-template <class Elem>
+template <class Elem, bool NeedSum>
 __global__ __launch_bounds__(256) void q4_quantize_a_kernel(
     const Elem* __restrict__ A, int64_t lda, int64_t M, int64_t K,
     int8_t* __restrict__ q, float* __restrict__ sc, int32_t* __restrict__ sum)
@@ -616,7 +616,9 @@ __global__ __launch_bounds__(256) void q4_quantize_a_kernel(
         *reinterpret_cast<uint4*>(dst) = zero;
         *reinterpret_cast<uint4*>(dst + 16) = zero;
         sc[w] = 0.0f;
-        sum[w] = 0;
+        if constexpr (NeedSum) {
+            sum[w] = 0;
+        }
         return;
     }
     const float inv = 127.0f / amax;
@@ -630,7 +632,9 @@ __global__ __launch_bounds__(256) void q4_quantize_a_kernel(
             float v = rintf(q4w_half_to_float(buf.e[4 * g + t]) * inv);
             v = fmaxf(-127.0f, fminf(127.0f, v));
             const int qi = int(v);
-            total += qi;
+            if constexpr (NeedSum) {
+                total += qi;
+            }
             word |= (uint32_t(uint8_t(int8_t(qi))) << (8 * t));
         }
         outw[g] = word;
@@ -638,7 +642,9 @@ __global__ __launch_bounds__(256) void q4_quantize_a_kernel(
     *reinterpret_cast<uint4*>(dst) = make_uint4(outw[0], outw[1], outw[2], outw[3]);
     *reinterpret_cast<uint4*>(dst + 16) = make_uint4(outw[4], outw[5], outw[6], outw[7]);
     sc[w] = amax / 127.0f;
-    sum[w] = total;
+    if constexpr (NeedSum) {
+        sum[w] = total;
+    }
 }
 
 template <int FMT>
@@ -651,7 +657,6 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
     constexpr int kASize = kKC * BM; // 128
     constexpr int kBSize = kKC * BN; // 256
     constexpr int kBlockBytes = FMT == 0 ? 18 : (FMT == 1 ? 20 : 34);
-    constexpr int kRW = (2 * kBlockBytes) / 4; // raw words per row pair
     constexpr int kPairBytes = 2 * kBlockBytes;
     constexpr int kVecs = FMT == 0 ? 3 : (FMT == 1 ? 3 : 5);
     constexpr int kRawWords = kVecs * 4;       // aligned raw words per row
@@ -705,10 +710,14 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             const int at = (stage * kKC + kb) * BM + row;
             if (gm < M) {
                 cp_async_ca_4B(&sASc[at], &q.asc[int64_t(gm) * nb + nb0 + kb]);
-                cp_async_ca_4B(&sASum[at], &q.asum[int64_t(gm) * nb + nb0 + kb]);
+                if constexpr (FMT == 1) {
+                    cp_async_ca_4B(&sASum[at], &q.asum[int64_t(gm) * nb + nb0 + kb]);
+                }
             } else {
                 sASc[at] = 0.0f;
-                sASum[at] = 0;
+                if constexpr (FMT == 1) {
+                    sASum[at] = 0;
+                }
             }
         }
         uint32_t* const raw = sRaw;
@@ -791,14 +800,27 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             *reinterpret_cast<uint4*>(dst + 16) = make_uint4(p2[0], p2[1], p2[2], p2[3]);
         } else {
             uint4 lo, hi;
-            lo.x = p[0] & 0x0F0F0F0Fu;
-            lo.y = p[1] & 0x0F0F0F0Fu;
-            lo.z = p[2] & 0x0F0F0F0Fu;
-            lo.w = p[3] & 0x0F0F0F0Fu;
-            hi.x = (p[0] >> 4) & 0x0F0F0F0Fu;
-            hi.y = (p[1] >> 4) & 0x0F0F0F0Fu;
-            hi.z = (p[2] >> 4) & 0x0F0F0F0Fu;
-            hi.w = (p[3] >> 4) & 0x0F0F0F0Fu;
+            if constexpr (FMT == 0) {
+                // Store signed (q - 8) bytes: the MMA result is then the true
+                // dot product and needs no activation-sum correction.
+                lo.x = __vsub4(p[0] & 0x0F0F0F0Fu, 0x08080808u);
+                lo.y = __vsub4(p[1] & 0x0F0F0F0Fu, 0x08080808u);
+                lo.z = __vsub4(p[2] & 0x0F0F0F0Fu, 0x08080808u);
+                lo.w = __vsub4(p[3] & 0x0F0F0F0Fu, 0x08080808u);
+                hi.x = __vsub4((p[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                hi.y = __vsub4((p[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                hi.z = __vsub4((p[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                hi.w = __vsub4((p[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+            } else {
+                lo.x = p[0] & 0x0F0F0F0Fu;
+                lo.y = p[1] & 0x0F0F0F0Fu;
+                lo.z = p[2] & 0x0F0F0F0Fu;
+                lo.w = p[3] & 0x0F0F0F0Fu;
+                hi.x = (p[0] >> 4) & 0x0F0F0F0Fu;
+                hi.y = (p[1] >> 4) & 0x0F0F0F0Fu;
+                hi.z = (p[2] >> 4) & 0x0F0F0F0Fu;
+                hi.w = (p[3] >> 4) & 0x0F0F0F0Fu;
+            }
             *reinterpret_cast<uint4*>(dst) = lo;
             *reinterpret_cast<uint4*>(dst + 16) = hi;
         }
@@ -850,17 +872,16 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             }
             float ar[MA][2];
             int32_t as[MA][2];
-            float corr[MA][2];
 #pragma unroll
             for (int i = 0; i < MA; ++i) {
                 const int r0 = warp_m * WM + i * 16 + cm;
                 const int at = (stage * kKC + ks) * BM;
                 ar[i][0] = sASc[at + r0];
                 ar[i][1] = sASc[at + r0 + 8];
-                as[i][0] = sASum[at + r0];
-                as[i][1] = sASum[at + r0 + 8];
-                corr[i][0] = -8.0f * ar[i][0] * float(as[i][0]);
-                corr[i][1] = -8.0f * ar[i][1] * float(as[i][1]);
+                if constexpr (FMT == 1) {
+                    as[i][0] = sASum[at + r0];
+                    as[i][1] = sASum[at + r0 + 8];
+                }
             }
             float cw[NA][2];
             float mw[NA][2];
@@ -885,8 +906,7 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                         const int cs = l & 1;
                         if constexpr (FMT == 0) {
                             accf[i][j][l] =
-                                fmaf(fmaf(float(raw[l]), ar[i][rs], corr[i][rs]),
-                                     cw[j][cs], accf[i][j][l]);
+                                fmaf(float(raw[l]) * ar[i][rs], cw[j][cs], accf[i][j][l]);
                         } else if constexpr (FMT == 1) {
                             const float t = fmaf(float(raw[l]), cw[j][cs],
                                                  mw[j][cs] * float(as[i][rs]));
@@ -959,7 +979,8 @@ bool q4_launch_prefill_i8(const Q4Call& call, cudaStream_t stream)
     const int64_t nb = K >> 5;
     const int64_t q_bytes = M * K;
     const int64_t sc_bytes = M * nb * int64_t(sizeof(float));
-    const int64_t sum_bytes = M * nb * int64_t(sizeof(int32_t));
+    const bool need_sum = fmt == int(DataType::q4_1);
+    const int64_t sum_bytes = need_sum ? M * nb * int64_t(sizeof(int32_t)) : 0;
     const detail::GemmWorkspace ws =
         detail::gemm_workspace_alloc(q_bytes + sc_bytes + sum_bytes, stream);
     if (ws.ptr == nullptr) {
@@ -968,11 +989,18 @@ bool q4_launch_prefill_i8(const Q4Call& call, cudaStream_t stream)
     char* base = static_cast<char*>(ws.ptr);
     int8_t* aq = reinterpret_cast<int8_t*>(base);
     float* asc = reinterpret_cast<float*>(base + q_bytes);
-    int32_t* asum = reinterpret_cast<int32_t*>(base + q_bytes + sc_bytes);
+    int32_t* asum = need_sum
+                        ? reinterpret_cast<int32_t*>(base + q_bytes + sc_bytes)
+                        : nullptr;
     const Elem* A = static_cast<const Elem*>(p.a);
     const int64_t blocks = (M * nb + 255) / 256;
-    q4_quantize_a_kernel<Elem><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
-        A, p.lda, M, K, aq, asc, asum);
+    if (need_sum) {
+        q4_quantize_a_kernel<Elem, true><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            A, p.lda, M, K, aq, asc, asum);
+    } else {
+        q4_quantize_a_kernel<Elem, false><<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            A, p.lda, M, K, aq, asc, asum);
+    }
     Q4PreParams pre;
     pre.g = p;
     pre.aq = aq;
@@ -992,6 +1020,111 @@ bool q4_launch_prefill_i8(const Q4Call& call, cudaStream_t stream)
     }
     detail::gemm_workspace_free(ws, stream);
     return cudaGetLastError() == cudaSuccess;
+}
+
+// ---- MMVQ-style direct decode ---------------------------------------------
+//
+// One CTA of 128 threads per output row, the row's blocks split between pairs
+// of threads that read the packed payload straight from global memory (8 bytes
+// per thread per block: two uint32 words built from aligned 16-bit loads for
+// Q4_0, two aligned uint32 loads for Q4_1). No shared staging or decode pass:
+// each thread masks/negates its nibbles into registers and feeds dp4a directly
+// with the q8 activation block, then the four warps reduce in shared memory.
+// Q4_0 stores signed (q-8) bytes via __vsub4, so no activation block sum is
+// needed; Q4_1 keeps the d*q + m form and adds m*sum(q8) over its 16 values.
+template <class Elem, int FMT>
+__global__ __launch_bounds__(128) void q4_mmvq_direct_kernel(
+    GemmParams p, int64_t b_row_blocks, const int8_t* __restrict__ qx,
+    const float* __restrict__ dx, const int32_t* __restrict__ sx)
+{
+    constexpr int kBlockBytes = FMT == 0 ? 18 : 20;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int half = tid & 1;
+    const int pair = tid >> 1;
+    const int64_t col = int64_t(blockIdx.x);
+    const int64_t nb = int64_t(p.k) >> 5;
+    const uint8_t* const row =
+        static_cast<const uint8_t*>(p.b) + col * b_row_blocks * kBlockBytes;
+    const uint32_t* const qrow = reinterpret_cast<const uint32_t*>(qx);
+
+    float tmp = 0.0f;
+    for (int64_t b = pair; b < nb; b += 64) {
+        const uint8_t* const blk = row + b * kBlockBytes;
+        const uint32_t* const qw = qrow + b * 8;
+        const uint32_t u0 = qw[2 * half];
+        const uint32_t u1 = qw[2 * half + 1];
+        const uint32_t u2 = qw[4 + 2 * half];
+        const uint32_t u3 = qw[5 + 2 * half];
+        constexpr uint32_t kMask = 0x0F0F0F0Fu;
+        if constexpr (FMT == 0) {
+            const uint8_t* const qs = blk + 2 + half * 8;
+            const uint32_t v0 = uint32_t(*reinterpret_cast<const uint16_t*>(qs)) |
+                                (uint32_t(*reinterpret_cast<const uint16_t*>(qs + 2)) << 16);
+            const uint32_t v1 = uint32_t(*reinterpret_cast<const uint16_t*>(qs + 4)) |
+                                (uint32_t(*reinterpret_cast<const uint16_t*>(qs + 6)) << 16);
+            const uint16_t dbits = *reinterpret_cast<const uint16_t*>(blk);
+            const int a0 = int(__vsub4(v0 & kMask, 0x08080808u));
+            const int a1 = int(__vsub4(v1 & kMask, 0x08080808u));
+            const int a2 = int(__vsub4((v0 >> 4) & kMask, 0x08080808u));
+            const int a3 = int(__vsub4((v1 >> 4) & kMask, 0x08080808u));
+            int32_t sumi = __dp4a(a0, int(u0), 0);
+            sumi = __dp4a(a1, int(u1), sumi);
+            sumi = __dp4a(a2, int(u2), sumi);
+            sumi = __dp4a(a3, int(u3), sumi);
+            const float dw = __half2float(__ushort_as_half(dbits));
+            tmp += float(sumi) * (dw * dx[b]);
+        } else {
+            const uint8_t* const qs = blk + 4 + half * 8;
+            const uint32_t v0 = *reinterpret_cast<const uint32_t*>(qs);
+            const uint32_t v1 = *reinterpret_cast<const uint32_t*>(qs + 4);
+            const uint32_t hdr = *reinterpret_cast<const uint32_t*>(blk);
+            const uint16_t dbits = uint16_t(hdr);
+            const uint16_t mbits = uint16_t(hdr >> 16);
+            int32_t sumi = __dp4a(int(v0 & kMask), int(u0), 0);
+            sumi = __dp4a(int(v1 & kMask), int(u1), sumi);
+            sumi = __dp4a(int((v0 >> 4) & kMask), int(u2), sumi);
+            sumi = __dp4a(int((v1 >> 4) & kMask), int(u3), sumi);
+            int32_t sq = __dp4a(int(u0), 0x01010101, 0);
+            sq = __dp4a(int(u1), 0x01010101, sq);
+            sq = __dp4a(int(u2), 0x01010101, sq);
+            sq = __dp4a(int(u3), 0x01010101, sq);
+            const float dw = __half2float(__ushort_as_half(dbits));
+            const float mw = __half2float(__ushort_as_half(mbits));
+            const float da = dx[b];
+            tmp += float(sumi) * (dw * da) + mw * da * float(sq);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tmp += __shfl_down_sync(0xffffffffu, tmp, off);
+    }
+    __shared__ float warp_sum[4];
+    if (lane == 0) {
+        warp_sum[warp] = tmp;
+    }
+    __syncthreads();
+    if (tid != 0) {
+        return;
+    }
+    const float sum = warp_sum[0] + warp_sum[1] + warp_sum[2] + warp_sum[3];
+    Elem* const C = static_cast<Elem*>(p.c);
+    float v = p.epi.alpha * sum;
+    if (p.epi.bias != nullptr) {
+        const Elem* bias = static_cast<const Elem*>(p.epi.bias);
+        v += q4w_half_to_float(bias[col]);
+    }
+    if (p.epi.beta != 0.0f) {
+        v += p.epi.beta * q4w_half_to_float(C[col]);
+    }
+    v = gemm_finish_epilogue(p.epi.qdq, p.epi.type, p.epi.ep_alpha, p.epi.ep_beta,
+                             p.epi.min_clip, p.epi.max_clip, v);
+    if (p.epi.residual != nullptr) {
+        const Elem* residual = static_cast<const Elem*>(p.epi.residual);
+        v += q4w_half_to_float(residual[col]);
+    }
+    C[col] = q4w_from_float(Elem{}, v);
 }
 
 template <class Elem>
@@ -1014,6 +1147,19 @@ bool q4_launch_warp_row_dp4a(const Q4Call& call, cudaStream_t stream)
     const Elem* x = static_cast<const Elem*>(p.a);
     q4_quantize_x_kernel<Elem><<<unsigned((nb + 3) / 4), 128, 0, stream>>>(
         x, nb, xq8.q, xq8.d, xq8.sum);
+    if ((fmt == int(DataType::q4_0) || fmt == int(DataType::q4_1)) &&
+        (reinterpret_cast<uintptr_t>(p.b) & 3) == 0) {
+        const dim3 dgrid(static_cast<unsigned>(p.n), 1u, 1u);
+        if (fmt == int(DataType::q4_0)) {
+            q4_mmvq_direct_kernel<Elem, 0><<<dgrid, 128, 0, stream>>>(
+                p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+        } else {
+            q4_mmvq_direct_kernel<Elem, 1><<<dgrid, 128, 0, stream>>>(
+                p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+        }
+        detail::gemm_workspace_free(ws, stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
     constexpr int COLS = 2;
     const bool split_k = p.n <= 1024;
     const dim3 grid(split_k
