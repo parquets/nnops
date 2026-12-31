@@ -25,4 +25,10 @@ namespace nnops {
 Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
                        TensorView scales, const ComputeContext& ctx = {});
 
+/// Same append with the fresh rows in BSHD order [B, S, H, D] (HuggingFace's
+/// head layout) instead of [B, H, S, D]; the cache stays BNSH [B, H, cap, D].
+/// The kernel writes each token row into its head's cache slot directly.
+Status kv_cache_append_bshd(TensorView cache, TensorView fresh, TensorView position,
+                            TensorView scales, const ComputeContext& ctx = {});
+
 } // namespace nnops

@@ -145,8 +145,11 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
     const int64_t rank = X.rank();
     NNOPS_ASSERT(rank >= 2);
 
-    const int64_t seq_len = X.shape(rank - 2);
+    const bool bshd = attrs.bshd;
+    NNOPS_ASSERT(!bshd || rank == 4);
+    const int64_t seq_len = bshd ? X.shape(rank - 3) : X.shape(rank - 2);
     const int64_t head_dim = X.shape(rank - 1);
+    const int64_t head_count = bshd ? X.shape(rank - 2) : 1;
     NNOPS_ASSERT(head_dim % 2 == 0);
 
     const int64_t rotary_dim = attrs.rotary_dim > 0 ? attrs.rotary_dim : head_dim;
@@ -155,8 +158,16 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
     const int64_t half = rotary_dim / 2;
 
     int64_t outer_count = 1;
-    for (int64_t i = 0; i < rank - 2; ++i) {
-        outer_count *= X.shape(i);
+    if (bshd) {
+        // Streams are (batch, head); the sequence sits between them in memory.
+        for (int64_t i = 0; i < rank - 3; ++i) {
+            outer_count *= X.shape(i);
+        }
+        outer_count *= head_count;
+    } else {
+        for (int64_t i = 0; i < rank - 2; ++i) {
+            outer_count *= X.shape(i);
+        }
     }
 
     // A supplied cos/sin pair replaces the angle computation: its rows are
@@ -238,6 +249,10 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
     T* y_ptr = output.ptr<T>();
     const int64_t row_stride = X.row_stride_elems();
     const int64_t out_row_stride = output.row_stride_elems();
+    // BSHD rows of one position are head_count rows apart.
+    const int64_t row_step = bshd ? head_count * row_stride : row_stride;
+    const int64_t out_row_step = bshd ? head_count * out_row_stride : out_row_stride;
+    const int64_t streams_per_block = bshd ? head_count : (outer_count / batch);
     const bool interleaved = attrs.interleaved;
 
     const T* gamma = inputs.size() > 1 && !inputs[1].is_empty() ? inputs[1].ptr<T>() : nullptr;
@@ -255,15 +270,22 @@ void rope_impl(const RoPEAttributes& attrs, TensorView& output, std::span<const 
         const int64_t pos0 = (task % pos_tiles) * kRowsPerTask;
         const int64_t pos1 = std::min(pos0 + kRowsPerTask, seq_len);
         // Table rows are batch-major: block b starts at b * seq_len.
-        const int64_t tbl_base =
-            (blocks > 1) ? (outer / (outer_count / batch)) * seq_len : 0;
+        const int64_t blk = outer / streams_per_block;
+        const int64_t head = outer - blk * head_count;
+        const int64_t tbl_base = (blocks > 1) ? blk * seq_len : 0;
 
-        const T* x_outer = x_ptr + outer * seq_len * row_stride;
-        T* y_outer = y_ptr + outer * seq_len * out_row_stride;
+        // BHSD stream base: outer * seq_len rows. BSHD: (batch, head) lane,
+        // with positions `head_count` rows apart.
+        const T* x_outer = bshd
+            ? x_ptr + (blk * seq_len * head_count + head) * row_stride
+            : x_ptr + outer * seq_len * row_stride;
+        T* y_outer = bshd
+            ? y_ptr + (blk * seq_len * head_count + head) * out_row_stride
+            : y_ptr + outer * seq_len * out_row_stride;
 
         for (int64_t pos = pos0; pos < pos1; ++pos) {
-            const T* x_row = x_outer + pos * row_stride;
-            T* y_row = y_outer + pos * out_row_stride;
+            const T* x_row = x_outer + pos * row_step;
+            T* y_row = y_outer + pos * out_row_step;
             const float* cos_row = cos_src + (tbl_base + pos) * tbl_stride;
             const float* sin_row = sin_src + (tbl_base + pos) * tbl_stride;
 

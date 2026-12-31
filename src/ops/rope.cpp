@@ -77,8 +77,14 @@ Status rope_validate(const RoPEAttributes& attrs, const RoPEInputsDesc& in,
     if (!detail::dtype_admitted<DataType::f32, DataType::f16>(x.dtype)) {
         return Status::unsupported;
     }
+    if (attrs.bshd && x.rank != 4) {
+        return Status::invalid_argument;
+    }
     const int64_t head_dim = x.dims[static_cast<size_t>(x.rank - 1)];
     if (head_dim <= 0 || head_dim % 2 != 0) {
+        return Status::invalid_argument;
+    }
+    if (attrs.bshd && (x.dims[1] <= 0 || x.dims[2] <= 0)) {
         return Status::invalid_argument;
     }
 
@@ -106,7 +112,8 @@ Status rope_validate(const RoPEAttributes& attrs, const RoPEInputsDesc& in,
         return Status::invalid_argument;
     }
     if (has_cos) {
-        const int64_t seq_len = x.dims[static_cast<size_t>(x.rank - 2)];
+        const int64_t seq_len =
+            x.dims[static_cast<size_t>(attrs.bshd ? x.rank - 3 : x.rank - 2)];
         for (size_t i = 3; i < 5; ++i) {
             const TensorDesc& t = inputs[i];
             if (t.rank != 2 || t.dims[0] != seq_len || t.dims[1] != rotary_dim / 2 ||

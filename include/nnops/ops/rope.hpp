@@ -119,6 +119,12 @@ struct RoPEAttributes {
 
     /// Epsilon of the fused RMSNorm (only read when input [1] is present).
     float norm_epsilon = 1e-5f;
+
+    /// Head layout of the rank-4 input: false is [B, H, S, D] (BHSD, the
+    /// default), true is [B, S, H, D] (BSHD, HuggingFace order). In BSHD the
+    /// sequence axis is rank-3 and each position's rotation is applied to all
+    /// H heads; the output keeps the same layout. Rank-4 only when true.
+    bool bshd = false;
 };
 
 /// The inputs, named. Only [0] is mandatory; the rest default to empty.

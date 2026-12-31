@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace nnops {
 
@@ -32,21 +33,32 @@ __device__ __forceinline__ int64_t load_position(const PosT* p)
     return static_cast<int64_t>(*p);
 }
 
-/// Copy fresh [B, H, S, D] rows into cache [B, H, capacity, D] at `start`.
-/// One block copies one (b*H+h, i) row.
+/// Copy fresh rows into cache [B, H, capacity, D] at `start`. One block copies
+/// one (b*H+h, i) row; fresh is [B,H,S,D] or, with fresh_bshd, [B,S,H,D].
 template <typename T, typename PosT>
 __global__ __launch_bounds__(128) void kv_append_copy_kernel(
     T* __restrict__ cache, const T* __restrict__ fresh,
     const PosT* __restrict__ position, int64_t capacity, int64_t D,
-    int64_t heads, int64_t seq)
+    int64_t heads, int64_t seq, bool fresh_bshd)
 {
     const int64_t start = load_position(position);
     const int64_t dst_tok = start + int64_t(blockIdx.x);
     if (dst_tok < 0 || dst_tok >= capacity) {
         return;
     }
-    const int64_t bh = int64_t(blockIdx.y);
-    const int64_t src_row = (bh * seq + int64_t(blockIdx.x)) * D;
+    const int64_t i = int64_t(blockIdx.x);
+    int64_t bh;
+    int64_t src_row;
+    if (fresh_bshd) {
+        // grid = (seq, heads, batch): no division per block.
+        const int64_t b = int64_t(blockIdx.z);
+        const int64_t h = int64_t(blockIdx.y);
+        bh = b * heads + h;
+        src_row = ((b * seq + i) * heads + h) * D;
+    } else {
+        bh = int64_t(blockIdx.y);
+        src_row = (bh * seq + i) * D;
+    }
     const int64_t dst_row = (bh * capacity + dst_tok) * D;
     const uint8_t* src = reinterpret_cast<const uint8_t*>(fresh + src_row);
     uint8_t* dst = reinterpret_cast<uint8_t*>(cache + dst_row);
@@ -69,15 +81,26 @@ template <typename T, typename PosT>
 __global__ __launch_bounds__(128) void kv_append_q8_kernel(
     int8_t* __restrict__ cache, float* __restrict__ scales,
     const T* __restrict__ fresh, const PosT* __restrict__ position,
-    int64_t capacity, int64_t D, int64_t heads, int64_t seq)
+    int64_t capacity, int64_t D, int64_t heads, int64_t seq, bool fresh_bshd)
 {
     const int64_t start = load_position(position);
     const int64_t dst_tok = start + int64_t(blockIdx.x);
     if (dst_tok < 0 || dst_tok >= capacity) {
         return;
     }
-    const int64_t bh = int64_t(blockIdx.y);
-    const int64_t src_row = (bh * seq + int64_t(blockIdx.x)) * D;
+    const int64_t i = int64_t(blockIdx.x);
+    int64_t bh;
+    int64_t src_row;
+    if (fresh_bshd) {
+        // grid = (seq, heads, batch): no division per block.
+        const int64_t b = int64_t(blockIdx.z);
+        const int64_t h = int64_t(blockIdx.y);
+        bh = b * heads + h;
+        src_row = ((b * seq + i) * heads + h) * D;
+    } else {
+        bh = int64_t(blockIdx.y);
+        src_row = (bh * seq + i) * D;
+    }
     const int64_t dst_row = (bh * capacity + dst_tok) * D;
     const T* src = fresh + src_row;
     int8_t* dst = cache + dst_row;
@@ -152,10 +175,11 @@ Status launch_typed(TensorView& cache, const TensorView& fresh,
                     const TensorView& position, const TensorView& scales,
                     bool quantized, cudaStream_t stream,
                     int64_t batch, int64_t heads, int64_t capacity,
-                    int64_t head_dim, int64_t seq)
+                    int64_t head_dim, int64_t seq, bool fresh_bshd)
 {
     const dim3 grid(static_cast<unsigned>(seq),
-                    static_cast<unsigned>(batch * heads));
+                    static_cast<unsigned>(fresh_bshd ? heads : batch * heads),
+                    static_cast<unsigned>(fresh_bshd ? batch : 1));
     const int threads = 128;
     const bool pos64 = position.data_type() == DataType::s64;
     if (!quantized) {
@@ -165,12 +189,12 @@ Status launch_typed(TensorView& cache, const TensorView& fresh,
             kv_append_copy_kernel<T, int64_t><<<grid, threads, 0, stream>>>(
                 cache_ptr, fresh_ptr,
                 static_cast<const int64_t*>(position.ptr<void>()),
-                capacity, head_dim, heads, seq);
+                capacity, head_dim, heads, seq, fresh_bshd);
         } else {
             kv_append_copy_kernel<T, int32_t><<<grid, threads, 0, stream>>>(
                 cache_ptr, fresh_ptr,
                 static_cast<const int32_t*>(position.ptr<void>()),
-                capacity, head_dim, heads, seq);
+                capacity, head_dim, heads, seq, fresh_bshd);
         }
     } else {
         int8_t* cache_ptr = static_cast<int8_t*>(cache.ptr<void>());
@@ -181,12 +205,12 @@ Status launch_typed(TensorView& cache, const TensorView& fresh,
             kv_append_q8_kernel<T, int64_t><<<grid, threads, 0, stream>>>(
                 cache_ptr, scale_ptr, fresh_ptr,
                 static_cast<const int64_t*>(position.ptr<void>()),
-                capacity, head_dim, heads, seq);
+                capacity, head_dim, heads, seq, fresh_bshd);
         } else {
             kv_append_q8_kernel<T, int32_t><<<grid, threads, 0, stream>>>(
                 cache_ptr, scale_ptr, fresh_ptr,
                 static_cast<const int32_t*>(position.ptr<void>()),
-                capacity, head_dim, heads, seq);
+                capacity, head_dim, heads, seq, fresh_bshd);
         }
     }
     return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
@@ -194,8 +218,11 @@ Status launch_typed(TensorView& cache, const TensorView& fresh,
 
 } // namespace
 
-Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
-                       TensorView scales, const ComputeContext& ctx)
+namespace {
+
+Status kv_cache_append_impl(TensorView cache, TensorView fresh,
+                            TensorView position, TensorView scales,
+                            const ComputeContext& ctx, bool fresh_bshd)
 {
     if (ctx.backend != Backend::CUDA) {
         return Status::unsupported;
@@ -208,10 +235,18 @@ Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
     const int64_t heads = cache.shape(1);
     const int64_t capacity = cache.shape(2);
     const int64_t head_dim = cache.shape(3);
-    const int64_t seq = fresh.shape(2);
-    if (fresh.shape(0) != batch || fresh.shape(1) != heads ||
-        fresh.shape(3) != head_dim || position.shape(0) != batch) {
+    const int64_t seq = fresh_bshd ? fresh.shape(1) : fresh.shape(2);
+    const bool fresh_shape_ok =
+        fresh_bshd
+            ? (fresh.shape(0) == batch && fresh.shape(2) == heads &&
+               fresh.shape(3) == head_dim)
+            : (fresh.shape(0) == batch && fresh.shape(1) == heads &&
+               fresh.shape(3) == head_dim);
+    if (!fresh_shape_ok || position.shape(0) != batch) {
         return Status::invalid_argument;
+    }
+    if (batch > 65535 || (fresh_bshd ? heads : batch * heads) > 65535) {
+        return Status::unsupported;
     }
     if (position.data_type() != DataType::s32 &&
         position.data_type() != DataType::s64) {
@@ -244,15 +279,36 @@ Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
     if (fresh_dt == DataType::f16) {
         return launch_typed<__half>(cache, fresh, position, scales, quantized,
                                     stream, batch, heads, capacity, head_dim,
-                                    seq);
+                                    seq, fresh_bshd);
     }
     if (quantized) {
         return launch_typed<float>(cache, fresh, position, scales, true, stream,
-                                   batch, heads, capacity, head_dim, seq);
+                                   batch, heads, capacity, head_dim, seq,
+                                   fresh_bshd);
     }
     // cache_dt == fresh_dt == f32
     return launch_typed<float>(cache, fresh, position, scales, false, stream,
-                               batch, heads, capacity, head_dim, seq);
+                               batch, heads, capacity, head_dim, seq,
+                               fresh_bshd);
+}
+
+}  // namespace
+
+Status kv_cache_append(TensorView cache, TensorView fresh, TensorView position,
+                       TensorView scales, const ComputeContext& ctx)
+{
+    return kv_cache_append_impl(std::move(cache), std::move(fresh),
+                                std::move(position), std::move(scales), ctx,
+                                false);
+}
+
+Status kv_cache_append_bshd(TensorView cache, TensorView fresh,
+                            TensorView position, TensorView scales,
+                            const ComputeContext& ctx)
+{
+    return kv_cache_append_impl(std::move(cache), std::move(fresh),
+                                std::move(position), std::move(scales), ctx,
+                                true);
 }
 
 } // namespace nnops

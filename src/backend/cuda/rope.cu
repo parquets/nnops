@@ -90,16 +90,39 @@ __global__ void rope_row_kernel(const T* __restrict__ x, T* __restrict__ y,
                                 int64_t rows, int64_t seq_len, int64_t head_dim,
                                 int64_t rotary_dim, int64_t half, int64_t row_stride,
                                 int64_t out_stride, int64_t tbl_stride, int64_t blocks,
-                                int64_t outer_per_block, float eps, bool interleaved)
+                                int64_t outer_per_block, int64_t heads, int64_t batch,
+                                bool bshd, float eps, bool interleaved)
 {
     __shared__ float red[kCudaBlockSize / 32];
-    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const int64_t outer = row / seq_len;
-        const int64_t pos = row - outer * seq_len;
-        const T* x_row = x + outer * seq_len * row_stride + pos * row_stride;
-        T* y_row = y + outer * seq_len * out_stride + pos * out_stride;
-        const int64_t tbl_row =
-            (blocks > 1 ? (outer / outer_per_block) * seq_len : 0) + pos;
+    int64_t row_start = blockIdx.x;
+    int64_t row_step = gridDim.x;
+    int64_t bshd_pos = 0;
+    int64_t bshd_blk = 0;
+    if (bshd) {
+        // grid = (batch * seq_len tokens, heads): no per-row divisions.
+        const int64_t t = blockIdx.x;
+        if (t >= batch * seq_len) {
+            return;
+        }
+        row_start = t * heads + blockIdx.y;
+        row_step = rows + 1;
+        bshd_pos = batch == 1 ? t : t % seq_len;
+        bshd_blk = batch == 1 ? 0 : t / seq_len;
+    }
+    for (int64_t row = row_start; row < rows; row += row_step) {
+        int64_t pos;
+        int64_t blk;
+        if (bshd) {
+            pos = bshd_pos;
+            blk = bshd_blk;
+        } else {
+            const int64_t outer = row / seq_len;
+            pos = row - outer * seq_len;
+            blk = blocks > 1 ? outer / outer_per_block : 0;
+        }
+        const T* x_row = x + row * row_stride;
+        T* y_row = y + row * out_stride;
+        const int64_t tbl_row = (blocks > 1 ? blk * seq_len : 0) + pos;
         const float* cos_row = cos_t + tbl_row * tbl_stride;
         const float* sin_row = sin_t + tbl_row * tbl_stride;
 
@@ -185,18 +208,41 @@ __global__ void rope_warp_kernel(const T* __restrict__ x, T* __restrict__ y,
                                  const float* __restrict__ sin_t, int64_t rows, int64_t seq_len,
                                  int64_t head_dim, int64_t rotary_dim, int64_t half,
                                  int64_t row_stride, int64_t out_stride, int64_t tbl_stride,
-                                 int64_t blocks, int64_t outer_per_block, bool interleaved)
+                                 int64_t blocks, int64_t outer_per_block, int64_t heads,
+                                 int64_t batch, bool bshd, bool interleaved)
 {
     const int warps = int(blockDim.x) / 32;
     const int wid = int(threadIdx.x) / 32;
     const int lane = int(threadIdx.x) % 32;
-    for (int64_t row = int64_t(blockIdx.x) * warps + wid; row < rows;
-         row += int64_t(gridDim.x) * warps) {
-        const int64_t outer = row / seq_len;
-        const int64_t pos = row - outer * seq_len;
-        const T* x_row = x + outer * seq_len * row_stride + pos * row_stride;
-        T* y_row = y + outer * seq_len * out_stride + pos * out_stride;
-        const int64_t tbl_row = (blocks > 1 ? (outer / outer_per_block) * seq_len : 0) + pos;
+    int64_t row_start = int64_t(blockIdx.x) * warps + wid;
+    int64_t row_step = int64_t(gridDim.x) * warps;
+    int64_t bshd_pos = 0;
+    int64_t bshd_blk = 0;
+    if (bshd) {
+        // grid = (ceil(token_warps), heads): each warp owns one (token, head).
+        const int64_t t = int64_t(blockIdx.x) * warps + wid;
+        if (t >= batch * seq_len) {
+            return;
+        }
+        row_start = t * heads + blockIdx.y;
+        row_step = rows + 1;
+        bshd_pos = batch == 1 ? t : t % seq_len;
+        bshd_blk = batch == 1 ? 0 : t / seq_len;
+    }
+    for (int64_t row = row_start; row < rows; row += row_step) {
+        int64_t pos;
+        int64_t blk;
+        if (bshd) {
+            pos = bshd_pos;
+            blk = bshd_blk;
+        } else {
+            const int64_t outer = row / seq_len;
+            pos = row - outer * seq_len;
+            blk = blocks > 1 ? outer / outer_per_block : 0;
+        }
+        const T* x_row = x + row * row_stride;
+        T* y_row = y + row * out_stride;
+        const int64_t tbl_row = (blocks > 1 ? blk * seq_len : 0) + pos;
         const float* cos_row = cos_t + tbl_row * tbl_stride;
         const float* sin_row = sin_t + tbl_row * tbl_stride;
 
@@ -303,17 +349,36 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
     if (rank < 2) {
         return Status::invalid_argument;
     }
-    const int64_t seq_len = X.shape(rank - 2);
+    const bool bshd = attrs.bshd;
+    if (bshd && rank != 4) {
+        return Status::invalid_argument;
+    }
+    const int64_t seq_len = bshd ? X.shape(rank - 3) : X.shape(rank - 2);
     const int64_t head_dim = X.shape(rank - 1);
+    const int64_t heads = bshd ? X.shape(rank - 2) : 1;
     const int64_t rotary_dim = attrs.rotary_dim > 0 ? attrs.rotary_dim : head_dim;
     if (head_dim <= 0 || rotary_dim < 2 || rotary_dim % 2 != 0 || rotary_dim > head_dim ||
-        seq_len <= 0) {
+        seq_len <= 0 || heads <= 0) {
         return Status::invalid_argument;
+    }
+    if (bshd && heads > 65535) {
+        return Status::unsupported;
     }
     const int64_t half = rotary_dim / 2;
     int64_t outer_count = 1;
-    for (int64_t i = 0; i < rank - 2; ++i) {
-        outer_count *= X.shape(i);
+    int64_t rows = 1;
+    if (bshd) {
+        int64_t batches = 1;
+        for (int64_t i = 0; i < rank - 3; ++i) {
+            batches *= X.shape(i);
+        }
+        outer_count = batches * heads;
+        rows = outer_count * seq_len;
+    } else {
+        for (int64_t i = 0; i < rank - 2; ++i) {
+            outer_count *= X.shape(i);
+        }
+        rows = outer_count * seq_len;
     }
     const int64_t batch = rank >= 3 ? X.shape(0) : 1;
     const bool has_table = inputs.size() > 3 && !inputs[3].is_empty();
@@ -322,7 +387,6 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
 
     const int64_t row_stride = X.row_stride_elems();
     const int64_t out_stride = output.row_stride_elems();
-    const int64_t rows = outer_count * seq_len;
 
     Scratch plan;
     Scratch tables;
@@ -449,16 +513,33 @@ Status rope_entry(const RoPEAttributes& attrs, TensorView& output,
     }
     if (gamma == nullptr) {
         constexpr int kWarps = 8;
-        const unsigned blocks_w = grid_for((rows + kWarps - 1) / kWarps);
-        rope_warp_kernel<T><<<blocks_w, kWarps * 32, 0, stream>>>(
-            X.ptr<T>(), output.ptr<T>(), cos_src, sin_src, rows, seq_len, head_dim, rotary_dim,
-            half, row_stride, out_stride, tbl_stride, blocks, outer_per_block,
-            attrs.interleaved);
+        if (bshd) {
+            const dim3 grid(static_cast<unsigned>(
+                                grid_for((batch * seq_len + kWarps - 1) / kWarps)),
+                            static_cast<unsigned>(heads));
+            rope_warp_kernel<T><<<grid, kWarps * 32, 0, stream>>>(
+                X.ptr<T>(), output.ptr<T>(), cos_src, sin_src, rows, seq_len, head_dim,
+                rotary_dim, half, row_stride, out_stride, tbl_stride, blocks, outer_per_block,
+                heads, batch, bshd, attrs.interleaved);
+        } else {
+            const unsigned blocks_w = grid_for((rows + kWarps - 1) / kWarps);
+            rope_warp_kernel<T><<<blocks_w, kWarps * 32, 0, stream>>>(
+                X.ptr<T>(), output.ptr<T>(), cos_src, sin_src, rows, seq_len, head_dim,
+                rotary_dim, half, row_stride, out_stride, tbl_stride, blocks, outer_per_block,
+                heads, batch, bshd, attrs.interleaved);
+        }
+    } else if (bshd) {
+        const dim3 grid(static_cast<unsigned>(batch * seq_len),
+                        static_cast<unsigned>(heads));
+        rope_row_kernel<T><<<grid, kThreads, 0, stream>>>(
+            X.ptr<T>(), output.ptr<T>(), cos_src, sin_src, gamma, beta, rows, seq_len, head_dim,
+            rotary_dim, half, row_stride, out_stride, tbl_stride, blocks, outer_per_block, heads,
+            batch, bshd, attrs.norm_epsilon, attrs.interleaved);
     } else {
         rope_row_kernel<T><<<grid_for(rows), kThreads, 0, stream>>>(
             X.ptr<T>(), output.ptr<T>(), cos_src, sin_src, gamma, beta, rows, seq_len, head_dim,
-            rotary_dim, half, row_stride, out_stride, tbl_stride, blocks, outer_per_block,
-            attrs.norm_epsilon, attrs.interleaved);
+            rotary_dim, half, row_stride, out_stride, tbl_stride, blocks, outer_per_block, heads,
+            batch, bshd, attrs.norm_epsilon, attrs.interleaved);
     }
 
     const Status st = cuda_launch_status();
