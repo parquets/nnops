@@ -38,6 +38,7 @@
 #include "nnops/detail/validate.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -83,7 +84,7 @@ void* view_data(const TensorView& t) noexcept
 template <EpilogueActivateType Act, typename T>
 void gated_combine_act(const T* base, int64_t n2, int64_t n, T* out, int64_t out_pitch,
                        int64_t rows, bool add_to, const Epilogue& ep, float alpha, float beta,
-                       float limit)
+                       float limit, const ComputeContext& ctx)
 {
     const float* const tag = nullptr;
     const auto vlim = simd::v_set1_f32x8(limit);
@@ -108,8 +109,20 @@ void gated_combine_act(const T* base, int64_t n2, int64_t n, T* out, int64_t out
         return apply_epilogue(ep, gate_act_scalar<Act>(g, alpha) * (v + beta));
     };
 
-    kernel::tiled_map_simd<T, 2>({base, base + n}, {n2, n2}, out, out_pitch, rows, n, add_to, vec,
-                                 scalar);
+    // Rows are independent: split them over the pool, one tiled map per row.
+    // A single-row (decode) or tiny call keeps the map inline so the pool's
+    // wake cost does not dominate the combine.
+    if (rows <= 4) {
+        kernel::tiled_map_simd<T, 2>({base, base + n}, {n2, n2}, out, out_pitch, rows, n, add_to,
+                                     vec, scalar);
+        return;
+    }
+    ctx.cpu.run(0, rows, [&](int64_t r) {
+        const std::array<const T*, 2> in{base + r * n2, base + n + r * n2};
+        const std::array<int64_t, 2> pitch{n2, n2};
+        kernel::tiled_map_simd<T, 2>(in, pitch, out + r * out_pitch, out_pitch, 1, n, add_to,
+                                     vec, scalar);
+    });
 }
 
 template <typename T>
@@ -149,32 +162,32 @@ Status linear_gated_impl(const LinearAttributes& attrs, TensorView& output,
     case EpilogueActivateType::Silu:
         gated_combine_act<EpilogueActivateType::Silu>(base, n2, n, out, out_pitch, rows, add_to, ep,
                                                       attrs.gate_alpha, attrs.gate_beta,
-                                                      attrs.gate_limit);
+                                                      attrs.gate_limit, ctx);
         return Status::ok;
     case EpilogueActivateType::Gelu:
         gated_combine_act<EpilogueActivateType::Gelu>(base, n2, n, out, out_pitch, rows, add_to, ep,
                                                       attrs.gate_alpha, attrs.gate_beta,
-                                                      attrs.gate_limit);
+                                                      attrs.gate_limit, ctx);
         return Status::ok;
     case EpilogueActivateType::Relu:
         gated_combine_act<EpilogueActivateType::Relu>(base, n2, n, out, out_pitch, rows, add_to, ep,
                                                       attrs.gate_alpha, attrs.gate_beta,
-                                                      attrs.gate_limit);
+                                                      attrs.gate_limit, ctx);
         return Status::ok;
     case EpilogueActivateType::Sigmoid:
         gated_combine_act<EpilogueActivateType::Sigmoid>(base, n2, n, out, out_pitch, rows, add_to,
                                                          ep, attrs.gate_alpha, attrs.gate_beta,
-                                                         attrs.gate_limit);
+                                                         attrs.gate_limit, ctx);
         return Status::ok;
     case EpilogueActivateType::Tanh:
         gated_combine_act<EpilogueActivateType::Tanh>(base, n2, n, out, out_pitch, rows, add_to, ep,
                                                       attrs.gate_alpha, attrs.gate_beta,
-                                                      attrs.gate_limit);
+                                                      attrs.gate_limit, ctx);
         return Status::ok;
     case EpilogueActivateType::None:
         gated_combine_act<EpilogueActivateType::None>(base, n2, n, out, out_pitch, rows, add_to, ep,
                                                       attrs.gate_alpha, attrs.gate_beta,
-                                                      attrs.gate_limit);
+                                                      attrs.gate_limit, ctx);
         return Status::ok;
     default:
         break;

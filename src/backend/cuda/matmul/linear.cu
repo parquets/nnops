@@ -84,6 +84,46 @@ Status linear_gated_cuda(const LinearAttributes& attrs, TensorView& output, cons
     return st;
 }
 
+/// Gated form over a packed Q4/Q4_1 [2N, K] weight: the block GEMM writes the
+/// pooled [rows, 2N] tile, then the gate x value combine applies Linear's
+/// epilogue (and add_to) into the caller's [rows, N] output.
+template <class T>
+Status linear_gated_packed_cuda(const LinearAttributes& attrs, TensorView& output,
+                                const TensorView& x, const TensorView& w,
+                                const TensorView* bias, int64_t M, int64_t K,
+                                cudaStream_t stream)
+{
+    const int64_t n2 = w.shape(0);
+    const int64_t n = n2 / 2;
+    const int64_t rows = output.total_rows();
+    const DataType dt = x.data_type();
+    const int64_t esz = static_cast<int64_t>(sizeof(T));
+
+    detail::GemmWorkspace ws = detail::gemm_workspace_alloc(rows * n2 * esz, stream);
+    if (ws.ptr == nullptr) {
+        return Status::out_of_memory;
+    }
+    int64_t tshape[TensorView::kMaxRank] = {};
+    const int64_t rank = output.rank();
+    for (int64_t d = 0; d + 1 < rank; ++d) {
+        tshape[d] = output.shape(d);
+    }
+    tshape[rank - 1] = n2;
+    TensorView tmp(std::span<const int64_t>(tshape, static_cast<size_t>(rank)), dt, ws.ptr,
+                   n2 * esz);
+
+    Status st = q4_gemm_route(x, w, tmp, bias, M, n2, K, /*alpha=*/1.0f, /*beta=*/0.0f,
+                              /*trans_a=*/false, /*trans_b=*/true, Epilogue{}, nullptr, stream);
+    if (is_ok(st)) {
+        const auto* base = static_cast<const T*>(tmp.ptr<T>());
+        st = gate_combine(dt, attrs.gate_activation, base, n2, base + n, n2, output.ptr<void>(),
+                          output.row_stride_elems(), rows, n, attrs.gate_alpha, attrs.gate_beta,
+                          attrs.gate_limit, attrs.epilogue, attrs.add_to, stream);
+    }
+    detail::gemm_workspace_free(ws, stream);
+    return st;
+}
+
 Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
@@ -102,19 +142,27 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
     // [N, K] weight must agree with x's.
     const bool k_ok = packed_b || w.shape(1) == K;
 
-    // The gated form is fp-only, with the weight carrying gate and value halves
-    // ([2N, K]); every other route below reads a plain [N, K] (or block-packed)
-    // weight.
+    // The gated form carries gate and value halves ([2N, K]); the weight may be
+    // dense fp or a runtime block-packed Q4_0/Q4_1 stream.
     if (attrs.gated) {
         if (output.numel() == 0) {
             return Status::ok;
         }
-        if (packed_b || x.rank() < 2 || w.rank() != 2 || w.data_type() != dt ||
-            (dt != DataType::f32 && dt != DataType::f16)) {
+        if (packed_b || x.rank() < 2 || w.rank() != 2) {
             return Status::unsupported;
         }
         if (!k_ok) {
             return Status::invalid_argument;
+        }
+        if (is_block_packed_dtype(w.data_type()) &&
+            (w.data_type() == DataType::q4_0 || w.data_type() == DataType::q4_1)) {
+            if (dt != DataType::f16) {
+                return Status::unsupported;
+            }
+            return linear_gated_packed_cuda<__half>(attrs, output, x, w, bias, M, K, stream);
+        }
+        if (w.data_type() != dt || (dt != DataType::f32 && dt != DataType::f16)) {
+            return Status::unsupported;
         }
         return dt == DataType::f32
                    ? linear_gated_cuda<float>(attrs, output, x, w, bias, M, K, stream)

@@ -42,6 +42,14 @@ __device__ inline float gate_finish(const GateEpilogue& e, float x)
     return gemm_finish_epilogue(e.qdq, e.type, e.alpha, e.beta, e.min_clip, e.max_clip, x);
 }
 
+template <class T> __device__ inline T gate_from_float(float v);
+template <> __device__ inline float gate_from_float<float>(float v) { return v; }
+template <> __device__ inline __half gate_from_float<__half>(float v) { return __float2half(v); }
+template <> __device__ inline __nv_bfloat16 gate_from_float<__nv_bfloat16>(float v)
+{
+    return __float2bfloat16(v);
+}
+
 /// The gate half's activation; alpha enters Silu only.
 template <EpilogueActivateType Act> __device__ inline float gate_act_value(float g, float alpha)
 {
@@ -74,7 +82,83 @@ __global__ void gate_combine_kernel(const T* gate, int64_t gpitch, const T* valu
     const T* v = value + r * vpitch;
     T* o = out + r * opitch;
     const bool clamp = isfinite(limit);
-    for (int64_t c = threadIdx.x; c < n; c += blockDim.x) {
+    if constexpr (GStride == 1 && VStride == 1) {
+        constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+        constexpr int VBYTES = VEC * int(sizeof(T));
+        const bool vec_ok =
+            (reinterpret_cast<uintptr_t>(g) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(v) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(o) & 15) == 0 &&
+            (gpitch * int64_t(sizeof(T))) % VBYTES == 0 &&
+            (vpitch * int64_t(sizeof(T))) % VBYTES == 0 &&
+            (opitch * int64_t(sizeof(T))) % VBYTES == 0 && (n % VEC) == 0;
+        if (vec_ok) {
+            const int64_t total_vec = n / VEC;
+            const int64_t vb = total_vec * int64_t(blockIdx.y) / int64_t(gridDim.y);
+            const int64_t ve = total_vec * int64_t(blockIdx.y + 1) / int64_t(gridDim.y);
+            for (int64_t vi = vb + int64_t(threadIdx.x); vi < ve;
+                 vi += int64_t(blockDim.x)) {
+                const int64_t c = vi * VEC;
+                float y[VEC];
+                if constexpr (sizeof(T) == 2) {
+                    union { uint4 v; T e[VEC]; } gu, vu, ou;
+                    gu.v = *reinterpret_cast<const uint4*>(g + c);
+                    vu.v = *reinterpret_cast<const uint4*>(v + c);
+                    if (ep.add_to) {
+                        ou.v = *reinterpret_cast<const uint4*>(o + c);
+                    }
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        float gv = gemm_to_float(gu.e[k]);
+                        float vv = gemm_to_float(vu.e[k]);
+                        if (clamp) {
+                            gv = fminf(fmaxf(gv, -limit), limit);
+                            vv = fminf(fmaxf(vv, -limit), limit);
+                        }
+                        float val = gate_act_value<Act>(gv, alpha) * (vv + beta);
+                        val = gate_finish(ep, val);
+                        if (ep.add_to) {
+                            val += gemm_to_float(ou.e[k]);
+                        }
+                        y[k] = val;
+                    }
+                    union { uint4 v; T e[VEC]; } out;
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        out.e[k] = gate_from_float<T>(y[k]);
+                    }
+                    *reinterpret_cast<uint4*>(o + c) = out.v;
+                } else {
+                    union { float4 v; T e[VEC]; } gu, vu, ou;
+                    gu.v = *reinterpret_cast<const float4*>(g + c);
+                    vu.v = *reinterpret_cast<const float4*>(v + c);
+                    if (ep.add_to) {
+                        ou.v = *reinterpret_cast<const float4*>(o + c);
+                    }
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        float gv = gu.e[k];
+                        float vv = vu.e[k];
+                        if (clamp) {
+                            gv = fminf(fmaxf(gv, -limit), limit);
+                            vv = fminf(fmaxf(vv, -limit), limit);
+                        }
+                        float val = gate_act_value<Act>(gv, alpha) * (vv + beta);
+                        val = gate_finish(ep, val);
+                        if (ep.add_to) {
+                            val += ou.e[k];
+                        }
+                        y[k] = val;
+                    }
+                    *reinterpret_cast<float4*>(o + c) = make_float4(y[0], y[1], y[2], y[3]);
+                }
+            }
+            return;
+        }
+    }
+    const int64_t sb = n * int64_t(blockIdx.y) / int64_t(gridDim.y);
+    const int64_t se = n * int64_t(blockIdx.y + 1) / int64_t(gridDim.y);
+    for (int64_t c = sb + threadIdx.x; c < se; c += blockDim.x) {
         float gv = s_load(g + GStride * c);
         float vv = s_load(v + VStride * c);
         if (clamp) {
@@ -96,7 +180,16 @@ Status gate_combine_typed(EpilogueActivateType act, const T* g, int64_t gpitch, 
                           float alpha, float beta, float limit, const GateEpilogue& e,
                           cudaStream_t stream)
 {
-    const unsigned grid = static_cast<unsigned>(rows);
+    unsigned gy = 1;
+    if constexpr (GStride == 1 && VStride == 1) {
+        if (rows < 8) {
+            constexpr int VEC = sizeof(T) == 2 ? 8 : 4;
+            const int64_t per_block = int64_t(kCombineThreads) * VEC;
+            const unsigned chunks = static_cast<unsigned>((n + per_block - 1) / per_block);
+            gy = chunks < 1 ? 1u : (chunks > 16 ? 16u : chunks);
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(rows), gy, 1);
 #define NNOPS_GATE_CASE(name)                                                                      \
     case EpilogueActivateType::name:                                                               \
         gate_combine_kernel<T, EpilogueActivateType::name, GStride, VStride>                       \
