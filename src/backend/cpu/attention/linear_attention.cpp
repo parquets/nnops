@@ -995,6 +995,12 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         }
     }
 
+    // A dense f32 state packed [Dk, Dv] is exactly the f32 working layout Sf
+    // expects, so the task can operate on the caller's state in place instead
+    // of copying 2·Dk·Dv floats in and back out on every call (decisive for
+    // decode, where a call handles one token). Slab tasks own disjoint value
+    // columns, so the parallel writes never overlap.
+    const bool state_inplace = std::is_same_v<T, float> && ts3 == 1 && ts2 == Dv;
     const int64_t NTasks = n_state * n_slabs;
     ctx.cpu.run(0, NTasks, [&](int64_t task) {
         const int64_t js = task % n_slabs;
@@ -1008,9 +1014,20 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         // Per-task scratch, all f32: the state matrix, the per-token key / value
         // / gate rows, the gate-folded key, the delta, and one query row plus
         // its q·k for each query head under this value head.
-        ScratchPtr state_owner(ctx, sizeof(float) * static_cast<size_t>(Dk) * static_cast<size_t>(Dv));
+        ScratchPtr state_owner(ctx, state_inplace
+                                        ? sizeof(float)
+                                        : sizeof(float) * static_cast<size_t>(Dk) *
+                                              static_cast<size_t>(Dv));
         ScratchPtr rows_owner(ctx, sizeof(float) * static_cast<size_t>(4 * Dk + 2 * Dv + Gqq * (Dk + 1)));
-        float* Sf = state_owner.as<float>();
+        float* Sf = nullptr;
+        if constexpr (std::is_same_v<T, float>) {
+            if (state_inplace) {
+                Sf = sp + b * ts0 + hv * ts1;
+            }
+        }
+        if (Sf == nullptr) {
+            Sf = state_owner.as<float>();
+        }
         float* kc = rows_owner.as<float>();
         float* vc = kc + Dk;
         float* gv = vc + Dv;
@@ -1055,15 +1072,17 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
             }
         }
 
-        for (int64_t i = 0; i < Dk; ++i) {
-            const T* srow = sp + b * ts0 + hv * ts1 + i * ts2;
-            float* drow = Sf + i * Dv;
-            int64_t j = j0;
-            for (; j + L <= j1; j += L) {
-                vstore_f32(drow + j, vload_f32(srow + j * ts3));
-            }
-            for (; j < j1; ++j) {
-                drow[j] = s_load(srow + j * ts3);
+        if (!state_inplace) {
+            for (int64_t i = 0; i < Dk; ++i) {
+                const T* srow = sp + b * ts0 + hv * ts1 + i * ts2;
+                float* drow = Sf + i * Dv;
+                int64_t j = j0;
+                for (; j + L <= j1; j += L) {
+                    vstore_f32(drow + j, vload_f32(srow + j * ts3));
+                }
+                for (; j < j1; ++j) {
+                    drow[j] = s_load(srow + j * ts3);
+                }
             }
         }
 
@@ -1123,15 +1142,17 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
             la_token_step(a, t);
         }
 
-        for (int64_t i = 0; i < Dk; ++i) {
-            T* srow = sp + b * ts0 + hv * ts1 + i * ts2;
-            const float* drow = Sf + i * Dv;
-            int64_t j = j0;
-            for (; j + L <= j1; j += L) {
-                vstore_f32(srow + j * ts3, v_load(drow + j));
-            }
-            for (; j < j1; ++j) {
-                s_store(srow + j * ts3, drow[j]);
+        if (!state_inplace) {
+            for (int64_t i = 0; i < Dk; ++i) {
+                T* srow = sp + b * ts0 + hv * ts1 + i * ts2;
+                const float* drow = Sf + i * Dv;
+                int64_t j = j0;
+                for (; j + L <= j1; j += L) {
+                    vstore_f32(srow + j * ts3, v_load(drow + j));
+                }
+                for (; j < j1; ++j) {
+                    s_store(srow + j * ts3, drow[j]);
+                }
             }
         }
     });
