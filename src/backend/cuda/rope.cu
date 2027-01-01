@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 #include <cstdio>
 
@@ -277,61 +278,81 @@ using Scratch = DeviceScratch;
 /// The uploaded per-pair plan changes only with the scaling attributes and the
 /// run's furthest start, so a decode loop reuses the same host table instead of
 /// re-evaluating `pow` and reallocating a vector every layer.
-struct RopePairCache {
-    bool valid = false;
+struct RopePairKey {
     RoPEScalingType scaling_type = RoPEScalingType::None;
     int64_t rotary_dim = 0, seq_len = 0, half = 0, max_start = 0;
+    int64_t active_rotary_pairs = 0;
     float base = 0.0f, scaling_factor = 0.0f, attention_factor = 0.0f;
     int64_t original_max_position = 0;
     float yarn_beta_fast = 0.0f, yarn_beta_slow = 0.0f;
     float llama3_low = 0.0f, llama3_high = 0.0f;
     std::vector<int64_t> mrope_dims;
     std::vector<float> mrope_bases;
-    std::vector<float4> host_pairs;
+    std::vector<float> inv_freq_factors;
 
-    bool matches(const RoPEAttributes& a, int64_t rdim, int64_t slen, int64_t h, int64_t mstart) const
+    bool operator==(const RopePairKey& o) const
     {
-        return valid && scaling_type == a.scaling_type && rotary_dim == rdim && seq_len == slen &&
-               half == h && max_start == mstart && base == a.base &&
-               scaling_factor == a.scaling_factor && attention_factor == a.attention_factor &&
-               original_max_position == a.original_max_position &&
-               yarn_beta_fast == a.yarn_beta_fast && yarn_beta_slow == a.yarn_beta_slow &&
-               llama3_low == a.llama3_low_freq_factor && llama3_high == a.llama3_high_freq_factor &&
-               mrope_dims == a.mrope_section_dims && mrope_bases == a.mrope_section_bases;
+        return scaling_type == o.scaling_type && rotary_dim == o.rotary_dim &&
+               seq_len == o.seq_len && half == o.half && max_start == o.max_start &&
+               active_rotary_pairs == o.active_rotary_pairs && base == o.base &&
+               scaling_factor == o.scaling_factor && attention_factor == o.attention_factor &&
+               original_max_position == o.original_max_position &&
+               yarn_beta_fast == o.yarn_beta_fast && yarn_beta_slow == o.yarn_beta_slow &&
+               llama3_low == o.llama3_low && llama3_high == o.llama3_high &&
+               mrope_dims == o.mrope_dims && mrope_bases == o.mrope_bases &&
+               inv_freq_factors == o.inv_freq_factors;
     }
 };
 
+struct RopePairEntry {
+    RopePairKey key;
+    std::vector<float4> host_pairs;
+};
+
+/// One persistent host pair table per distinct attribute set. The entry is
+/// kept for the process (the tables are tiny) because a CUDA graph captures
+/// the H2D copy from this buffer: two layer types in the same graph (Gemma 4
+/// sliding vs full RoPE) must not overwrite each other's upload source.
 inline const std::vector<float4>& rope_host_pairs(const RoPEAttributes& attrs, int64_t rotary_dim,
                                                   int64_t seq_len, int64_t half, int64_t max_start)
 {
-    static thread_local RopePairCache cache;
-    if (!cache.matches(attrs, rotary_dim, seq_len, half, max_start)) {
-        const auto sections = plan_rope_sections(attrs, rotary_dim, seq_len, max_start);
-        const auto pairs = build_rope_pair_plans(sections, attrs, half);
-        cache.host_pairs.resize(static_cast<size_t>(half));
-        for (int64_t p = 0; p < half; ++p) {
-            const RopePairPlan& pp = pairs[static_cast<size_t>(p)];
-            cache.host_pairs[static_cast<size_t>(p)] =
-                make_float4(pp.ratio, pp.ramp, pp.smooth, pp.long_wl ? 1.0f : 0.0f);
+    RopePairKey key;
+    key.scaling_type = attrs.scaling_type;
+    key.rotary_dim = rotary_dim;
+    key.seq_len = seq_len;
+    key.half = half;
+    key.max_start = max_start;
+    key.active_rotary_pairs = attrs.active_rotary_pairs;
+    key.base = attrs.base;
+    key.scaling_factor = attrs.scaling_factor;
+    key.attention_factor = attrs.attention_factor;
+    key.original_max_position = attrs.original_max_position;
+    key.yarn_beta_fast = attrs.yarn_beta_fast;
+    key.yarn_beta_slow = attrs.yarn_beta_slow;
+    key.llama3_low = attrs.llama3_low_freq_factor;
+    key.llama3_high = attrs.llama3_high_freq_factor;
+    key.mrope_dims = attrs.mrope_section_dims;
+    key.mrope_bases = attrs.mrope_section_bases;
+    key.inv_freq_factors = attrs.inv_freq_factors;
+    static thread_local std::vector<std::unique_ptr<RopePairEntry>> cache;
+    for (const auto& entry : cache) {
+        if (entry->key == key) {
+            return entry->host_pairs;
         }
-        cache.valid = true;
-        cache.scaling_type = attrs.scaling_type;
-        cache.rotary_dim = rotary_dim;
-        cache.seq_len = seq_len;
-        cache.half = half;
-        cache.max_start = max_start;
-        cache.base = attrs.base;
-        cache.scaling_factor = attrs.scaling_factor;
-        cache.attention_factor = attrs.attention_factor;
-        cache.original_max_position = attrs.original_max_position;
-        cache.yarn_beta_fast = attrs.yarn_beta_fast;
-        cache.yarn_beta_slow = attrs.yarn_beta_slow;
-        cache.llama3_low = attrs.llama3_low_freq_factor;
-        cache.llama3_high = attrs.llama3_high_freq_factor;
-        cache.mrope_dims = attrs.mrope_section_dims;
-        cache.mrope_bases = attrs.mrope_section_bases;
     }
-    return cache.host_pairs;
+    auto entry = std::make_unique<RopePairEntry>();
+    entry->key = std::move(key);
+    const auto sections = plan_rope_sections(attrs, rotary_dim, seq_len, max_start);
+    const auto pairs = build_rope_pair_plans(sections, attrs, half);
+    entry->host_pairs.resize(static_cast<size_t>(half));
+    for (int64_t p = 0; p < half; ++p) {
+        const RopePairPlan& pp = pairs[static_cast<size_t>(p)];
+        entry->host_pairs[static_cast<size_t>(p)] =
+            make_float4(pp.ratio, pp.ramp, pp.smooth, pp.long_wl ? 1.0f : 0.0f);
+    }
+    const std::vector<float4>& out = entry->host_pairs;
+    cache.push_back(std::move(entry));
+    return out;
 }
 
 inline unsigned grid_for(int64_t work) noexcept

@@ -22,6 +22,7 @@
 
 #include <immintrin.h>
 #include <cstdint>
+#include <cstring>
 #include "sse_mathfunc.hpp"
 #include "avx2_mathfunc.hpp"
 
@@ -376,6 +377,152 @@ inline void v_transpose_8x8(v_f32x8& r0, v_f32x8& r1, v_f32x8& r2, v_f32x8& r3,
     r5.val = _mm256_permute2f128_ps(s1, s5, 0x31);
     r6.val = _mm256_permute2f128_ps(s2, s6, 0x31);
     r7.val = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+
+// ============================================================
+// 32-byte int8 dot-product vectors (8 lanes of 4 packed bytes)
+// ============================================================
+struct v_u8x32 { __m256i val; };
+struct v_s8x32 { __m256i val; };
+struct v_i32x8 { __m256i val; };
+
+inline v_u8x32 v_load_u8x32(const void* p) {
+    return v_u8x32{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))};
+}
+inline v_s8x32 v_load_s8x32(const void* p) {
+    return v_s8x32{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))};
+}
+inline void v_store_s8x32(int8_t* p, const v_s8x32& a) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), a.val);
+}
+inline v_u8x32 v_dup4_u8x32(uint32_t word) {
+    return v_u8x32{_mm256_set1_epi32(static_cast<int>(word))};
+}
+inline v_i32x8 v_zero_i32x8() {
+    return v_i32x8{_mm256_setzero_si256()};
+}
+inline v_i32x8 v_dpbusd(const v_i32x8& acc, const v_u8x32& a, const v_s8x32& b) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return v_i32x8{_mm256_dpbusd_epi32(acc.val, a.val, b.val)};
+#elif defined(__AVXVNNI__) || defined(__AVX512VNNI__)
+    return v_i32x8{_mm256_dpbusd_avx_epi32(acc.val, a.val, b.val)};
+#else
+    // maddubs/madd fallback: unsigned a * signed b, pair sums in int16 then
+    // widen to int32. Callers preserve the unsigned/signed operand contract.
+    const __m256i p16 = _mm256_maddubs_epi16(a.val, b.val);
+    const __m256i ones = _mm256_set1_epi16(1);
+    return v_i32x8{_mm256_madd_epi16(p16, ones)};
+#endif
+}
+template <int LANE>
+inline v_i32x8 v_dpbusd_lane(const v_i32x8& acc, const v_u8x32& w,
+                             const v_s8x32& a) {
+    const __m256i idx = _mm256_set1_epi32(LANE);
+    const __m256i av = _mm256_permutevar8x32_epi32(a.val, idx);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return v_i32x8{_mm256_dpbusd_epi32(acc.val, w.val, av)};
+#elif defined(__AVXVNNI__) || defined(__AVX512VNNI__)
+    return v_i32x8{_mm256_dpbusd_avx_epi32(acc.val, w.val, av)};
+#else
+    const __m256i p16 = _mm256_maddubs_epi16(w.val, av);
+    return v_i32x8{_mm256_add_epi32(
+        acc.val, _mm256_madd_epi16(p16, _mm256_set1_epi16(1)))};
+#endif
+}
+inline v_f32x8 v_cvt_i32_f32x8(const v_i32x8& a) {
+    return v_f32x8(_mm256_cvtepi32_ps(a.val));
+}
+inline v_i32x8 v_cvt_f32_i32x8_rne(const v_f32x8& a) {
+    return v_i32x8{_mm256_cvtps_epi32(a.val)};
+}
+inline v_s8x32 v_pack_i32_to_s8x32(const v_i32x8& a0, const v_i32x8& a1,
+                                   const v_i32x8& a2, const v_i32x8& a3) {
+    const __m256i p01 = _mm256_packs_epi32(a0.val, a1.val);
+    const __m256i p23 = _mm256_packs_epi32(a2.val, a3.val);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    return v_s8x32{_mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm)};
+}
+inline v_s8x32 v_xor_sign_s8x32(const v_s8x32& a) {
+    return v_s8x32{_mm256_xor_si256(a.val, _mm256_set1_epi8(static_cast<char>(0x80)))};
+}
+inline v_u8x32 v_unpack_q4_u8x32(const uint8_t* p, int qoff) {
+    const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + qoff));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(qs, m0f);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(qs, 4), m0f);
+    return v_u8x32{_mm256_set_m128i(hi, lo)};
+}
+inline v_s8x32 v_unpack_q4_s8x32(const uint8_t* p, int qoff) {
+    const v_u8x32 u = v_unpack_q4_u8x32(p, qoff);
+    return v_s8x32{_mm256_sub_epi8(u.val, _mm256_set1_epi8(8))};
+}
+inline int32_t v_sum_u8x32(const v_u8x32& a) {
+    const __m256i s = _mm256_sad_epu8(a.val, _mm256_setzero_si256());
+    __m128i lo = _mm256_castsi256_si128(s);
+    __m128i hi = _mm256_extracti128_si256(s, 1);
+    __m128i t = _mm_add_epi64(lo, hi);
+    return static_cast<int32_t>(_mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1));
+}
+inline int32_t v_sum_s8x32(const v_s8x32& a) {
+    const __m256i flipped = _mm256_xor_si256(a.val, _mm256_set1_epi8(static_cast<char>(0x80)));
+    return v_sum_u8x32(v_u8x32{flipped}) - 128 * 32;
+}
+inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, p, sizeof(bits));
+    return v_f32x8(_mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(bits))));
+}
+inline v_f32x8 v_set4x2_f32(float a, float b) {
+    return v_f32x8(_mm256_set_m128(_mm_set1_ps(b), _mm_set1_ps(a)));
+}
+inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
+    return v_f32x8(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)))));
+}
+inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) { return v_i32x8{a.val}; }
+inline v_i32x8 v_u8x32_as_i32x8(const v_u8x32& a) { return v_i32x8{a.val}; }
+inline v_s8x32 v_i32x8_as_s8x32(const v_i32x8& a) { return v_s8x32{a.val}; }
+inline v_u8x32 v_i32x8_as_u8x32(const v_i32x8& a) { return v_u8x32{a.val}; }
+inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
+    const __m256i t0 = _mm256_unpacklo_epi32(v[0].val, v[1].val);
+    const __m256i t1 = _mm256_unpackhi_epi32(v[0].val, v[1].val);
+    const __m256i t2 = _mm256_unpacklo_epi32(v[2].val, v[3].val);
+    const __m256i t3 = _mm256_unpackhi_epi32(v[2].val, v[3].val);
+    const __m256i t4 = _mm256_unpacklo_epi32(v[4].val, v[5].val);
+    const __m256i t5 = _mm256_unpackhi_epi32(v[4].val, v[5].val);
+    const __m256i t6 = _mm256_unpacklo_epi32(v[6].val, v[7].val);
+    const __m256i t7 = _mm256_unpackhi_epi32(v[6].val, v[7].val);
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
+    const __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
+    const __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6);
+    const __m256i u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7);
+    const __m256i u7 = _mm256_unpackhi_epi64(t5, t7);
+    v[0] = v_i32x8{_mm256_permute2x128_si256(u0, u4, 0x20)};
+    v[1] = v_i32x8{_mm256_permute2x128_si256(u1, u5, 0x20)};
+    v[2] = v_i32x8{_mm256_permute2x128_si256(u2, u6, 0x20)};
+    v[3] = v_i32x8{_mm256_permute2x128_si256(u3, u7, 0x20)};
+    v[4] = v_i32x8{_mm256_permute2x128_si256(u0, u4, 0x31)};
+    v[5] = v_i32x8{_mm256_permute2x128_si256(u1, u5, 0x31)};
+    v[6] = v_i32x8{_mm256_permute2x128_si256(u2, u6, 0x31)};
+    v[7] = v_i32x8{_mm256_permute2x128_si256(u3, u7, 0x31)};
+}
+inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
+                                 int group) {
+    const __m256i qlv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql32));
+    const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh32));
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i three = _mm256_set1_epi8(0x03);
+    const __m256i lo = _mm256_and_si256(qlv, mask0f);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qlv, 4), mask0f);
+    const __m256i nib = (group >= 2) ? hi : lo;
+    __m256i top = _mm256_srl_epi16(qhv, _mm_cvtsi32_si128(group * 2));
+    top = _mm256_and_si256(top, three);
+    top = _mm256_slli_epi16(top, 4);
+    return v_u8x32{_mm256_or_si256(nib, top)};
 }
 
 } // namespace avx2

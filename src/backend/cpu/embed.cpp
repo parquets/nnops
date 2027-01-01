@@ -15,6 +15,7 @@
 
 #include "nnops/ops/embed.hpp"
 #include "nnops/detail/assert.hpp"
+#include "nnops/detail/q4.hpp"
 #include "nnops/detail/simd/simd.hpp"
 #include "backend/cpu/common/dtype_dispatch.hpp"
 #include "nnops/detail/half.hpp"
@@ -152,6 +153,88 @@ void embed_int8_dequant_impl(const EmbedAttributes& /*attrs*/, TensorView& outpu
     ctx.cpu.run(0, num_indices, body);
 }
 
+inline float embed_f16_at(const uint8_t* p)
+{
+    uint16_t bits = 0;
+    std::memcpy(&bits, p, sizeof(bits));
+    return half_to_float(half_from_bits(bits));
+}
+
+void unpack_q6k_block(const uint8_t* p, float* y)
+{
+    const float d = embed_f16_at(p + 208);
+    const uint8_t* ql = p;
+    const uint8_t* qh = p + 128;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(p + 192);
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int8_t q1 = static_cast<int8_t>(
+                (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const int8_t q2 = static_cast<int8_t>(
+                (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int8_t q3 = static_cast<int8_t>(
+                (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int8_t q4 = static_cast<int8_t>(
+                (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l + 0] = d * sc[is + 0] * q1;
+            y[l + 32] = d * sc[is + 2] * q2;
+            y[l + 64] = d * sc[is + 4] * q3;
+            y[l + 96] = d * sc[is + 6] * q4;
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
+template <class OutT>
+void embed_block_impl(const EmbedAttributes& /*attrs*/, TensorView& output,
+                      std::span<const TensorView> inputs, const ComputeContext& ctx)
+{
+    const auto& weight = inputs[0];
+    const auto& indices = inputs[1];
+    const DataType fmt = weight.data_type();
+    const int64_t V = weight.shape(0);
+    const int64_t dim = weight.shape(1);
+    const int64_t num_indices = indices.numel();
+    const int64_t be = data_type_block_elems(fmt);
+    const int64_t block_bytes = static_cast<int64_t>(data_type_block_bytes(fmt));
+    const int64_t row_blocks = dim / be;
+    const int64_t row_bytes = weight.row_stride_elems() * block_bytes;
+    const int64_t out_row_stride = output.row_stride_elems();
+    const bool is_i64 = (indices.data_type() == DataType::s64);
+    const uint8_t* const table = weight.ptr<uint8_t>();
+    OutT* const out_ptr = output.ptr<OutT>();
+
+    auto body = [&](int64_t n) {
+        int64_t idx = is_i64
+                          ? static_cast<const int64_t*>(indices.ptr<void>())[n]
+                          : static_cast<const int32_t*>(indices.ptr<void>())[n];
+        idx = idx < 0 ? 0 : (idx >= V ? V - 1 : idx);
+        const uint8_t* const row = table + idx * row_bytes;
+        OutT* const out_row = out_ptr + n * out_row_stride;
+        for (int64_t b = 0; b < row_blocks; ++b) {
+            float tmp[256];
+            const uint8_t* blk = row + b * block_bytes;
+            if (fmt == DataType::q6_k) {
+                unpack_q6k_block(blk, tmp);
+            } else {
+                q4_unpack_block(blk, tmp, fmt);
+            }
+            for (int64_t j = 0; j < be; ++j) {
+                if constexpr (std::is_same_v<OutT, half>) {
+                    out_row[b * be + j] = float_to_half(tmp[j]);
+                } else {
+                    out_row[b * be + j] = tmp[j];
+                }
+            }
+        }
+    };
+    ctx.cpu.run(0, num_indices, body);
+}
+
 } // anonymous namespace
 
 Status embed_cpu(const EmbedAttributes& attrs, TensorView& output,
@@ -180,6 +263,13 @@ Status embed_cpu(const EmbedAttributes& attrs, TensorView& output,
         embed_int8_dequant_impl<int8_t>(attrs, output, inputs, ctx);
     } else if (w_dtype == DataType::u8) {
         embed_int8_dequant_impl<uint8_t>(attrs, output, inputs, ctx);
+    } else if (w_dtype == DataType::q4_0 || w_dtype == DataType::q4_1 ||
+               w_dtype == DataType::q8_0 || w_dtype == DataType::q6_k) {
+        if (o_dtype == DataType::f16) {
+            embed_block_impl<half>(attrs, output, inputs, ctx);
+        } else {
+            embed_block_impl<float>(attrs, output, inputs, ctx);
+        }
     } else {
         NNOPS_ASSERT(!"embed_cpu: unsupported weight dtype");
     }

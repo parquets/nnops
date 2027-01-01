@@ -84,6 +84,17 @@ struct RoPEAttributes {
     /// even and no larger than head_dim; the lanes past it are copied through.
     int64_t rotary_dim = 0;
 
+    /// Cap on the number of rotating pairs for proportional RoPE (Gemma 4):
+    /// pair p >= active_rotary_pairs keeps theta = 0 (cos = 1, sin = 0) while
+    /// the rotary_dim denominator and split-half offset are unchanged. 0 means
+    /// every pair of rotary_dim/2 rotates.
+    int64_t active_rotary_pairs = 0;
+
+    /// Optional LongRoPE per-pair frequency factors (one per pair of
+    /// rotary_dim, length rotary_dim/2). Each multiplies the pair's wavelength
+    /// ratio: theta = pos / (base^(2p/rotary_dim) * factor[p]).
+    std::vector<float> inv_freq_factors;
+
     /// mRoPE: per-section dim counts; the sum must equal rotary_dim.
     std::vector<int64_t> mrope_section_dims;
 

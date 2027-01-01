@@ -29,6 +29,7 @@
 
 #include <arm_neon.h>
 #include <cmath>
+#include <cstring>
 #include "neon_mathfunc.hpp"
 
 namespace nnops {
@@ -667,6 +668,224 @@ inline void v_store(uint8_t* p, const v_u8x16& a) {
 }
 inline v_u8x16 v_set1_u8x16(uint8_t s)  { return v_u8x16(vdupq_n_u8(s)); }
 inline v_u8x16 v_zero_u8x16()         { return v_u8x16(vdupq_n_u8(0)); }
+
+
+// ============================================================
+// 32-byte int8 dot-product vectors (two 16-byte halves)
+// ============================================================
+struct v_u8x32 { uint8x16_t lo, hi; };
+struct v_s8x32 { int8x16_t lo, hi; };
+struct v_i32x8 { int32x4_t lo, hi; };
+
+inline v_u8x32 v_load_u8x32(const void* p) {
+    const auto* q = static_cast<const uint8_t*>(p);
+    return v_u8x32{vld1q_u8(q), vld1q_u8(q + 16)};
+}
+inline v_s8x32 v_load_s8x32(const void* p) {
+    const auto* q = static_cast<const int8_t*>(p);
+    return v_s8x32{vld1q_s8(q), vld1q_s8(q + 16)};
+}
+inline void v_store_s8x32(int8_t* p, const v_s8x32& a) {
+    vst1q_s8(p, a.lo);
+    vst1q_s8(p + 16, a.hi);
+}
+inline v_u8x32 v_dup4_u8x32(uint32_t word) {
+    const uint8x16_t b = vreinterpretq_u8_u32(vdupq_n_u32(word));
+    return v_u8x32{b, b};
+}
+inline v_i32x8 v_zero_i32x8() {
+    const int32x4_t z = vdupq_n_s32(0);
+    return v_i32x8{z, z};
+}
+// SDOT is signed x signed (baseline FEAT_DotProd). The weight operand bytes
+// are non-negative in every caller (Q4 quants 0..15, Q6 values 0..63, all
+// below 128), so reinterpreting them as signed is the same numeric product as
+// an unsigned x signed dot and avoids the FEAT_I8MM-only USDOT instruction.
+inline v_i32x8 v_dpbusd(const v_i32x8& acc, const v_u8x32& a, const v_s8x32& b) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return v_i32x8{vdotq_s32(acc.lo, vreinterpretq_s8_u8(a.lo), b.lo),
+                   vdotq_s32(acc.hi, vreinterpretq_s8_u8(a.hi), b.hi)};
+#else
+    // Portable fallback for AArch64 builds without FEAT_DotProd.
+    uint8_t av[32];
+    int8_t bv[32];
+    vst1q_u8(av, a.lo);
+    vst1q_u8(av + 16, a.hi);
+    vst1q_s8(bv, b.lo);
+    vst1q_s8(bv + 16, b.hi);
+    int32_t rv[8];
+    vst1q_s32(rv, acc.lo);
+    vst1q_s32(rv + 4, acc.hi);
+    for (int lane = 0; lane < 8; ++lane) {
+        int32_t s = 0;
+        for (int t = 0; t < 4; ++t) {
+            s += static_cast<int32_t>(av[lane * 4 + t]) *
+                 static_cast<int32_t>(bv[lane * 4 + t]);
+        }
+        rv[lane] += s;
+    }
+    return v_i32x8{vld1q_s32(rv), vld1q_s32(rv + 4)};
+#endif
+}
+template <int LANE>
+inline v_i32x8 v_dpbusd_lane(const v_i32x8& acc, const v_u8x32& w,
+                             const v_s8x32& a) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    if constexpr (LANE < 4) {
+        return v_i32x8{
+            vdotq_laneq_s32(acc.lo, vreinterpretq_s8_u8(w.lo), a.lo, LANE),
+            vdotq_laneq_s32(acc.hi, vreinterpretq_s8_u8(w.hi), a.lo, LANE)};
+    } else {
+        return v_i32x8{
+            vdotq_laneq_s32(acc.lo, vreinterpretq_s8_u8(w.lo), a.hi, LANE - 4),
+            vdotq_laneq_s32(acc.hi, vreinterpretq_s8_u8(w.hi), a.hi, LANE - 4)};
+    }
+#else
+    constexpr int lane = LANE;
+    uint8_t wv[32];
+    int8_t av[32];
+    vst1q_u8(wv, w.lo);
+    vst1q_u8(wv + 16, w.hi);
+    vst1q_s8(av, a.lo);
+    vst1q_s8(av + 16, a.hi);
+    int32_t rv[8];
+    vst1q_s32(rv, acc.lo);
+    vst1q_s32(rv + 4, acc.hi);
+    for (int c = 0; c < 8; ++c) {
+        int32_t s = 0;
+        for (int t = 0; t < 4; ++t) {
+            s += static_cast<int32_t>(wv[c * 4 + t]) *
+                 static_cast<int32_t>(av[lane * 4 + t]);
+        }
+        rv[c] += s;
+    }
+    return v_i32x8{vld1q_s32(rv), vld1q_s32(rv + 4)};
+#endif
+}
+inline v_f32x8 v_cvt_i32_f32x8(const v_i32x8& a) {
+    return v_f32x8(vcvtq_f32_s32(a.lo), vcvtq_f32_s32(a.hi));
+}
+inline v_i32x8 v_cvt_f32_i32x8_rne(const v_f32x8& a) {
+    return v_i32x8{vcvtnq_s32_f32(a.lo), vcvtnq_s32_f32(a.hi)};
+}
+inline v_s8x32 v_pack_i32_to_s8x32(const v_i32x8& a0, const v_i32x8& a1,
+                                   const v_i32x8& a2, const v_i32x8& a3) {
+    const int16x8_t t0 = vcombine_s16(vqmovn_s32(a0.lo), vqmovn_s32(a0.hi));
+    const int16x8_t t1 = vcombine_s16(vqmovn_s32(a1.lo), vqmovn_s32(a1.hi));
+    const int16x8_t t2 = vcombine_s16(vqmovn_s32(a2.lo), vqmovn_s32(a2.hi));
+    const int16x8_t t3 = vcombine_s16(vqmovn_s32(a3.lo), vqmovn_s32(a3.hi));
+    return v_s8x32{vcombine_s8(vqmovn_s16(t0), vqmovn_s16(t1)),
+                   vcombine_s8(vqmovn_s16(t2), vqmovn_s16(t3))};
+}
+inline v_s8x32 v_xor_sign_s8x32(const v_s8x32& a) {
+    const uint8x16_t m = vdupq_n_u8(0x80);
+    return v_s8x32{vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_s8(a.lo), m)),
+                   vreinterpretq_s8_u8(veorq_u8(vreinterpretq_u8_s8(a.hi), m))};
+}
+inline v_u8x32 v_unpack_q4_u8x32(const uint8_t* p, int qoff) {
+    const uint8x16_t qs = vld1q_u8(p + qoff);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t lo = vandq_u8(qs, m0f);
+    const uint8x16_t hi = vshrq_n_u8(qs, 4);
+    return v_u8x32{lo, hi};
+}
+inline v_s8x32 v_unpack_q4_s8x32(const uint8_t* p, int qoff) {
+    const uint8x16_t qs = vld1q_u8(p + qoff);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const int8x16_t eight = vdupq_n_s8(8);
+    return v_s8x32{vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, m0f)), eight),
+                   vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), eight)};
+}
+inline int32_t v_sum_u8x32(const v_u8x32& a) {
+    return static_cast<int32_t>(vaddlvq_u8(a.lo)) +
+           static_cast<int32_t>(vaddlvq_u8(a.hi));
+}
+inline int32_t v_sum_s8x32(const v_s8x32& a) {
+    return static_cast<int32_t>(vaddlvq_s8(a.lo)) +
+           static_cast<int32_t>(vaddlvq_s8(a.hi));
+}
+inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, p, sizeof(bits));
+    const float16x4_t h = vreinterpret_f16_u16(vdup_n_u16(bits));
+    const float32x4_t f = vcvt_f32_f16(vdup_lane_f16(h, 0));
+    return v_f32x8(f, f);
+}
+inline v_f32x8 v_set4x2_f32(float a, float b) {
+    return v_f32x8(vdupq_n_f32(a), vdupq_n_f32(b));
+}
+inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
+    const int16x8_t v = vld1q_s16(p);
+    return v_f32x8(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))),
+                   vcvtq_f32_s32(vmovl_s16(vget_high_s16(v))));
+}
+inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) {
+    return v_i32x8{vreinterpretq_s32_s8(a.lo), vreinterpretq_s32_s8(a.hi)};
+}
+inline v_i32x8 v_u8x32_as_i32x8(const v_u8x32& a) {
+    return v_i32x8{vreinterpretq_s32_u8(a.lo), vreinterpretq_s32_u8(a.hi)};
+}
+inline v_s8x32 v_i32x8_as_s8x32(const v_i32x8& a) {
+    return v_s8x32{vreinterpretq_s8_s32(a.lo), vreinterpretq_s8_s32(a.hi)};
+}
+inline v_u8x32 v_i32x8_as_u8x32(const v_i32x8& a) {
+    return v_u8x32{vreinterpretq_u8_s32(a.lo), vreinterpretq_u8_s32(a.hi)};
+}
+inline void v_transpose_4x4_i32(int32x4_t& a0, int32x4_t& a1,
+                                int32x4_t& a2, int32x4_t& a3) {
+    const int32x4_t t0 = vtrn1q_s32(a0, a1);
+    const int32x4_t t1 = vtrn2q_s32(a0, a1);
+    const int32x4_t t2 = vtrn1q_s32(a2, a3);
+    const int32x4_t t3 = vtrn2q_s32(a2, a3);
+    a0 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t0),
+                                          vreinterpretq_s64_s32(t2)));
+    a1 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t1),
+                                          vreinterpretq_s64_s32(t3)));
+    a2 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t0),
+                                          vreinterpretq_s64_s32(t2)));
+    a3 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t1),
+                                          vreinterpretq_s64_s32(t3)));
+}
+inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
+    int32x4_t lo0[4] = {v[0].lo, v[1].lo, v[2].lo, v[3].lo};
+    int32x4_t lo1[4] = {v[4].lo, v[5].lo, v[6].lo, v[7].lo};
+    int32x4_t hi0[4] = {v[0].hi, v[1].hi, v[2].hi, v[3].hi};
+    int32x4_t hi1[4] = {v[4].hi, v[5].hi, v[6].hi, v[7].hi};
+    v_transpose_4x4_i32(lo0[0], lo0[1], lo0[2], lo0[3]);
+    v_transpose_4x4_i32(lo1[0], lo1[1], lo1[2], lo1[3]);
+    v_transpose_4x4_i32(hi0[0], hi0[1], hi0[2], hi0[3]);
+    v_transpose_4x4_i32(hi1[0], hi1[1], hi1[2], hi1[3]);
+    v_i32x8 r[8];
+    for (int g = 0; g < 4; ++g) {
+        r[g] = v_i32x8{lo0[g], lo1[g]};
+        r[g + 4] = v_i32x8{hi0[g], hi1[g]};
+    }
+    for (int g = 0; g < 8; ++g) {
+        v[g] = r[g];
+    }
+}
+inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
+                                 int group) {
+    const uint8x16_t ql0 = vld1q_u8(ql32);
+    const uint8x16_t ql1 = vld1q_u8(ql32 + 16);
+    const uint8x16_t qh0 = vld1q_u8(qh32);
+    const uint8x16_t qh1 = vld1q_u8(qh32 + 16);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t three = vdupq_n_u8(0x03);
+    const auto nib = [&](uint8x16_t q) {
+        return group >= 2 ? vshrq_n_u8(q, 4) : vandq_u8(q, m0f);
+    };
+    const auto top = [&](uint8x16_t q) -> uint8x16_t {
+        switch (group) {
+        case 0: return vshlq_n_u8(vandq_u8(q, three), 4);
+        case 1: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 2), three), 4);
+        case 2: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 4), three), 4);
+        default: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 6), three), 4);
+        }
+    };
+    return v_u8x32{vorrq_u8(nib(ql0), top(qh0)),
+                   vorrq_u8(nib(ql1), top(qh1))};
+}
 
 } // namespace neon
 } // namespace arch

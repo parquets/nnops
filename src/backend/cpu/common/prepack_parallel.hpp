@@ -26,9 +26,7 @@ inline int max_threads(const ComputeContext& ctx) noexcept
         return 1;
     }
     int fast = 0;
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
     fast = simd::CpuFeatures::get().fast_core_count();
-#endif
     // At least four participants when the pool offers them: on a big.LITTLE
     // phone two big cores still benefit from the extra pair on a big Winograd
     // transform, and a six-P-core desktop stops at its fast count.

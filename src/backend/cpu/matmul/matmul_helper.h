@@ -790,7 +790,6 @@ void tile_mma_direct_i8(int mc, int nc, int kc, int32_t* c, int ldc, const int8_
                         const int8_t* packed_b, int ldb, int32_t clamp_min, int32_t clamp_max,
                         bool zero_mode);
 
-#if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
 // The requantizing store fused into the int8 kernels (SMMLA when the CPU has
 // i8mm, SDOT otherwise, or VNNI on x86): one MMA call covers the whole K and the
 // accumulators go straight to the 8-bit destination, so no int32 tile reaches
@@ -812,7 +811,6 @@ void tile_mma_pack_i8_epi(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
                           const float* s_b, float s_b_scalar, float s_a, float out_scale,
                           const int32_t* col_bias, int32_t zp_out, bool relu,
                           const Int8EpiTail* tail);
-#endif
 
 #if defined(NNOPS_ARCH_SME)
 // ---- SME tiles -----------------------------------------------------------
@@ -983,6 +981,12 @@ bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept;
 void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transpose_b,
                           const ComputeContext& ctx, bool segmented = true);
 
+/// Fill @p packed with the compact single-row Q4 decode blob (see
+/// matmul_q4_decode.cpp): same 4-bit size as the raw weight stream, transposed
+/// per 8-column group. Returns false when the operands are outside the format.
+bool matmul_q4_decode_pack(const TensorView& raw, TensorView& packed,
+                           const ComputeContext& ctx);
+
 /// Σ_k B[k,n] per column, read out of an int8 blob's panels: the int8 output
 /// pass needs it when the activation zero point is not symmetric, and a packed
 /// B has no raw matrix left to sweep. @p r_b holds N entries; zero padding
@@ -1037,12 +1041,10 @@ MatMulPlan get_matmul_plan_sme(const MatMulAttributes& attrs, const TensorDesc& 
                                bool use_thread_slots = false);
 #endif
 
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
 /// Diagnostic cap on the fused block-quant small-M route
 /// (matmul_qblock_fused.cpp): negative keeps the per-layout M limits, 0 disables
 /// the route, > 0 caps M. Benchmarks use it to A/B the fused and packed routes
 /// inside one process.
 extern int qblock_fused_max_m_override;
-#endif
 
 } // namespace nnops::backend::cpu

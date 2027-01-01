@@ -633,7 +633,6 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
     // disqualify it — it is a per-column constant that folds into the bias the
     // kernel reads — but a per-row requant table, a per-pixel weight zero
     // point, or a float bias still take the row pass.
-#if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
     const auto& epi = attrs.epilogue;
     const bool epi_per_tensor =
         epi.quant != EpilogueQuantType::Requantize || epi.quant_param_count <= 1;
@@ -654,9 +653,6 @@ void init_i8_ctx(I8ConvCtx<TAct, TOut>& c, const Conv2DAttributes& attrs, Tensor
                     epi_per_tensor &&
                     (epi.type == EpilogueActivateType::None ||
                      epi.type == EpilogueActivateType::Relu || hs_x86);
-#else
-    c.epi_i8_kern = false;
-#endif
     // The requantize scale: s_a / s_out, and the destination's zero point —
     // what int8_epilogue_row_quant forms per row when nothing overrides it.
     c.out_scale = (attrs.epilogue.quant == EpilogueQuantType::Requantize &&
@@ -882,7 +878,6 @@ bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int6
         return false;
     }
 #endif
-#if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
     if constexpr (I8ConvCtx<TAct, TOut>::kIntOut) {
         if (c.epi_i8_kern) {
             // The requantizing store: the whole K in one call, the epilogue's
@@ -904,7 +899,6 @@ bool i8_mma(const I8ConvCtx<TAct, TOut>& c, int64_t g, int64_t icn, int mc, int6
             return true;
         }
     }
-#endif
     if (!a.packed) {
         const int64_t ldd_a = geom_ldd_i8_a(kdim4);
         tile_pack_lhs_i8(false, mc, kdim4, a_pack, static_cast<int>(ldd_a), a.ptr, a.lda,

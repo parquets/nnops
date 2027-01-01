@@ -18,6 +18,7 @@
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
 #include "nnops/detail/simd/simd.hpp"
+#include "nnops/detail/q4.hpp"
 
 #include <vector>
 #include <algorithm>
@@ -603,6 +604,100 @@ NNOPS_TEST(embed_int8_repeat_agrees) {
         NNOPS_EXPECT_NEAR(out_class[i], out_func[i], 1e-5f);
     }
 }
+NNOPS_TEST(embed_block_packed) {
+    // Packed q4_0/q4_1/q8_0 tables gather a row of blocks and dequantize to
+    // f16 with the same formulas as matmul's block decode.
+    const int64_t V = 2, D = 64;  // two 32-value blocks per row
+    const int64_t w_shape[] = {V, D};
+    const int64_t idx_data[] = {0};
+    const int64_t idx_shape[] = {1};
+
+    // q4_0: 18 bytes/block
+    std::vector<q4_0_block> q40(static_cast<size_t>(V * (D / 32)));
+    std::vector<float> ref40(static_cast<size_t>(V * D));
+    for (int64_t v = 0; v < V; ++v) {
+        for (int64_t b = 0; b < D / 32; ++b) {
+            q4_0_block& blk = q40[static_cast<size_t>(v * 2 + b)];
+            blk.d = half_to_bits(float_to_half(0.125f));
+            for (int j = 0; j < 16; ++j) {
+                const int lo = static_cast<int>((v * 5 + b * 3 + j) % 16);
+                const int hi = static_cast<int>((v * 7 + b * 2 + j + 5) % 16);
+                blk.qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+                ref40[static_cast<size_t>(v * D + b * 32 + j)] = 0.125f * (lo - 8);
+                ref40[static_cast<size_t>(v * D + b * 32 + j + 16)] = 0.125f * (hi - 8);
+            }
+        }
+    }
+    TensorView w40(w_shape, DataType::q4_0, q40.data());
+    TensorView indices(idx_shape, DataType::s64, const_cast<int64_t*>(idx_data));
+    const TensorDesc in40[] = {w40.desc(), indices.desc()};
+    TensorDesc d40;
+    embed_output_desc(EmbedAttributes{}, in40, d40);
+    NNOPS_EXPECT_EQ(d40.dtype, DataType::f16);
+    std::vector<nnops::backend::cpu::half> out40(static_cast<size_t>(D));
+    TensorView o40(d40.dims, DataType::f16, out40.data());
+    embed(EmbedAttributes{}, o40, w40, indices);
+    for (int64_t d = 0; d < D; ++d) {
+        NNOPS_EXPECT_NEAR(simd::s_load(&out40[static_cast<size_t>(d)]),
+                          ref40[static_cast<size_t>(d)], 1e-4f);
+    }
+
+    // q4_1: 20 bytes/block, value = d*q + m
+    std::vector<q4_1_block> q41(static_cast<size_t>(V));
+    std::vector<float> ref41(static_cast<size_t>(V * D));
+    for (int64_t v = 0; v < V; ++v) {
+        for (int64_t b = 0; b < 2; ++b) {
+            q4_1_block& blk = q41[static_cast<size_t>(v * 2 + b)];
+            blk.d = half_to_bits(float_to_half(0.25f));
+            blk.m = half_to_bits(float_to_half(-1.0f));
+            for (int j = 0; j < 16; ++j) {
+                const int lo = static_cast<int>((v * 3 + b + j * 2) % 16);
+                const int hi = static_cast<int>((v * 9 + b + j + 3) % 16);
+                blk.qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+                ref41[static_cast<size_t>(v * D + b * 32 + j)] = 0.25f * lo - 1.0f;
+                ref41[static_cast<size_t>(v * D + b * 32 + j + 16)] = 0.25f * hi - 1.0f;
+            }
+        }
+    }
+    TensorView w41(w_shape, DataType::q4_1, q41.data());
+    const TensorDesc in41[] = {w41.desc(), indices.desc()};
+    TensorDesc d41;
+    embed_output_desc(EmbedAttributes{}, in41, d41);
+    std::vector<nnops::backend::cpu::half> out41(static_cast<size_t>(D));
+    TensorView o41(d41.dims, DataType::f16, out41.data());
+    embed(EmbedAttributes{}, o41, w41, indices);
+    for (int64_t d = 0; d < D; ++d) {
+        NNOPS_EXPECT_NEAR(simd::s_load(&out41[static_cast<size_t>(d)]),
+                          ref41[static_cast<size_t>(d)], 1e-4f);
+    }
+
+    // q8_0: 34 bytes/block, value = d*q
+    std::vector<q8_0_block> q80(static_cast<size_t>(V * 2));
+    std::vector<float> ref80(static_cast<size_t>(V * D));
+    for (int64_t v = 0; v < V; ++v) {
+        for (int64_t b = 0; b < 2; ++b) {
+            q8_0_block& blk = q80[static_cast<size_t>(v * 2 + b)];
+            blk.d = half_to_bits(float_to_half(0.0625f));
+            for (int j = 0; j < 32; ++j) {
+                const int q = static_cast<int>((v * 17 + b * 7 + j * 3) % 255) - 127;
+                blk.qs[j] = static_cast<int8_t>(q);
+                ref80[static_cast<size_t>(v * D + b * 32 + j)] = 0.0625f * q;
+            }
+        }
+    }
+    TensorView w80(w_shape, DataType::q8_0, q80.data());
+    const TensorDesc in80[] = {w80.desc(), indices.desc()};
+    TensorDesc d80;
+    embed_output_desc(EmbedAttributes{}, in80, d80);
+    std::vector<nnops::backend::cpu::half> out80(static_cast<size_t>(D));
+    TensorView o80(d80.dims, DataType::f16, out80.data());
+    embed(EmbedAttributes{}, o80, w80, indices);
+    for (int64_t d = 0; d < D; ++d) {
+        NNOPS_EXPECT_NEAR(simd::s_load(&out80[static_cast<size_t>(d)]),
+                          ref80[static_cast<size_t>(d)], 1e-4f);
+    }
+}
+
 #ifdef NNOPS_HAS_CUDA
 namespace cuda_merged_general_test_embed_cpp {
 using namespace nnops;

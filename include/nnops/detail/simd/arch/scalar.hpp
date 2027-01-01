@@ -843,6 +843,187 @@ inline void v_store(uint8_t* p, const v_u8x16& a) {
 inline v_u8x16 v_set1_u8x16(uint8_t s)  { return v_u8x16(s); }
 inline v_u8x16 v_zero_u8x16()         { return v_u8x16(0); }
 
+
+// ============================================================
+// 32-byte int8 dot-product vectors (portable loops)
+// ============================================================
+struct v_u8x32 { uint8_t v[32]; };
+struct v_s8x32 { int8_t v[32]; };
+struct v_i32x8 { int32_t v[8]; };
+
+inline v_u8x32 v_load_u8x32(const void* p) {
+    v_u8x32 r;
+    std::memcpy(r.v, p, 32);
+    return r;
+}
+inline v_s8x32 v_load_s8x32(const void* p) {
+    v_s8x32 r;
+    std::memcpy(r.v, p, 32);
+    return r;
+}
+inline void v_store_s8x32(int8_t* p, const v_s8x32& a) {
+    std::memcpy(p, a.v, 32);
+}
+inline v_u8x32 v_dup4_u8x32(uint32_t word) {
+    uint8_t b[4];
+    std::memcpy(b, &word, 4);
+    v_u8x32 r;
+    for (int i = 0; i < 32; ++i) {
+        r.v[i] = b[i & 3];
+    }
+    return r;
+}
+inline v_i32x8 v_zero_i32x8() {
+    v_i32x8 r;
+    for (int i = 0; i < 8; ++i) { r.v[i] = 0; }
+    return r;
+}
+inline v_i32x8 v_dpbusd(const v_i32x8& acc, const v_u8x32& a, const v_s8x32& b) {
+    v_i32x8 r = acc;
+    for (int lane = 0; lane < 8; ++lane) {
+        int32_t sum = 0;
+        for (int t = 0; t < 4; ++t) {
+            sum += static_cast<int32_t>(a.v[lane * 4 + t]) *
+                   static_cast<int32_t>(b.v[lane * 4 + t]);
+        }
+        r.v[lane] += sum;
+    }
+    return r;
+}
+template <int LANE>
+inline v_i32x8 v_dpbusd_lane(const v_i32x8& acc, const v_u8x32& w,
+                             const v_s8x32& a) {
+    int32_t av[4];
+    std::memcpy(av, a.v + LANE * 4, sizeof(av));
+    v_i32x8 r = acc;
+    for (int c = 0; c < 8; ++c) {
+        int32_t sum = 0;
+        for (int t = 0; t < 4; ++t) {
+            sum += static_cast<int32_t>(w.v[c * 4 + t]) *
+                   static_cast<int32_t>(static_cast<int8_t>(av[t]));
+        }
+        r.v[c] += sum;
+    }
+    return r;
+}
+inline v_f32x8 v_cvt_i32_f32x8(const v_i32x8& a) {
+    float tmp[8];
+    for (int i = 0; i < 8; ++i) { tmp[i] = static_cast<float>(a.v[i]); }
+    return v_load_f32x8(tmp);
+}
+inline v_i32x8 v_cvt_f32_i32x8_rne(const v_f32x8& a) {
+    v_i32x8 r;
+    for (int i = 0; i < 8; ++i) {
+        r.v[i] = static_cast<int32_t>(std::nearbyintf(a.v[i]));
+    }
+    return r;
+}
+inline v_s8x32 v_pack_i32_to_s8x32(const v_i32x8& a0, const v_i32x8& a1,
+                                   const v_i32x8& a2, const v_i32x8& a3) {
+    const v_i32x8* src[4] = {&a0, &a1, &a2, &a3};
+    v_s8x32 r;
+    for (int q = 0; q < 4; ++q) {
+        for (int i = 0; i < 8; ++i) {
+            int32_t x = src[q]->v[i];
+            x = x < -128 ? -128 : (x > 127 ? 127 : x);
+            r.v[q * 8 + i] = static_cast<int8_t>(x);
+        }
+    }
+    return r;
+}
+inline v_s8x32 v_xor_sign_s8x32(const v_s8x32& a) {
+    v_s8x32 r;
+    for (int i = 0; i < 32; ++i) {
+        r.v[i] = static_cast<int8_t>(a.v[i] ^ static_cast<int8_t>(-128));
+    }
+    return r;
+}
+inline v_u8x32 v_unpack_q4_u8x32(const uint8_t* p, int qoff) {
+    v_u8x32 r;
+    const uint8_t* qs = p + qoff;
+    for (int j = 0; j < 16; ++j) {
+        r.v[j] = qs[j] & 0x0F;
+        r.v[j + 16] = qs[j] >> 4;
+    }
+    return r;
+}
+inline v_s8x32 v_unpack_q4_s8x32(const uint8_t* p, int qoff) {
+    const v_u8x32 u = v_unpack_q4_u8x32(p, qoff);
+    v_s8x32 r;
+    for (int i = 0; i < 32; ++i) {
+        r.v[i] = static_cast<int8_t>(static_cast<int>(u.v[i]) - 8);
+    }
+    return r;
+}
+inline int32_t v_sum_u8x32(const v_u8x32& a) {
+    int32_t s = 0;
+    for (int i = 0; i < 32; ++i) { s += a.v[i]; }
+    return s;
+}
+inline int32_t v_sum_s8x32(const v_s8x32& a) {
+    int32_t s = 0;
+    for (int i = 0; i < 32; ++i) { s += a.v[i]; }
+    return s;
+}
+inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, p, sizeof(bits));
+    const float f = f16_to_f32(bits);
+    return v_f32x8(f, f, f, f, f, f, f, f);
+}
+inline v_f32x8 v_set4x2_f32(float a, float b) {
+    return v_f32x8(a, a, a, a, b, b, b, b);
+}
+inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
+    return v_f32x8(static_cast<float>(p[0]), static_cast<float>(p[1]),
+                   static_cast<float>(p[2]), static_cast<float>(p[3]),
+                   static_cast<float>(p[4]), static_cast<float>(p[5]),
+                   static_cast<float>(p[6]), static_cast<float>(p[7]));
+}
+inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) {
+    v_i32x8 r;
+    std::memcpy(r.v, a.v, 32);
+    return r;
+}
+inline v_i32x8 v_u8x32_as_i32x8(const v_u8x32& a) {
+    v_i32x8 r;
+    std::memcpy(r.v, a.v, 32);
+    return r;
+}
+inline v_s8x32 v_i32x8_as_s8x32(const v_i32x8& a) {
+    v_s8x32 r;
+    std::memcpy(r.v, a.v, 32);
+    return r;
+}
+inline v_u8x32 v_i32x8_as_u8x32(const v_i32x8& a) {
+    v_u8x32 r;
+    std::memcpy(r.v, a.v, 32);
+    return r;
+}
+inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
+    v_i32x8 r[8];
+    for (int g = 0; g < 8; ++g) {
+        for (int c = 0; c < 8; ++c) {
+            r[g].v[c] = v[c].v[g];
+        }
+    }
+    for (int g = 0; g < 8; ++g) {
+        v[g] = r[g];
+    }
+}
+inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
+                                 int group) {
+    v_u8x32 r;
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t qb = ql32[i];
+        const uint8_t nib = (group >= 2) ? (qb >> 4) : (qb & 0x0F);
+        const uint8_t top = static_cast<uint8_t>(
+            ((qh32[i] >> (group * 2)) & 0x03) << 4);
+        r.v[i] = static_cast<uint8_t>(nib | top);
+    }
+    return r;
+}
+
 } // namespace scalar
 } // namespace arch
 } // namespace simd

@@ -32,7 +32,6 @@
 
 namespace nnops::backend::cpu {
 
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
 
 int qblock_fused_max_m_override = -1;
 
@@ -223,6 +222,5 @@ bool matmul_qblock_fused(const MatMulAttributes& attrs, TensorView& output,
     }
 }
 
-#endif // NNOPS_ARCH_X86_64 || NNOPS_ARCH_AARCH64
 
 } // namespace nnops::backend::cpu

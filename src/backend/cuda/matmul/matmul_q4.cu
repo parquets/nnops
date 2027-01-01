@@ -1388,7 +1388,7 @@ bool q4_launch_warp_row_dp4a(const Q4Call& call, cudaStream_t stream)
     if ((tile_arm == 0 || tile_arm == 2) &&
         (fmt == int(DataType::q4_0) || fmt == int(DataType::q4_1)) &&
         p.m == 1 && (p.k & 255) == 0 &&
-        (tile_arm == 2 || (p.k <= 1024 && p.n >= 4096)) &&
+        (tile_arm == 2 || (p.k <= 1024 && p.n >= 1024)) &&
         (reinterpret_cast<uintptr_t>(p.b) & 15) == 0 &&
         ((call.b_row_blocks * block_bytes) & 15) == 0) {
         const size_t row_bytes = size_t(p.k) * size_t(block_bytes) / 32;
@@ -1538,12 +1538,14 @@ template <class Elem> bool q4_launch_small_nt(const Q4Call& call, cudaStream_t s
                     1, static_cast<unsigned>(splits));
     // Which read of the block stream: `-1` automatic, 0 forces the staged read,
     // 1 the per-column one this kernel shipped with. Automatic takes the staged
-    // read where it measured ahead — q8_0's 34-byte block costs nine loads a
-    // column (1.2-2.0x), and one row against a vocab-sized weight is the case
-    // where the stream is the whole call (1.1-1.25x at n = 32000).
+    // read only for one-row calls (q8_0's 34-byte block costs nine loads a
+    // column there, and one row against a vocab-sized weight is the call's whole
+    // stream). Multi-row q8_0 calls take the direct arm: the staged kernel's
+    // Q4Block spills past one row and ran 15x slower at M=8.
     int arm = ::nnops::detail::cuda_q4_narrow.load(std::memory_order_relaxed);
     if (arm < 0) {
-        arm = (DataType(call.fmt) == DataType::q8_0 || (p.m == 1 && p.n >= 16384)) ? 0 : 1;
+        arm = ((p.m == 1 && DataType(call.fmt) == DataType::q8_0) ||
+               (p.m == 1 && p.n >= 16384)) ? 0 : 1;
     }
     const bool direct = arm == 1;
     // The row block is the instantiation: a product with eight rows does not pay
@@ -1652,12 +1654,17 @@ bool q4_dense_call(const Q4Call& call_in, cudaStream_t stream)
         return true;
     }
 
+    // A single row takes the warp-row GEMV before the narrow-m gate: its
+    // tile-staged and direct routes cover short K as well as long K.
+    if (call.gemm.m == 1) {
+        if (call.gemm.bf16 ? q4_launch_warp_row_dp4a<__nv_bfloat16>(call, stream)
+                           : q4_launch_warp_row_dp4a<__half>(call, stream)) {
+            return true;
+        }
+    }
+
     if (q4_narrow_applies(call)) {
         if (call.gemm.m == 1) {
-            if (call.gemm.bf16 ? q4_launch_warp_row_dp4a<__nv_bfloat16>(call, stream)
-                               : q4_launch_warp_row_dp4a<__half>(call, stream)) {
-                return true;
-            }
             if (call.gemm.bf16 ? q4_launch_warp_row<__nv_bfloat16>(call, stream)
                                : q4_launch_warp_row<__half>(call, stream)) {
                 return true;

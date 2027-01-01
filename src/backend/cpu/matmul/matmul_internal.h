@@ -229,19 +229,33 @@ void compute_int8_reductions(const int8_t* a_ptr, bool a_u8, int64_t lda, const 
 bool matmul_small_fp(const MatMulAttributes& attrs, TensorView& output,
                      std::span<const TensorView> inputs, const ComputeContext& ctx);
 
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
 /// Whole product through the fused Q4 kernels; false if not applicable.
 bool matmul_qblock_fused(const MatMulAttributes& attrs, TensorView& output,
                          std::span<const TensorView> inputs, const ComputeContext& ctx, int M,
                          int N, int K);
-#endif
 
-/// x86_64 AVX-VNNI q8-activation dot over raw Q4_0/Q4_1 transposed weights;
-/// returns false when the operands or shape are outside its route.
+/// Column-vectorized M=1 Q4 decode over raw blocks (all CPU targets).
+bool matmul_q4_decode(const MatMulAttributes& attrs, TensorView& output,
+                      std::span<const TensorView> inputs,
+                      const ComputeContext& ctx);
+
+/// Q4_0/Q4_1 weight x q8 activation dot over raw blocks (all CPU targets).
+/// Returns false when the operands or shape are outside its route.
 bool matmul_q4_dot(const MatMulAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx);
 
-/// x86_64 Q6_K weight x q8 activation dot (token_embd / lm_head).
+/// Q4_0/Q4_1 prefill GEMM over a transient 8-column interleaved repack (all
+/// CPU targets). Returns false when outside its route.
+bool matmul_q4_packed(const MatMulAttributes& attrs, TensorView& output,
+                      std::span<const TensorView> inputs, const ComputeContext& ctx);
+
+/// AArch64 FEAT_I8MM (SMMLA) variant of the Q4 prefill route; false when the
+/// build/runtime lacks I8MM or the operands are outside the route.
+bool matmul_q4_packed_smma(const MatMulAttributes& attrs, TensorView& output,
+                           std::span<const TensorView> inputs,
+                           const ComputeContext& ctx);
+
+/// Q6_K weight x q8 activation dot (token_embd / lm_head, all CPU targets).
 bool matmul_q6k_dot(const MatMulAttributes& attrs, TensorView& output,
                     std::span<const TensorView> inputs, const ComputeContext& ctx);
 

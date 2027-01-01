@@ -910,6 +910,79 @@ NNOPS_TEST(rope_mrope_section_covers_rotary_dim_only) {
     check_rope_scaled(attrs, {3, 32}, 0, RefScaling{});
 }
 
+NNOPS_TEST(rope_active_rotary_pairs) {
+    // Gemma 4 proportional RoPE: pairs past active_rotary_pairs keep theta=0
+    // (cos=1, sin=0) while the rotary_dim denominator is unchanged.
+    const int64_t S = 4, D = 8;
+    auto [in_vec, in_view] = test::make_random_tensor({S, D}, -2.0f, 2.0f, 501);
+    RoPEAttributes attrs;
+    attrs.interleaved = false;
+    attrs.rotary_dim = 8;
+    attrs.active_rotary_pairs = 2;
+    attrs.base = 10000.0f;
+
+    const TensorDesc da[] = {in_view.desc()};
+    auto descs = rope_desc(da);
+    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
+    auto y = test::make_channel_first(descs[0], out_buf.data());
+    const TensorView ins[] = {in_view};
+    NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
+
+    const int64_t half = D / 2;
+    for (int64_t pos = 0; pos < S; ++pos) {
+        for (int64_t p = 0; p < half; ++p) {
+            const float x0 = in_vec[static_cast<size_t>(pos * D + p)];
+            const float x1 = in_vec[static_cast<size_t>(pos * D + p + half)];
+            float y0 = x0, y1 = x1;
+            if (p < attrs.active_rotary_pairs) {
+                const float theta = static_cast<float>(pos) /
+                    std::pow(attrs.base, 2.0f * static_cast<float>(p) /
+                                              static_cast<float>(attrs.rotary_dim));
+                y0 = x0 * std::cos(theta) - x1 * std::sin(theta);
+                y1 = x1 * std::cos(theta) + x0 * std::sin(theta);
+            }
+            NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(pos * D + p)], y0, 1e-4f);
+            NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(pos * D + p + half)], y1, 1e-4f);
+        }
+    }
+}
+
+NNOPS_TEST(rope_longrope_factors) {
+    // MiniCPM3 LongRoPE: each pair's wavelength ratio is multiplied by its
+    // per-pair factor on top of the plain base^(2p/rotary_dim).
+    const int64_t S = 3, D = 8;
+    auto [in_vec, in_view] = test::make_random_tensor({S, D}, -2.0f, 2.0f, 503);
+    RoPEAttributes attrs;
+    attrs.interleaved = false;
+    attrs.rotary_dim = 8;
+    attrs.base = 10000.0f;
+    attrs.inv_freq_factors = {1.5f, 0.5f, 2.0f, 0.75f};
+
+    const TensorDesc da[] = {in_view.desc()};
+    auto descs = rope_desc(da);
+    std::vector<float> out_buf(static_cast<size_t>(descs[0].numel()), 0.0f);
+    auto y = test::make_channel_first(descs[0], out_buf.data());
+    const TensorView ins[] = {in_view};
+    NNOPS_EXPECT_TRUE(rope_run(attrs, y, ins) == Status::ok);
+
+    const int64_t half = D / 2;
+    for (int64_t pos = 0; pos < S; ++pos) {
+        for (int64_t p = 0; p < half; ++p) {
+            const float ratio =
+                std::pow(attrs.base, 2.0f * static_cast<float>(p) /
+                                         static_cast<float>(attrs.rotary_dim)) *
+                attrs.inv_freq_factors[static_cast<size_t>(p)];
+            const float theta = static_cast<float>(pos) / ratio;
+            const float x0 = in_vec[static_cast<size_t>(pos * D + p)];
+            const float x1 = in_vec[static_cast<size_t>(pos * D + p + half)];
+            const float y0 = x0 * std::cos(theta) - x1 * std::sin(theta);
+            const float y1 = x1 * std::cos(theta) + x0 * std::sin(theta);
+            NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(pos * D + p)], y0, 1e-4f);
+            NNOPS_EXPECT_NEAR(out_buf[static_cast<size_t>(pos * D + p + half)], y1, 1e-4f);
+        }
+    }
+}
+
 NNOPS_TEST(rope_fused_qk_norm) {
     RoPEAttributes attrs;
     attrs.interleaved = false;
@@ -1018,6 +1091,22 @@ NNOPS_TEST(rope_partial_rotary_validation) {
     sections_ok.mrope_section_dims = {4, 4};
     NNOPS_EXPECT_TRUE(rope_validate(sections_ok, ins, outs)
                       == Status::ok);
+
+    RoPEAttributes active_too_many;
+    active_too_many.rotary_dim = 8;
+    active_too_many.active_rotary_pairs = 5;
+    NNOPS_EXPECT_TRUE(rope_validate(active_too_many, ins, outs) == Status::invalid_argument);
+
+    RoPEAttributes bad_factors;
+    bad_factors.rotary_dim = 8;
+    bad_factors.inv_freq_factors = {1.0f, 1.0f, 1.0f};
+    NNOPS_EXPECT_TRUE(rope_validate(bad_factors, ins, outs) == Status::invalid_argument);
+
+    RoPEAttributes good_factors;
+    good_factors.rotary_dim = 8;
+    good_factors.active_rotary_pairs = 2;
+    good_factors.inv_freq_factors = {1.0f, 1.0f, 1.0f, 1.0f};
+    NNOPS_EXPECT_TRUE(rope_validate(good_factors, ins, outs) == Status::ok);
 
     RoPEAttributes bad_eps;
     bad_eps.norm_epsilon = 0.0f;
@@ -1488,6 +1577,16 @@ NNOPS_TEST(cuda_rope_modes) {
 
         a.rotary_dim = 4;
         cg_check(test::rope_op(a), {&x}, 1e-6, "rope partial");
+
+        RoPEAttributes active = a;
+        active.rotary_dim = 8;
+        active.active_rotary_pairs = 2;
+        cg_check(test::rope_op(active), {&x}, 1e-6, "rope active pairs");
+
+        RoPEAttributes factors = a;
+        factors.rotary_dim = 8;
+        factors.inv_freq_factors = {1.0f, 1.5f, 0.5f, 2.0f};
+        cg_check(test::rope_op(factors), {&x}, 1e-6, "rope longrope factors");
 
         // Fused RMSNorm before the rotation.
         HostTensor g = cg_rand_t({8}, DataType::f32, false, 367, -1.0f, 1.0f);

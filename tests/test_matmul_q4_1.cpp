@@ -251,6 +251,9 @@ struct Case {
     bool bias = false;             ///< adds a per-column [N] input
     bool bf16 = false;             ///< aarch64 only; excludes f16
     DataType fmt = DataType::q4_1; ///< B block format
+    float tol_scale = 1.0f;        ///< widens the tolerance for q8-A routes
+    bool q8_ref = false;           ///< reference also quantizes A to q8 blocks
+    bool packed_b = false;         ///< use the compact prepacked Q4 decode blob
 };
 
 /// Deterministic prior C contents, so beta != 0 has something to act on.
@@ -313,7 +316,24 @@ void run_case(const Case& c)
                         c.f16  ? static_cast<void*>(a_f16_phys.data()) :
                                  static_cast<void*>(a_f32_phys.data());
     TensorView a(ashape, a_dt, a_ptr);
-    TensorView bv(bshape, c.fmt, const_cast<uint8_t*>(b.bytes.data()));
+    TensorView raw_bv(bshape, c.fmt, const_cast<uint8_t*>(b.bytes.data()));
+    std::vector<uint8_t> packed_bytes;
+    TensorView packed_bv;
+    const TensorView* bv_ptr = &raw_bv;
+    if (c.packed_b) {
+        const TensorDesc pd = backend::cpu::matmul_packed_b_desc(raw_bv.desc(), true, false);
+        NNOPS_EXPECT_EQ(pd.rank, int64_t(2));
+        NNOPS_EXPECT_TRUE(pd.layout == TensorLayout::PackedB);
+        NNOPS_EXPECT_EQ(pd.dims[0], N);
+        NNOPS_EXPECT_EQ(pd.dims[1], K);
+        packed_bytes.resize(static_cast<size_t>(
+            N * (K / 32) * static_cast<int64_t>(data_type_block_bytes(c.fmt))));
+        const int64_t pshape[] = {N, K};
+        packed_bv = TensorView(pshape, c.fmt, packed_bytes.data(), TensorLayout::PackedB);
+        backend::cpu::matmul_packed_b_pack(raw_bv, packed_bv, true, ComputeContext{});
+        bv_ptr = &packed_bv;
+    }
+    TensorView bv = *bv_ptr;
 
     MatMulAttributes attrs{};
     attrs.transpose_b = c.transpose_b;
@@ -388,6 +408,43 @@ void run_case(const Case& c)
         : c.f16
             ? reference_matmul<half>(a_f16_logical.data(), b, M, N, K, c.transpose_b)
             : reference_matmul<float>(a_f32.data(), b, M, N, K, c.transpose_b);
+    if (c.q8_ref) {
+        // The q8-activation routes quantize A per 32-value block before the
+        // block dot: build the reference from those rounded values, so the
+        // kernel's own integer math is what the test checks.
+        std::vector<float> aq(static_cast<size_t>(M * K));
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t b = 0; b < K / 32; ++b) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const int64_t idx = m * K + b * 32 + j;
+                    const float x = c.f16 ? half_to_float(a_f16_logical[static_cast<size_t>(idx)])
+                                          : a_f32[static_cast<size_t>(idx)];
+                    amax = std::max(amax, std::abs(x));
+                }
+                const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const int64_t idx = m * K + b * 32 + j;
+                    const float x = c.f16 ? half_to_float(a_f16_logical[static_cast<size_t>(idx)])
+                                          : a_f32[static_cast<size_t>(idx)];
+                    const float q = scale > 0.0f ? std::nearbyintf(x / scale) : 0.0f;
+                    aq[static_cast<size_t>(idx)] = std::clamp(q, -127.0f, 127.0f) * scale;
+                }
+            }
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < K; ++k) {
+                    const float w = c.transpose_b
+                        ? b.decoded[static_cast<size_t>(n * K + k)]
+                        : b.decoded[static_cast<size_t>(k * N + n)];
+                    acc += aq[static_cast<size_t>(m * K + k)] * w;
+                }
+                want[static_cast<size_t>(m * N + n)] = acc;
+            }
+        }
+    }
 
     // Every route shares these post-accumulation semantics: C = alpha·(A×B)
     // + beta·C_old, then the bias and the clamp/epilogue.
@@ -422,8 +479,8 @@ void run_case(const Case& c)
     const float accum_tol = c.bf16 ? nnops::test::kBF16AccumTol
                           : a16     ? nnops::test::kF16AccumTol
                                     : 0.0f;
-    const float rtol = a16 ? accum_tol : 1e-4f;
-    const float atol = a16 ? accum_tol : 1e-3f;
+    const float rtol = (a16 ? accum_tol : 1e-4f) * c.tol_scale;
+    const float atol = (a16 ? accum_tol : 1e-3f) * c.tol_scale;
     float worst = 0.0f;
     for (int64_t i = 0; i < M * N; ++i) {
         const float got = c.bf16
@@ -554,6 +611,64 @@ NNOPS_TEST(matmul_q4_0)
     scaled.beta = 0.5f;
     scaled.ep = EpilogueActivateType::Relu;
     run_case(scaled);
+}
+
+/// The column-vectorized prefill route (M >= 16, K >= 256, Linear layout):
+/// covers the 8-column repack tails, the f16/f32 activations, bias and
+/// clamp epilogues for both block formats.
+NNOPS_TEST(matmul_q4_packed_prefill)
+{
+    auto q0 = [](int64_t M, int64_t N, int64_t K, bool f16, bool bias = false) {
+        Case c{M, N, K, /*transpose_b=*/true, f16, /*transpose_a=*/false};
+        c.fmt = DataType::q4_0;
+        c.bias = bias;
+        c.q8_ref = true;
+        return c;
+    };
+    auto q1 = [](int64_t M, int64_t N, int64_t K, bool f16, bool bias = false) {
+        Case c{M, N, K, /*transpose_b=*/true, f16, /*transpose_a=*/false};
+        c.fmt = DataType::q4_1;
+        c.bias = bias;
+        c.q8_ref = true;
+        return c;
+    };
+    // Small M stays on the raw-block q8 dot route; check it against the same
+    // q8-quantized reference.
+    run_case(q0(1, 24, 256, false));
+    run_case(q0(8, 24, 256, false));
+    run_case(q0(20, 24, 256, false));
+    run_case(q0(33, 19, 288, true));      // M/N/K tails, f16
+    run_case(q0(17, 26, 320, false, true));
+    run_case(q1(20, 24, 256, false));
+    run_case(q1(33, 19, 288, true));
+    run_case(q1(17, 26, 320, false, true));
+    Case relu = q0(19, 25, 288, false);
+    relu.ep = EpilogueActivateType::Relu;
+    run_case(relu);
+    Case relu6 = q1(19, 25, 288, true);
+    relu6.ep = EpilogueActivateType::Relu6;
+    run_case(relu6);
+    // Prepacked single-row decode blob (Linear M == 1): the blob holds the same
+    // 4-bit data transposed per 8-column group, so it must match the q8
+    // reference exactly within the usual activation-quantization tolerance.
+    auto packed = [](DataType fmt, bool f16, bool bias) {
+        Case c{1, 32, 288, /*transpose_b=*/true, f16, /*transpose_a=*/false};
+        c.fmt = fmt;
+        c.bias = bias;
+        c.q8_ref = true;
+        c.packed_b = true;
+        return c;
+    };
+    run_case(packed(DataType::q4_0, false, false));
+    run_case(packed(DataType::q4_0, true, true));
+    run_case(packed(DataType::q4_1, false, true));
+    run_case(packed(DataType::q4_1, true, false));
+    Case pr = packed(DataType::q4_0, false, true);
+    pr.ep = EpilogueActivateType::Relu;
+    run_case(pr);
+    Case pr6 = packed(DataType::q4_1, true, false);
+    pr6.ep = EpilogueActivateType::Relu6;
+    run_case(pr6);
 }
 
 /// M split with a Q4 B: N is narrow, so the plan splits M and the full-N B

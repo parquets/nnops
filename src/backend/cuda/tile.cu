@@ -83,6 +83,29 @@ struct TileGeom {
     bool dst_compact = true;
 };
 
+/// Repeat a suffix block along one axis whose input extent is 1: the source is
+/// a run of `suffix`-element rows, each copied `rep` times back to back. One
+/// 16-byte unit per thread with a flat walk avoids the row-per-block kernel's
+/// mostly-idle CTAs on the MLA key repeat ([B,S,1,D] -> [B,S,H,D]).
+template <class T>
+__global__ void tile_row_repeat_vec_kernel(const T* __restrict__ src,
+                                           T* __restrict__ dst, int64_t unit_rows,
+                                           int64_t rep, int64_t units_per_row)
+{
+    constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+    const int64_t group = rep * units_per_row;
+    const int64_t total = unit_rows * group;
+    for (int64_t u = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; u < total;
+         u += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t b = u / group;
+        const int64_t rem = u - b * group;
+        const int64_t in_unit = rem % units_per_row;
+        const uint4 v = reinterpret_cast<const uint4*>(src)[b * units_per_row + in_unit];
+        reinterpret_cast<uint4*>(dst)[u] = v;
+    }
+    (void)kVec;
+}
+
 template <class T>
 __global__ void tile_rows_kernel(const T* __restrict__ src, T* __restrict__ dst, TileGeom g)
 {
@@ -134,6 +157,57 @@ Status tile_entry(TensorView& output, const TensorView& input, cudaStream_t stre
     g.out_step = dst_strides[rank - 1];
     g.dst = make_move_layout(dims, dst_strides);
     g.dst_compact = view_is_compact(output);
+
+    // A single repeated inner axis whose input extent is 1: each suffix row
+    // repeats consecutively. When the suffix is a whole number of 16-byte
+    // vectors and both buffers are aligned, walk the output flat.
+    if (view_is_compact(input) && view_is_compact(output) && rank >= 1) {
+        int64_t repeat_axis = -1;
+        bool simple = true;
+        for (int64_t d = 0; d < rank; ++d) {
+            const int64_t in_d = input.shape(d);
+            const int64_t out_d = dims[d];
+            if (in_d <= 0 || out_d % in_d != 0) {
+                simple = false;
+                break;
+            }
+            if (out_d != in_d) {
+                if (repeat_axis >= 0 || in_d != 1) {
+                    simple = false;
+                    break;
+                }
+                repeat_axis = d;
+            }
+        }
+        constexpr int64_t kVec = 16 / int64_t(sizeof(T));
+        if (simple && repeat_axis >= 0 && repeat_axis < rank - 1) {
+            int64_t suffix = 1;
+            for (int64_t d = repeat_axis + 1; d < rank; ++d) {
+                suffix *= input.shape(d);
+            }
+            int64_t unit_rows = 1;
+            for (int64_t d = 0; d < repeat_axis; ++d) {
+                unit_rows *= input.shape(d);
+            }
+            const int64_t rep = dims[repeat_axis];
+            if (suffix % kVec == 0 &&
+                ((reinterpret_cast<uintptr_t>(input.ptr<T>()) |
+                  reinterpret_cast<uintptr_t>(output.ptr<T>())) & 15u) == 0) {
+                const int64_t units_per_row = suffix / kVec;
+                const int64_t total = unit_rows * rep * units_per_row;
+                const int threads = 256;
+                const unsigned grid = static_cast<unsigned>(
+                    std::min<int64_t>((total + threads - 1) / threads,
+                                      int64_t(1) << 20));
+                if (grid > 0) {
+                    tile_row_repeat_vec_kernel<T><<<grid, threads, 0, stream>>>(
+                        input.ptr<T>(), output.ptr<T>(), unit_rows, rep,
+                        units_per_row);
+                    return Status::ok;
+                }
+            }
+        }
+    }
 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
     tile_rows_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(input.ptr<T>(), output.ptr<T>(), g);

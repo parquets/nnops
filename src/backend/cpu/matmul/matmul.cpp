@@ -309,6 +309,18 @@ namespace {
 Status check_packed_b(const MatMulAttributes& attrs, const TensorView& a, const TensorView& b)
 {
     const DataType dt_a = a.data_type();
+    if (is_block_packed_dtype(b.data_type())) {
+        // The compact Q4 decode blob (PackedB) is the only layout produced for
+        // a block weight; the single-row kernel consumes it directly.
+        const bool fp_a = dt_a == DataType::f32 || dt_a == DataType::f16;
+        if (b.layout() != TensorLayout::PackedB || !fp_a || attrs.alpha != 1.0f) {
+            return Status::unsupported;
+        }
+        if (!matmul_packed_b_matches(b.desc(), matmul_dims(attrs, a, b).K)) {
+            return Status::invalid_argument;
+        }
+        return Status::ok;
+    }
     if (b.data_type() == DataType::s8) {
         const bool sme_blob = b.layout() == TensorLayout::PackedBSme;
         const bool fp_a = dt_a == DataType::f32 || dt_a == DataType::f16;
@@ -431,19 +443,36 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
         return Status::unsupported;
     }
 
-#if defined(NNOPS_ARCH_X86_64)
-    // Q4 weight x q8 activation dot over raw blocks, for all M: the decode is
-    // one VNNI instruction per 32 values and the activation is quantized once
-    // per call.
+    // A prepacked Q4 weight is the compact single-row decode blob; other M
+    // shapes keep the raw weight (the layer selects it) rather than decoding
+    // the blob back.
+    if (is_packed_matmul_b(b.layout()) && is_block_packed_dtype(dt_b)) {
+        const auto [M, N, K] = matmul_dims(attrs, a, b);
+        (void)N;
+        (void)K;
+        if (M == 1 && matmul_q4_decode(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
+        return Status::unsupported;
+    }
+
+    // Q4 weight x q8 activation: prefill uses the 8-column interleaved repack
+    // (one scale finalize per 8 outputs); decode and small M keep the raw-block
+    // dot. Both share the generic 32-byte int8 SIMD layer.
     if (float_a && block_b && attrs.transpose_b && attrs.alpha == 1.0f &&
         attrs.beta == 0.0f) {
+        const auto [M, N, K] = matmul_dims(attrs, a, b);
+        if (M >= 16 && matmul_q4_packed(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
+        if (M == 1 && matmul_q4_decode(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
         if (matmul_q4_dot(attrs, output, inputs, ctx)) {
             return Status::ok;
         }
     }
-#endif
 
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
     // Small-M block quant: decode straight into the product, before the plan
     // and the scratch. On aarch64 the ZA route above owns the shapes it admits
     // (M > 4, N >= 16), where it is several times faster than this one; the
@@ -456,7 +485,6 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
             return Status::ok;
         }
     }
-#endif
 
     const auto plan = make_plan(attrs, a, b, ctx);
     if (dt_a == DataType::f32) {

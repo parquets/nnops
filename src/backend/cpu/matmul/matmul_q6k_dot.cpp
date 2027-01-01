@@ -1,19 +1,22 @@
 /// @file matmul_q6k_dot.cpp
-/// @brief x86_64 AVX2 Q6_K weight x q8 activation GEMM/GEMV.
+/// @brief Q6_K weight x q8 activation GEMM/GEMV, shared by every CPU target.
 ///
 /// Q4_0/Q4_1 models keep their (tied) token embedding / lm_head in Q6_K.
 /// This route reads that block format directly: the activation is quantized
 /// per 32 values (the same q8_0 layout the Q4 dot uses), and each Q6_K block's
 /// 256 six-bit values are unpacked in four 32-value groups per 128-half.
 /// Every group's two per-16 scales multiply the two 16-value halves of the
-/// eight-lane partial sums. Decode is one sequential weight stream per task,
-/// matching the memory-bound GEMV regime.
+/// eight-lane partial sums. The arithmetic runs through the generic 32-byte
+/// int8 SIMD layer (vec_i8x32.hpp): AVX2/VNNI on x86, NEON SDOT on AArch64,
+/// portable loops elsewhere, so this file has no architecture switches.
 
 #include "matmul_internal.h"
 
 #include "backend/cpu/common/scratch.hpp"
 #include "backend/cpu/simd_kernel/simd_epilogue.hpp"
 #include "nnops/detail/half.hpp"
+#include "nnops/detail/simd/simd.hpp"
+#include "nnops/detail/simd/vec_i8x32.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,61 +24,25 @@
 #include <cstring>
 #include <type_traits>
 
-#if defined(NNOPS_ARCH_X86_64) && (defined(__AVXVNNI__) || defined(__AVX512VNNI__))
-
-#include <immintrin.h>
-
 namespace nnops::backend::cpu {
 
 namespace {
 
 using nnops::backend::cpu::half;
-using nnops::backend::cpu::half_from_bits;
-using nnops::backend::cpu::half_to_float;
-using nnops::backend::cpu::float_to_half;
 
 constexpr int kActBlock = 32;
 
-inline float hsum8(__m256 v) noexcept
+template <class T> inline float to_f(T v) noexcept
 {
-    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
+    return simd::s_load(&v);
 }
-
-inline float hmax8(__m256 v) noexcept
+template <class T> inline T from_f(float v) noexcept
 {
-    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
-    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
-    return _mm_cvtss_f32(m);
-}
-
-template <class T> inline __m256 load8(const T* p) noexcept;
-template <> inline __m256 load8<float>(const float* p) noexcept
-{
-    return _mm256_loadu_ps(p);
-}
-template <> inline __m256 load8<half>(const half* p) noexcept
-{
-    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
-}
-
-template <class T> inline float to_f(T v) noexcept;
-template <> inline float to_f<float>(float v) noexcept { return v; }
-template <> inline float to_f<half>(half v) noexcept { return half_to_float(v); }
-template <class T> inline T from_f(float v) noexcept;
-template <> inline float from_f<float>(float v) noexcept { return v; }
-template <> inline half from_f<half>(float v) noexcept { return float_to_half(v); }
-
-inline __m256i dpbusd(__m256i acc, __m256i a, __m256i b) noexcept
-{
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    return _mm256_dpbusd_epi32(acc, a, b);
-#else
-    return _mm256_dpbusd_avx_epi32(acc, a, b);
-#endif
+    if constexpr (std::is_same_v<T, half>) {
+        return nnops::backend::cpu::float_to_half(v);
+    } else {
+        return v;
+    }
 }
 
 /// Quantize one activation row to q8 blocks (scale amax/127). aux carries
@@ -86,129 +53,81 @@ void quantize_row_q8(const T* src, int64_t K, int8_t* dst, float* da,
                      float* aux)
 {
     const int64_t nb = K / kActBlock;
-    const __m256 abs_mask =
-        _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (int64_t b = 0; b < nb; ++b) {
         const T* xp = src + b * kActBlock;
-        const __m256 x0 = load8<T>(xp + 0);
-        const __m256 x1 = load8<T>(xp + 8);
-        const __m256 x2 = load8<T>(xp + 16);
-        const __m256 x3 = load8<T>(xp + 24);
-        __m256 am = _mm256_max_ps(_mm256_and_ps(x0, abs_mask),
-                                  _mm256_and_ps(x1, abs_mask));
-        am = _mm256_max_ps(am, _mm256_and_ps(x2, abs_mask));
-        am = _mm256_max_ps(am, _mm256_and_ps(x3, abs_mask));
-        const float amax = hmax8(am);
+        const simd::v_f32x8 x0 = simd::v_load_f32(xp + 0);
+        const simd::v_f32x8 x1 = simd::v_load_f32(xp + 8);
+        const simd::v_f32x8 x2 = simd::v_load_f32(xp + 16);
+        const simd::v_f32x8 x3 = simd::v_load_f32(xp + 24);
+        simd::v_f32x8 am = simd::v_max(simd::v_abs(x0), simd::v_abs(x1));
+        am = simd::v_max(am, simd::v_abs(x2));
+        am = simd::v_max(am, simd::v_abs(x3));
+        const float amax = simd::v_reduce_max(am);
         const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
-        const __m256 vinv = _mm256_set1_ps(scale > 0.0f ? 1.0f / scale : 0.0f);
-        const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(x0, vinv));
-        const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(x1, vinv));
-        const __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(x2, vinv));
-        const __m256i q3 = _mm256_cvtps_epi32(_mm256_mul_ps(x3, vinv));
-        const __m256i p01 = _mm256_packs_epi32(q0, q1);
-        const __m256i p23 = _mm256_packs_epi32(q2, q3);
-        const __m256i packed = _mm256_permutevar8x32_epi32(
-            _mm256_packs_epi16(p01, p23), perm);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + b * kActBlock),
-                            packed);
-        auto sum4 = [](__m256i v) -> float {
-            __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
-                                      _mm256_extracti128_si256(v, 1));
-            s = _mm_hadd_epi32(s, s);
-            s = _mm_hadd_epi32(s, s);
-            return static_cast<float>(_mm_cvtsi128_si32(s));
-        };
-        const float sum0 = sum4(_mm256_add_epi32(q0, q1));
-        const float sum1 = sum4(_mm256_add_epi32(q2, q3));
+        const simd::v_f32x8 vinv =
+            simd::v_set1_f32x8(scale > 0.0f ? 1.0f / scale : 0.0f);
+        const simd::v_i32x8 q0 =
+            simd::v_cvt_f32_i32x8_rne(simd::v_mul(x0, vinv));
+        const simd::v_i32x8 q1 =
+            simd::v_cvt_f32_i32x8_rne(simd::v_mul(x1, vinv));
+        const simd::v_i32x8 q2 =
+            simd::v_cvt_f32_i32x8_rne(simd::v_mul(x2, vinv));
+        const simd::v_i32x8 q3 =
+            simd::v_cvt_f32_i32x8_rne(simd::v_mul(x3, vinv));
+        const simd::v_s8x32 packed = simd::v_pack_i32_to_s8x32(q0, q1, q2, q3);
+        simd::v_store_s8x32(dst + b * kActBlock, packed);
         da[b] = scale;
-        // Ready-made correction vector: lanes 0..3 belong to the first 16
-        // values, lanes 4..7 to the second 16.
-        _mm256_storeu_ps(aux + 8 * b,
-                         _mm256_set_m128(_mm_set1_ps(8.0f * sum1),
-                                         _mm_set1_ps(8.0f * sum0)));
+        int32_t sum0 = 0, sum1 = 0;
+        for (int j = 0; j < 16; ++j) {
+            sum0 += dst[b * kActBlock + j];
+            sum1 += dst[b * kActBlock + 16 + j];
+        }
+        aux[8 * b + 0] = aux[8 * b + 1] = aux[8 * b + 2] = aux[8 * b + 3] =
+            8.0f * static_cast<float>(sum0);
+        aux[8 * b + 4] = aux[8 * b + 5] = aux[8 * b + 6] = aux[8 * b + 7] =
+            8.0f * static_cast<float>(sum1);
     }
-}
-
-inline float f16_at(const uint8_t* p)
-{
-    uint16_t bits = 0;
-    std::memcpy(&bits, p, sizeof(bits));
-    return half_to_float(half_from_bits(bits));
 }
 
 /// Dot one Q6_K weight row [K] against one quantized activation row.
 float q6k_dot_row(const int8_t* aq, const float* da, const float* aux,
                   const uint8_t* wp, int64_t nb256)
 {
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    const __m256i mask0f = _mm256_set1_epi8(0x0F);
-    const __m256i three = _mm256_set1_epi8(0x03);
-    const __m256i zero = _mm256_setzero_si256();
-    alignas(32) static constexpr int32_t kScalePerm[4][8] = {
-        {0, 0, 0, 0, 1, 1, 1, 1},
-        {2, 2, 2, 2, 3, 3, 3, 3},
-        {4, 4, 4, 4, 5, 5, 5, 5},
-        {6, 6, 6, 6, 7, 7, 7, 7},
-    };
-    const uint8_t* pf = wp + std::min<int64_t>(4, nb256 - 1) * 210;
+    simd::v_f32x8 acc0 = simd::v_zero_f32x8();
+    simd::v_f32x8 acc1 = simd::v_zero_f32x8();
     for (int64_t b = 0; b < nb256; ++b) {
         const uint8_t* blk = wp + b * 210;
-        const char* nxt = reinterpret_cast<const char*>(pf);
-        _mm_prefetch(nxt, _MM_HINT_T0);
-        _mm_prefetch(nxt + 64, _MM_HINT_T0);
-        _mm_prefetch(nxt + 128, _MM_HINT_T0);
-        _mm_prefetch(nxt + 192, _MM_HINT_T0);
-        if (pf + 210 < wp + nb256 * 210) {
-            pf += 210;
-        }
-        const __m256 vdw = _mm256_set1_ps(f16_at(blk + 208));
+        uint16_t dbits;
+        std::memcpy(&dbits, blk + 208, 2);
+        const float vdw = nnops::backend::cpu::half_to_float(
+            nnops::backend::cpu::half_from_bits(dbits));
         const int8_t* sc_all = reinterpret_cast<const int8_t*>(blk + 192);
         for (int h = 0; h < 2; ++h) {
             const uint8_t* ql = blk + h * 64;
-            const __m256i qhv = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(blk + 128 + h * 32));
-            const __m256 scf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(
-                    sc_all + h * 8))));
-#define NNOPS_Q6K_GROUP(G)                                                      \
-    do {                                                                        \
-        const __m256i qlv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>( \
-            ql + ((G) & 1) * 32));                                              \
-        const __m256i lo = _mm256_and_si256(qlv, mask0f);                       \
-        const __m256i hi = _mm256_and_si256(                                    \
-            _mm256_srli_epi16(qlv, 4), mask0f);                                 \
-        const __m256i nib = ((G) >= 2) ? hi : lo;                               \
-        __m256i top = _mm256_srli_epi16(qhv, (G) * 2);                          \
-        top = _mm256_and_si256(top, three);                                     \
-        top = _mm256_slli_epi16(top, 4);                                        \
-        const __m256i q6u = _mm256_or_si256(nib, top);                          \
-        const int64_t ab = b * 8 + h * 4 + (G);                                 \
-        const __m256i av = _mm256_loadu_si256(                                  \
-            reinterpret_cast<const __m256i*>(aq + ab * kActBlock));             \
-        const __m256i p = dpbusd(zero, q6u, av);                                \
-        __m256 f = _mm256_cvtepi32_ps(p);                                       \
-        f = _mm256_sub_ps(f, _mm256_loadu_ps(aux + 8 * ab));                    \
-        const __m256i idx = _mm256_load_si256(                                  \
-            reinterpret_cast<const __m256i*>(kScalePerm[(G)]));                 \
-        const __m256 vscale = _mm256_mul_ps(                                    \
-            _mm256_permutevar8x32_ps(scf, idx),                                 \
-            _mm256_mul_ps(vdw, _mm256_set1_ps(da[ab])));                        \
-        if ((G) & 1) {                                                          \
-            acc1 = _mm256_fmadd_ps(f, vscale, acc1);                            \
-        } else {                                                                \
-            acc0 = _mm256_fmadd_ps(f, vscale, acc0);                            \
-        }                                                                       \
-    } while (0)
-            NNOPS_Q6K_GROUP(0);
-            NNOPS_Q6K_GROUP(1);
-            NNOPS_Q6K_GROUP(2);
-            NNOPS_Q6K_GROUP(3);
-#undef NNOPS_Q6K_GROUP
+            const uint8_t* qh = blk + 128 + h * 32;
+            for (int g = 0; g < 4; ++g) {
+                const simd::v_u8x32 q6u = simd::v_unpack_q6_u8x32(
+                    ql + (g & 1) * 32, qh, g);
+                const int64_t ab = b * 8 + h * 4 + g;
+                const simd::v_s8x32 av = simd::v_load_s8x32(aq + ab * kActBlock);
+                const simd::v_i32x8 p =
+                    simd::v_dpbusd(simd::v_zero_i32x8(), q6u, av);
+                simd::v_f32x8 f = simd::v_cvt_i32_f32x8(p);
+                f = simd::v_sub(f, simd::v_load(aux + 8 * ab));
+                const int sidx = h * 8 + g * 2;
+                const float dwda = vdw * da[ab];
+                const simd::v_f32x8 svec = simd::v_set4x2_f32(
+                    static_cast<float>(sc_all[sidx]) * dwda,
+                    static_cast<float>(sc_all[sidx + 1]) * dwda);
+                if ((g & 1) != 0) {
+                    acc1 = simd::v_fmadd(f, svec, acc1);
+                } else {
+                    acc0 = simd::v_fmadd(f, svec, acc0);
+                }
+            }
         }
     }
-    return hsum8(_mm256_add_ps(acc0, acc1));
+    return simd::v_reduce_sum(simd::v_add(acc0, acc1));
 }
 
 template <class T>
@@ -226,14 +145,6 @@ void q6k_task(const int8_t* aq_base, const float* da_base,
         const float* aux = aux_base + m * k_act_blocks * 8;
         T* crow = c_base + m * ldc;
         for (int64_t n = n_start; n < n_end; ++n) {
-            if (n + 1 < n_end) {
-                const char* nxt = reinterpret_cast<const char*>(
-                    b_data + (n + 1) * row_bytes);
-                _mm_prefetch(nxt, _MM_HINT_T0);
-                _mm_prefetch(nxt + 64, _MM_HINT_T0);
-                _mm_prefetch(nxt + 128, _MM_HINT_T0);
-                _mm_prefetch(nxt + 192, _MM_HINT_T0);
-            }
             float v = q6k_dot_row(aq, da, aux, b_data + n * row_bytes, nb256);
             if (attrs.alpha != 1.0f) {
                 v *= attrs.alpha;
@@ -389,17 +300,3 @@ bool matmul_q6k_dot(const MatMulAttributes& attrs, TensorView& output,
 }
 
 }  // namespace nnops::backend::cpu
-
-#else
-
-namespace nnops::backend::cpu {
-
-bool matmul_q6k_dot(const MatMulAttributes&, TensorView&,
-                    std::span<const TensorView>, const ComputeContext&)
-{
-    return false;
-}
-
-}  // namespace nnops::backend::cpu
-
-#endif

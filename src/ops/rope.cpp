@@ -92,6 +92,14 @@ Status rope_validate(const RoPEAttributes& attrs, const RoPEInputsDesc& in,
     if (rotary_dim < 2 || rotary_dim % 2 != 0 || rotary_dim > head_dim) {
         return Status::invalid_argument;
     }
+    if (attrs.active_rotary_pairs < 0 ||
+        attrs.active_rotary_pairs > rotary_dim / 2) {
+        return Status::invalid_argument;
+    }
+    if (!attrs.inv_freq_factors.empty() &&
+        attrs.inv_freq_factors.size() != static_cast<size_t>(rotary_dim / 2)) {
+        return Status::invalid_argument;
+    }
 
     // The fused pre-norm runs over the whole head, so its vectors are
     // head_dim-wide even when only a prefix rotates.

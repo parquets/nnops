@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace nnops::backend {
@@ -143,6 +144,16 @@ inline std::vector<RopePairPlan> build_rope_pair_plans(const std::vector<RopeSec
                 } else {
                     pp.smooth = -1.0f;
                 }
+            }
+            if (attrs.active_rotary_pairs > 0 &&
+                idx >= static_cast<size_t>(attrs.active_rotary_pairs)) {
+                pp.ratio = std::numeric_limits<float>::infinity();
+                pp.ramp = 0.0f;
+                pp.smooth = -1.0f;
+                pp.long_wl = false;
+            }
+            if (idx < attrs.inv_freq_factors.size()) {
+                pp.ratio *= attrs.inv_freq_factors[idx];
             }
             pairs[idx] = pp;
         }

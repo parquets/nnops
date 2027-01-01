@@ -104,6 +104,9 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/matmul/matmul_small.cpp
     backend/cpu/matmul/matmul_qblock_fused.cpp
     backend/cpu/matmul/matmul_q4_dot.cpp
+    backend/cpu/matmul/matmul_q4_decode.cpp
+    backend/cpu/matmul/matmul_q4_packed.cpp
+    backend/cpu/matmul/matmul_q4_packed_smma.cpp
     backend/cpu/matmul/matmul_q6k_dot.cpp
 
     # Linear is the MatMul GEMM with a transposed weight, a per-column bias and

@@ -404,8 +404,6 @@ void tile_pack_rhs(bool trans, int nc, int kc, bfloat16* dst, int ldd, const bfl
 
 static_assert(q4_block_elems == 32, "the block RHS packers assume 32-value blocks");
 
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
-
 void tile_pack_rhs_q4(bool trans, int n_start, int nc, int k_start, int kc, float* dst, int ldd,
                       const void* src, int64_t src_row_blocks, float scale, DataType fmt)
 {
@@ -428,82 +426,6 @@ void tile_pack_rhs_q4(bool trans, int n_start, int nc, int k_start, int kc, bflo
 }
 #endif
 
-#else
-
-/// Portable fallback for arches without a vectorized block pack.
-///
-/// The width must be the arch's float RHS panel width — the workspace stride
-/// and the MMA are sized from it — and that is 12 for aarch64 f32, 16 elsewhere.
-/// The arch packers write this same layout, but decode a block once per row.
-template <class T> constexpr int block_panel_nr() noexcept
-{
-    if constexpr (std::is_same_v<T, float>) {
-        return NR_MAX_F32;
-    } else {
-        return NR_MAX_F16;
-    }
-}
-
-/// Values per block, for the indexing below; must equal q4_block_elems.
-constexpr int kBlockElems = 32;
-
-/// One block-packed format's row decoder, selected by @p fmt.
-template <class T>
-void tile_pack_rhs_block_scalar(bool trans, int n_start, int nc, int k_start, int kc, T* dst,
-                                int ldd, const void* src, int64_t row_blocks, float scale,
-                                DataType fmt)
-{
-    constexpr int NR = block_panel_nr<T>();
-    const size_t block_bytes = data_type_block_bytes(fmt);
-    const uint8_t* base = static_cast<const uint8_t*>(src);
-    const int64_t row_bytes = row_blocks * static_cast<int64_t>(block_bytes);
-
-    auto store = [](T* p, float v) {
-        if constexpr (std::is_same_v<T, float>) {
-            *p = v;
-        } else {
-            *p = float_to_half(v);
-        }
-    };
-
-    int n = 0;
-    while (n < nc) {
-        const int nr = std::min(NR, nc - n);
-        for (int k = 0; k < kc; ++k) {
-            T* o = dst + static_cast<int64_t>(k) * NR;
-            for (int j = 0; j < nr; ++j) {
-                const int row = trans ? (n_start + n + j) : (k_start + k);
-                const int col = trans ? (k_start + k) : (n_start + n + j);
-                float vals[kBlockElems];
-                q4_unpack_block(base + static_cast<int64_t>(row) * row_bytes +
-                                    static_cast<int64_t>(col / kBlockElems) * block_bytes,
-                                vals, fmt);
-                store(&o[j], vals[col % kBlockElems] * scale);
-            }
-            for (int j = nr; j < NR; ++j) {
-                o[j] = T{};
-            }
-        }
-        dst += ldd;
-        n += nr;
-    }
-}
-
-void tile_pack_rhs_q4(bool trans, int n_start, int nc, int k_start, int kc, float* dst, int ldd,
-                      const void* src, int64_t src_row_blocks, float scale, DataType fmt)
-{
-    tile_pack_rhs_block_scalar<float>(trans, n_start, nc, k_start, kc, dst, ldd, src,
-                                      src_row_blocks, scale, fmt);
-}
-
-void tile_pack_rhs_q4(bool trans, int n_start, int nc, int k_start, int kc, half* dst, int ldd,
-                      const void* src, int64_t src_row_blocks, float scale, DataType fmt)
-{
-    tile_pack_rhs_block_scalar<half>(trans, n_start, nc, k_start, kc, dst, ldd, src, src_row_blocks,
-                                     scale, fmt);
-}
-
-#endif
 
 void tile_mma_pack(int Mc, int Nc, int Kc, float* c, int ldc, const float* packed_a, const float* b,
                    int64_t ldb, float clamp_min, float clamp_max, bool zero_mode, const float* bias,
@@ -749,6 +671,22 @@ TensorDesc matmul_packed_b_desc(const TensorDesc& raw, bool transpose_b, bool sm
 
     int64_t N = 0, K = 0;
     raw_b_extent(raw, transpose_b, N, K);
+    // Q4 weights pack into the compact decode blob: same 4-bit size as the
+    // raw stream, transposed at the nibble level per 8-column group so the
+    // single-row kernel unpacks a group straight into its int8 dot vector.
+    if (raw.dtype == DataType::q4_0 || raw.dtype == DataType::q4_1) {
+        if (!transpose_b || N <= 0 || K <= 0 || (N % 8) != 0 || (K % 32) != 0) {
+            return d;
+        }
+        d.rank = 2;
+        d.dtype = raw.dtype;
+        d.layout = TensorLayout::PackedB;
+        d.dims.resize(2);
+        d.dims[0] = N;
+        d.dims[1] = K;
+        d.row_stride_elems = 0;
+        return d;
+    }
     // On an SME machine a dense f32/f16 weight is packed into the ZA kernels'
     // own layout: those run the product as soon as M is past the small routes,
     // and a NEON panel blob would be unreadable there. Decided once, at load
@@ -779,6 +717,11 @@ bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept
         return false;
     }
     const int64_t N = packed.dims[0];
+    if (packed.layout == TensorLayout::PackedB &&
+        (packed.dtype == DataType::q4_0 || packed.dtype == DataType::q4_1)) {
+        return packed.rank == 2 && packed.dims[1] == K && N > 0 && (N % 8) == 0 &&
+               K > 0 && (K % 32) == 0;
+    }
     const MatMulPackedB g = packed.layout == TensorLayout::PackedBSme ?
                                 matmul_packed_b_sme_geom(N, K, packed.dtype) :
                                 matmul_packed_b_geom(N, K, packed.dtype);
@@ -792,6 +735,10 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
     const bool trans = transpose_b;
     const int64_t N = trans ? raw.shape(raw.rank() - 2) : raw.shape(raw.rank() - 1);
     const int64_t K = trans ? raw.shape(raw.rank() - 1) : raw.shape(raw.rank() - 2);
+    if (dt == DataType::q4_0 || dt == DataType::q4_1) {
+        matmul_q4_decode_pack(raw, packed, ctx);
+        return;
+    }
     if (packed.layout() == TensorLayout::PackedBSme) {
 #if defined(NNOPS_ARCH_SME)
         if (dt == DataType::s8) {

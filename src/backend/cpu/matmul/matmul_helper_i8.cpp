@@ -497,7 +497,6 @@ void tile_mma_direct_i8(int mc, int nc, int kc, int32_t* c, int ldc, const int8_
     });
 }
 
-#if defined(NNOPS_ARCH_AARCH64) || defined(NNOPS_ARCH_X86_64)
 namespace {
 template <class TOut>
 void tile_mma_pack_i8_epi_impl(int mc, int nc, int kc, TOut* out, int64_t ldm,
@@ -543,6 +542,5 @@ void tile_mma_pack_i8_epi(int mc, int nc, int kc, uint8_t* out, int64_t ldm,
     tile_mma_pack_i8_epi_impl<uint8_t>(mc, nc, kc, out, ldm, packed_a, packed_b, ldb, s_b,
                                        s_b_scalar, s_a, out_scale, col_bias, zp_out, relu, tail);
 }
-#endif
 
 } // namespace nnops::backend::cpu

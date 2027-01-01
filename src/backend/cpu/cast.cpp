@@ -151,7 +151,6 @@ template <class Dst> inline void f32_to_i8_sat(const float* s, Dst* d)
 template <class Src, class Dst> inline void cast_range(const Src* s, Dst* d, int64_t n)
 {
     int64_t i = 0;
-#if defined(NNOPS_ARCH_X86_64) || defined(NNOPS_ARCH_AARCH64)
     if constexpr (std::is_same_v<Src, float> &&
                   (std::is_same_v<Dst, int32_t> || std::is_same_v<Dst, int8_t> ||
                    std::is_same_v<Dst, uint8_t>)) {
@@ -163,7 +162,6 @@ template <class Src, class Dst> inline void cast_range(const Src* s, Dst* d, int
             }
         }
     }
-#endif
     if constexpr (is_float_storage<Src> && is_float_storage<Dst>) {
         // Widens on load, rounds once on store, so float→half is one F16C
         // instruction per eight elements rather than one per element.
