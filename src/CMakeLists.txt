@@ -213,9 +213,6 @@ if(NNOPS_BUILD_CUDA)
         # one index lookup per row or per element.
         backend/cuda/gather.cu
         backend/cuda/scatter.cu
-        # Device-side KV-cache append at a device-resident position (linear
-        # decoders' KVCacheUpdate; safe under CUDA graph capture).
-        backend/cuda/kv_cache_append.cu
         # Convolutions and the pooling that goes with them, one file an
         # operator family: Conv2D (the PTX implicit GEMM, split one file per
         # arithmetic family with the shared geometry in conv2d_common.cuh),

@@ -667,8 +667,9 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
     uint32_t* const sRaw = reinterpret_cast<uint32_t*>(sB + ST * BN * LD);
     float* const sASc = reinterpret_cast<float*>(sRaw + kRawStage);
     int32_t* const sASum = reinterpret_cast<int32_t*>(sASc + ST * kASize);
+    // Q4_1 interleaves (scale, min) as float2 in the sBSc region, using the
+    // full 2 * ST * kBSize float budget the separate arrays occupied.
     float* const sBSc = reinterpret_cast<float*>(sASum + ST * kASize);
-    float* const sBMin = sBSc + ST * kBSize;
 
     const GemmParams& gp = q.g;
     const int M = int(gp.m), N = int(gp.n), K = int(gp.k);
@@ -689,29 +690,68 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
     const int64_t row_bytes = q.b_row_blocks * kBlockBytes;
     const uint8_t* const B = static_cast<const uint8_t*>(gp.b);
 
+    // Hoist the per-thread panel addresses out of the k loop: the A row and
+    // weight row bases are invariant, and only a small k-dependent byte offset
+    // changes each iteration.
+    const int a_row = tid >> 2;
+    const int a_vec = tid & 3;
+    const int a_gm = m_tile + a_row;
+    const bool a_ok = a_gm < M;
+    const int8_t* const a_src_base =
+        a_ok ? (q.aq + int64_t(a_gm) * K + a_vec * 16)
+             : static_cast<const int8_t*>(q.aq);
+    int8_t* const a_dst_base = sA + a_row * LD + a_vec * 16;
+
+    const int sc_row = tid >> 1;
+    const int sc_kb = tid & 1;
+    const int sc_gm = m_tile + sc_row;
+    const bool sc_ok = sc_gm < M;
+    // Pair rows r and r+8 next to each other in the shared scale layout so
+    // the MMA fragment scale fetches become vector LDS loads.
+    const int sc_perm = (sc_row & 48) | ((sc_row & 7) << 1) |
+                        ((sc_row >> 3) & 1);
+    const int sc_dst_off = sc_kb * BM + sc_perm;
+    const float* const asc_src_base =
+        sc_ok ? (q.asc + int64_t(sc_gm) * nb + sc_kb) : q.asc;
+    const int32_t* const asum_src_base =
+        (FMT == 1 && sc_ok) ? (q.asum + int64_t(sc_gm) * nb + sc_kb) : q.asum;
+
+    constexpr int kRawCopies = (BN * kVecs + 255) / 256;
+    const uint8_t* raw_src_base[kRawCopies];
+    uint32_t* raw_dst_base[kRawCopies];
+    bool raw_ok[kRawCopies];
+#pragma unroll
+    for (int c = 0; c < kRawCopies; ++c) {
+        const int idx = tid + c * 256;
+        if (idx < BN * kVecs) {
+            const int row = idx / kVecs;
+            const int v = idx - row * kVecs;
+            const int gn = n_tile + row;
+            raw_ok[c] = gn < N;
+            raw_src_base[c] = raw_ok[c]
+                ? (B + int64_t(gn) * row_bytes + v * 16)
+                : B;
+            raw_dst_base[c] = sRaw + row * kRawWords + v * 4;
+        } else {
+            raw_ok[c] = false;
+            raw_src_base[c] = B;
+            raw_dst_base[c] = sRaw;
+        }
+    }
+
     // Issue the asynchronous copies for one k tile into its stage buffers:
     // the quantized A panel, A's block scales/sums, and the raw weight words.
     auto load_async = [&](int kt, int stage) {
         const int k0 = kt * BK;
         const int nb0 = kt * 2;
-        {
-            const int row = tid >> 2;
-            const int vec = tid & 3;
-            const int gm = m_tile + row;
-            const bool ok = gm < M;
-            const void* src = ok ? (q.aq + int64_t(gm) * K + k0 + vec * 16)
-                                 : static_cast<const void*>(q.aq);
-            cp_async_cg_16B_pred(sA + stage * BM * LD + row * LD + vec * 16, src, ok);
-        }
+        cp_async_cg_16B_pred(sA + stage * BM * LD + (a_dst_base - sA),
+                             a_src_base + k0, a_ok);
         if (tid < BM * kKC) {
-            const int row = tid >> 1;
-            const int kb = tid & 1;
-            const int gm = m_tile + row;
-            const int at = (stage * kKC + kb) * BM + row;
-            if (gm < M) {
-                cp_async_ca_4B(&sASc[at], &q.asc[int64_t(gm) * nb + nb0 + kb]);
+            const int at = stage * kASize + sc_dst_off;
+            if (sc_ok) {
+                cp_async_ca_4B(&sASc[at], asc_src_base + nb0);
                 if constexpr (FMT == 1) {
-                    cp_async_ca_4B(&sASum[at], &q.asum[int64_t(gm) * nb + nb0 + kb]);
+                    cp_async_ca_4B(&sASum[at], asum_src_base + nb0);
                 }
             } else {
                 sASc[at] = 0.0f;
@@ -720,19 +760,11 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                 }
             }
         }
-        uint32_t* const raw = sRaw;
-        const int64_t pair_off = int64_t(kt) * kPairBytes;
-        const int64_t aligned_off = pair_off & ~int64_t(15);
-        for (int idx = tid; idx < BN * kVecs; idx += 256) {
-            const int row = idx / kVecs;
-            const int v = idx - row * kVecs;
-            const int gn = n_tile + row;
-            const bool ok = gn < N;
-            void* dst = raw + row * kRawWords + v * 4;
-            const void* src = ok
-                ? (B + int64_t(gn) * row_bytes + aligned_off + v * 16)
-                : static_cast<const void*>(B);
-            cp_async_cg_16B_pred(dst, src, ok);
+        const int aligned_off = (kt * kPairBytes) & ~15;
+#pragma unroll
+        for (int c = 0; c < kRawCopies; ++c) {
+            cp_async_cg_16B_pred(raw_dst_base[c],
+                                 raw_src_base[c] + aligned_off, raw_ok[c]);
         }
         cp_async_commit_group();
     };
@@ -747,8 +779,12 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
         if (gn >= N) {
             // Invalid panel rows are never stored, but zero the scales so no
             // stale NaN can reach a stored tile row.
-            sBSc[stage * kBSize + bt] = 0.0f;
-            sBMin[stage * kBSize + bt] = 0.0f;
+            if constexpr (FMT == 1) {
+                reinterpret_cast<float2*>(sBSc)[stage * kBSize + bt] =
+                    make_float2(0.0f, 0.0f);
+            } else {
+                sBSc[stage * kBSize + bt] = 0.0f;
+            }
             return;
         }
         const int woff = int((int64_t(kt) * kPairBytes & 15) >> 2);
@@ -757,26 +793,27 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
         uint32_t p2[4];
         uint16_t dbits = 0, mbits = 0;
         if constexpr (FMT == 0) {
-            if (kb == 0) {
-                dbits = uint16_t(w[0] & 0xFFFFu);
-                p[0] = __funnelshift_r(w[0], w[1], 16);
-                p[1] = __funnelshift_r(w[1], w[2], 16);
-                p[2] = __funnelshift_r(w[2], w[3], 16);
-                p[3] = __funnelshift_r(w[3], w[4], 16);
-            } else {
-                dbits = uint16_t(w[4] >> 16);
-                p[0] = w[5]; p[1] = w[6]; p[2] = w[7]; p[3] = w[8];
-            }
+            // Both halves read five words; the second half starts half a word
+            // in, so its payload words are just the next aligned word.
+            const uint32_t* const wb = w + kb * 4;
+            const uint32_t u0 = wb[0], u1 = wb[1], u2 = wb[2];
+            const uint32_t u3 = wb[3], u4 = wb[4];
+            dbits = kb ? uint16_t(u0 >> 16) : uint16_t(u0 & 0xFFFFu);
+            const uint32_t f0 = __funnelshift_r(u0, u1, 16);
+            const uint32_t f1 = __funnelshift_r(u1, u2, 16);
+            const uint32_t f2 = __funnelshift_r(u2, u3, 16);
+            const uint32_t f3 = __funnelshift_r(u3, u4, 16);
+            p[0] = kb ? u1 : f0;
+            p[1] = kb ? u2 : f1;
+            p[2] = kb ? u3 : f2;
+            p[3] = kb ? u4 : f3;
         } else if constexpr (FMT == 1) {
-            if (kb == 0) {
-                dbits = uint16_t(w[0] & 0xFFFFu);
-                mbits = uint16_t(w[0] >> 16);
-                p[0] = w[1]; p[1] = w[2]; p[2] = w[3]; p[3] = w[4];
-            } else {
-                dbits = uint16_t(w[5] & 0xFFFFu);
-                mbits = uint16_t(w[5] >> 16);
-                p[0] = w[6]; p[1] = w[7]; p[2] = w[8]; p[3] = w[9];
-            }
+            // Each Q4_1 block is 20 bytes = 5 aligned words, so both block
+            // halves decode with the same sequence at a kb-dependent offset.
+            const uint32_t* const wb = w + kb * 5;
+            dbits = uint16_t(wb[0] & 0xFFFFu);
+            mbits = uint16_t(wb[0] >> 16);
+            p[0] = wb[1]; p[1] = wb[2]; p[2] = wb[3]; p[3] = wb[4];
         } else {
             if (kb == 0) {
                 dbits = uint16_t(w[0] & 0xFFFFu);
@@ -824,10 +861,14 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             *reinterpret_cast<uint4*>(dst) = lo;
             *reinterpret_cast<uint4*>(dst + 16) = hi;
         }
-        sBSc[stage * kBSize + bt] =
-            dbits != 0 ? __half2float(__ushort_as_half(dbits)) : 0.0f;
-        sBMin[stage * kBSize + bt] =
-            (FMT == 1 && mbits != 0) ? __half2float(__ushort_as_half(mbits)) : 0.0f;
+        if constexpr (FMT == 1) {
+            const float sc = dbits != 0 ? __half2float(__ushort_as_half(dbits)) : 0.0f;
+            const float mn = mbits != 0 ? __half2float(__ushort_as_half(mbits)) : 0.0f;
+            reinterpret_cast<float2*>(sBSc)[stage * kBSize + bt] = make_float2(sc, mn);
+        } else {
+            sBSc[stage * kBSize + bt] =
+                dbits != 0 ? __half2float(__ushort_as_half(dbits)) : 0.0f;
+        }
     };
 
     float accf[MA][NA][4];
@@ -874,28 +915,35 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                 ldmatrix_x2_at(&fb[j][0], &fb[j][1], sBl + j * 8 * LD + kc);
             }
             float ar[MA][2];
-            int32_t as[MA][2];
+            float as[MA][2];
+            const int atA = (stage * kKC + ks) * BM;
 #pragma unroll
             for (int i = 0; i < MA; ++i) {
-                const int r0 = warp_m * WM + i * 16 + cm;
-                const int at = (stage * kKC + ks) * BM;
-                ar[i][0] = sASc[at + r0];
-                ar[i][1] = sASc[at + r0 + 8];
+                const int p0 = warp_m * WM + i * 16 + cm * 2;
+                const float2 v = *reinterpret_cast<const float2*>(&sASc[atA + p0]);
+                ar[i][0] = v.x;
+                ar[i][1] = v.y;
                 if constexpr (FMT == 1) {
-                    as[i][0] = sASum[at + r0];
-                    as[i][1] = sASum[at + r0 + 8];
+                    const int2 sv = *reinterpret_cast<const int2*>(&sASum[atA + p0]);
+                    as[i][0] = static_cast<float>(sv.x);
+                    as[i][1] = static_cast<float>(sv.y);
                 }
             }
             float cw[NA][2];
             float mw[NA][2];
+            const int atB = stage * kBSize + ks * BN;
 #pragma unroll
             for (int j = 0; j < NA; ++j) {
                 const int c0 = warp_n * WN + j * 8 + cn;
-                const int at = stage * kBSize + ks * BN;
-                cw[j][0] = sBSc[at + c0];
-                cw[j][1] = sBSc[at + c0 + 1];
-                mw[j][0] = sBMin[at + c0];
-                mw[j][1] = sBMin[at + c0 + 1];
+                if constexpr (FMT == 1) {
+                    const float4 v = *reinterpret_cast<const float4*>(
+                        &reinterpret_cast<const float2*>(sBSc)[atB + c0]);
+                    cw[j][0] = v.x; cw[j][1] = v.z;
+                    mw[j][0] = v.y; mw[j][1] = v.w;
+                } else {
+                    cw[j][0] = sBSc[atB + c0];
+                    cw[j][1] = sBSc[atB + c0 + 1];
+                }
             }
 #pragma unroll
             for (int i = 0; i < MA; ++i) {
@@ -912,7 +960,7 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                                 fmaf(float(raw[l]) * ar[i][rs], cw[j][cs], accf[i][j][l]);
                         } else if constexpr (FMT == 1) {
                             const float t = fmaf(float(raw[l]), cw[j][cs],
-                                                 mw[j][cs] * float(as[i][rs]));
+                                                 mw[j][cs] * as[i][rs]);
                             accf[i][j][l] = fmaf(t, ar[i][rs], accf[i][j][l]);
                         } else {
                             accf[i][j][l] =

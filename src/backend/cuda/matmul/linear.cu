@@ -84,9 +84,9 @@ Status linear_gated_cuda(const LinearAttributes& attrs, TensorView& output, cons
     return st;
 }
 
-/// Gated form over a packed Q4/Q4_1 [2N, K] weight: the block GEMM writes the
-/// pooled [rows, 2N] tile, then the gate x value combine applies Linear's
-/// epilogue (and add_to) into the caller's [rows, N] output.
+/// Gated form over a block-packed Q4_0/Q4_1/Q8_0 [2N, K] weight: the block
+/// GEMM writes the pooled [rows, 2N] tile, then the gate x value combine
+/// applies Linear's epilogue (and add_to) into the caller's [rows, N] output.
 template <class T>
 Status linear_gated_packed_cuda(const LinearAttributes& attrs, TensorView& output,
                                 const TensorView& x, const TensorView& w,
@@ -143,7 +143,7 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
     const bool k_ok = packed_b || w.shape(1) == K;
 
     // The gated form carries gate and value halves ([2N, K]); the weight may be
-    // dense fp or a runtime block-packed Q4_0/Q4_1 stream.
+    // dense fp or a runtime block-packed Q4_0/Q4_1/Q8_0 stream.
     if (attrs.gated) {
         if (output.numel() == 0) {
             return Status::ok;
@@ -154,8 +154,7 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
         if (!k_ok) {
             return Status::invalid_argument;
         }
-        if (is_block_packed_dtype(w.data_type()) &&
-            (w.data_type() == DataType::q4_0 || w.data_type() == DataType::q4_1)) {
+        if (is_block_packed_dtype(w.data_type())) {
             if (dt != DataType::f16) {
                 return Status::unsupported;
             }
