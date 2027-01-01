@@ -54,60 +54,55 @@ struct PackedQ4 {
     static constexpr size_t kStride = kHeader + 256;
 };
 
-/// Repack the raw [N][K] block stream into groups of 8 columns. Each (group,
-/// block) record carries d f16[8] (and Q4_1's m f16[8]), the per-column nibble
-/// sum as int16, and 8 groups of 32 signed bytes (lane c = column n0 + c,
-/// 4 k-values along the lane).
+/// Repack one 8-column group of the raw [N][K] block stream. Each (group,
+/// block) record carries d f16[8] (and Q4_1's m f16[8]) plus 8 groups of 32
+/// unsigned bytes (lane c = column n0 + c, 4 k-values along the lane). The
+/// records are written contiguously for the calling worker and consumed from
+/// cache immediately by the same task.
 template <bool Q41>
-void pack_groups(const uint8_t* b_data, int64_t row_bytes, int64_t blk_bytes,
-                 int64_t N, int64_t nb, int64_t groups, uint8_t* blob,
-                 const ComputeContext& ctx)
+void pack_one_group(const uint8_t* b_data, int64_t row_bytes,
+                    int64_t blk_bytes, int64_t N, int64_t nb,
+                    int64_t group, uint8_t* gdst)
 {
     constexpr size_t kHeader = PackedQ4<Q41>::kHeader;
     constexpr size_t kStride = PackedQ4<Q41>::kStride;
-    // One task owns a whole 8-column group: the eight column streams then read
-    // forward through K (hardware prefetch, no cache-line ping-pong between
-    // workers) and the group's records are written contiguously.
-    ctx.cpu.run(0, groups, [&](int64_t group) {
-        const int64_t n0 = group * 8;
-        uint8_t* const gdst = blob + group * nb * kStride;
-        for (int64_t b = 0; b < nb; ++b) {
-            uint8_t* const dst = gdst + b * kStride;
-            uint8_t* const hdr = dst;
-            uint8_t* const pay = dst + kHeader;
-            simd::v_i32x8 cols[8];
-            for (int c = 0; c < 8; ++c) {
-                const int64_t n = n0 + c;
-                if (n >= N) {
-                    cols[c] = simd::v_zero_i32x8();
-                    hdr[c * 2] = 0;
-                    hdr[c * 2 + 1] = 0;
-                    if constexpr (Q41) {
-                        hdr[16 + c * 2] = 0;
-                        hdr[16 + c * 2 + 1] = 0;
-                    }
-                    continue;
-                }
-                const uint8_t* const raw =
-                    b_data + n * row_bytes + b * blk_bytes;
-                std::memcpy(hdr + c * 2, raw, 2);
+    const int64_t n0 = group * 8;
+    for (int64_t b = 0; b < nb; ++b) {
+        uint8_t* const dst = gdst + b * kStride;
+        uint8_t* const hdr = dst;
+        uint8_t* const pay = dst + kHeader;
+        simd::v_i32x8 cols[8];
+        for (int c = 0; c < 8; ++c) {
+            const int64_t n = n0 + c;
+            if (n >= N) {
+                cols[c] = simd::v_zero_i32x8();
+                hdr[c * 2] = 0;
+                hdr[c * 2 + 1] = 0;
                 if constexpr (Q41) {
-                    std::memcpy(hdr + 16 + c * 2, raw + 2, 2);
-                    cols[c] = simd::v_u8x32_as_i32x8(
-                        simd::v_unpack_q4_u8x32(raw, 4));
-                } else {
-                    cols[c] = simd::v_u8x32_as_i32x8(
-                        simd::v_unpack_q4_u8x32(raw, 2));
+                    hdr[16 + c * 2] = 0;
+                    hdr[16 + c * 2 + 1] = 0;
                 }
+                continue;
             }
-            simd::v_transpose_8x8_i32(cols);
-            for (int g = 0; g < 8; ++g) {
-                simd::v_store_s8x32(
-                    reinterpret_cast<int8_t*>(pay + g * 32),
-                    simd::v_i32x8_as_s8x32(cols[g]));
+            const uint8_t* const raw =
+                b_data + n * row_bytes + b * blk_bytes;
+            std::memcpy(hdr + c * 2, raw, 2);
+            if constexpr (Q41) {
+                std::memcpy(hdr + 16 + c * 2, raw + 2, 2);
+                cols[c] = simd::v_u8x32_as_i32x8(
+                    simd::v_unpack_q4_u8x32(raw, 4));
+            } else {
+                cols[c] = simd::v_u8x32_as_i32x8(
+                    simd::v_unpack_q4_u8x32(raw, 2));
             }
         }
-    });
+        simd::v_transpose_8x8_i32(cols);
+        for (int g = 0; g < 8; ++g) {
+            simd::v_store_s8x32(
+                reinterpret_cast<int8_t*>(pay + g * 32),
+                simd::v_i32x8_as_s8x32(cols[g]));
+        }
+    }
 }
 
 /// Quantize activation rows to unsigned q8 blocks (signed q8 + 128) plus the
@@ -173,7 +168,7 @@ void q4_pack_block(int64_t m0, int64_t group, int64_t N, int64_t K,
         acc[r] = simd::v_zero_f32x8();
     }
     for (int64_t b = 0; b < nb; ++b) {
-        const uint8_t* const base = blob + (group * nb + b) * stride;
+        const uint8_t* const base = blob + b * stride;
         const uint8_t* const hdr = base;
         const uint8_t* const pay = base + kHeader;
         simd::v_s8x32 arow[ROWS];
@@ -253,8 +248,12 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
     const int64_t row_bytes = (row_blocks > 0 ? row_blocks : nb) * blk_bytes;
     const int64_t groups = (N + 7) / 8;
 
-    const size_t blob_bytes =
-        static_cast<size_t>(groups) * static_cast<size_t>(nb) * kStride;
+    // One packed group per worker slot, recycled across that worker's tasks:
+    // the pack write and kernel read stay in cache and the scratch is one
+    // group per participant instead of the whole matrix.
+    const int workers = std::max(1, ctx.cpu.worker_count());
+    const size_t slot_bytes = static_cast<size_t>(nb) * kStride;
+    const size_t blob_bytes = static_cast<size_t>(workers) * slot_bytes;
     const size_t aq_bytes =
         (static_cast<size_t>(M) * static_cast<size_t>(K) + 63) & ~size_t{63};
     const size_t meta_elems = static_cast<size_t>(M) * static_cast<size_t>(nb);
@@ -272,8 +271,6 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
     auto* const sum_ac = reinterpret_cast<float*>(
         base + blob_bytes + aq_bytes + da_bytes);
 
-    pack_groups<Q41>(b.ptr<uint8_t>(), row_bytes, blk_bytes, N, nb, groups,
-                     blob, ctx);
     quantize_act<T, Q41>(a.ptr<T>(), a.row_stride_elems(), M, K, aq, da,
                          sum_ac, ctx);
 
@@ -281,8 +278,7 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
     const int64_t ldc = output.row_stride_elems();
     const T* const bias_data = bias != nullptr ? bias->ptr<T>() : nullptr;
     const bool residual_pre = attrs.residual_pre_activation;
-
-    const int workers = std::max(1, ctx.cpu.worker_count());
+    const uint8_t* const b_data = b.ptr<uint8_t>();
     int64_t m_splits = 1;
     if (groups < static_cast<int64_t>(workers) * 2) {
         const int64_t want =
@@ -297,25 +293,33 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
     ctx.cpu.run(0, tasks, [&](int64_t task) {
         const int64_t group = task / m_splits;
         const int64_t msplit = task % m_splits;
+        int slot = ctx.cpu.current_thread_id();
+        if (slot < 0 || slot >= workers) {
+            slot = 0;
+        }
+        uint8_t* const group_blob =
+            blob + static_cast<size_t>(slot) * slot_bytes;
+        pack_one_group<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
+                            group_blob);
         const int64_t m_start = msplit * mt;
         const int64_t m_end = std::min<int64_t>(m_start + mt, M);
         for (int64_t m0 = m_start; m0 < m_end; m0 += kMR) {
             const int tail = static_cast<int>(std::min<int64_t>(kMR, m_end - m0));
             if (tail == kMR) {
                 q4_pack_block<T, Q41, kMR>(
-                    m0, group, N, K, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, K, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 3) {
                 q4_pack_block<T, Q41, 3>(
-                    m0, group, N, K, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, K, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 2) {
                 q4_pack_block<T, Q41, 2>(
-                    m0, group, N, K, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, K, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else {
                 q4_pack_block<T, Q41, 1>(
-                    m0, group, N, K, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, K, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             }
         }

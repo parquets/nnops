@@ -61,60 +61,55 @@ struct PackedQ4S {
     static constexpr size_t kStride = kHeader + 256;
 };
 
-/// Repack raw Q4 blocks into 8-k fragments:
+/// Repack one 8-column group of raw Q4 blocks into 8-k fragments:
 ///   header: d f16[8] (Q4_1 also m f16[8])
-///   payload: 4 k-groups x 8 columns x 8 k bytes (unsigned quants 0..15).
+///   payload: 4 k-groups x 8 columns x 8 k bytes (signed centered q-8).
+/// The group's records are written contiguously and immediately consumed by
+/// the same worker, so the packed blob stays in that worker's cache instead of
+/// round-tripping through memory.
 template <bool Q41>
-void pack_groups_smma(const uint8_t* b_data, int64_t row_bytes,
-                      int64_t blk_bytes, int64_t N, int64_t nb,
-                      int64_t groups, uint8_t* blob,
-                      const ComputeContext& ctx)
+void pack_one_group_smma(const uint8_t* b_data, int64_t row_bytes,
+                         int64_t blk_bytes, int64_t N, int64_t nb,
+                         int64_t group, uint8_t* gdst)
 {
     constexpr size_t kHeader = PackedQ4S<Q41>::kHeader;
     constexpr size_t kStride = PackedQ4S<Q41>::kStride;
-    // One task owns a whole 8-column group: each column streams through K once
-    // (prefetch-friendly, no cross-worker cache-line sharing) and the group's
-    // records land contiguously. Full groups overwrite every byte, so only the
-    // tail columns need a zero fill.
-    ctx.cpu.run(0, groups, [&](int64_t group) {
-        const int64_t n0 = group * 8;
-        uint8_t* const gdst = blob + group * nb * kStride;
-        for (int64_t b = 0; b < nb; ++b) {
-            uint8_t* const dst = gdst + b * kStride;
-            uint8_t* const hdr = dst;
-            uint8_t* const pay = dst + kHeader;
-            for (int c = 0; c < 8; ++c) {
-                const int64_t n = n0 + c;
-                if (n >= N) {
-                    hdr[c * 2] = 0;
-                    hdr[c * 2 + 1] = 0;
-                    if constexpr (Q41) {
-                        hdr[16 + c * 2] = 0;
-                        hdr[16 + c * 2 + 1] = 0;
-                    }
-                    for (int h = 0; h < 4; ++h) {
-                        std::memset(pay + h * 64 + c * 8, 0, 8);
-                    }
-                    continue;
-                }
-                const uint8_t* const raw =
-                    b_data + n * row_bytes + b * blk_bytes;
-                std::memcpy(hdr + c * 2, raw, 2);
+    const int64_t n0 = group * 8;
+    for (int64_t b = 0; b < nb; ++b) {
+        uint8_t* const dst = gdst + b * kStride;
+        uint8_t* const hdr = dst;
+        uint8_t* const pay = dst + kHeader;
+        for (int c = 0; c < 8; ++c) {
+            const int64_t n = n0 + c;
+            if (n >= N) {
+                hdr[c * 2] = 0;
+                hdr[c * 2 + 1] = 0;
                 if constexpr (Q41) {
-                    std::memcpy(hdr + 16 + c * 2, raw + 2, 2);
+                    hdr[16 + c * 2] = 0;
+                    hdr[16 + c * 2 + 1] = 0;
                 }
-                // Signed centered quants q-8: both operands of SMMLA are
-                // signed, so Q4_0's -8*sum(a) bias term disappears.
-                const simd::v_s8x32 q =
-                    simd::v_unpack_q4_s8x32(raw, Q41 ? 4 : 2);
-                alignas(32) int8_t qv[32];
-                simd::v_store_s8x32(qv, q);
                 for (int h = 0; h < 4; ++h) {
-                    std::memcpy(pay + h * 64 + c * 8, qv + h * 8, 8);
+                    std::memset(pay + h * 64 + c * 8, 0, 8);
                 }
+                continue;
+            }
+            const uint8_t* const raw =
+                b_data + n * row_bytes + b * blk_bytes;
+            std::memcpy(hdr + c * 2, raw, 2);
+            if constexpr (Q41) {
+                std::memcpy(hdr + 16 + c * 2, raw + 2, 2);
+            }
+            // Signed centered quants q-8: both operands of SMMLA are signed,
+            // so Q4_0's -8*sum(a) bias term disappears.
+            const simd::v_s8x32 q =
+                simd::v_unpack_q4_s8x32(raw, Q41 ? 4 : 2);
+            alignas(32) int8_t qv[32];
+            simd::v_store_s8x32(qv, q);
+            for (int h = 0; h < 4; ++h) {
+                std::memcpy(pay + h * 64 + c * 8, qv + h * 8, 8);
             }
         }
-    });
+    }
 }
 
 /// Quantize activation rows to signed q8 blocks plus per-block scale and
@@ -195,7 +190,7 @@ void q4_smma_block(int64_t m0, int64_t group, int64_t N, int64_t M,
         }
     }
     for (int64_t b = 0; b < nb; ++b) {
-        const uint8_t* const base = blob + (group * nb + b) * stride;
+        const uint8_t* const base = blob + b * stride;
         const uint8_t* const hdr = base;
         const uint8_t* const pay = base + kHeader;
         int32x4_t bacc[P][4];
@@ -349,8 +344,13 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
     const int64_t row_bytes = (row_blocks > 0 ? row_blocks : nb) * blk_bytes;
     const int64_t groups = (N + 7) / 8;
 
-    const size_t blob_bytes =
-        static_cast<size_t>(groups) * static_cast<size_t>(nb) * kStride;
+    // One packed group per worker slot, recycled across that worker's tasks.
+    // This replaces the whole-matrix transient blob: the pack write and the
+    // kernel read stay in cache, and the scratch shrinks from all groups to
+    // one group per participant.
+    const int workers = std::max(1, ctx.cpu.worker_count());
+    const size_t slot_bytes = static_cast<size_t>(nb) * kStride;
+    const size_t blob_bytes = static_cast<size_t>(workers) * slot_bytes;
     const size_t aq_bytes =
         (static_cast<size_t>(M) * static_cast<size_t>(K) + 63) & ~size_t{63};
     const size_t meta_elems = static_cast<size_t>(M) * static_cast<size_t>(nb);
@@ -367,8 +367,6 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
     auto* const sum_ac = reinterpret_cast<float*>(
         base + blob_bytes + aq_bytes + meta_bytes);
 
-    pack_groups_smma<Q41>(b.ptr<uint8_t>(), row_bytes, blk_bytes, N, nb,
-                          groups, blob, ctx);
     quantize_act_smma<T, Q41>(a.ptr<T>(), a.row_stride_elems(), M, K, aq, da,
                               sum_ac, ctx);
 
@@ -376,8 +374,7 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
     const int64_t ldc = output.row_stride_elems();
     const T* const bias_data = bias != nullptr ? bias->ptr<T>() : nullptr;
     const bool residual_pre = attrs.residual_pre_activation;
-
-    const int workers = std::max(1, ctx.cpu.worker_count());
+    const uint8_t* const b_data = b.ptr<uint8_t>();
     int64_t m_splits = 1;
     if (groups < static_cast<int64_t>(workers) * 2) {
         const int64_t want =
@@ -392,33 +389,40 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
     ctx.cpu.run(0, tasks, [&](int64_t task) {
         const int64_t group = task / m_splits;
         const int64_t msplit = task % m_splits;
+        int slot = ctx.cpu.current_thread_id();
+        if (slot < 0 || slot >= workers) {
+            slot = 0;
+        }
+        uint8_t* const group_blob = blob + static_cast<size_t>(slot) * slot_bytes;
+        pack_one_group_smma<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
+                                 group_blob);
         const int64_t m_start = msplit * mt;
         const int64_t m_end = std::min<int64_t>(m_start + mt, M);
         for (int64_t m0 = m_start; m0 < m_end; m0 += kMR) {
             const int tail = static_cast<int>(std::min<int64_t>(kMR, m_end - m0));
             if (tail == kMR) {
                 q4_smma_block<T, Q41, kMR>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 5) {
                 q4_smma_block<T, Q41, 5>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 4) {
                 q4_smma_block<T, Q41, 4>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 3) {
                 q4_smma_block<T, Q41, 3>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else if (tail == 2) {
                 q4_smma_block<T, Q41, 2>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             } else {
                 q4_smma_block<T, Q41, 1>(
-                    m0, group, N, M, nb, aq, da, sum_ac, blob, kStride,
+                    m0, group, N, M, nb, aq, da, sum_ac, group_blob, kStride,
                     out, ldc, bias_data, attrs, residual_pre);
             }
         }
