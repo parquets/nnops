@@ -5780,6 +5780,18 @@ NNOPS_TEST(cuda_matmul_q4) {
     splitk.store(-1);
 }
 
+NNOPS_TEST(cuda_matmul_q4_decode_tile) {
+    // Decode tile route: one row, K = 1024, wide N with a row tail (4100 is
+    // not a multiple of the 16-row tile). Exercises the staged cp.async copy,
+    // Q4_0's funnel-shifted block realignment, and the tail-row epilogue.
+    for (DataType fmt : {DataType::q4_0, DataType::q4_1}) {
+        run_q4_case({1, 1024}, {4100, 1024}, false, true, fmt, 1.0f, 0.0f, Epilogue{},
+                    false, "cuda_matmul_q4 decode tile");
+        run_q4_case({1, 1024}, {8192, 1024}, false, true, fmt, 1.0f, 0.0f, Epilogue{},
+                    false, "cuda_matmul_q4 decode tile wide");
+    }
+}
+
 NNOPS_TEST(cuda_matmul_f16_narrow_k) {
     // A narrow-N product at a deep reduction runs the plain (non-pipelined)
     // row. That body has no fold, so the automatic chunk must not hand it an

@@ -95,6 +95,12 @@ inline std::atomic<int> cuda_conv_pw_pose{-1};
 /// straight from global memory, one lane a column. The bench compares them.
 inline std::atomic<int> cuda_q4_narrow{-1};
 
+/// CUDA w4a16 decode route for an M=1 Q4_0/Q4_1 weight: 0 automatic (the
+/// coalesced tile kernel on the large-N short-K shapes, the direct kernel on
+/// the rest), 1 forces the direct kernel, 2 forces the tile kernel whenever its
+/// shape and alignment bounds hold. The bench compares them.
+inline std::atomic<int> cuda_q4_tile{0};
+
 /// CUDA w4a16 tile B fill: 0 has the four lanes of a block read it between them
 /// (two payload words a lane, the header by shuffle), 1 keeps the per-vector
 /// decode where each lane reads the whole block again. The bench compares them.

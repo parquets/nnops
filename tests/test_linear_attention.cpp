@@ -1159,6 +1159,9 @@ struct Case {
     int64_t CK = 0;   // conv taps; 0 -> no conv weights
     bool has_beta = false;
     bool padded = false;
+    // Gate stored as [B, Hv, S, 1] (one log-decay per token and head, broadcast
+    // across Dk) rather than [B, Hv, S, Dk].
+    bool gate_broadcast = false;
     DataType dt = DataType::f32;
     uint64_t seed = 11;
     float atol = 1e-5f;
@@ -1216,7 +1219,9 @@ Problem build(const Case& c)
     const std::vector<int64_t> sq = {c.B, c.H, c.S, c.D};
     const std::vector<int64_t> sk = {c.B, c.Hk, c.S, c.D};
     const std::vector<int64_t> sv = {c.B, hv, c.S, dv};
-    const std::vector<int64_t> sg = {c.B, hv, c.S, c.D};
+    const std::vector<int64_t> sg =
+        c.gate_broadcast ? std::vector<int64_t>{c.B, hv, c.S, 1}
+                         : std::vector<int64_t>{c.B, hv, c.S, c.D};
     const std::vector<int64_t> so = {c.B, c.H, c.S, dv};
     const std::vector<int64_t> sst = {c.B, hv, c.D, dv};
     const std::vector<int64_t> scw = {(c.H + c.Hk) * c.D + hv * dv, 1, c.CK};
@@ -1889,6 +1894,38 @@ NNOPS_TEST(linear_attention_cuda_wy_route_falls_back)
     c.atol = kF16AccumTol;
     c.rtol = 5e-2f;
     expect_route(c, false, "wy route fallback");
+}
+
+NNOPS_TEST(linear_attention_cuda_chunk_mma_f32)
+{
+    // The f32 Dk = Dv = 128 chunked bf16 hi/lo tensor-core route, with the
+    // broadcast [B, Hv, S, 1] gate layout the model's GdnPrepare emits. Two
+    // heads take the split-V (V = 32) launch; twenty heads take the full
+    // V = 128 launch on this 38-SM part.
+    Case c;
+    c.dt = DataType::f32;
+    c.B = 1;
+    c.H = 2;
+    c.Hk = 2;
+    c.S = 96;
+    c.D = 128;
+    c.Dv = 128;
+    c.CK = 0;
+    c.has_beta = true;
+    c.gate_broadcast = true;
+    c.glo = -1.0f;
+    c.ghi = 0.0f;
+    c.xs = 0.25f;
+    c.atol = 5e-4f;
+    c.rtol = 1e-2f;
+    expect_case(c, "chunk mma split-V");
+
+    Case wide = c;
+    wide.H = 20;
+    wide.Hk = 20;
+    wide.S = 80;
+    wide.seed = 31;
+    expect_case(wide, "chunk mma full-V");
 }
 
 NNOPS_TEST(linear_attention_cuda_wy_kernel2)

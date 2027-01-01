@@ -79,9 +79,13 @@
 /// multiprocessor has nothing to hide the round trip with (measured).
 
 #include "backend/cuda/cuda_common.cuh"
+#include "backend/cuda/common/device.hpp"
+#include "backend/cuda/matmul/ptx.h"
 #include "nnops/ops/linear_attention.hpp"
 
 #include "linear_attention_wy_host.hpp"
+
+#include <cuda_bf16.h>
 
 #include <cmath>
 #include <span>
@@ -143,7 +147,498 @@ struct LaParams {
     int64_t dkpad = 0;   ///< row count the block addresses (16·rg)
     float scale = 1.0f;
     int has_beta = 0;
+    int64_t b = 0, hv = 0; ///< batch / value heads (chunked-MMA grid)
 };
+
+// ============================================================
+// Chunked bf16 hi/lo tensor-core route (f32, D=128, Gqq=1)
+// ============================================================
+//
+// The per-token kernel below is a sequential state recurrence and is bound by
+// shared-memory traffic and latency. This route cuts the sequence into C=16
+// token chunks (UT transform / WY): q/k/v are converted into bf16 hi+lo
+// operands, the block GEMMs run on the tensor cores, and the recurrent state
+// stays in f32 registers across chunks. bf16's exponent range covers the decay
+// factors without the f16 overflow that blocks the f16 WY route on strong-decay
+// models, while the hi+lo pair keeps ~16 bits of mantissa.
+//
+// Geometry (one block per batch/head/value-slice):
+//   C = 16 tokens, D = 128, N = 8 (MMA tile), 8 warps = 256 threads.
+
+namespace gdn_mma {
+
+using bf16 = __nv_bfloat16;
+using bf162 = __nv_bfloat162;
+
+template <int STRIDE, typename T>
+__device__ __forceinline__ int swizzle(int offset, int i)
+{
+    constexpr int stride_bytes = STRIDE * static_cast<int>(sizeof(T));
+    constexpr int shift = sizeof(T) == 2 ? 3 : 2;
+    if constexpr ((stride_bytes % 32) != 0) {
+        return offset;
+    } else if constexpr ((stride_bytes % 64) != 0) {
+        return offset ^ (((i / 4) % 2) << shift);
+    } else if constexpr ((stride_bytes % 128) != 0) {
+        return offset ^ (((i / 2) % 4) << shift);
+    } else {
+        return offset ^ ((i % 8) << shift);
+    }
+}
+
+template <int R, int C>
+struct alignas(16) Mat {
+    bf16 hi[R * C];
+    bf16 lo[R * C];
+
+    static __device__ __forceinline__ int index(int r, int c)
+    {
+        return 2 * swizzle<C / 2, bf162>(r * (C / 2) + c / 2, r) + (c & 1);
+    }
+
+    __device__ __forceinline__ void store2(int r, int c, float2 x)
+    {
+        const int i = index(r, c);
+        const bf162 h = __floats2bfloat162_rn(x.x, x.y);
+        const float2 rounded = __bfloat1622float2(h);
+        reinterpret_cast<bf162*>(hi)[i >> 1] = h;
+        reinterpret_cast<bf162*>(lo)[i >> 1] =
+            __floats2bfloat162_rn(x.x - rounded.x, x.y - rounded.y);
+    }
+
+    __device__ __forceinline__ void store(int r, int c, float x)
+    {
+        const int i = index(r, c);
+        const bf16 h = __float2bfloat16(x);
+        hi[i] = h;
+        lo[i] = __float2bfloat16(x - __bfloat162float(h));
+    }
+};
+
+template <int V>
+struct alignas(128) Shared {
+    Mat<16, 128> q, k;
+    Mat<16, 16> p, inverse;
+    Mat<16, V> delta;
+    union {
+        Mat<128, V> state;
+        Mat<16, V> solved;
+    } scratch;
+    float lower[16 * 16];
+    float prefix[16];
+    float beta[16];
+};
+
+template <int STRIDE>
+__device__ __forceinline__ void ld_a(uint32_t out[4], const bf162* base, int offset,
+                                     int lane)
+{
+    const int i = lane & 15;
+    const int j = (lane >> 4) * 4;
+    const int off = swizzle<STRIDE, bf162>(offset + i * STRIDE + j, i);
+    ldmatrix_x4_at(&out[0], &out[1], &out[2], &out[3],
+                   smem_addr_u32(base + off));
+}
+
+template <int STRIDE>
+__device__ __forceinline__ void ld_a_trans(uint32_t out[4], const bf162* base,
+                                           int offset, int lane)
+{
+    const int i = lane & 15;
+    const int j = (lane >> 4) * 4;
+    const int off = swizzle<STRIDE, bf162>(offset + i * STRIDE + j, i);
+    uint32_t r0, r1, r2, r3;
+    ldmatrix_x4_trans_at(&r0, &r1, &r2, &r3, smem_addr_u32(base + off));
+    // A transposed A fragment has its middle two registers swapped relative to
+    // the raw ldmatrix output (the same reordering matmul_f16.cuh applies).
+    out[0] = r0;
+    out[1] = r2;
+    out[2] = r1;
+    out[3] = r3;
+}
+
+template <int STRIDE>
+__device__ __forceinline__ void ld_b(uint32_t out[2], const bf162* base, int offset,
+                                     int lane)
+{
+    const int i = lane & 7;
+    const int j = ((lane >> 3) * 4) & 7;
+    const int off = swizzle<STRIDE, bf162>(offset + i * STRIDE + j, i);
+    ldmatrix_x2_at(&out[0], &out[1], smem_addr_u32(base + off));
+}
+
+template <int STRIDE>
+__device__ __forceinline__ void ld_b_trans(uint32_t out[2], const bf162* base,
+                                           int offset, int lane)
+{
+    const int i = lane & 15;
+    const int off = swizzle<STRIDE, bf162>(offset + i * STRIDE, i);
+    ldmatrix_x2_trans(&out[0], &out[1], base + off);
+}
+
+template <bool TRANS, int R, int C>
+__device__ __forceinline__ void load_a(uint32_t out[4], const Mat<R, C>& m, int row,
+                                       int col, bool low, int lane)
+{
+    const bf162* data = reinterpret_cast<const bf162*>(low ? m.lo : m.hi);
+    if constexpr (!TRANS) {
+        ld_a<C / 2>(out, data, row * (C / 2) + col / 2, lane);
+    } else {
+        ld_a_trans<C / 2>(out, data, col * (C / 2) + row / 2, lane);
+    }
+}
+
+template <bool TRANS, int R, int C>
+__device__ __forceinline__ void load_b(uint32_t out[2], const Mat<R, C>& m, int row,
+                                       int col, bool low, int lane)
+{
+    const bf162* data = reinterpret_cast<const bf162*>(low ? m.lo : m.hi);
+    if constexpr (!TRANS) {
+        ld_b<C / 2>(out, data, row * (C / 2) + col / 2, lane);
+    } else {
+        ld_b_trans<C / 2>(out, data, col * (C / 2) + row / 2, lane);
+    }
+}
+
+__device__ __forceinline__ void mma_bf16(float acc[4], const uint32_t a[4],
+                                         const uint32_t b[2])
+{
+    mma_m16n8k16_bf16_f32(&acc[0], &acc[1], &acc[2], &acc[3], a[0], a[1], a[2],
+                          a[3], b[0], b[1], acc[0], acc[1], acc[2], acc[3]);
+}
+
+template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
+__device__ __forceinline__ void product(float acc[4], const Mat<AR, AC>& a,
+                                        const Mat<BR, BC>& b, int row, int col, int lane)
+{
+#pragma unroll
+    for (int k = 0; k < K; k += 16) {
+        uint32_t ah[4], al[4], bh[2], bl[2];
+        load_a<TA>(ah, a, row, k, false, lane);
+        load_a<TA>(al, a, row, k, true, lane);
+        load_b<TB>(bh, b, col, k, false, lane);
+        load_b<TB>(bl, b, col, k, true, lane);
+        mma_bf16(acc, al, bh);
+        mma_bf16(acc, ah, bl);
+        mma_bf16(acc, ah, bh);
+    }
+}
+
+__device__ __forceinline__ int acc_i(int l, int lane)
+{
+    return ((l / 2) * 8) + (lane / 4);
+}
+
+__device__ __forceinline__ int acc_j(int l, int lane)
+{
+    return ((lane % 4) * 2) + (l % 2);
+}
+
+template <int R, int C>
+__device__ __forceinline__ void store_acc(Mat<R, C>& m, const float x[4], int r, int c,
+                                          int lane)
+{
+    m.store2(r + acc_i(0, lane), c + acc_j(0, lane), make_float2(x[0], x[1]));
+    m.store2(r + acc_i(2, lane), c + acc_j(2, lane), make_float2(x[2], x[3]));
+}
+
+}  // namespace gdn_mma
+
+template <int V, int BLOCKS>
+__global__ __launch_bounds__(256, BLOCKS) void gdn_chunk_mma_kernel(LaParams p)
+{
+    using namespace gdn_mma;
+    constexpr int D = 128;
+    constexpr int C = 16;
+    constexpr int N = 8;
+    constexpr int kWarps = 8;
+    constexpr int kSlices = D / V;
+    constexpr int kNvTiles = V / N;
+    constexpr int kOutTiles = (C / 16) * kNvTiles;
+    constexpr int kPerWarp = (D / 16) * kNvTiles / kWarps;
+    constexpr bool kSplit = (V == 32);
+
+    extern __shared__ __align__(128) unsigned char bytes[];
+    Shared<V>& s = *reinterpret_cast<Shared<V>*>(bytes);
+
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    const int tid = int(threadIdx.x);
+    const int slice = int(blockIdx.x) % kSlices;
+    const int h = (int(blockIdx.x) / kSlices) % int(p.hv);
+    const int seq = int(blockIdx.x) / (kSlices * int(p.hv));
+    const int v0 = slice * V;
+    const int hk = h / int(p.gvk);
+
+    const float* const q_base =
+        static_cast<const float*>(p.q) + seq * p.qs0 + h * p.qs1;
+    const float* const k_base =
+        static_cast<const float*>(p.k) + seq * p.ks0 + hk * p.ks1;
+    const float* const v_base =
+        static_cast<const float*>(p.v) + seq * p.vs0 + h * p.vs1;
+    const float* const g_base =
+        static_cast<const float*>(p.g) + seq * p.gs0 + h * p.gs1;
+    const float* const b_base =
+        p.beta != nullptr
+            ? static_cast<const float*>(p.beta) + seq * p.bs0 + h * p.bs1
+            : nullptr;
+    float* const out_base =
+        static_cast<float*>(p.o) + seq * p.os0 + h * p.os1;
+    float* const st_base =
+        static_cast<float*>(p.st) + seq * p.ts0 + h * p.ts1;
+
+    float state[kPerWarp][4];
+#pragma unroll
+    for (int j = 0; j < kPerWarp; ++j) {
+        const int ti = warp + j * kWarps;
+        const int r = (ti / kNvTiles) * 16;
+        const int c = (ti % kNvTiles) * N;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int rr = r + acc_i(l, lane);
+            const int cc = v0 + c + acc_j(l, lane);
+            state[j][l] = st_base[int64_t(rr) * p.ts2 + int64_t(cc) * p.ts3];
+        }
+    }
+
+    auto read_qk = [&](int64_t t, float4& q, float4& k) {
+        q = make_float4(0.f, 0.f, 0.f, 0.f);
+        k = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (t < p.s) {
+            const int d = 4 * lane;
+            const float* qp = q_base + t * p.qs2 + d;
+            const float* kp = k_base + t * p.ks2 + d;
+            q = make_float4(qp[0], qp[1], qp[2], qp[3]);
+            k = make_float4(kp[0], kp[1], kp[2], kp[3]);
+        }
+    };
+
+    float base_out[(kOutTiles + kWarps - 1) / kWarps][4];
+#pragma unroll
+    for (int i = 0; i < (kOutTiles + kWarps - 1) / kWarps; ++i) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            base_out[i][l] = 0.f;
+        }
+    }
+
+    for (int64_t t0 = 0; t0 < p.s; t0 += C) {
+        const int valid = int(min(int64_t(C), p.s - t0));
+#pragma unroll
+        for (int j = 0; j < C / kWarps; ++j) {
+            const int t = warp + j * kWarps;
+            float4 q, k;
+            read_qk(t0 + t, q, k);
+            const int d = 4 * lane;
+            s.q.store2(t, d, make_float2(q.x * p.scale, q.y * p.scale));
+            s.q.store2(t, d + 2, make_float2(q.z * p.scale, q.w * p.scale));
+            s.k.store2(t, d, make_float2(k.x, k.y));
+            s.k.store2(t, d + 2, make_float2(k.z, k.w));
+        }
+        if (warp == 0) {
+            float g = (lane < C && t0 + lane < p.s)
+                          ? g_base[(t0 + lane) * p.gs2]
+                          : 0.f;
+            float bv = 0.f;
+            if (lane < C && t0 + lane < p.s) {
+                bv = b_base != nullptr ? b_base[(t0 + lane) * p.bs2] : 1.f;
+            }
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float prev = __shfl_up_sync(0xffffffffu, g, off);
+                if (lane >= off) {
+                    g += prev;
+                }
+            }
+            if (lane < C) {
+                s.prefix[lane] = g;
+                s.beta[lane] = bv;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kPerWarp; ++j) {
+            const int ti = warp + j * kWarps;
+            const int r = (ti / kNvTiles) * 16;
+            const int c = (ti % kNvTiles) * N;
+            store_acc(s.scratch.state, state[j], r, c, lane);
+        }
+        __syncthreads();
+
+        // Gram A = k k^T and P = q k^T (warps 0..3), one 16x8 tile each.
+        if (warp < 4) {
+            const int ti = warp;
+            const bool gram = ti < 2;
+            const int t = ti & 1;
+            const int r = 0;
+            const int c = t * N;
+            float x[4] = {0.f, 0.f, 0.f, 0.f};
+            if (gram) {
+                product<D, false, false>(x, s.k, s.k, r, c, lane);
+            } else {
+                product<D, false, false>(x, s.q, s.k, r, c, lane);
+            }
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int rr = r + acc_i(l, lane);
+                const int cc = c + acc_j(l, lane);
+                float v = 0.f;
+                if (rr < valid && cc <= rr) {
+                    v = x[l] * expf(s.prefix[rr] - s.prefix[cc]);
+                }
+                if (gram) {
+                    if (cc < rr) {
+                        s.lower[rr * C + cc] = v * s.beta[rr];
+                    }
+                } else {
+                    s.p.store(rr, cc, v);
+                }
+            }
+        }
+
+        auto project = [&]() {
+            for (int ti = kSplit ? warp - 4 : warp; ti < kOutTiles;
+                 ti += kSplit ? 4 : kWarps) {
+                const int c = (ti % kNvTiles) * N;
+                float qs[4] = {0.f, 0.f, 0.f, 0.f};
+                float ks[4] = {0.f, 0.f, 0.f, 0.f};
+                product<D, false, true>(qs, s.q, s.scratch.state, 0, c, lane);
+                product<D, false, true>(ks, s.k, s.scratch.state, 0, c, lane);
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int tt = acc_i(l, lane);
+                    const int vv = c + acc_j(l, lane);
+                    const float decay = expf(s.prefix[tt]);
+                    float vv_g = 0.f;
+                    if (tt < valid) {
+                        vv_g = v_base[(t0 + tt) * p.vs2 + v0 + vv];
+                    }
+                    s.delta.store(tt, vv, s.beta[tt] * (vv_g - decay * ks[l]));
+                    base_out[ti / kWarps][l] = decay * qs[l];
+                }
+            }
+        };
+
+        if constexpr (kSplit) {
+            if (warp >= 4) {
+                project();
+            }
+        }
+        __syncthreads();
+
+        // inverse = (I + A)^-1 by forward substitution.
+        for (int row = warp; row < C; row += kWarps) {
+            float x = 0.f;
+            if (lane < C) {
+                x = lane == row ? 1.f
+                                : (lane < row ? -s.lower[row * C + lane] : 0.f);
+            }
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffffu, x, pivot);
+                if (lane < C && lane < pivot) {
+                    x -= xp * s.lower[pivot * C + lane];
+                }
+            }
+            if (lane < C) {
+                s.inverse.store(row, lane, x);
+            }
+        }
+        if constexpr (!kSplit) {
+            project();
+        }
+        __syncthreads();
+
+        // solved = inverse * delta.
+        for (int ti = warp; ti < kOutTiles; ti += kWarps) {
+            const int c = (ti % kNvTiles) * N;
+            float x[4] = {0.f, 0.f, 0.f, 0.f};
+            product<C, false, true>(x, s.inverse, s.delta, 0, c, lane);
+            store_acc(s.scratch.solved, x, 0, c, lane);
+        }
+        __syncthreads();
+
+        // out = base + P * solved.
+        auto write_out = [&](int ti) {
+            const int c = (ti % kNvTiles) * N;
+            float x[4] = {0.f, 0.f, 0.f, 0.f};
+            product<C, false, true>(x, s.p, s.scratch.solved, 0, c, lane);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int tt = acc_i(l, lane);
+                const int vv = c + acc_j(l, lane);
+                if (tt < valid) {
+                    out_base[(t0 + tt) * p.os2 + v0 + vv] =
+                        base_out[ti / kWarps][l] + x[l];
+                }
+            }
+        };
+        if constexpr (kSplit) {
+            if (warp >= 4) {
+                write_out(warp - 4);
+            }
+        } else {
+            for (int ti = warp; ti < kOutTiles; ti += kWarps) {
+                write_out(ti);
+            }
+        }
+
+        // Scale solved by decay to chunk end, then update the f32 state.
+        for (int i = tid; i < C * V; i += kWarps * 32) {
+            const int t = i / V;
+            const int v = i % V;
+            const int j = s.scratch.solved.index(t, v);
+            const float x = __bfloat162float(s.scratch.solved.hi[j]) +
+                            __bfloat162float(s.scratch.solved.lo[j]);
+            s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+        }
+        __syncthreads();
+        const float decay_end = expf(s.prefix[valid - 1]);
+#pragma unroll
+        for (int j = 0; j < kPerWarp; ++j) {
+            const int ti = warp + j * kWarps;
+            const int r = (ti / kNvTiles) * 16;
+            const int c = (ti % kNvTiles) * N;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                state[j][l] *= decay_end;
+            }
+            product<C, true, true>(state[j], s.k, s.delta, r, c, lane);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < kPerWarp; ++j) {
+        const int ti = warp + j * kWarps;
+        const int r = (ti / kNvTiles) * 16;
+        const int c = (ti % kNvTiles) * N;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int rr = r + acc_i(l, lane);
+            const int cc = v0 + c + acc_j(l, lane);
+            st_base[int64_t(rr) * p.ts2 + int64_t(cc) * p.ts3] = state[j][l];
+        }
+    }
+}
+
+template <int V, int BLOCKS>
+bool gdn_chunk_mma_launch(const LaParams& p, cudaStream_t stream)
+{
+    constexpr size_t bytes = sizeof(gdn_mma::Shared<V>);
+    if (bytes > static_cast<size_t>(device_max_smem_optin())) {
+        return false;
+    }
+    static const bool ready = device_set_dyn_smem(
+        reinterpret_cast<const void*>(&gdn_chunk_mma_kernel<V, BLOCKS>), bytes, true);
+    if (!ready) {
+        return false;
+    }
+    constexpr int slices = 128 / V;
+    const dim3 grid(static_cast<unsigned>(p.b * p.hv * slices));
+    const dim3 block(256);
+    gdn_chunk_mma_kernel<V, BLOCKS><<<grid, block, bytes, stream>>>(p);
+    return cuda_launch_status() == Status::ok;
+}
+
 
 /// One channel of the causal conv at token t: y[t] = sum_k w[k]·x[t-(ck-1)+k]
 /// with zeroes left of t = 0, exactly as the CPU's la_fetch_row walks it.
@@ -905,6 +1400,8 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
     p.dkpad = rg * kLaRows;
     p.scale = attrs.scale != 0.0f ? attrs.scale : 1.0f / std::sqrt(static_cast<float>(Dk));
     p.has_beta = has_beta ? 1 : 0;
+    p.b = B;
+    p.hv = Hv;
 
     const int64_t nslab = (Dv + p.cj - 1) / p.cj;
     if (nslab <= 0) {
@@ -925,6 +1422,27 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
     const dim3 grid(static_cast<unsigned>(nslab), static_cast<unsigned>(Hv),
                     static_cast<unsigned>(B));
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (!has_conv && Dk == 128 && Dv == 128 && Gqq == 1 && S >= 64 &&
+            p.gs3 == 0 && !stream_is_capturing(stream) && Hv % Hk == 0) {
+            const int64_t heads = B * Hv;
+            const int nsm = device_sm_count_or_one();
+            bool ok = false;
+            if (heads * 2 <= nsm) {
+                if (heads * 4 <= nsm) {
+                    ok = gdn_chunk_mma_launch<32, 1>(p, stream);
+                } else {
+                    ok = gdn_chunk_mma_launch<32, 2>(p, stream);
+                }
+            } else {
+                ok = gdn_chunk_mma_launch<128, 1>(p, stream);
+            }
+            if (ok) {
+                return Status::ok;
+            }
+        }
+    }
 
     return la_launch_dtype<T>(p, grid, smem, stream, cv);
 }

@@ -720,6 +720,7 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
     const uint8_t* raw_src_base[kRawCopies];
     uint32_t* raw_dst_base[kRawCopies];
     bool raw_ok[kRawCopies];
+    bool raw_valid[kRawCopies];
 #pragma unroll
     for (int c = 0; c < kRawCopies; ++c) {
         const int idx = tid + c * 256;
@@ -732,8 +733,13 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                 ? (B + int64_t(gn) * row_bytes + v * 16)
                 : B;
             raw_dst_base[c] = sRaw + row * kRawWords + v * 4;
+            raw_valid[c] = true;
         } else {
+            // Skip the copy entirely: a zero-fill predicate (src_size == 0)
+            // would still write 16 zero bytes to the destination -- and here
+            // there is no safe destination, so it would corrupt row 0 of sRaw.
             raw_ok[c] = false;
+            raw_valid[c] = false;
             raw_src_base[c] = B;
             raw_dst_base[c] = sRaw;
         }
@@ -763,8 +769,10 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
         const int aligned_off = (kt * kPairBytes) & ~15;
 #pragma unroll
         for (int c = 0; c < kRawCopies; ++c) {
-            cp_async_cg_16B_pred(raw_dst_base[c],
-                                 raw_src_base[c] + aligned_off, raw_ok[c]);
+            if (raw_valid[c]) {
+                cp_async_cg_16B_pred(raw_dst_base[c],
+                                     raw_src_base[c] + aligned_off, raw_ok[c]);
+            }
         }
         cp_async_commit_group();
     };
@@ -975,10 +983,13 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
             }
         }
         if (kt + 1 < k_tiles) {
-            // Double-buffered sB: decode the next tile into the other stage
-            // while other warps may still be finishing this tile's MMA; one
-            // barrier at the end publishes A and B for the next iteration.
+            // Double-buffered sB: decode the next tile into the other stage.
+            // The wait only covers this thread's copies; decode_stage reads the
+            // raw weight tile across all threads, so a block barrier must
+            // publish the completed async copies before it runs, and a second
+            // one publishes the decoded panels for the next iteration.
             cp_async_wait_group<0>();
+            __syncthreads();
             decode_stage(kt + 1, stage ^ 1);
             __syncthreads();
         }
@@ -1185,6 +1196,170 @@ __global__ __launch_bounds__(128) void q4_mmvq_direct_kernel(
     C[col] = q4w_from_float(Elem{}, v);
 }
 
+// ---- tile-staged Q4_0/Q4_1 decode ------------------------------------------
+//
+// `4 * RPW` output rows per 128-thread CTA (RPW = 1, 2 or 4). The weight tile
+// is copied once into shared memory with 16-byte coalesced loads, the quantized
+// activation row is copied transposed so the eight words of a block sit at
+// conflict-free shared offsets, and then each warp computes RPW output rows.
+// Per block, the activation words are loaded once and reused across the warp's
+// rows; weight blocks are realigned in shared memory (Q4_0's 18-byte blocks
+// with a funnel shift) and feed dp4a with 32-bit loads. The direct kernel reads
+// each block with 16-bit loads strided by the block size, which saturates the
+// L1/LSU pipe at about 42% of DRAM bandwidth; this route moves the traffic to
+// vectorized global loads and reaches the memory pipe instead.
+template <class Elem, int FMT, int RPW>
+__global__ __launch_bounds__(128) void q4_mmvq_tile_kernel(
+    GemmParams p, int64_t b_row_blocks, const int8_t* __restrict__ qx,
+    const float* __restrict__ dx, const int32_t* __restrict__ sx)
+{
+    constexpr int kBlockBytes = FMT == 0 ? 18 : 20;
+    constexpr int kRows = 4 * RPW;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const int nb = int(p.k) >> 5;
+    const int row_bytes = int(p.k) * kBlockBytes / 32;
+    const int64_t row_stride = b_row_blocks * kBlockBytes;
+    const int n = int(p.n);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col0 = int(blockIdx.x) * kRows;
+    const uint8_t* const B = static_cast<const uint8_t*>(p.b);
+    const uint32_t* const qw = reinterpret_cast<const uint32_t*>(qx);
+
+    // Shared layout: staged weight tile (padded so the 5-word Q4_0 window on
+    // the last block stays inside the buffer), transposed q8 words, scales
+    // and activation sums.
+    const size_t sW_bytes =
+        (static_cast<size_t>(kRows) * static_cast<size_t>(row_bytes) + 16 + 15) &
+        ~size_t(15);
+    unsigned char* const sW = smem;
+    uint32_t* const sQ = reinterpret_cast<uint32_t*>(smem + sW_bytes);
+    float* const sD = reinterpret_cast<float*>(sQ + size_t(nb) * 8);
+    int32_t* const sS = reinterpret_cast<int32_t*>(sD + nb);
+
+    const int vectors_per_row = row_bytes >> 4;
+    if (row_stride == row_bytes && col0 + kRows <= n) {
+        const uint8_t* const src = B + int64_t(col0) * row_stride;
+        const int total = kRows * vectors_per_row;
+        for (int i = tid; i < total; i += 128) {
+            cp_async_cg_16B_pred(sW + (size_t(i) << 4), src + (size_t(i) << 4), true);
+        }
+    } else {
+        for (int r = 0; r < kRows; ++r) {
+            if (col0 + r >= n) {
+                break;
+            }
+            const uint8_t* const src = B + int64_t(col0 + r) * row_stride;
+            uint8_t* const dst = sW + r * row_bytes;
+            for (int v = tid; v < vectors_per_row; v += 128) {
+                cp_async_cg_16B_pred(dst + (v << 4), src + (v << 4), true);
+            }
+        }
+    }
+    cp_async_commit_group();
+    const int words = nb * 8;
+    for (int i = tid; i < words; i += 128) {
+        const int b = i >> 3;
+        const int w = i & 7;
+        sQ[w * nb + b] = qw[i];
+    }
+    for (int b = tid; b < nb; b += 128) {
+        sD[b] = dx[b];
+        sS[b] = sx[b];
+    }
+    cp_async_wait_group<0>();
+    __syncthreads();
+
+    float totals[RPW];
+#pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+        totals[rr] = 0.0f;
+    }
+    constexpr uint32_t kMask = 0x0F0F0F0Fu;
+    for (int b = lane; b < nb; b += 32) {
+        uint32_t qa[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            qa[w] = sQ[w * nb + b];
+        }
+        const float da = sD[b];
+        const int32_t sa = sS[b];
+#pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int r = warp + rr * 4;
+            if (col0 + r >= n) {
+                continue;
+            }
+            const int off = r * row_bytes + b * kBlockBytes;
+            const uint8_t* const blk = sW + off;
+            uint32_t p0, p1, p2, p3;
+            float dw, mw = 0.0f;
+            if constexpr (FMT == 0) {
+                const uint16_t dbits = *reinterpret_cast<const uint16_t*>(blk);
+                dw = __half2float(__ushort_as_half(dbits));
+                const int a = (off + 2) & ~3;
+                const uint32_t* const u =
+                    reinterpret_cast<const uint32_t*>(sW + a);
+                const int sh = (off & 2) == 0 ? 16 : 0;
+                p0 = __funnelshift_r(u[0], u[1], sh);
+                p1 = __funnelshift_r(u[1], u[2], sh);
+                p2 = __funnelshift_r(u[2], u[3], sh);
+                p3 = __funnelshift_r(u[3], u[4], sh);
+            } else {
+                const uint32_t hdr = *reinterpret_cast<const uint32_t*>(blk);
+                dw = __half2float(__ushort_as_half(uint16_t(hdr)));
+                mw = __half2float(__ushort_as_half(uint16_t(hdr >> 16)));
+                const uint32_t* const u =
+                    reinterpret_cast<const uint32_t*>(sW + off + 4);
+                p0 = u[0]; p1 = u[1]; p2 = u[2]; p3 = u[3];
+            }
+            int32_t acc = 0;
+            acc = __dp4a(int(p0 & kMask), int(qa[0]), acc);
+            acc = __dp4a(int((p0 >> 4) & kMask), int(qa[4]), acc);
+            acc = __dp4a(int(p1 & kMask), int(qa[1]), acc);
+            acc = __dp4a(int((p1 >> 4) & kMask), int(qa[5]), acc);
+            acc = __dp4a(int(p2 & kMask), int(qa[2]), acc);
+            acc = __dp4a(int((p2 >> 4) & kMask), int(qa[6]), acc);
+            acc = __dp4a(int(p3 & kMask), int(qa[3]), acc);
+            acc = __dp4a(int((p3 >> 4) & kMask), int(qa[7]), acc);
+            if constexpr (FMT == 0) {
+                totals[rr] += dw * da * float(acc - 8 * sa);
+            } else {
+                totals[rr] += dw * da * float(acc) + mw * da * float(sa);
+            }
+        }
+    }
+    Elem* const C = static_cast<Elem*>(p.c);
+#pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+        float total = totals[rr];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        const int col = col0 + warp + rr * 4;
+        if (lane != 0 || col >= n) {
+            continue;
+        }
+        float v = p.epi.alpha * total;
+        if (p.epi.bias != nullptr) {
+            const Elem* bias = static_cast<const Elem*>(p.epi.bias);
+            v += q4w_half_to_float(bias[col]);
+        }
+        if (p.epi.beta != 0.0f) {
+            v += p.epi.beta * q4w_half_to_float(C[col]);
+        }
+        v = gemm_finish_epilogue(p.epi.qdq, p.epi.type, p.epi.ep_alpha, p.epi.ep_beta,
+                                 p.epi.min_clip, p.epi.max_clip, v);
+        if (p.epi.residual != nullptr) {
+            const Elem* residual = static_cast<const Elem*>(p.epi.residual);
+            v += q4w_half_to_float(residual[col]);
+        }
+        C[col] = q4w_from_float(Elem{}, v);
+    }
+}
+
 template <class Elem>
 bool q4_launch_warp_row_dp4a(const Q4Call& call, cudaStream_t stream)
 {
@@ -1205,6 +1380,54 @@ bool q4_launch_warp_row_dp4a(const Q4Call& call, cudaStream_t stream)
     const Elem* x = static_cast<const Elem*>(p.a);
     q4_quantize_x_kernel<Elem><<<unsigned((nb + 3) / 4), 128, 0, stream>>>(
         x, nb, xq8.q, xq8.d, xq8.sum);
+    // The tile route pays for a barrier and stages the transposed activation
+    // once per CTA, so it pulls ahead of the direct kernel only on the large
+    // N, short K projection shapes (qkvz, fused gate/up, q); narrow N keeps
+    // the direct kernel's higher block count.
+    const int tile_arm = ::nnops::detail::cuda_q4_tile.load(std::memory_order_relaxed);
+    if ((tile_arm == 0 || tile_arm == 2) &&
+        (fmt == int(DataType::q4_0) || fmt == int(DataType::q4_1)) &&
+        p.m == 1 && (p.k & 255) == 0 &&
+        (tile_arm == 2 || (p.k <= 1024 && p.n >= 4096)) &&
+        (reinterpret_cast<uintptr_t>(p.b) & 15) == 0 &&
+        ((call.b_row_blocks * block_bytes) & 15) == 0) {
+        const size_t row_bytes = size_t(p.k) * size_t(block_bytes) / 32;
+        for (int rpw : {4, 2, 1}) {
+            const size_t smem =
+                ((size_t(4 * rpw) * row_bytes + 16 + 15) & ~size_t(15)) +
+                size_t(nb) * 40;
+            if (smem > 24 * 1024) {
+                continue;
+            }
+            const unsigned rows = unsigned(4 * rpw);
+            const dim3 tgrid(static_cast<unsigned>((p.n + rows - 1) / rows), 1u, 1u);
+            if (fmt == int(DataType::q4_0)) {
+                if (rpw == 4) {
+                    q4_mmvq_tile_kernel<Elem, 0, 4><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                } else if (rpw == 2) {
+                    q4_mmvq_tile_kernel<Elem, 0, 2><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                } else {
+                    q4_mmvq_tile_kernel<Elem, 0, 1><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                }
+            } else {
+                if (rpw == 4) {
+                    q4_mmvq_tile_kernel<Elem, 1, 4><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                } else if (rpw == 2) {
+                    q4_mmvq_tile_kernel<Elem, 1, 2><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                } else {
+                    q4_mmvq_tile_kernel<Elem, 1, 1><<<tgrid, 128, smem, stream>>>(
+                        p, call.b_row_blocks, xq8.q, xq8.d, xq8.sum);
+                }
+            }
+            detail::gemm_workspace_free(ws, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     if ((fmt == int(DataType::q4_0) || fmt == int(DataType::q4_1)) &&
         (reinterpret_cast<uintptr_t>(p.b) & 3) == 0) {
         const dim3 dgrid(static_cast<unsigned>(p.n), 1u, 1u);
