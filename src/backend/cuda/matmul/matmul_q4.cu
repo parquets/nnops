@@ -1039,8 +1039,7 @@ bool q4_launch_prefill_i8(const Q4Call& call, cudaStream_t stream)
         return false;
     }
     const int fmt = call.fmt;
-    if (fmt != int(DataType::q4_0) && fmt != int(DataType::q4_1) &&
-        fmt != int(DataType::q8_0)) {
+    if (!is_block_packed_dtype(static_cast<DataType>(fmt))) {
         return false;
     }
     const int64_t M = p.m, N = p.n, K = p.k;
@@ -1613,8 +1612,7 @@ bool q4_grouped_call(const Q4Call& call_in, const GemmGroupEntry* group, int exp
         call_in.gemm.trans_a || !call_in.gemm.trans_b || call_in.gemm.bf16) {
         return false;
     }
-    if (call_in.fmt != int(DataType::q4_0) && call_in.fmt != int(DataType::q4_1) &&
-        call_in.fmt != int(DataType::q8_0)) {
+    if (!is_block_packed_dtype(static_cast<DataType>(call_in.fmt))) {
         return false;
     }
     F16Params q = f16_params_from(call_in.gemm);
@@ -1636,8 +1634,7 @@ bool q4_dense_call(const Q4Call& call_in, cudaStream_t stream)
     if (call_in.gemm.m <= 0 || call_in.gemm.n <= 0 || call_in.gemm.k <= 0) {
         return false;
     }
-    if (call_in.fmt != int(DataType::q4_0) && call_in.fmt != int(DataType::q4_1) &&
-        call_in.fmt != int(DataType::q8_0)) {
+    if (!is_block_packed_dtype(static_cast<DataType>(call_in.fmt))) {
         return false;
     }
 

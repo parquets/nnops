@@ -433,14 +433,20 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
         return Status::unsupported;
     }
 
-    // A prepacked Q4 weight is the compact single-row decode blob; other M
-    // shapes keep the raw weight (the layer selects it) rather than decoding
-    // the blob back.
+    // A prepacked Q4 weight is the compact decode blob: M=1 runs the direct
+    // lane-dot kernel, wider shapes expand it group-by-group into the prefill
+    // kernels, so the raw weight is not needed after prepack.
     if (is_packed_matmul_b(b.layout()) && is_block_packed_dtype(dt_b)) {
         const auto [M, N, K] = matmul_dims(attrs, a, b);
         (void)N;
         (void)K;
+        if (!is_q4_block_dtype(dt_b)) {
+            return Status::unsupported;
+        }
         if (M == 1 && matmul_q4_decode(attrs, output, inputs, ctx)) {
+            return Status::ok;
+        }
+        if (matmul_q4_packed(attrs, output, inputs, ctx)) {
             return Status::ok;
         }
         return Status::unsupported;

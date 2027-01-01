@@ -95,24 +95,31 @@ __global__ void embed_block_kernel(const uint8_t* __restrict__ table,
          b += int64_t(blockDim.x) * gridDim.x) {
         const uint8_t* const blk = row + b * block_bytes;
         D* const d = dst + b * block_elems;
-        // Q4_0 / Q4_1 / Q8_0: 32 values per block.
-        uint16_t dbits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+        // Q4_0 / Q4_1 / Q8_0: 32 values per block; fmt is the canonical
+        // DataType value, layout offsets come from the shared traits table.
+        const BlockFormatTraits t = block_format_traits(static_cast<DataType>(fmt));
+        uint16_t dbits = uint16_t(blk[t.scale_offset]) |
+                         (uint16_t(blk[t.scale_offset + 1]) << 8);
         const float dw = __half2float(__ushort_as_half(dbits));
-        if (fmt == 2) {
-            const int8_t* const qs = reinterpret_cast<const int8_t*>(blk + 2);
-            for (int j = 0; j < 32; ++j) {
+        if (t.signed_quants) {
+            const int8_t* const qs = reinterpret_cast<const int8_t*>(blk + t.quant_offset);
+            for (int j = 0; j < t.block_elems; ++j) {
                 d[j] = float_to_elem<D>(dw * float(qs[j]));
             }
         } else {
-            uint16_t mbits = fmt == 1
-                ? uint16_t(blk[2]) | (uint16_t(blk[3]) << 8) : 0;
-            const float mw = fmt == 1 ? __half2float(__ushort_as_half(mbits)) : 0.0f;
-            const uint8_t* const qs = blk + (fmt == 1 ? 4 : 2);
-            for (int j = 0; j < 16; ++j) {
-                const int lo = int(qs[j] & 0x0F) - (fmt == 1 ? 0 : 8);
-                const int hi = int(qs[j] >> 4) - (fmt == 1 ? 0 : 8);
+            uint16_t mbits = 0;
+            if (t.has_min) {
+                mbits = uint16_t(blk[t.min_offset]) |
+                        (uint16_t(blk[t.min_offset + 1]) << 8);
+            }
+            const float mw = t.has_min ? __half2float(__ushort_as_half(mbits)) : 0.0f;
+            const uint8_t* const qs = blk + t.quant_offset;
+            const int half = static_cast<int>(t.block_elems / 2);
+            for (int j = 0; j < half; ++j) {
+                const int lo = int(qs[j] & 0x0F) - (t.has_min ? 0 : 8);
+                const int hi = int(qs[j] >> 4) - (t.has_min ? 0 : 8);
                 d[j] = float_to_elem<D>(dw * float(lo) + mw);
-                d[j + 16] = float_to_elem<D>(dw * float(hi) + mw);
+                d[j + half] = float_to_elem<D>(dw * float(hi) + mw);
             }
         }
     }
@@ -130,8 +137,7 @@ Status embed_block(const TensorView& weight, const TensorView& indices,
     const DataType fmt = weight.data_type();
     const int block_elems = int(data_type_block_elems(fmt));
     const int block_bytes = int(data_type_block_bytes(fmt));
-    int fmt_code = fmt == DataType::q4_0 ? 0
-                  : fmt == DataType::q4_1 ? 1 : 2;
+    const int fmt_code = static_cast<int>(fmt);
     const int64_t w_row_bytes = weight.row_stride_elems() * block_bytes;
     const int64_t o_ld = output.row_stride_elems();
     const bool i64 = indices.data_type() == DataType::s64;

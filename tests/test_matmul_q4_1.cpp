@@ -669,6 +669,26 @@ NNOPS_TEST(matmul_q4_packed_prefill)
     Case pr6 = packed(DataType::q4_1, true, false);
     pr6.ep = EpilogueActivateType::Relu6;
     run_case(pr6);
+    // The same prepacked blob serves multi-row prefill: the prefill kernel
+    // expands each group on the fly from the compact nibble layout.
+    auto packed_prefill = [](int64_t M, DataType fmt, bool f16, bool bias) {
+        Case c{M, 32, 288, /*transpose_b=*/true, f16, /*transpose_a=*/false};
+        c.fmt = fmt;
+        c.bias = bias;
+        c.q8_ref = true;
+        c.packed_b = true;
+        return c;
+    };
+    run_case(packed_prefill(8, DataType::q4_0, false, false));
+    run_case(packed_prefill(20, DataType::q4_0, true, true));
+    run_case(packed_prefill(8, DataType::q4_1, false, true));
+    run_case(packed_prefill(20, DataType::q4_1, true, false));
+    Case ppr = packed_prefill(17, DataType::q4_0, false, true);
+    ppr.ep = EpilogueActivateType::Relu;
+    run_case(ppr);
+    Case ppr6 = packed_prefill(19, DataType::q4_1, true, false);
+    ppr6.ep = EpilogueActivateType::Relu6;
+    run_case(ppr6);
 }
 
 /// M split with a Q4 B: N is narrow, so the plan splits M and the full-N B

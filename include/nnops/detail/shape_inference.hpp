@@ -959,8 +959,7 @@ inline std::vector<TensorDesc> embed_output_shape(
     if (weight.dtype == DataType::s8 || weight.dtype == DataType::u8) {
         out.dtype = DataType::f32;
     }
-    else if (weight.dtype == DataType::q4_0 || weight.dtype == DataType::q4_1 ||
-             weight.dtype == DataType::q8_0) {
+    else if (is_block_packed_dtype(weight.dtype)) {
         // Block-packed tables only pair with f16 activations in this build.
         out.dtype = DataType::f16;
     }

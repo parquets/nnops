@@ -112,6 +112,46 @@ void pack_one_group_smma(const uint8_t* b_data, int64_t row_bytes,
     }
 }
 
+/// Repack one 8-column group from the compact packed decode blob into the
+/// SMMLA per-worker group layout. The header is byte-identical (fp16 d[8], and
+/// m[8] for Q4_1); the compact 16-byte nibble groups become signed centered
+/// q-8 fragments, zipped into each h's [column][8 k] bytes.
+template <bool Q41>
+void unpack_one_group_from_blob_smma(const uint8_t* src, uint8_t* dst,
+                                     int64_t nb)
+{
+    constexpr size_t kHeader = PackedQ4S<Q41>::kHeader;
+    constexpr size_t kStride = PackedQ4S<Q41>::kStride;
+    constexpr size_t kCompact = Q41 ? 160 : 144;
+    static_assert(kCompact == kHeader + 128);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t eight = vdupq_n_u8(8);
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* const sb = src + b * kCompact;
+        uint8_t* const db = dst + b * kStride;
+        std::memcpy(db, sb, kHeader);
+        const uint8_t* const sp = sb + kHeader;
+        uint8_t* const dp = db + kHeader;
+        for (int h = 0; h < 4; ++h) {
+            const uint8x16_t q0 = vld1q_u8(sp + (2 * h) * 16);
+            const uint8x16_t q1 = vld1q_u8(sp + (2 * h + 1) * 16);
+            const uint8x16_t e_lo = vsubq_u8(vandq_u8(q0, m0f), eight);
+            const uint8x16_t e_hi = vsubq_u8(vshrq_n_u8(q0, 4), eight);
+            const uint8x16_t o_lo = vsubq_u8(vandq_u8(q1, m0f), eight);
+            const uint8x16_t o_hi = vsubq_u8(vshrq_n_u8(q1, 4), eight);
+            const uint32x4_t el = vreinterpretq_u32_u8(e_lo);
+            const uint32x4_t ol = vreinterpretq_u32_u8(o_lo);
+            const uint32x4_t eh = vreinterpretq_u32_u8(e_hi);
+            const uint32x4_t oh = vreinterpretq_u32_u8(o_hi);
+            uint8_t* const hp = dp + h * 64;
+            vst1q_u8(hp + 0, vreinterpretq_u8_u32(vzip1q_u32(el, ol)));
+            vst1q_u8(hp + 16, vreinterpretq_u8_u32(vzip2q_u32(el, ol)));
+            vst1q_u8(hp + 32, vreinterpretq_u8_u32(vzip1q_u32(eh, oh)));
+            vst1q_u8(hp + 48, vreinterpretq_u8_u32(vzip2q_u32(eh, oh)));
+        }
+    }
+}
+
 /// Quantize activation rows to signed q8 blocks plus per-block scale and
 /// signed block sum (the latter feeds the Q4_0 -8d and Q4_1 m bias terms).
 template <class T, bool Q41>
@@ -340,7 +380,8 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
     const int64_t N = b.shape(0);
     const int64_t nb = K / kBlock;
     const int blk_bytes = Q41 ? 20 : 18;
-    const int64_t row_blocks = b.row_stride_elems();
+    const bool packed_b = b.layout() == TensorLayout::PackedB;
+    const int64_t row_blocks = packed_b ? nb : b.row_stride_elems();
     const int64_t row_bytes = (row_blocks > 0 ? row_blocks : nb) * blk_bytes;
     const int64_t groups = (N + 7) / 8;
 
@@ -394,8 +435,16 @@ bool run_smma(const MatMulAttributes& attrs, TensorView& output,
             slot = 0;
         }
         uint8_t* const group_blob = blob + static_cast<size_t>(slot) * slot_bytes;
-        pack_one_group_smma<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
-                                 group_blob);
+        if (packed_b) {
+            const size_t compact_stride =
+                q4_decode_blob_group_bytes(Q41 ? DataType::q4_1 : DataType::q4_0);
+            unpack_one_group_from_blob_smma<Q41>(
+                b_data + static_cast<size_t>(group * nb) * compact_stride,
+                group_blob, nb);
+        } else {
+            pack_one_group_smma<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
+                                     group_blob);
+        }
         const int64_t m_start = msplit * mt;
         const int64_t m_end = std::min<int64_t>(m_start + mt, M);
         for (int64_t m0 = m_start; m0 < m_end; m0 += kMR) {

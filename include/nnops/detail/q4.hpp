@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <type_traits>
 
@@ -76,9 +77,22 @@ struct q8_0_block {
 static_assert(sizeof(q8_0_block) == q8_0_block_bytes,
               "q8_0_block must be exactly one llama.cpp Q8_0 block");
 
+// The codec structs and the central DataType table describe one layout; keep
+// the byte offsets locked together at compile time.
+static_assert(offsetof(q4_0_block, d) == block_format_traits(DataType::q4_0).scale_offset &&
+                  offsetof(q4_0_block, qs) == block_format_traits(DataType::q4_0).quant_offset,
+              "q4_0_block offsets must match block_format_traits");
+static_assert(offsetof(q4_1_block, d) == block_format_traits(DataType::q4_1).scale_offset &&
+                  offsetof(q4_1_block, m) == block_format_traits(DataType::q4_1).min_offset &&
+                  offsetof(q4_1_block, qs) == block_format_traits(DataType::q4_1).quant_offset,
+              "q4_1_block offsets must match block_format_traits");
+static_assert(offsetof(q8_0_block, d) == block_format_traits(DataType::q8_0).scale_offset &&
+                  offsetof(q8_0_block, qs) == block_format_traits(DataType::q8_0).quant_offset,
+              "q8_0_block offsets must match block_format_traits");
+
 /// Q4_1 carries a per-block minimum; Q4_0 and Q8_0 do not (Q4_0's nibbles are
 /// biased by 8, Q8_0's bytes are signed).
-constexpr bool q4_has_min(DataType fmt) noexcept { return fmt == DataType::q4_1; }
+constexpr bool q4_has_min(DataType fmt) noexcept { return block_format_traits(fmt).has_min; }
 
 /// Bytes of one block of @p fmt.
 constexpr size_t q4_block_bytes(DataType fmt) noexcept { return data_type_block_bytes(fmt); }
@@ -87,40 +101,41 @@ constexpr size_t q4_block_bytes(DataType fmt) noexcept { return data_type_block_
 /// `d·q` for Q8_0.
 inline void q4_unpack_block(const void* block, float* out, DataType fmt) noexcept
 {
+    const BlockFormatTraits t = block_format_traits(fmt);
     const uint8_t* p = static_cast<const uint8_t*>(block);
-    uint16_t d_bits = 0, m_bits = 0;
-    std::memcpy(&d_bits, p + 0, sizeof(d_bits));
+    uint16_t d_bits = 0;
+    std::memcpy(&d_bits, p + t.scale_offset, sizeof(d_bits));
+    const float d = half_to_float(half_from_bits(d_bits));
 
-    if (fmt == DataType::q8_0) {
-        const float d = half_to_float(half_from_bits(d_bits));
-        const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
-        for (int j = 0; j < 32; ++j) {
+    if (t.signed_quants) {
+        const auto* qs = reinterpret_cast<const int8_t*>(p + t.quant_offset);
+        for (int64_t j = 0; j < t.block_elems; ++j) {
             out[j] = d * static_cast<float>(qs[j]);
         }
         return;
     }
 
-    const bool with_min = q4_has_min(fmt);
-    if (with_min) {
-        std::memcpy(&m_bits, p + 2, sizeof(m_bits));
+    uint16_t m_bits = 0;
+    if (t.has_min) {
+        std::memcpy(&m_bits, p + t.min_offset, sizeof(m_bits));
     }
-    const float d = half_to_float(half_from_bits(d_bits));
-    const float m = with_min ? half_to_float(half_from_bits(m_bits)) : 0.0f;
-    const uint8_t* qs = p + (with_min ? 4 : 2);
-    const int bias = with_min ? 0 : 8;
-
-    for (int j = 0; j < 16; ++j) {
+    const float m = t.has_min ? half_to_float(half_from_bits(m_bits)) : 0.0f;
+    const uint8_t* qs = p + t.quant_offset;
+    const int bias = t.has_min ? 0 : 8;
+    const int64_t half_elems = t.block_elems / 2;
+    for (int64_t j = 0; j < half_elems; ++j) {
         const float lo = static_cast<float>(static_cast<int>(qs[j] & 0x0F) - bias);
         const float hi = static_cast<float>(static_cast<int>(qs[j] >> 4) - bias);
         out[j] = d * lo + m;
-        out[j + 16] = d * hi + m;
+        out[j + half_elems] = d * hi + m;
     }
 }
 
 namespace q4_detail {
 
 /// Q4_1: d = (max − min)/15, m = min, every value rounds half up into 0..15.
-template <class T, class Load> void quantize_1(const T* x, int n, uint8_t* blk, Load load) noexcept
+template <class T, class Load>
+void quantize_1(const T* x, int n, uint8_t* blk, Load load, BlockFormatTraits t) noexcept
 {
     float vmin = load(x);
     float vmax = vmin;
@@ -133,8 +148,8 @@ template <class T, class Load> void quantize_1(const T* x, int n, uint8_t* blk, 
     const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
     const uint16_t d_bits = half_to_bits(float_to_half(d));
     const uint16_t m_bits = half_to_bits(float_to_half(vmin));
-    std::memcpy(blk + 0, &d_bits, sizeof(d_bits));
-    std::memcpy(blk + 2, &m_bits, sizeof(m_bits));
+    std::memcpy(blk + t.scale_offset, &d_bits, sizeof(d_bits));
+    std::memcpy(blk + t.min_offset, &m_bits, sizeof(m_bits));
 
     uint8_t qs[16] = {};
     for (int j = 0; j < n; ++j) {
@@ -146,12 +161,13 @@ template <class T, class Load> void quantize_1(const T* x, int n, uint8_t* blk, 
             qs[j - 16] |= static_cast<uint8_t>(q << 4);
         }
     }
-    std::memcpy(blk + 4, qs, sizeof(qs));
+    std::memcpy(blk + t.quant_offset, qs, sizeof(qs));
 }
 
 /// Q8_0: d = amax / 127 (amax is the absolute maximum), each value rounds
 /// half away from zero into [-127, 127] — ggml's `quantize_row_q8_0_ref`.
-template <class T, class Load> void quantize_8(const T* x, int n, uint8_t* blk, Load load) noexcept
+template <class T, class Load>
+void quantize_8(const T* x, int n, uint8_t* blk, Load load, BlockFormatTraits t) noexcept
 {
     float amax = 0.0f;
     for (int j = 0; j < n; ++j) {
@@ -160,18 +176,19 @@ template <class T, class Load> void quantize_8(const T* x, int n, uint8_t* blk, 
     const float d = amax / 127.0f;
     const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
     const uint16_t d_bits = half_to_bits(float_to_half(d));
-    std::memcpy(blk + 0, &d_bits, sizeof(d_bits));
+    std::memcpy(blk + t.scale_offset, &d_bits, sizeof(d_bits));
 
     int8_t qs[q4_block_elems] = {};
     for (int j = 0; j < n; ++j) {
         qs[j] = static_cast<int8_t>(std::round(load(x + j) * id));
     }
-    std::memcpy(blk + 2, qs, sizeof(qs));
+    std::memcpy(blk + t.quant_offset, qs, sizeof(qs));
 }
 
 /// Q4_0: d = peak / −8 (peak is the signed value of largest magnitude), and
 /// ggml's `(int8_t)(x·id + 8.5)`, clamped high to 15.
-template <class T, class Load> void quantize_0(const T* x, int n, uint8_t* blk, Load load) noexcept
+template <class T, class Load>
+void quantize_0(const T* x, int n, uint8_t* blk, Load load, BlockFormatTraits t) noexcept
 {
     float amax = 0.0f;
     float peak = 0.0f;
@@ -185,7 +202,7 @@ template <class T, class Load> void quantize_0(const T* x, int n, uint8_t* blk, 
     const float d = peak / -8.0f;
     const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
     const uint16_t d_bits = half_to_bits(float_to_half(d));
-    std::memcpy(blk + 0, &d_bits, sizeof(d_bits));
+    std::memcpy(blk + t.scale_offset, &d_bits, sizeof(d_bits));
 
     uint8_t qs[16] = {};
     for (int j = 0; j < n; ++j) {
@@ -196,7 +213,7 @@ template <class T, class Load> void quantize_0(const T* x, int n, uint8_t* blk, 
             qs[j - 16] |= static_cast<uint8_t>(q << 4);
         }
     }
-    std::memcpy(blk + 2, qs, sizeof(qs));
+    std::memcpy(blk + t.quant_offset, qs, sizeof(qs));
 }
 
 } // namespace q4_detail
@@ -220,20 +237,21 @@ void quantize_q4(const T* src, int64_t count, void* blocks, DataType fmt = DataT
         }
     };
 
+    const BlockFormatTraits t = block_format_traits(fmt);
     uint8_t* dst = static_cast<uint8_t*>(blocks);
-    const int64_t nblocks = (count + q4_block_elems - 1) / q4_block_elems;
-    const int64_t block_bytes = static_cast<int64_t>(q4_block_bytes(fmt));
+    const int64_t nblocks = (count + t.block_elems - 1) / t.block_elems;
+    const int64_t block_bytes = static_cast<int64_t>(t.block_bytes);
 
     for (int64_t b = 0; b < nblocks; ++b) {
-        const int64_t base = b * q4_block_elems;
-        const int n = static_cast<int>(std::min<int64_t>(q4_block_elems, count - base));
+        const int64_t base = b * t.block_elems;
+        const int n = static_cast<int>(std::min<int64_t>(t.block_elems, count - base));
         uint8_t* blk = dst + b * block_bytes;
-        if (fmt == DataType::q8_0) {
-            q4_detail::quantize_8<T>(src + base, n, blk, load);
-        } else if (q4_has_min(fmt)) {
-            q4_detail::quantize_1<T>(src + base, n, blk, load);
+        if (t.signed_quants) {
+            q4_detail::quantize_8<T>(src + base, n, blk, load, t);
+        } else if (t.has_min) {
+            q4_detail::quantize_1<T>(src + base, n, blk, load, t);
         } else {
-            q4_detail::quantize_0<T>(src + base, n, blk, load);
+            q4_detail::quantize_0<T>(src + base, n, blk, load, t);
         }
     }
 }
@@ -250,15 +268,16 @@ void pack_q4(const void* blocks, int64_t count, T* out, DataType fmt = DataType:
         return;
     }
 
+    const BlockFormatTraits t = block_format_traits(fmt);
     const uint8_t* src = static_cast<const uint8_t*>(blocks);
-    const int64_t nblocks = (count + q4_block_elems - 1) / q4_block_elems;
-    const int64_t block_bytes = static_cast<int64_t>(q4_block_bytes(fmt));
+    const int64_t nblocks = (count + t.block_elems - 1) / t.block_elems;
+    const int64_t block_bytes = static_cast<int64_t>(t.block_bytes);
 
     for (int64_t b = 0; b < nblocks; ++b) {
         float vals[q4_block_elems];
         q4_unpack_block(src + b * block_bytes, vals, fmt);
 
-        const int64_t base = b * q4_block_elems;
+        const int64_t base = b * t.block_elems;
         const int n = static_cast<int>(std::min<int64_t>(q4_block_elems, count - base));
         if constexpr (std::is_same_v<T, float>) {
             for (int j = 0; j < n; ++j) {

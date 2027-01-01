@@ -331,7 +331,7 @@ bool matmul_q4_decode(const MatMulAttributes& attrs, TensorView& output,
     if (dt != DataType::f16 && dt != DataType::f32) {
         return false;
     }
-    if (bdt != DataType::q4_0 && bdt != DataType::q4_1) {
+    if (!is_q4_block_dtype(bdt)) {
         return false;
     }
     if (attrs.transpose_a || !attrs.transpose_b || attrs.alpha != 1.0f ||
@@ -392,7 +392,7 @@ bool matmul_q4_decode_pack(const TensorView& raw, TensorView& packed,
                            const ComputeContext& ctx)
 {
     const DataType dt = raw.data_type();
-    if (dt != DataType::q4_0 && dt != DataType::q4_1) {
+    if (!is_q4_block_dtype(dt)) {
         return false;
     }
     if (raw.rank() != 2 || packed.rank() != 2) {

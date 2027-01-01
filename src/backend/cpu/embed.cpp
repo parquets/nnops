@@ -230,8 +230,7 @@ Status embed_cpu(const EmbedAttributes& attrs, TensorView& output,
         embed_int8_dequant_impl<int8_t>(attrs, output, inputs, ctx);
     } else if (w_dtype == DataType::u8) {
         embed_int8_dequant_impl<uint8_t>(attrs, output, inputs, ctx);
-    } else if (w_dtype == DataType::q4_0 || w_dtype == DataType::q4_1 ||
-               w_dtype == DataType::q8_0) {
+    } else if (is_block_packed_dtype(w_dtype)) {
         if (o_dtype == DataType::f16) {
             embed_block_impl<half>(attrs, output, inputs, ctx);
         } else {

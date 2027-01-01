@@ -105,6 +105,32 @@ void pack_one_group(const uint8_t* b_data, int64_t row_bytes,
     }
 }
 
+/// Repack one 8-column group from the compact packed decode blob into the
+/// SDOT per-worker group layout: header is byte-identical, and each 16-byte
+/// compact nibble group unpacks straight to the 32-byte unsigned quant vector
+/// the lane-dot kernel reads.
+template <bool Q41>
+void unpack_one_group_from_blob(const uint8_t* src, uint8_t* dst, int64_t nb)
+{
+    constexpr size_t kHeader = PackedQ4<Q41>::kHeader;
+    constexpr size_t kStride = PackedQ4<Q41>::kStride;
+    constexpr size_t kCompact = Q41 ? 160 : 144;
+    static_assert(kCompact == kHeader + 128);
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* const sb = src + b * kCompact;
+        uint8_t* const db = dst + b * kStride;
+        std::memcpy(db, sb, kHeader);
+        const uint8_t* const sp = sb + kHeader;
+        uint8_t* const dp = db + kHeader;
+        for (int g = 0; g < 8; ++g) {
+            const simd::v_u8x32 w = simd::v_unpack_q4_u8x32(sp + g * 16, 0);
+            simd::v_store_s8x32(
+                reinterpret_cast<int8_t*>(dp + g * 32),
+                simd::v_i32x8_as_s8x32(simd::v_u8x32_as_i32x8(w)));
+        }
+    }
+}
+
 /// Quantize activation rows to unsigned q8 blocks (signed q8 + 128) plus the
 /// per-block scale; Q4_1 also records the signed quantized block sum.
 template <class T, bool Q41>
@@ -244,7 +270,8 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
     const int64_t N = b.shape(0);
     const int64_t nb = K / kBlock;
     const int blk_bytes = Q41 ? 20 : 18;
-    const int64_t row_blocks = b.row_stride_elems();
+    const bool packed_b = b.layout() == TensorLayout::PackedB;
+    const int64_t row_blocks = packed_b ? nb : b.row_stride_elems();
     const int64_t row_bytes = (row_blocks > 0 ? row_blocks : nb) * blk_bytes;
     const int64_t groups = (N + 7) / 8;
 
@@ -299,8 +326,16 @@ bool run_packed(const MatMulAttributes& attrs, TensorView& output,
         }
         uint8_t* const group_blob =
             blob + static_cast<size_t>(slot) * slot_bytes;
-        pack_one_group<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
-                            group_blob);
+        if (packed_b) {
+            const size_t compact_stride =
+                q4_decode_blob_group_bytes(Q41 ? DataType::q4_1 : DataType::q4_0);
+            unpack_one_group_from_blob<Q41>(
+                b_data + static_cast<size_t>(group * nb) * compact_stride,
+                group_blob, nb);
+        } else {
+            pack_one_group<Q41>(b_data, row_bytes, blk_bytes, N, nb, group,
+                                group_blob);
+        }
         const int64_t m_start = msplit * mt;
         const int64_t m_end = std::min<int64_t>(m_start + mt, M);
         for (int64_t m0 = m_start; m0 < m_end; m0 += kMR) {
@@ -340,7 +375,11 @@ bool matmul_q4_packed(const MatMulAttributes& attrs, TensorView& output,
     if (dt != DataType::f16 && dt != DataType::f32) {
         return false;
     }
-    if (bdt != DataType::q4_0 && bdt != DataType::q4_1) {
+    if (!is_q4_block_dtype(bdt)) {
+        return false;
+    }
+    const bool packed_b = b.layout() == TensorLayout::PackedB;
+    if (!packed_b && b.layout() != TensorLayout::Dense) {
         return false;
     }
     if (attrs.transpose_a || !attrs.transpose_b || attrs.alpha != 1.0f ||
@@ -353,7 +392,11 @@ bool matmul_q4_packed(const MatMulAttributes& attrs, TensorView& output,
     const int64_t K = a.shape(a.rank() - 1);
     const int64_t N = b.shape(0);
     const int64_t M = a.shape(a.rank() - 2);
-    if (M <= 0 || N <= 0 || K <= 0 || K % kBlock != 0 || K < 256) {
+    if (M <= 0 || N <= 0 || K <= 0 || K % kBlock != 0 ||
+        (!packed_b && K < 256)) {
+        return false;
+    }
+    if (packed_b && (N % 8) != 0) {
         return false;
     }
     for (int64_t d = 0; d + 2 < a.rank(); ++d) {

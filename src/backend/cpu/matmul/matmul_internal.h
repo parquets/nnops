@@ -83,6 +83,14 @@ struct MatMulDims {
     int64_t M, N, K;
 };
 
+/// Bytes of one 8-column group record in the compact packed Q4 decode blob
+/// (matmul_q4_decode.cpp): 16/32-byte f16 header + 8 x 16-byte nibble groups
+/// = 8 raw block bytes per column, the same size as the raw group it replaces.
+constexpr size_t q4_decode_blob_group_bytes(DataType dt) noexcept
+{
+    return 8 * data_type_block_bytes(dt);
+}
+
 inline MatMulDims matmul_dims(const MatMulAttributes& attrs, const TensorView& a,
                               const TensorView& b) noexcept
 {
@@ -244,8 +252,9 @@ bool matmul_q4_decode(const MatMulAttributes& attrs, TensorView& output,
 bool matmul_q4_dot(const MatMulAttributes& attrs, TensorView& output,
                    std::span<const TensorView> inputs, const ComputeContext& ctx);
 
-/// Q4_0/Q4_1 prefill GEMM over a transient 8-column interleaved repack (all
-/// CPU targets). Returns false when outside its route.
+/// Q4_0/Q4_1 prefill GEMM over a per-worker 8-column group repack, from raw
+/// blocks or the compact packed decode blob (all CPU targets). Returns false
+/// when outside its route.
 bool matmul_q4_packed(const MatMulAttributes& attrs, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx);
 

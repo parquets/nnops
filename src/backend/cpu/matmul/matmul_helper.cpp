@@ -674,7 +674,7 @@ TensorDesc matmul_packed_b_desc(const TensorDesc& raw, bool transpose_b, bool sm
     // Q4 weights pack into the compact decode blob: same 4-bit size as the
     // raw stream, transposed at the nibble level per 8-column group so the
     // single-row kernel unpacks a group straight into its int8 dot vector.
-    if (raw.dtype == DataType::q4_0 || raw.dtype == DataType::q4_1) {
+    if (is_q4_block_dtype(raw.dtype)) {
         if (!transpose_b || N <= 0 || K <= 0 || (N % 8) != 0 || (K % 32) != 0) {
             return d;
         }
@@ -718,7 +718,7 @@ bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept
     }
     const int64_t N = packed.dims[0];
     if (packed.layout == TensorLayout::PackedB &&
-        (packed.dtype == DataType::q4_0 || packed.dtype == DataType::q4_1)) {
+        is_q4_block_dtype(packed.dtype)) {
         return packed.rank == 2 && packed.dims[1] == K && N > 0 && (N % 8) == 0 &&
                K > 0 && (K % 32) == 0;
     }
@@ -735,7 +735,7 @@ void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transp
     const bool trans = transpose_b;
     const int64_t N = trans ? raw.shape(raw.rank() - 2) : raw.shape(raw.rank() - 1);
     const int64_t K = trans ? raw.shape(raw.rank() - 1) : raw.shape(raw.rank() - 2);
-    if (dt == DataType::q4_0 || dt == DataType::q4_1) {
+    if (is_q4_block_dtype(dt)) {
         matmul_q4_decode_pack(raw, packed, ctx);
         return;
     }

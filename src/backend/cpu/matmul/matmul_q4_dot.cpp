@@ -434,7 +434,7 @@ bool matmul_q4_dot(const MatMulAttributes& attrs, TensorView& output,
     if (dt != DataType::f16 && dt != DataType::f32) {
         return false;
     }
-    if (bdt != DataType::q4_0 && bdt != DataType::q4_1) {
+    if (!is_q4_block_dtype(bdt)) {
         return false;
     }
     if (attrs.transpose_a || !attrs.transpose_b || attrs.alpha != 1.0f ||

@@ -62,8 +62,7 @@ Status embed_validate(const EmbedAttributes& attrs, const TensorDesc& weight_des
         return detail::require(
             detail::dtype_admitted<DataType::f32, DataType::f16>(out.dtype));
     }
-    if (weight.dtype == DataType::q4_0 || weight.dtype == DataType::q4_1 ||
-        weight.dtype == DataType::q8_0) {
+    if (is_block_packed_dtype(weight.dtype)) {
         const int64_t be = data_type_block_elems(weight.dtype);
         if (weight.dims[static_cast<size_t>(weight.rank - 1)] % be != 0) {
             return Status::invalid_argument;
