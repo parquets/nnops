@@ -35,13 +35,11 @@
   using arch::avx2::v_sum_s8x32;
   using arch::avx2::v_broadcast_f16_f32x8;
   using arch::avx2::v_set4x2_f32;
-  using arch::avx2::v_load_s16_f32x8;
   using arch::avx2::v_s8x32_as_i32x8;
   using arch::avx2::v_u8x32_as_i32x8;
   using arch::avx2::v_i32x8_as_s8x32;
   using arch::avx2::v_i32x8_as_u8x32;
   using arch::avx2::v_transpose_8x8_i32;
-  using arch::avx2::v_unpack_q6_u8x32;
   }} // namespace nnops::simd
 #elif defined(NNOPS_ARCH_AARCH64)
   #include "nnops/detail/simd/arch/arm/neon.hpp"
@@ -66,13 +64,11 @@
   using arch::neon::v_sum_s8x32;
   using arch::neon::v_broadcast_f16_f32x8;
   using arch::neon::v_set4x2_f32;
-  using arch::neon::v_load_s16_f32x8;
   using arch::neon::v_s8x32_as_i32x8;
   using arch::neon::v_u8x32_as_i32x8;
   using arch::neon::v_i32x8_as_s8x32;
   using arch::neon::v_i32x8_as_u8x32;
   using arch::neon::v_transpose_8x8_i32;
-  using arch::neon::v_unpack_q6_u8x32;
   }} // namespace nnops::simd
 #else
   #include "nnops/detail/simd/arch/scalar.hpp"
@@ -97,12 +93,10 @@
   using arch::scalar::v_sum_s8x32;
   using arch::scalar::v_broadcast_f16_f32x8;
   using arch::scalar::v_set4x2_f32;
-  using arch::scalar::v_load_s16_f32x8;
   using arch::scalar::v_s8x32_as_i32x8;
   using arch::scalar::v_u8x32_as_i32x8;
   using arch::scalar::v_i32x8_as_s8x32;
   using arch::scalar::v_i32x8_as_u8x32;
   using arch::scalar::v_transpose_8x8_i32;
-  using arch::scalar::v_unpack_q6_u8x32;
   }} // namespace nnops::simd
 #endif

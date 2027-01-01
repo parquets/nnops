@@ -25,7 +25,6 @@
 #include "matmul_i8_host.hpp"
 #include "matmul_f32_host.hpp"
 #include "matmul_f16_host.hpp"
-#include "matmul_q6k_host.hpp"
 #include "detail/bench_knobs.hpp"
 #include "matmul_op.cuh"
 #include "nnops/ops/linear.hpp"
@@ -198,21 +197,6 @@ Status linear_cuda(const LinearAttributes& attrs, TensorView& output,
                    ? detail::dq_gemm_route(x, w, output, bias, /*trans_a=*/false, /*trans_b=*/true,
                                    DataType::s8, attrs.epilogue, stream)
                    : Status::invalid_argument;
-    }
-    if (w.data_type() == DataType::q6_k) {
-        if (output.numel() == 0) {
-            return Status::ok;
-        }
-        if (!k_ok) {
-            return Status::invalid_argument;
-        }
-        if (x.numel() != output.total_rows() * K ||
-            output.data_type() != dt) {
-            return Status::unsupported;
-        }
-        return q6k_gemm_route(x, w, output, bias, output.total_rows(), N, K,
-                              /*trans_a=*/false, /*trans_b=*/true, attrs.epilogue,
-                              attrs.add_to ? &output : nullptr, stream);
     }
     if (is_block_packed_dtype(w.data_type())) {
         if (output.numel() == 0) {

@@ -476,10 +476,6 @@ inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
 inline v_f32x8 v_set4x2_f32(float a, float b) {
     return v_f32x8(_mm256_set_m128(_mm_set1_ps(b), _mm_set1_ps(a)));
 }
-inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
-    return v_f32x8(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)))));
-}
 inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) { return v_i32x8{a.val}; }
 inline v_i32x8 v_u8x32_as_i32x8(const v_u8x32& a) { return v_i32x8{a.val}; }
 inline v_s8x32 v_i32x8_as_s8x32(const v_i32x8& a) { return v_s8x32{a.val}; }
@@ -509,20 +505,6 @@ inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
     v[5] = v_i32x8{_mm256_permute2x128_si256(u1, u5, 0x31)};
     v[6] = v_i32x8{_mm256_permute2x128_si256(u2, u6, 0x31)};
     v[7] = v_i32x8{_mm256_permute2x128_si256(u3, u7, 0x31)};
-}
-inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
-                                 int group) {
-    const __m256i qlv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql32));
-    const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh32));
-    const __m256i mask0f = _mm256_set1_epi8(0x0F);
-    const __m256i three = _mm256_set1_epi8(0x03);
-    const __m256i lo = _mm256_and_si256(qlv, mask0f);
-    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qlv, 4), mask0f);
-    const __m256i nib = (group >= 2) ? hi : lo;
-    __m256i top = _mm256_srl_epi16(qhv, _mm_cvtsi32_si128(group * 2));
-    top = _mm256_and_si256(top, three);
-    top = _mm256_slli_epi16(top, 4);
-    return v_u8x32{_mm256_or_si256(nib, top)};
 }
 
 } // namespace avx2

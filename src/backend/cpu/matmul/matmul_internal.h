@@ -255,10 +255,6 @@ bool matmul_q4_packed_smma(const MatMulAttributes& attrs, TensorView& output,
                            std::span<const TensorView> inputs,
                            const ComputeContext& ctx);
 
-/// Q6_K weight x q8 activation dot (token_embd / lm_head, all CPU targets).
-bool matmul_q6k_dot(const MatMulAttributes& attrs, TensorView& output,
-                    std::span<const TensorView> inputs, const ComputeContext& ctx);
-
 /// The quantized family (matmul_i8.cpp): s8 weights, with an activation that is
 /// already integer or fp carrying the quantization to apply.
 Status matmul_dispatch_quant(const MatMulAttributes& attrs, TensorView& output,

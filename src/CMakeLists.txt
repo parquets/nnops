@@ -107,7 +107,6 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/matmul/matmul_q4_decode.cpp
     backend/cpu/matmul/matmul_q4_packed.cpp
     backend/cpu/matmul/matmul_q4_packed_smma.cpp
-    backend/cpu/matmul/matmul_q6k_dot.cpp
 
     # Linear is the MatMul GEMM with a transposed weight, a per-column bias and
     # an fp output for quantized operands; it drives matmul.cpp above. MoE is
@@ -243,7 +242,6 @@ if(NNOPS_BUILD_CUDA)
         # w4a16: the same 16-bit tile with the weight panel decoded from a
         # llama.cpp Q4_0/Q4_1/Q8_0 block stream.
         backend/cuda/matmul/matmul_q4.cu
-        backend/cuda/matmul/matmul_q6k.cu
         backend/cuda/matmul/matmul_f32.cu
         backend/cuda/matmul/matmul_f32_reduce.cu
         backend/cuda/matmul/matmul_f32_tile9.cu

@@ -974,12 +974,6 @@ inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
 inline v_f32x8 v_set4x2_f32(float a, float b) {
     return v_f32x8(a, a, a, a, b, b, b, b);
 }
-inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
-    return v_f32x8(static_cast<float>(p[0]), static_cast<float>(p[1]),
-                   static_cast<float>(p[2]), static_cast<float>(p[3]),
-                   static_cast<float>(p[4]), static_cast<float>(p[5]),
-                   static_cast<float>(p[6]), static_cast<float>(p[7]));
-}
 inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) {
     v_i32x8 r;
     std::memcpy(r.v, a.v, 32);
@@ -1010,18 +1004,6 @@ inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
     for (int g = 0; g < 8; ++g) {
         v[g] = r[g];
     }
-}
-inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
-                                 int group) {
-    v_u8x32 r;
-    for (int i = 0; i < 32; ++i) {
-        const uint8_t qb = ql32[i];
-        const uint8_t nib = (group >= 2) ? (qb >> 4) : (qb & 0x0F);
-        const uint8_t top = static_cast<uint8_t>(
-            ((qh32[i] >> (group * 2)) & 0x03) << 4);
-        r.v[i] = static_cast<uint8_t>(nib | top);
-    }
-    return r;
 }
 
 } // namespace scalar

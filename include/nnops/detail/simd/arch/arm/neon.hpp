@@ -814,11 +814,6 @@ inline v_f32x8 v_broadcast_f16_f32x8(const void* p) {
 inline v_f32x8 v_set4x2_f32(float a, float b) {
     return v_f32x8(vdupq_n_f32(a), vdupq_n_f32(b));
 }
-inline v_f32x8 v_load_s16_f32x8(const int16_t* p) {
-    const int16x8_t v = vld1q_s16(p);
-    return v_f32x8(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))),
-                   vcvtq_f32_s32(vmovl_s16(vget_high_s16(v))));
-}
 inline v_i32x8 v_s8x32_as_i32x8(const v_s8x32& a) {
     return v_i32x8{vreinterpretq_s32_s8(a.lo), vreinterpretq_s32_s8(a.hi)};
 }
@@ -863,28 +858,6 @@ inline void v_transpose_8x8_i32(v_i32x8 (&v)[8]) {
     for (int g = 0; g < 8; ++g) {
         v[g] = r[g];
     }
-}
-inline v_u8x32 v_unpack_q6_u8x32(const uint8_t* ql32, const uint8_t* qh32,
-                                 int group) {
-    const uint8x16_t ql0 = vld1q_u8(ql32);
-    const uint8x16_t ql1 = vld1q_u8(ql32 + 16);
-    const uint8x16_t qh0 = vld1q_u8(qh32);
-    const uint8x16_t qh1 = vld1q_u8(qh32 + 16);
-    const uint8x16_t m0f = vdupq_n_u8(0x0F);
-    const uint8x16_t three = vdupq_n_u8(0x03);
-    const auto nib = [&](uint8x16_t q) {
-        return group >= 2 ? vshrq_n_u8(q, 4) : vandq_u8(q, m0f);
-    };
-    const auto top = [&](uint8x16_t q) -> uint8x16_t {
-        switch (group) {
-        case 0: return vshlq_n_u8(vandq_u8(q, three), 4);
-        case 1: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 2), three), 4);
-        case 2: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 4), three), 4);
-        default: return vshlq_n_u8(vandq_u8(vshrq_n_u8(q, 6), three), 4);
-        }
-    };
-    return v_u8x32{vorrq_u8(nib(ql0), top(qh0)),
-                   vorrq_u8(nib(ql1), top(qh1))};
 }
 
 } // namespace neon

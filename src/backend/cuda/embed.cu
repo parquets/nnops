@@ -74,12 +74,6 @@ __global__ void embed_dequant_kernel(const W* __restrict__ table, const void* __
     }
 }
 
-__device__ __forceinline__ float embed_q6k_scale(const uint8_t* p)
-{
-    uint16_t bits = uint16_t(p[0]) | (uint16_t(p[1]) << 8);
-    return __half2float(__ushort_as_half(bits));
-}
-
 template <class D>
 __global__ void embed_block_kernel(const uint8_t* __restrict__ table,
                                    const void* __restrict__ indices, bool i64,
@@ -101,49 +95,24 @@ __global__ void embed_block_kernel(const uint8_t* __restrict__ table,
          b += int64_t(blockDim.x) * gridDim.x) {
         const uint8_t* const blk = row + b * block_bytes;
         D* const d = dst + b * block_elems;
-        if (fmt == 3) {
-            // Q6_K: 256 values / 210 bytes (ql[128], qh[64], scales[16], d fp16).
-            const float ds = embed_q6k_scale(blk + 208);
-            const uint8_t* const ql = blk;
-            const uint8_t* const qh = blk + 128;
-            const int8_t* const sc = reinterpret_cast<const int8_t*>(blk + 192);
-            for (int half = 0; half < 2; ++half) {
-                const uint8_t* const qlh = ql + half * 64;
-                const uint8_t* const qhh = qh + half * 32;
-                const int8_t* const sch = sc + half * 8;
-                D* const dh = d + half * 128;
-                for (int l = 0; l < 32; ++l) {
-                    const int is = l / 16;
-                    const int q1 = int((qlh[l] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
-                    const int q2 = int((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
-                    const int q3 = int((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
-                    const int q4 = int((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
-                    dh[l + 0] = float_to_elem<D>(ds * float(sch[is + 0]) * float(q1));
-                    dh[l + 32] = float_to_elem<D>(ds * float(sch[is + 2]) * float(q2));
-                    dh[l + 64] = float_to_elem<D>(ds * float(sch[is + 4]) * float(q3));
-                    dh[l + 96] = float_to_elem<D>(ds * float(sch[is + 6]) * float(q4));
-                }
+        // Q4_0 / Q4_1 / Q8_0: 32 values per block.
+        uint16_t dbits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+        const float dw = __half2float(__ushort_as_half(dbits));
+        if (fmt == 2) {
+            const int8_t* const qs = reinterpret_cast<const int8_t*>(blk + 2);
+            for (int j = 0; j < 32; ++j) {
+                d[j] = float_to_elem<D>(dw * float(qs[j]));
             }
         } else {
-            // Q4_0 / Q4_1 / Q8_0: 32 values per block.
-            uint16_t dbits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
-            const float dw = __half2float(__ushort_as_half(dbits));
-            if (fmt == 2) {
-                const int8_t* const qs = reinterpret_cast<const int8_t*>(blk + 2);
-                for (int j = 0; j < 32; ++j) {
-                    d[j] = float_to_elem<D>(dw * float(qs[j]));
-                }
-            } else {
-                uint16_t mbits = fmt == 1
-                    ? uint16_t(blk[2]) | (uint16_t(blk[3]) << 8) : 0;
-                const float mw = fmt == 1 ? __half2float(__ushort_as_half(mbits)) : 0.0f;
-                const uint8_t* const qs = blk + (fmt == 1 ? 4 : 2);
-                for (int j = 0; j < 16; ++j) {
-                    const int lo = int(qs[j] & 0x0F) - (fmt == 1 ? 0 : 8);
-                    const int hi = int(qs[j] >> 4) - (fmt == 1 ? 0 : 8);
-                    d[j] = float_to_elem<D>(dw * float(lo) + mw);
-                    d[j + 16] = float_to_elem<D>(dw * float(hi) + mw);
-                }
+            uint16_t mbits = fmt == 1
+                ? uint16_t(blk[2]) | (uint16_t(blk[3]) << 8) : 0;
+            const float mw = fmt == 1 ? __half2float(__ushort_as_half(mbits)) : 0.0f;
+            const uint8_t* const qs = blk + (fmt == 1 ? 4 : 2);
+            for (int j = 0; j < 16; ++j) {
+                const int lo = int(qs[j] & 0x0F) - (fmt == 1 ? 0 : 8);
+                const int hi = int(qs[j] >> 4) - (fmt == 1 ? 0 : 8);
+                d[j] = float_to_elem<D>(dw * float(lo) + mw);
+                d[j + 16] = float_to_elem<D>(dw * float(hi) + mw);
             }
         }
     }
@@ -162,8 +131,7 @@ Status embed_block(const TensorView& weight, const TensorView& indices,
     const int block_elems = int(data_type_block_elems(fmt));
     const int block_bytes = int(data_type_block_bytes(fmt));
     int fmt_code = fmt == DataType::q4_0 ? 0
-                  : fmt == DataType::q4_1 ? 1
-                  : fmt == DataType::q8_0 ? 2 : 3;
+                  : fmt == DataType::q4_1 ? 1 : 2;
     const int64_t w_row_bytes = weight.row_stride_elems() * block_bytes;
     const int64_t o_ld = output.row_stride_elems();
     const bool i64 = indices.data_type() == DataType::s64;
@@ -295,7 +263,6 @@ Status embed_cuda(const EmbedAttributes&, TensorView& output,
     case DataType::q4_0:
     case DataType::q4_1:
     case DataType::q8_0:
-    case DataType::q6_k:
         return output.data_type() == DataType::f16
                    ? embed_block<__half>(weight, indices, output, stream)
                : output.data_type() == DataType::bf16

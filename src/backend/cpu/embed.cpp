@@ -160,35 +160,6 @@ inline float embed_f16_at(const uint8_t* p)
     return half_to_float(half_from_bits(bits));
 }
 
-void unpack_q6k_block(const uint8_t* p, float* y)
-{
-    const float d = embed_f16_at(p + 208);
-    const uint8_t* ql = p;
-    const uint8_t* qh = p + 128;
-    const int8_t* sc = reinterpret_cast<const int8_t*>(p + 192);
-    for (int n = 0; n < 256; n += 128) {
-        for (int l = 0; l < 32; ++l) {
-            const int is = l / 16;
-            const int8_t q1 = static_cast<int8_t>(
-                (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-            const int8_t q2 = static_cast<int8_t>(
-                (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-            const int8_t q3 = static_cast<int8_t>(
-                (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-            const int8_t q4 = static_cast<int8_t>(
-                (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-            y[l + 0] = d * sc[is + 0] * q1;
-            y[l + 32] = d * sc[is + 2] * q2;
-            y[l + 64] = d * sc[is + 4] * q3;
-            y[l + 96] = d * sc[is + 6] * q4;
-        }
-        y += 128;
-        ql += 64;
-        qh += 32;
-        sc += 8;
-    }
-}
-
 template <class OutT>
 void embed_block_impl(const EmbedAttributes& /*attrs*/, TensorView& output,
                       std::span<const TensorView> inputs, const ComputeContext& ctx)
@@ -218,11 +189,7 @@ void embed_block_impl(const EmbedAttributes& /*attrs*/, TensorView& output,
         for (int64_t b = 0; b < row_blocks; ++b) {
             float tmp[256];
             const uint8_t* blk = row + b * block_bytes;
-            if (fmt == DataType::q6_k) {
-                unpack_q6k_block(blk, tmp);
-            } else {
-                q4_unpack_block(blk, tmp, fmt);
-            }
+            q4_unpack_block(blk, tmp, fmt);
             for (int64_t j = 0; j < be; ++j) {
                 if constexpr (std::is_same_v<OutT, half>) {
                     out_row[b * be + j] = float_to_half(tmp[j]);
@@ -264,7 +231,7 @@ Status embed_cpu(const EmbedAttributes& attrs, TensorView& output,
     } else if (w_dtype == DataType::u8) {
         embed_int8_dequant_impl<uint8_t>(attrs, output, inputs, ctx);
     } else if (w_dtype == DataType::q4_0 || w_dtype == DataType::q4_1 ||
-               w_dtype == DataType::q8_0 || w_dtype == DataType::q6_k) {
+               w_dtype == DataType::q8_0) {
         if (o_dtype == DataType::f16) {
             embed_block_impl<half>(attrs, output, inputs, ctx);
         } else {
