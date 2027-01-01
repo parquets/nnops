@@ -73,7 +73,7 @@ struct LaWyRoute {
     int64_t qs0 = 0, qs1 = 0, qs2 = 0;
     int64_t ks0 = 0, ks1 = 0, ks2 = 0;
     int64_t vs0 = 0, vs1 = 0, vs2 = 0;
-    int64_t gs0 = 0, gs1 = 0, gs2 = 0;
+    int64_t gs0 = 0, gs1 = 0, gs2 = 0, gs3 = 1;
     int64_t os0 = 0, os1 = 0, os2 = 0;
     int64_t ts0 = 0, ts1 = 0, ts2 = 0, ts3 = 0;
     int64_t cws0 = 0, cws2 = 0;

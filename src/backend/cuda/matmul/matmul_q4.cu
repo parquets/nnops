@@ -941,8 +941,12 @@ __global__ __launch_bounds__(256, 2) void q4_prefill_i8_kernel(Q4PreParams q)
                     cw[j][0] = v.x; cw[j][1] = v.z;
                     mw[j][0] = v.y; mw[j][1] = v.w;
                 } else {
-                    cw[j][0] = sBSc[atB + c0];
-                    cw[j][1] = sBSc[atB + c0 + 1];
+                    // Two adjacent columns' scales are contiguous and 8-byte
+                    // aligned (c0 is even): one vector LDS instead of two.
+                    const float2 sv = *reinterpret_cast<const float2*>(
+                        &sBSc[atB + c0]);
+                    cw[j][0] = sv.x;
+                    cw[j][1] = sv.y;
                 }
             }
 #pragma unroll

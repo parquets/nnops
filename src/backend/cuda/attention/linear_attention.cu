@@ -127,7 +127,7 @@ struct LaParams {
     int64_t qs0 = 0, qs1 = 0, qs2 = 0;
     int64_t ks0 = 0, ks1 = 0, ks2 = 0;
     int64_t vs0 = 0, vs1 = 0, vs2 = 0;
-    int64_t gs0 = 0, gs1 = 0, gs2 = 0;
+    int64_t gs0 = 0, gs1 = 0, gs2 = 0, gs3 = 0;
     int64_t os0 = 0, os1 = 0, os2 = 0;
     int64_t ts0 = 0, ts1 = 0, ts2 = 0, ts3 = 0;
     int64_t cws0 = 0, cws2 = 0;
@@ -235,7 +235,7 @@ __device__ __forceinline__ void la_prefetch(const LaParams& p, int64_t t, int ti
             const int64_t j = int64_t(tid) + int64_t(sl) * kLaThreads;
             const int64_t i = j < p.dk ? j : p.dk - 1;
             k_out[sl] = s_load(kbase + t * p.ks2 + i);
-            g_out[sl] = s_load(gbase + t * p.gs2 + i);
+            g_out[sl] = s_load(gbase + t * p.gs2 + i * p.gs3);
 #pragma unroll
             for (int h = 0; h < GQ; ++h) {
                 q_out[sl][h] = s_load(qbase + h * p.qs1 + t * p.qs2 + i);
@@ -457,7 +457,7 @@ __device__ __forceinline__ void la_stage(float* sb, const LaParams& p, int64_t t
         float gv = 0.0f;
         float kv = 0.0f;
         if (i < p.dk) {
-            gv = __expf(s_load(gbase + t * p.gs2 + i));
+            gv = __expf(s_load(gbase + t * p.gs2 + i * p.gs3));
             kv = la_fetch<CONV>(kbase, t, i, p.ks2, cwk + i * p.cws0, p.cws2, p.ck);
         }
         sG[i] = gv;
@@ -792,7 +792,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
     if constexpr (std::is_same_v<T, __half>) {
         const int64_t ck = has_conv ? inputs[4].shape(2) : 0;
         if (Dk == 128 && Dv == 128 && Gqq == 1 && S >= 64 && S % 64 == 0 && Hv % Hk == 0 &&
-            ck <= 8) {
+            ck <= 8 && (G.shape(3) == Dk || G.shape(3) == 1)) {
             LaWyRoute wr{};
             wr.q = Q.ptr<T>();
             wr.k = K.ptr<T>();
@@ -822,6 +822,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
             wr.gs0 = G.stride_elems(0);
             wr.gs1 = G.stride_elems(1);
             wr.gs2 = G.stride_elems(2);
+            wr.gs3 = G.shape(3) == 1 ? 0 : G.stride_elems(3);
             wr.os0 = O.stride_elems(0);
             wr.os1 = O.stride_elems(1);
             wr.os2 = O.stride_elems(2);
@@ -882,6 +883,7 @@ Status linear_attention_impl(const LinearAttentionAttributes& attrs,
     p.gs0 = G.stride_elems(0);
     p.gs1 = G.stride_elems(1);
     p.gs2 = G.stride_elems(2);
+    p.gs3 = G.shape(3) == 1 ? 0 : G.stride_elems(3);
     p.os0 = O.stride_elems(0);
     p.os1 = O.stride_elems(1);
     p.os2 = O.stride_elems(2);

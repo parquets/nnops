@@ -160,6 +160,7 @@ struct LaTask {
     int64_t ks2 = 0;  // only K's token stride is used
     int64_t vs2 = 0;
     int64_t gs2 = 0;
+    int64_t gs3 = 1;
     int64_t os0 = 0, os1 = 0, os2 = 0;
     int64_t bs2 = 0;
 
@@ -261,7 +262,7 @@ void la_token_step(const LaTask<T>& a, int64_t t)
     const float scale = a.scale;
     const int64_t b = a.b, hq0 = a.hq0, j0 = a.j0, j1 = a.j1;
     const int64_t qs0 = a.qs0, qs1 = a.qs1, qs2 = a.qs2;
-    const int64_t ks2 = a.ks2, vs2 = a.vs2, gs2 = a.gs2;
+    const int64_t ks2 = a.ks2, vs2 = a.vs2, gs2 = a.gs2, gs3 = a.gs3;
     const int64_t os0 = a.os0, os1 = a.os1, os2 = a.os2, bs2 = a.bs2;
     const T* const qp = a.qp;
     T* const op = a.op;
@@ -288,10 +289,12 @@ void la_token_step(const LaTask<T>& a, int64_t t)
     const T* g_row = g_base + t * gs2;
     int64_t i = 0;
     for (; i + L <= Dk; i += L) {
-        v_store(gv + i, v_exp(vload_f32(g_row + i)));
+        const v_f32x8 gate = gs3 == 0 ? v_set1_f32x8(s_load(g_row))
+                                      : vload_f32(g_row + i * gs3);
+        v_store(gv + i, v_exp(gate));
     }
     for (; i < Dk; ++i) {
-        gv[i] = std::exp(s_load(g_row + i));
+        gv[i] = std::exp(s_load(g_row + i * gs3));
     }
     for (i = 0; i < Dk; ++i) {
         kg[i] = kc[i] * gv[i];
@@ -467,7 +470,7 @@ int64_t la_chunk_route(const LaTask<T>& a, const ComputeContext& ctx)
     const float scale = a.scale;
     const int64_t b = a.b, hq0 = a.hq0, j0 = a.j0, j1 = a.j1;
     const int64_t qs0 = a.qs0, qs1 = a.qs1, qs2 = a.qs2;
-    const int64_t ks2 = a.ks2, vs2 = a.vs2, gs2 = a.gs2;
+    const int64_t ks2 = a.ks2, vs2 = a.vs2, gs2 = a.gs2, gs3 = a.gs3;
     const int64_t os0 = a.os0, os1 = a.os1, os2 = a.os2, bs2 = a.bs2;
     const T* const qp = a.qp;
     T* const op = a.op;
@@ -510,11 +513,12 @@ int64_t la_chunk_route(const LaTask<T>& a, const ComputeContext& ctx)
             const float* prev = r > 0 ? c_row - Dk : nullptr;
             int64_t i = 0;
             for (; i + L <= Dk; i += L) {
-                const v_f32x8 v = vload_f32(g_row + i);
+                const v_f32x8 v = gs3 == 0 ? v_set1_f32x8(s_load(g_row))
+                                           : vload_f32(g_row + i * gs3);
                 v_store(c_row + i, prev ? v_add(v, v_load(prev + i)) : v);
             }
             for (; i < Dk; ++i) {
-                c_row[i] = s_load(g_row + i) + (prev ? prev[i] : 0.0f);
+                c_row[i] = s_load(g_row + i * gs3) + (prev ? prev[i] : 0.0f);
             }
             for (i = 0; i < Dk; ++i) {
                 const float a = std::fabs(c_row[i]);
@@ -946,6 +950,7 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
     const int64_t ks0 = K.stride_elems(0), ks1 = K.stride_elems(1), ks2 = K.stride_elems(2);
     const int64_t vs0 = V.stride_elems(0), vs1 = V.stride_elems(1), vs2 = V.stride_elems(2);
     const int64_t gs0 = G.stride_elems(0), gs1 = G.stride_elems(1), gs2 = G.stride_elems(2);
+    const int64_t gs3 = G.shape(3) == 1 ? 0 : G.stride_elems(3);
     const int64_t os0 = O.stride_elems(0), os1 = O.stride_elems(1), os2 = O.stride_elems(2);
     const int64_t ts0 = St.stride_elems(0), ts1 = St.stride_elems(1), ts2 = St.stride_elems(2),
                   ts3 = St.stride_elems(3);
@@ -1082,6 +1087,7 @@ void linear_attention_impl(const LinearAttentionAttributes& attrs, std::span<Ten
         a.ks2 = ks2;
         a.vs2 = vs2;
         a.gs2 = gs2;
+        a.gs3 = gs3;
         a.os0 = os0;
         a.os1 = os1;
         a.os2 = os2;

@@ -413,7 +413,7 @@ __global__ void __launch_bounds__(kThreads) la_wy_panels_kernel(LaPanelsParams p
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int64_t t = t0 + r0 + j;
-            gv[j] = __half2float(gb[t * r.gs2 + tid]);
+            gv[j] = __half2float(gb[t * r.gs2 + tid * r.gs3]);
             qv[j] = __half2float(qb[t * r.qs2 + tid]);
             kv[j] = __half2float(kb[t * r.ks2 + tid]);
         }

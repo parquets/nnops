@@ -147,11 +147,14 @@ Status linear_attention_validate(const LinearAttentionAttributes& attrs,
         return Status::invalid_argument;
     }
 
-    // Gate decays one state row per key channel, so it is per value head and Dk
-    // wide; beta is one scalar per value head and token.
+    // Gate decays one state row per key channel, so it is per value head and
+    // Dk wide; a gate whose last dimension is 1 is a single decay per token
+    // broadcast over all Dk rows (Qwen3.5 / GDN). Beta is one scalar per value
+    // head and token.
     {
         const auto& g = inputs[3];
-        if (g.rank != 4 || g.dims[0] != b || g.dims[1] != hv || g.dims[2] != s || g.dims[3] != dk) {
+        if (g.rank != 4 || g.dims[0] != b || g.dims[1] != hv || g.dims[2] != s ||
+            (g.dims[3] != dk && g.dims[3] != 1)) {
             return Status::invalid_argument;
         }
     }

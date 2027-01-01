@@ -161,8 +161,9 @@ inline bool tc_eligible(const AttnParams<T, KV8>& p)
     } else {
         const int mode = ::nnops::detail::cuda_attn_tc.load(std::memory_order_relaxed);
         const int fast = ::nnops::detail::cuda_attn_blocked.load(std::memory_order_relaxed);
-        return mode != 0 && fast != 0 && p.Dqk <= 192 && (p.Dqk % 32) == 0 &&
-               (p.Dv % 32) == 0 && p.Dv <= 128;
+        return mode != 0 && fast != 0 &&
+               ((p.Dqk <= 192 && (p.Dqk % 32) == 0 && (p.Dv % 32) == 0 && p.Dv <= 128) ||
+                (p.Dqk == 256 && p.Dv == 256));
     }
 }
 
@@ -198,6 +199,26 @@ inline bool launch_tc(const AttnParams<T, false>& p, cudaStream_t stream)
         return static_cast<size_t>(f16::smem_bytes(dqk, dv)) <= budget;
     };
 
+    if (p.Dqk == 256 && p.Dv == 256) {
+        // Qwen3.5 full-attention heads are 256 wide: the register-blocked and
+        // 128-wide value layouts do not hold the whole width, so run it as two
+        // value half-tiles, each a 256 x 128 tensor-core tile writing half the
+        // output columns. Q.K is computed twice, but the tensor-core path is
+        // over an order of magnitude faster than the generic FFMA fallback.
+        if constexpr (std::is_same_v<T, __half>) {
+            if (fits(256, 128)) {
+                AttnParams<T, false> p0 = p;
+                if (!launch_tc_shape<T, 256, 128>(p0, grid, stream)) {
+                    return false;
+                }
+                AttnParams<T, false> p1 = p;
+                p1.v += 128;
+                p1.o += 128;
+                return launch_tc_shape<T, 256, 128>(p1, grid, stream);
+            }
+        }
+        return false;
+    }
     if (p.Dqk == 128 && p.Dv == 128 && fits(128, 128)) {
         return launch_tc_shape<T, 128, 128>(p, grid, stream);
     } else if (p.Dqk == 64 && p.Dv == 64 && fits(64, 64)) {
