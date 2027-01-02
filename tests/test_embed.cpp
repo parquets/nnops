@@ -643,7 +643,7 @@ NNOPS_TEST(embed_block_packed) {
     }
 
     // q4_1: 20 bytes/block, value = d*q + m
-    std::vector<q4_1_block> q41(static_cast<size_t>(V));
+    std::vector<q4_1_block> q41(static_cast<size_t>(V * (D / 32)));
     std::vector<float> ref41(static_cast<size_t>(V * D));
     for (int64_t v = 0; v < V; ++v) {
         for (int64_t b = 0; b < 2; ++b) {
