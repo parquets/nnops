@@ -35,6 +35,8 @@ set(TEST_SOURCES
     test_reduce.cpp
     test_shape_inference.cpp
     test_resize.cpp
+    test_image_preprocess.cpp
+    test_audio_preprocess.cpp
     test_grid_sample.cpp
     test_quant_linear.cpp
     test_concat.cpp
@@ -187,6 +189,7 @@ if(NNOPS_BUILD_BENCHMARKS)
         bench_linear_attention.cpp
         bench_cast.cpp
         bench_aux_ops.cpp
+        bench_media_process.cpp
         bench_deformable_conv2d.cpp
     )
 

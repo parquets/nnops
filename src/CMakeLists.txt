@@ -22,6 +22,8 @@ set(NNOPS_CPU_SOURCES
     ops/embed.cpp
     ops/permute.cpp
     ops/slice.cpp
+    ops/image_preprocess.cpp
+    ops/audio_preprocess.cpp
     ops/unary.cpp
     ops/reduce.cpp
     ops/resize.cpp
@@ -72,6 +74,9 @@ set(NNOPS_CPU_SOURCES
     backend/cpu/unary.cpp
     backend/cpu/reduce.cpp
     backend/cpu/resize.cpp
+    backend/cpu/media_process/image_preprocess.cpp
+    backend/cpu/media_process/audio_resample.cpp
+    backend/cpu/media_process/audio_log_mel.cpp
     backend/cpu/grid_sample.cpp
     backend/cpu/quant_linear.cpp
     backend/cpu/concat.cpp
@@ -200,6 +205,8 @@ if(NNOPS_BUILD_CUDA)
         backend/cuda/reduce.cu
         backend/cuda/argminmax.cu
         backend/cuda/resize.cu
+        backend/cuda/media_process/image_preprocess.cu
+        backend/cuda/media_process/audio_preprocess.cu
         backend/cuda/norm.cu
         backend/cuda/topk.cu
         # The pure-movement family: an index walk with no arithmetic in it, one
