@@ -1,5 +1,5 @@
 /// @file test_eltwise.cpp
-/// @brief Eltwise operator unit tests, CPU backend.
+/// @brief Eltwise operator unit tests, CPU and CUDA backends.
 ///
 /// Desk-checked scalar cases for Add/Sub/Mul/Div/Min/Max/Pow with hand-computed
 /// expectations, then a random-data sweep for Add/Mul/Min/Max/Pow checked

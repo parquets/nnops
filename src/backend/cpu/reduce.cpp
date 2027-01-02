@@ -1,7 +1,8 @@
 /// @file reduce.cpp
 /// @brief SIMD-optimized CPU implementation of the Reduce operator.
 ///
-/// f32 and f16; dense and spatial layouts; one axis or many.
+/// f32 and f16 (and bf16 on aarch64); dense and spatial layouts; one axis or
+/// many.
 /// The reduction is driven by the logical axes; stride_elems() turns them into
 /// physical offsets, so the same axis means the same thing in either layout.
 ///
@@ -14,8 +15,8 @@
 ///   1. axis==rank-1            -> kernel::reduce_process_contiguous_row
 ///   2. inner-contiguous        -> kernel::reduce_process_inner_contiguous_block
 ///   3. general                 -> scalar strided walk over (outer x inner)
-/// Spatial: axis==1 (C) is the contiguous case and runs one row reduction
-/// per spatial position; every other axis walks the strided reduce axis.
+/// Spatial: a unit-stride axis (C, the last axis) runs one row reduction per
+/// spatial position; every other axis walks the strided reduce axis.
 ///
 /// Multi-axis dispatch:
 ///   1. one dense run + no kept dims trailing the run -> row kernel per outer

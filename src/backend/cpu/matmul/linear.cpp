@@ -5,10 +5,10 @@
 /// drives the MatMul kernel instead of duplicating the GEMM:
 ///
 ///   - f32/f16 X and W: MatMul's fp route; the output keeps X's dtype.
-///   - f32/f16 X × q4_1 W: MatMul's block-quant routes — the fused small-M
-///     kernels decode into the accumulator, the packed plan decodes into its
-///     panels — so the weight stays 20 bytes per 32 values. The output keeps
-///     X's dtype.
+///   - f32/f16 X × block-packed (Q4_0/Q4_1/Q8_0) W: MatMul's block-quant
+///     routes — the fused small-M kernels decode into the accumulator, the
+///     packed plan decodes into its panels — so the weight stays in its
+///     32-value block form (18/20/34 bytes). The output keeps X's dtype.
 ///   - u8|s8 X × s8 W:  MatMul's int8 route, with the output dtype taken from
 ///     `attrs.output_dtype` — f32/f16 dequantizes every int32 accumulate with
 ///     X's and W's QuantParams, s32/s8/u8 keeps it integral (requantizing the
@@ -234,9 +234,10 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
     NNOPS_ASSERT(output.data_type() == out_dt);
 
     const bool quant = is_int8_matmul(x_dt, w_dt);
-    // A block-packed weight (q4_1) is self-describing and decodes to X's type
-    // inside MatMul, so it pairs with a float activation only. f32/f16 decode
-    // into the uniform panels; on aarch64 bf16 decodes into the BFMMLA layout.
+    // A block-packed weight (Q4_0/Q4_1/Q8_0) is self-describing and decodes to
+    // X's type inside MatMul, so it pairs with a float activation only.
+    // f32/f16 decode into the uniform panels; on aarch64 bf16 decodes into the
+    // BFMMLA layout.
     const bool block_rhs = is_block_packed_dtype(w_dt) &&
                            (x_dt == DataType::f32 || x_dt == DataType::f16 ||
                             (nnops::detail::bf16_cpu_enabled && x_dt == DataType::bf16));
@@ -293,10 +294,10 @@ Status linear_cpu(const LinearAttributes& attrs, TensorView& output,
     ma.output_dtype = out_dt; // read only on the int8 route
     ma.epilogue = attrs.epilogue;
 
-    // The pre-activation residual folds into the GEMM: every route — fp, q4_1
-    // and int8 — adds the destination's old contents to the product before the
-    // clamp and the activation. An identity epilogue folds either way, since
-    // the two orders then agree.
+    // The pre-activation residual folds into the GEMM: every route — fp,
+    // block-quant and int8 — adds the destination's old contents to the product
+    // before the clamp and the activation. An identity epilogue folds either
+    // way, since the two orders then agree.
     const bool fold =
         attrs.add_to && (attrs.residual_pre_activation || !epilogue_is_active(attrs.epilogue));
     ma.residual_pre_activation = fold;

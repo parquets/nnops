@@ -19,10 +19,9 @@ namespace nnops::backend::cpu {
 /// Tiled matrix multiplication: C = A × B.
 ///
 /// Uses the MatMulPlan and pack/MMA dispatch from matmul_helper. Scratch is
-/// pooled internally (sized by the plan); @p workspace is vestigial.
+/// taken from the ComputeContext (sized by the plan).
 ///
-/// s8×s8 has its own fused int8 path; every other dtype with no fused path
-/// falls back to the reference kernel.
+/// A dtype/route pair with no kernel returns Status::unsupported.
 Status matmul_cpu(const MatMulAttributes& attrs, TensorView& output,
                   std::span<const TensorView> inputs, const ComputeContext& ctx);
 

@@ -2,15 +2,16 @@
 /// @brief SIMD CPU normalization — BatchNorm, LayerNorm, RMSNorm, GroupNorm,
 ///        InstanceNorm, L2Norm — dispatched on NormAttributes::type.
 ///
-/// f32 and f16 share one templated implementation per type, over the SIMD row
-/// kernels in simd_kernel/simd_norm.hpp. LayerNorm / RMSNorm / L2Norm run the
-/// vectorized row path when the normalized axes are the physically contiguous
-/// tail (dense axis == rank-1) and otherwise walk precomputed offsets, so a
-/// logical axis means the same thing in dense and spatial layouts.
-/// BatchNorm walks rows and applies the per-channel factors pixel by pixel in
-/// NHWC/NDHWC; GroupNorm reduces one (sample, group) at a time; InstanceNorm
-/// reduces each (sample, channel) over the spatial axes with the channel lane
-/// vectorized and spatial chunks split across the pool.
+/// f32 and f16 (and bf16 on aarch64) share one templated implementation per
+/// type, over the SIMD row kernels in simd_kernel/simd_norm.hpp. LayerNorm /
+/// RMSNorm / L2Norm run the vectorized row path when the normalized axes are
+/// the physically contiguous tail (dense axis == rank-1) and otherwise walk
+/// precomputed offsets, so a logical axis means the same thing in dense and
+/// spatial layouts. BatchNorm walks rows and applies the per-channel factors
+/// pixel by pixel in NHWC/NDHWC (the non-spatial form splits its flat range
+/// into pool-sized blocks); GroupNorm reduces one (sample, group) at a time;
+/// InstanceNorm reduces each (sample, channel) over the spatial axes with the
+/// channel lane vectorized and spatial chunks split across the pool.
 ///
 /// s8/u8 input is supported for LayerNorm / RMSNorm / L2Norm over the trailing
 /// axis: each integer row is dequantized to f32 by the arch quant.hpp per-row

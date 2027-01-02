@@ -1,9 +1,9 @@
 /// @file softmax.cpp
 /// @brief SIMD-optimized CPU implementation of softmax / log-softmax on NHWC.
 ///
-/// One templated implementation covers f32 and f16; the operator refuses the
-/// packed weight layouts (softmax_validate). Two dispatch paths, chosen by
-/// where the normalization axis sits in memory:
+/// One templated implementation covers f32, f16 and (on aarch64) bf16; the
+/// operator refuses the packed weight layouts (softmax_validate). Two dispatch
+/// paths, chosen by where the normalization axis sits in memory:
 ///   - The axis is the innermost axis of the storage — NHWC's C (or the
 ///     last dim when C == 1) — *and* the view is compact, so every group is
 ///     `D` contiguous elements and the next group is exactly D further on. Each

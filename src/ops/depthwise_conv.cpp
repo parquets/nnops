@@ -7,9 +7,10 @@
 /// prepack. The channel lane also covers the quantized s8/u8 pairs. Spatial
 /// rank follows the input rank (4→2D, 5→3D).
 ///
-/// The CPU kernel folds the residual into the accumulate before the epilogue;
-/// the CUDA kernel adds it after, so the pre-activation order is refused on
-/// CUDA here, in the call, where the backend is known.
+/// Both backends fold a pre-activation residual into the sum before the
+/// epilogue (the CUDA vector kernels read the destination into the sum, the
+/// CPU does the same in its epilogue), so the order is honoured rather than
+/// refused.
 
 #include "nnops/ops/depthwise_conv.hpp"
 #include "dispatch.hpp"

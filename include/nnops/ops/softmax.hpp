@@ -4,7 +4,8 @@
 ///
 /// softmax(x_i) = exp(x_i - max) / sum(exp(x_j - max)); log-softmax subtracts
 /// log(sum) instead. A temperature T divides the max-shifted logits by T
-/// (equivalently softmax(x/T)). f32/f16 input only; NHWC/NDHWC.
+/// (equivalently softmax(x/T)). f32/f16 (bf16 where carried) input only;
+/// Dense and NHWC/NDHWC.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

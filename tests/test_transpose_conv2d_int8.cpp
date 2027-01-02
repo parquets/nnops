@@ -1,5 +1,6 @@
 /// @file test_transpose_conv2d_int8.cpp
-/// @brief Bit-exactness tests for the quantized CPU TransposeConv2D route.
+/// @brief Bit-exactness tests for the quantized TransposeConv2D route (CPU and
+///        CUDA).
 ///
 /// Route matrix: activation u8 / s8 / f16 / f32 (per-tensor QuantParams) ×
 /// weight s8 (per-channel QuantParams) → f32 / f16 / s8 / u8 output, across

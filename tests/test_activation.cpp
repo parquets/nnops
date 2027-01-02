@@ -1,5 +1,5 @@
 /// @file test_activation.cpp
-/// @brief Activation (CPU): f32 activations against closed-form values, the f16
+/// @brief Activation (CPU and CUDA): f32 activations against closed-form values, the f16
 /// path, and the fused dequant → activation → quant route.
 
 #include "nnops/ops/activation.hpp"

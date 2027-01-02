@@ -1902,7 +1902,7 @@ vkCmdPushConstants(cmd, pipeline.layout,
   vkAllocateCommandBuffers
   vkBeginCommandBuffer
 
-  ┌─ 算子 compute() 内部 ────────────────────────────────────┐
+  ┌─ eltwise() 算子函数内部 ─────────────────────────────────┐
   │  选择 SPIR-V (f32 / f16)                                 │
   │  构建 PipelineKey                                        │
   │  VulkanPipelineCache::get_or_create(key)                 │
@@ -2094,7 +2094,7 @@ nnops 测试用的是 `vkQueueWaitIdle`（最粗暴的"等整个队列空"），
 | `maxPushConstantsSize` | 推送常量最大字节数 | 保证 ≥ 128 |
 | `maxDescriptorSetStorageBuffers` | 一个 set 最多多少 SSBO | 常见 8–16 |
 
-这些值从 `VkPhysicalDeviceProperties::limits` 里读。nnops 的 `local_size_x = 256` 在所有支持 Vulkan 的 GPU 上都没问题。
+这些值从 `VkPhysicalDeviceProperties::limits` 里读。nnops 的 `local_size_x = 256` 没有超过常见 GPU 的 1024 上限，但规范只保证 128。
 
 ---
 
@@ -2205,11 +2205,11 @@ gl_GlobalInvocationID = gl_WorkGroupID * gl_WorkGroupSize + gl_LocalInvocationID
 | `VkPipelineLayout` | `VulkanPipeline::layout` | vulkan_common.hpp |
 | `VkDescriptorSetLayout` | `VulkanPipeline::set_layout` | vulkan_common.hpp |
 | `VkShaderModule` | 临时对象，建完管线即销毁 | vulkan_common.cpp |
-| SPIR-V 字节 | `g_<op>_<dtype>_spv[]`（`constexpr` 数组） | `<op>_f32_spv.h` |
+| SPIR-V 字节 | `g_<op>_<dtype>_spv[]`（`constexpr` 数组） | `<op>_<dtype>_spv.h` |
 | 特化常量 | `PipelineKey::spec_op` / `spec_add_to` | vulkan_common.hpp |
 | 推送常量 | `ComputePushConstants{ int32_t total; }` | vulkan_common.hpp |
 | Workgroup 大小 | `kVulkanWorkgroupSize = 256` | vulkan_common.hpp |
-| 管线缓存 | `VulkanPipelineCache::instance()` | vulkan_common.cpp |
+| 管线缓存 | `VulkanPipelineCache::instance()` | vulkan_common.hpp |
 | 一次性录制 | `vulkan_record_dispatch()` | vulkan_common.cpp |
 
 ---
@@ -2238,7 +2238,7 @@ CUDA 的指针只在同一进程的 CUDA runtime 里有效，驱动帮你做地�
 
 ### Q5：可以一条管线同时处理 f32 和 f16 吗？
 
-不行。`float` 和 `half` 是不同的 SPIR-V 类型，需要不同的 shader blob，因此是两条管线。nnops 每个算子有 `<op>_f32` 和 `<op>_f16` 两套 SPIR-V，`PipelineKey::spirv_data` 区分它们。
+不行。`float` 和 `half` 是不同的 SPIR-V 类型，需要不同的 shader blob，因此是两条管线。当前 Vulkan 后端（eltwise/unary）每个算子有 `<op>_f32` 和 `<op>_f16` 两套 SPIR-V，`PipelineKey::spirv_data` 区分它们。
 
 ### Q6：`VkBuffer` 是"一块显存"吗？
 
@@ -2288,7 +2288,7 @@ Vulkan 的很多错误是 UB，不返回错误码。常见原因：
 
 ### Q14：为什么 `local_size_x` 是 256？
 
-256 是 32 和 64 的公倍数，能填满常见的 subgroup/wavefront；同时不超过所有 Vulkan 设备保证的 `maxComputeWorkGroupInvocations`（≥128）。nnops 全项目统一用它，便于计算 group 数。
+256 是 32 和 64 的公倍数，能填满常见的 subgroup/wavefront。Vulkan 规范只保证 `maxComputeWorkGroupInvocations ≥ 128`，256 依赖常见设备实际支持的上限（通常 1024）；nnops 全项目统一用它，便于计算 group 数。
 
 ### Q15：`VkPipelineCache` 和 nnops 的 `VulkanPipelineCache` 是同一个东西吗？
 

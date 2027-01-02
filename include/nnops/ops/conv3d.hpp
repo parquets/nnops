@@ -37,7 +37,7 @@ inline constexpr bool is_quantized_conv3d(DataType weight_dtype) noexcept {
 /// not belong to it.
 enum class Conv3DAlgorithm : uint8_t {
     ImplicitGemm = 0,  ///< Grouped im2col + GEMM (any geometry, raw or packed weight)
-    Depthwise,         ///< groups == OC == IC/G == 1, raw [KD][KH][KW][C] weight
+    Depthwise,         ///< groups == OC and IC/G == 1 (groups > 1), raw [KD][KH][KW][C] weight
 };
 
 /// Attributes describing a 3D convolution.
@@ -69,10 +69,10 @@ struct Conv3DAttributes {
     bool add_to = false;
 
     /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
-    /// the default. `Depthwise` requires groups == OC == IC/G == 1 and the raw
-    /// DHWIO weight, which the channel-lane kernel reads as [KD][KH][KW][C]. A
-    /// weight that does not belong to the named route is refused at validate(),
-    /// never silently rerouted.
+    /// the default. `Depthwise` requires groups == OC and IC/G == 1 (groups > 1)
+    /// and the raw DHWIO weight, which the channel-lane kernel reads as
+    /// [KD][KH][KW][C]. A weight that does not belong to the named route is
+    /// refused at validate(), never silently rerouted.
     Conv3DAlgorithm algorithm = Conv3DAlgorithm::ImplicitGemm;
 
     // ---- quantized route (is_quantized_conv3d(weight): s8 weights) ----------
@@ -88,7 +88,7 @@ struct Conv3DAttributes {
     ///                        converted. With a pre-quantized (u8/s8) activation
     ///                        this value is honoured.
     ///   s8 / u8:             requantize with the output's QuantParams (scale
-    ///                        s_w·s_x/out_scale, round half away from zero,
+    ///                        s_w·s_x/out_scale, round to nearest-even,
     ///                        clamped to the storage range; the product is f32).
     ///                        Honoured for every activation dtype; the bias is
     ///                        then int32 rather than the output dtype.
@@ -126,7 +126,8 @@ Status conv3d(const Conv3DAttributes& attrs, TensorView& out, TensorView input,
               TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
 /// Prepack query: the blob to allocate for this route, or unsupported when the
-/// route has no packed form (Depthwise). Reads metadata only.
+/// route has no packed form (Depthwise, or any non-CPU backend). Reads
+/// metadata only.
 Status conv3d_prepack_weight_desc(const Conv3DAttributes& attrs, const TensorView& weight,
                                   const ComputeContext& ctx, TensorDesc& out);
 

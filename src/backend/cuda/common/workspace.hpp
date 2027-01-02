@@ -7,16 +7,17 @@
 /// their own. Allocation first consults the caller allocator installed through
 /// `ComputeContext::cuda_scratch` (a `CudaScratchAllocator`): that allocator can
 /// own a persistent device arena, which keeps CUDA graph capture free of graph
-/// memory nodes. Without one, allocation prefers the private workspace pool
-/// (cudaMallocFromPoolAsync), falls back to cudaMalloc, and the destructor
-/// releases the block on its stream. During graph capture without a caller
-/// allocator allocation fails instead of recording an allocator node.
+/// memory nodes. Without one, allocation prefers a per-device private workspace
+/// pool (cudaMallocFromPoolAsync), falls back to cudaMallocAsync on the default
+/// pool and then to cudaMalloc, and the destructor releases the block on its
+/// stream. During graph capture without a caller allocator allocation fails
+/// instead of recording an allocator node.
 ///
-/// The split-K and reduction scratch routes want a private pool instead: the
-/// default pool's release threshold is 0, so on WDDM every free hands the pages
-/// back to the OS and the next alloc costs milliseconds (1.45 ms measured per
-/// alloc/free pair against 2 us through this pool). Keeping 128 MiB resident
-/// bounds it without touching the process-wide default pool.
+/// The fallback uses a private pool rather than the default one: the default
+/// pool's release threshold is 0, so on WDDM every free hands the pages back to
+/// the OS and the next alloc costs milliseconds (1.45 ms measured per alloc/free
+/// pair against 2 us through this pool). Keeping 128 MiB resident bounds it
+/// without touching the process-wide default pool.
 
 #include "nnops/core/compute_context.hpp"
 
@@ -29,8 +30,9 @@
 
 namespace nnops::backend::cuda {
 
-/// Release threshold for the private workspace pool. Exposed for tuning and
-/// trimmed by nnops::cuda::trim_workspace_pool().
+/// Release threshold for the private workspace pool. Exposed for tuning;
+/// nnops::cuda::set_workspace_pool_release_threshold() forwards to it and
+/// nnops::cuda::trim_workspace_pool() releases idle pages from each pool.
 inline std::atomic<unsigned long long>& workspace_pool_threshold() {
     static std::atomic<unsigned long long> threshold{128ull << 20};
     return threshold;
@@ -207,8 +209,8 @@ inline cudaMemPool_t workspace_pool() {
 }
 
 /// One stream-ordered workspace block. Context-backed blocks carry the
-/// ComputeContext that must receive the free; fallback blocks are
-/// stream-ordered on the private pool.
+/// ComputeContext that must receive the free; fallback blocks come from the
+/// private pool (stream-ordered, `async`) or plain cudaMalloc.
 struct DeviceWorkspace {
     void* ptr = nullptr;
     bool async = false;

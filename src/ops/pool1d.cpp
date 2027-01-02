@@ -2,10 +2,11 @@
 /// @brief Pool1D operator dispatch — NHWC/NDHWC I/O, output layout follows the
 ///        input's.
 ///
-/// The dtype rules are Pooling's, read off a rank-3 tensor: f32/f16 and the
-/// quantized s8/u8 pairs, whose lane is the channel; adaptive has no quantized
-/// form. auto_pad resolution and the adaptive-all-ones shortcut are the 2D
-/// backend's (backend/cpu/conv/pooling.cpp), which also carries the rank-4 lift.
+/// The dtype rules are Pooling's, read off a rank-3 tensor: f32/f16 (plus bf16
+/// on aarch64) and the quantized s8/u8 pairs, whose lane is the channel;
+/// adaptive has no quantized form. auto_pad resolution and the adaptive-all-ones
+/// shortcut are the 2D backend's (backend/cpu/conv/pooling.cpp), which also
+/// carries the rank-4 lift.
 
 #include "nnops/ops/pool1d.hpp"
 #include "nnops/detail/assert.hpp"

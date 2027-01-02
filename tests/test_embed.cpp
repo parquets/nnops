@@ -10,7 +10,7 @@
 /// An integer weight dequantizes per row (PerToken, or PerChannel on a [V, D]
 /// table, where axis 0 is the vocab entry and so the same axis), with or without
 /// a zero point, and writes f16 directly when asked. Asking means overwriting
-/// desc0.dtype after getOutputTensorDesc, which reports f32 for an integer
+/// desc0.dtype after embed_output_desc, which reports f32 for an integer
 /// weight.
 
 #include "nnops/ops/embed.hpp"

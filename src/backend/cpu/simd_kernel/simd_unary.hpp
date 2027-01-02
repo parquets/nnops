@@ -4,14 +4,15 @@
 ///
 /// Each function walks an m-row × n-column tile with a per-row pitch in
 /// elements for input and output. The API is type-generic via the
-/// v_load_f32/v_store_f32 dispatch, so instantiate it with `float` or `half`
-/// (f16). The vector loop computes in f32 lanes for every float storage type,
-/// widening f16 once on load and narrowing once on store.
+/// v_load_f32/v_store_f32 dispatch, so instantiate it with `float`, `half`
+/// (f16) or `bfloat16` (where the CPU carries it). The vector loop computes in
+/// f32 lanes for every float storage type, widening f16 once on load and
+/// narrowing once on store.
 ///
 /// Every kernel supports `add_to`: true accumulates onto the output
 /// (out[i] += fn(in[i])), false overwrites it (out[i] = fn(in[i])).
 ///
-/// Ops without vector primitives (the inverse trig/hyperbolic family, Erf,
+/// Ops without vector primitives (the inverse trig/hyperbolic family, Erfc,
 /// Expm1, Log1p) run through the scalar-only loop; Erf has its own f32-lane
 /// kernel below. Floor/Ceil/Trunc/Sign/Round vectorize through the generic
 /// SIMD ops (v_floor, v_ceil, v_trunc, compare+select, v_round_away).

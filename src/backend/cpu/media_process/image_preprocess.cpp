@@ -674,7 +674,7 @@ Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
         AxisMap ymap{ytaps.data(), out_h};
         const bool nchw = attrs.output_layout == TensorLayout::Dense;
         if (nchw) {
-            // NCHW output matches the internal [3][H][W] planar layout: write
+            // NCHW output matches the internal [C][H][W] planar layout: write
             // the vertical blend directly into the output tensor (f32/f16,
             // optional R/B swap), no scratch tensor or copy.
             ScratchPtr scratch(ctx, hrow_bytes + 64);
@@ -710,7 +710,7 @@ Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
             return Status::ok;
         }
         // NHWC output: blend rows into a small row buffer and write interleaved
-        // [1,H,W,3] directly (f32/f16, optional R/B swap), no planar scratch.
+        // [1,H,W,C] directly (f32/f16, optional R/B swap), no planar scratch.
         const size_t nhwc_scratch_bytes =
             static_cast<size_t>(slots * 3 * channels * out_w) * sizeof(float) + 64;
         ScratchPtr scratch(ctx, nhwc_scratch_bytes);

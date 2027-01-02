@@ -4,8 +4,9 @@
 ///
 /// NEON (ASIMD) is mandatory on AArch64; there is no 256-bit register, so
 /// v_f32x8 is emulated as two float32x4_t halves driven together. v_f16x8 is
-/// native, but its transcendentals widen to f32, run the Cephes polynomials in
-/// neon_mathfunc.hpp, and narrow back -- fp16 cannot carry the polynomial.
+/// native; its transcendentals widen to f32, run the Cephes polynomials in
+/// neon_mathfunc.hpp, and narrow back — except v_exp, which stays in the f16
+/// lanes (native range reduction, cubic polynomial and exponent splice).
 ///
 /// Numerical contract: the f32 v_div and v_sqrt are the correctly-rounded
 /// AArch64 FDIV/FSQRT, so they match the scalar reference and IEEE-754
@@ -478,9 +479,10 @@ inline float v_reduce_min(const v_f16x8& a) {
     return static_cast<float>(vget_lane_f16(min4, 0));
 }
 
-/// Native f16 exp: range reduction by ln2 with a baked-in magic bias, a degree-2
-/// polynomial, and the 2^n scale assembled by shifting the biased exponent into
-/// the f16 exponent field. Everything stays in the eight f16 lanes; widening to
+/// Native f16 exp: range reduction by ln2 with a baked-in magic bias, a cubic
+/// polynomial (1 + t + t²/2 + t³/6), and the 2^n scale assembled by shifting
+/// the biased exponent into the f16 exponent field. Everything stays in the
+/// eight f16 lanes; widening to
 /// f32 doubles the instruction count for no precision the output can hold.
 /// Denormal results (x < -0x1.368p+3) flush to zero, as the f16 exp kernels do.
 inline v_f16x8 v_exp(const v_f16x8& a) {
@@ -761,10 +763,11 @@ inline v_i32x8 v_zero_i32x8() {
     const int32x4_t z = vdupq_n_s32(0);
     return v_i32x8{z, z};
 }
-// SDOT is signed x signed (baseline FEAT_DotProd). The weight operand bytes
-// are non-negative in every caller (Q4 quants 0..15, Q6 values 0..63, all
-// below 128), so reinterpreting them as signed is the same numeric product as
-// an unsigned x signed dot and avoids the FEAT_I8MM-only USDOT instruction.
+// SDOT is signed x signed (FEAT_DotProd; the portable loop below is the
+// fallback). The u8 operand is the weight quants in the active callers (Q4
+// values 0..15, below 128), so reinterpreting them as signed is the same
+// numeric product as an unsigned x signed dot and avoids the FEAT_I8MM-only
+// USDOT instruction.
 inline v_i32x8 v_dpbusd(const v_i32x8& acc, const v_u8x32& a, const v_s8x32& b) {
 #if defined(__ARM_FEATURE_DOTPROD)
     return v_i32x8{vdotq_s32(acc.lo, vreinterpretq_s8_u8(a.lo), b.lo),

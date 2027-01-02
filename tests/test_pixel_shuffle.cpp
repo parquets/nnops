@@ -1,5 +1,5 @@
 /// @file test_pixel_shuffle.cpp
-/// @brief SpaceToDepth / PixelShuffle on the CPU backend.
+/// @brief SpaceToDepth / PixelShuffle on the CPU and CUDA backends.
 ///
 /// Hand cases pin the channel order of both directions and of the CRD / DCR
 /// PixelShuffle modes; the random round-trip checks that SpaceToDepth(b)

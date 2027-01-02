@@ -211,21 +211,23 @@ struct AttentionPlan {
     size_t workspace_size = 0; ///< scratch bytes (0 → no tiled route)
 };
 
-/// Resolve tile sizes + scratch bytes for f32/f16 (tiles and element size
-/// follow the dtype). Any other dtype, or a Q/K/V dtype mismatch, returns a
-/// zeroed plan (workspace_size 0). @p num_threads and @p use_thread_slots
-/// bound the per-thread scratch slot count; @p outputs is unused.
+/// Resolve tile sizes + scratch bytes for f32/f16 (and bf16 where the CPU
+/// carries it; tiles and element size follow the dtype). Any other dtype, or a
+/// Q/K/V dtype mismatch, returns a zeroed plan (workspace_size 0).
+/// @p num_threads and @p use_thread_slots bound the per-thread scratch slot
+/// count; @p outputs is unused.
 AttentionPlan get_attention_plan(const AttentionConfig& cfg, std::span<const TensorDesc> inputs,
                                  std::span<const TensorDesc> outputs, int num_threads = 1,
                                  bool use_thread_slots = false);
 
-/// Tiled attention kernel (f32 / f16), routed standard, flash or decode by the
-/// plan. Inputs are laid out by the operator front-end and addressed through
-/// the cfg slots. outputs[0] is the attention output; K/V are read-only, so a
-/// cache written by the caller is never modified here. Scratch comes from
-/// @p ctx, sized by get_attention_plan; @p workspace is unused. Returns
-/// Status::unsupported unless Q, the output, the optional mask and the gate
-/// share one f32 or f16 dtype; a named cfg.output_gate whose slot is not
+/// Tiled attention kernel (f32 / f16, plus bf16 where carried), routed
+/// standard, flash or decode by the plan. Inputs are laid out by the operator
+/// front-end and addressed through the cfg slots. outputs[0] is the attention
+/// output; K/V are read-only, so a cache written by the caller is never
+/// modified here. Scratch comes from @p ctx, sized by get_attention_plan;
+/// @p workspace is unused. Returns Status::unsupported unless Q, the output,
+/// the optional mask and the gate share one f32/f16 (or bf16) dtype; an int8
+/// cache pairs with f32/f16 only. A named cfg.output_gate whose slot is not
 /// exactly the output's geometry returns Status::invalid_argument.
 Status attention_cpu(const AttentionConfig& cfg, std::span<TensorView> outputs,
                      std::span<const TensorView> inputs, const ComputeContext& ctx);

@@ -30,8 +30,9 @@
 ///
 /// Precomputed cos/sin tables: inputs [3]/[4] carry a [S, rotary_dim/2] pair
 /// that replaces the angle computation outright — every table row is used
-/// as-is, in row order, so position_offset, base, mRoPE sections and the
-/// scaling types are all ignored. This is the route for models whose rotary
+/// as-is, in row order, so position_offset, position_ids, base, mRoPE sections
+/// and the scaling types are all ignored. This is the route for models whose
+/// rotary
 /// embedding does not fit the formulas above: the axial 2D vision RoPE of
 /// Qwen2-VL (and MiniCPM-V's mRoPE), TMRoPE, and any table built by the
 /// caller's own frequency schedule. Both tables are required together, and
@@ -46,8 +47,8 @@
 ///   YaRN     NTK-by-parts: high-frequency pairs keep the original angle,
 ///            low-frequency pairs are interpolated, the ramp between
 ///            yarn_beta_fast and yarn_beta_slow deciding where, and cos/sin
-///            carry a magnitude of 1 + 0.1*ln(scaling_factor) (or the explicit
-///            attention_factor).
+///            carry a magnitude of 1 + 0.1*ln(scaling_factor) when the factor
+///            grows the context (or the explicit attention_factor).
 ///   Llama3   wavelength bands: pairs whose wavelength stays under
 ///            original_max_position / high_freq_factor keep the original
 ///            angle, pairs beyond / low_freq_factor are scaled by the factor,
@@ -65,7 +66,7 @@
 namespace nnops {
 
 enum class RoPEScalingType : uint8_t {
-    None = 0,     ///< theta = pos / base^(2*i/head_dim)
+    None = 0,     ///< theta = pos / base^(2*i/rotary_dim)
     Linear = 1,   ///< inverse frequencies divided by the factor
     Dynamic = 2,  ///< NTK: base grows past original_max_position
     YaRN = 3,     ///< NTK-by-parts interpolation + attention magnitude
@@ -120,7 +121,8 @@ struct RoPEAttributes {
     float yarn_beta_fast = 32.0f;
     float yarn_beta_slow = 1.0f;
 
-    /// YaRN cos/sin magnitude; 0 derives it as 1 + 0.1*ln(scaling_factor).
+    /// YaRN cos/sin magnitude; 0 derives it as 1 + 0.1*ln(scaling_factor) when
+    /// scaling_factor > 1, else 1.
     float attention_factor = 0.0f;
 
     /// Llama3 band bounds as divisors of original_max_position; the paper's

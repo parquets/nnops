@@ -3,8 +3,8 @@
 /// @brief Permute operator — dimension reordering (transpose).
 ///
 /// Equivalent to `np.transpose()` / `torch.permute()`, with
-/// output.shape[i] = input.shape[perm[i]]. Dense layout only; packed layouts
-/// must be dense.
+/// output.shape[i] = input.shape[perm[i]]. Dense layout only; packed weight
+/// tags are rejected.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

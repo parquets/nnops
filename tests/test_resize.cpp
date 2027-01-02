@@ -1,8 +1,10 @@
 /// @file test_resize.cpp
 /// @brief Tests for the Resize (interpolation) operator on NHWC/NDHWC tensors.
 ///
-/// All tests go through the free function: dense in -> NHWC view -> resize ->
-/// dense copy -> compare with the scalar reference, which reads dense order.
+/// The CPU tests go through the free function: dense in -> NHWC view -> resize
+/// -> dense copy -> compare with the scalar reference, which reads dense order.
+/// The CUDA cases at the end compare against the CPU route on the same NHWC
+/// tensors.
 
 #include "nnops/ops/resize.hpp"
 #include "common/test_harness.hpp"

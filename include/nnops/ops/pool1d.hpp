@@ -7,8 +7,9 @@
 /// the caller's pitch and layout, so the window walk, the auto-pad resolution
 /// and the strip split are the 2D ones.
 ///
-/// The output's layout follows the input's (NWC). f32/f16 and the quantized
-/// s8/u8 pairs are supported; the lane is the channel.
+/// The output's layout follows the input's (NWC). f32/f16 (and bf16 where
+/// carried) and the quantized s8/u8 pairs are supported (adaptive pooling is
+/// float-only); the lane is the channel.
 ///
 /// global pools the whole signal to [N, 1, C]. Adaptive (`output_size > 0`)
 /// walks PyTorch's floor/ceil windows over the L axis, splitting over output

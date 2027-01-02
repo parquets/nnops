@@ -10,8 +10,9 @@
 /// resolving the output size when the stride does not:
 ///   OD = (ID - 1)·SD - 2·PD + DD·(KD - 1) + output_padding[0] + 1.
 ///
-/// Data types: f32/f16. The floating-point route only, like Conv3D — there is no
-/// quantized 3-D route, and the operator is refused on any other layout or dtype.
+/// Data types: f32/f16 (bf16 on AArch64 CPU builds; CUDA accepts f32/f16 only).
+/// The floating-point route only — there is no quantized 3-D transposed route —
+/// and the operator is refused on any other layout or dtype.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

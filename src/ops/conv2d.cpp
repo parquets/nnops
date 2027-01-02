@@ -3,7 +3,8 @@
 ///        the two prepacked weight products.
 ///
 /// validate() makes the weight order pair with the activation: an NHWC
-/// activation takes HWIO, PackedHWIO, PackedHWIOSme or PackedWinoWeightLast.
+/// activation takes HWIO, PackedHWIO, PackedHWIOSme, PackedHWIOCuda or
+/// PackedWinoWeightLast.
 /// The named route then decides: ImplicitGemm accepts a raw or panel-packed
 /// weight, Winograd requires the U blob, Depthwise requires the raw
 /// [KH][KW][1][OC] weight. A weight that does not belong to the named route is

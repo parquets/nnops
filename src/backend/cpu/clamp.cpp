@@ -1,9 +1,9 @@
 /// @file clamp.cpp
 /// @brief SIMD-optimized CPU implementation of element-wise Clamp.
 ///
-/// Supports both f32 and f16 via a single templated implementation.
-/// Processing is tiled in groups of TILE_M rows and dispatched via
-/// ComputeContext::cpu.run.
+/// Supports f32, f16 and (on aarch64) bf16 via a single templated
+/// implementation. Processing is tiled by the shared row×column grid in
+/// common/elementwise.hpp and dispatched via ComputeContext::cpu.run.
 ///
 /// Core operation: v_max(v_min(x, max_val), min_val) — 2 SIMD instructions.
 

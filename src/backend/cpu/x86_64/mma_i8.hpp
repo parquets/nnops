@@ -837,7 +837,7 @@ inline constexpr auto mma_direct_fns_i8 =
 //
 // The same accumulators written as the destination's bytes instead of int32:
 //
-//   out = sat(round_away((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
+//   out = sat(round_even((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
 //
 // One call covers the whole K, so no int32 tile reaches memory. The math is
 // int8_epilogue_row_quant's x86 path verbatim — clamp the float to the

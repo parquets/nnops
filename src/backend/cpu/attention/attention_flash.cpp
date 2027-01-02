@@ -20,8 +20,9 @@
 /// query block stops its KV stream at the block's causal limit, so prefill never
 /// walks the masked upper triangle.
 ///
-/// Both GEMMs drive tile_mma_direct with a packed B. The first k-block of the
-/// whole task runs zero_mode, which is what lets o_acc skip a pre-zeroing pass.
+/// On the NEON fp route both GEMMs drive tile_mma_direct with a packed B. The
+/// first k-block of the whole task runs zero_mode, which is what lets o_acc skip
+/// a pre-zeroing pass.
 ///
 /// On an SME machine a dense f32/f16 run takes the ZA engine instead: both
 /// GEMMs go through tile_pack_*_sme + tile_mma_pack_sme. The query block is

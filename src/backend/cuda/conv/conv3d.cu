@@ -7,8 +7,10 @@
 /// its OC axis is contiguous. Both are walked through their strides anyway, so
 /// a padded weight reads correctly.
 ///
-/// What is refused: the quantized family (a prepacked DHWIO blob is the CPU's),
-/// and any dtype the kernel has no instantiation for.
+/// The quantized family has its own int8 tile here (raw s8 DHWIO weight only),
+/// and its prepacked blob is refused — that is the CPU im2col route's. The
+/// float route takes f32, f16 and bf16; any dtype without an instantiation is
+/// unsupported.
 
 #include "conv3d_common.cuh"
 #include "conv_i8_common.cuh"

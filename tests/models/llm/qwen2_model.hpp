@@ -18,8 +18,10 @@
 /// Two things are deliberately outside the operator set: the q8 quantization
 /// of the cache rows (the cache is a plain dense buffer the caller owns, and
 /// the operator reads it as an s8 tensor with f32 scales) and the swiglu
-/// multiply, which is Eltwise(Mul) because Linear's fused gated form accepts
-/// only matching fp operands, not a q4_1 weight. Everything else is an op.
+/// multiply, which is Eltwise(Mul) because the checkpoint keeps gate and up as
+/// two separate q4_1 matrices where Linear's fused gated form expects one
+/// [2N, K] weight (and a q4_1 weight there only with an f16 activation).
+/// Everything else is an op.
 ///
 /// The KV cache is continuous: one [H_kv, capacity, D] plane per layer, back to
 /// back, with a [H_kv, capacity] f32 scale plane beside it. There is no block
@@ -129,8 +131,9 @@ struct LayerWeights {
 };
 
 /// The whole fake checkpoint: q4_1 projections and a q4_1 embedding table,
-/// which the lookup decodes a row at a time (Embed itself has no q4_1 form).
-/// Only the norm weights and the q/k/v biases stay dense.
+/// which the lookup decodes a row at a time into the activation dtype (Embed's
+/// block-packed form writes f16 only, so an f32 activation cannot come from
+/// it). Only the norm weights and the q/k/v biases stay dense.
 struct Qwen2Weights {
     Qwen2Config cfg;
     DataType act_dtype = DataType::f32;

@@ -67,8 +67,9 @@ Status conv1d_validate(const Conv1DAttributes& attrs, const TensorDesc& input,
 
     // input, weight [, bias]
     NNOPS_TRY(detail::check_counts(inputs.size(), outputs.size(), 2, 3, 1));
-    // Rank 3 exactly: the lift reads shape(2) as the signal and fabricates the
-    // fourth axis, so anything else would be silently misdescribed.
+    // Rank 3 exactly: the lift reads shape(1) as the signal ([N, L, C]) and
+    // fabricates the height axis, so anything else would be silently
+    // misdescribed.
     NNOPS_TRY(detail::check_rank(inputs[0].rank, 3, 3));
     NNOPS_TRY(detail::check_rank(outputs[0].rank, 3, 3));
     NNOPS_TRY(detail::check_rank(inputs[1].rank, 3, 3));

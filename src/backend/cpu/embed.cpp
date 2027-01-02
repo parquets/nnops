@@ -1,6 +1,6 @@
 /// @file embed.cpp
 /// @brief CPU embedding lookup — a row copy for fp weights, per-row dequant for
-/// int8/uint8.
+/// int8/uint8, and a per-block decode for block-packed weights.
 ///
 /// output row i is weight[indices[i]], with s32 or s64 indices clamped to
 /// [0, V-1]; the indices are the parallel axis, run through ctx.cpu.run.
@@ -8,10 +8,12 @@
 /// An s8/u8 weight dequantizes per row: out[j] = (w[idx,j] - zp[idx]) * scale[idx],
 /// via the arch kernels (`quant_kernel::dequantization<T>` in x86_64/quant.hpp /
 /// aarch64/quant.hpp); the f16 output overload writes f16 in one pass, with no
-/// f32 staging buffer. Quantization must be per-row — PerToken does this
-/// directly, and PerChannel on the [V, dim] weight quantizes along axis 0 (the
-/// vocab entry), so it is the same thing. Per-tensor and block granularities
-/// are rejected.
+/// f32 staging buffer. A bf16 output stages f32 chunks because the arch kernel
+/// has f32/f16 stores only. A block-packed (Q4_0/Q4_1/Q8_0) weight decodes its
+/// selected row block by block through q4_unpack_block. Quantization must be
+/// per-row — PerToken does this directly, and PerChannel on the [V, dim] weight
+/// quantizes along axis 0 (the vocab entry), so it is the same thing.
+/// Per-tensor and block granularities are rejected.
 
 #include "nnops/ops/embed.hpp"
 #include "nnops/detail/assert.hpp"

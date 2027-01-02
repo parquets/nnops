@@ -9,10 +9,10 @@
 ///
 /// Routes are explicit. ImplicitGemm is the grouped im2col + GEMM path and
 /// handles any geometry, with a raw or packed weight. Depthwise is the
-/// groups == OC == IC/G case: the channel-lane kernel reads the raw weight as
-/// [KD][KH][KW][C] — the DHWIO order with the singleton axis dropped — so the
-/// hand-over converts nothing. A weight that does not belong to the named route
-/// is refused by conv3d_validate(), never silently rerouted.
+/// groups == OC with IC/G == 1 case: the channel-lane kernel reads the raw
+/// weight as [KD][KH][KW][C] — the DHWIO order with the singleton axis dropped
+/// — so the hand-over converts nothing. A weight that does not belong to the
+/// named route is refused by conv3d_validate(), never silently rerouted.
 
 #include "nnops/ops/conv3d.hpp"
 #include "dispatch.hpp"

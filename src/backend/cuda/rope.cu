@@ -309,10 +309,11 @@ struct RopePairEntry {
     std::vector<float4> host_pairs;
 };
 
-/// One persistent host pair table per distinct attribute set. The entry is
-/// kept for the process (the tables are tiny) because a CUDA graph captures
-/// the H2D copy from this buffer: two layer types in the same graph (Gemma 4
-/// sliding vs full RoPE) must not overwrite each other's upload source.
+/// One persistent host pair table per distinct attribute set on the calling
+/// thread. The entry is kept for the thread's lifetime (the tables are tiny)
+/// because a CUDA graph captures the H2D copy from this buffer: two layer types
+/// in the same graph (Gemma 4 sliding vs full RoPE) must not overwrite each
+/// other's upload source.
 inline const std::vector<float4>& rope_host_pairs(const RoPEAttributes& attrs, int64_t rotary_dim,
                                                   int64_t seq_len, int64_t half, int64_t max_start)
 {

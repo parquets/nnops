@@ -1,6 +1,7 @@
 #pragma once
 /// @file lstm.hpp
-/// @brief LSTM operator (ONNX LSTM): f32 or f16, with an optional cell output.
+/// @brief LSTM operator (ONNX LSTM): f32, f16 or bf16 where the backend carries
+///        it, with an optional cell output.
 ///
 ///   i_t = f(clip(X_t Wi^T + H_{t-1} Ri^T + Wbi + Rbi))
 ///   o_t = f(clip(X_t Wo^T + H_{t-1} Ro^T + Wbo + Rbo))

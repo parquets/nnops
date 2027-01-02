@@ -1285,7 +1285,7 @@ template <class S, class Elem, bool TRANS>
 inline Status c3_launch_h(const C3Params& p, dim3 grid, cudaStream_t stream)
 {
     // The wide tile's panels plus its row table pass the 48 KB a block may take
-    // without asking, so the opt-in runs once per instantiation.
+    // without asking; the opt-in is cached per (kernel, device).
     constexpr int smem = S::kSmemBytes;
     auto kernel = conv3d_kernel_h<S, Elem, TRANS>;
     (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));

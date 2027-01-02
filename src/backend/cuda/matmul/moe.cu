@@ -15,12 +15,13 @@
 ///
 /// Everything stays on the device; the only host-side knowledge the calls need
 /// is `n tiles x experts`, both known from the shapes. Phase A is one grouped
-/// kernel launch per product: `blockIdx.y` names the expert, `blockIdx.x` the n
-/// tile, and the block walks that expert's m tiles from a per-expert entry
-/// (matmul_dense_host.hpp's GemmGroupEntry) that a small kernel builds after
-/// the route counts are known. The alternative — a host loop over experts —
-/// needs the counts on the host, and that D2H copy would both serialize the
-/// pipeline and make the call un-capturable in a CUDA graph.
+/// kernel launch per product: `blockIdx.x` is a flat (expert, m-tile) index
+/// into the per-expert prefix (moe_plan.cuh) that a small kernel builds after
+/// the route counts are known, `blockIdx.y` the n tile, and each block computes
+/// one tile from its expert's entry (matmul_dense_host.hpp's GemmGroupEntry).
+/// The alternative — a host loop over experts — needs the counts on the host,
+/// and that D2H copy would both serialize the pipeline and make the call
+/// un-capturable in a CUDA graph.
 ///
 /// The routing itself: one kernel scores and selects (one block per token, the
 /// row in shared memory), a prefix sum over the expert counts turns them into

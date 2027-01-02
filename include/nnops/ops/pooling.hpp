@@ -2,10 +2,11 @@
 /// @file pooling.hpp
 /// @brief Pooling operator — 2D/3D spatial pooling over NHWC/NDHWC.
 ///
-/// The output's layout follows the input's (NHWC/NDHWC). f32/f16 and the
-/// quantized s8/u8 pairs are supported; the kernel lanes the channel. Per-axis
-/// arrays are [D, H, W]; a rank-4 (2D) input reads only the H/W entries, a
-/// rank-5 (3D) input all three.
+/// The output's layout follows the input's (NHWC/NDHWC). f32/f16 (and bf16
+/// where carried) and the quantized s8/u8 pairs are supported; adaptive
+/// pooling is float-only; the kernel lanes the channel. Per-axis arrays are
+/// [D, H, W]; a rank-4 (2D) input reads only the H/W entries, a rank-5 (3D)
+/// input all three.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

@@ -1,10 +1,11 @@
 /// @file scatter.cpp
 /// @brief CPU ScatterElements / ScatterND — copy data, then write the updates.
 ///
-/// The output starts as a copy of data (a logical walk, so pitch and layout are
-/// carried by the strides), then every index tuple writes its element or slice.
-/// The index range is checked before the walk for the same reason as Gather:
-/// the parallel body cannot fail mid-stream.
+/// The output starts as a copy of data — one chunked memcpy when both are
+/// dense, otherwise a logical walk so pitch and layout are carried by the
+/// strides — then every index tuple writes its element or slice (a contiguous
+/// slice is one memcpy). The index range is checked before the walk for the
+/// same reason as Gather: the parallel body cannot fail mid-stream.
 
 #include "nnops/ops/scatter.hpp"
 #include "nnops/detail/assert.hpp"

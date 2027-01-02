@@ -175,9 +175,9 @@ bool config_ok(const Qwen2Config& c)
 }
 
 /// Gather q4_1 embedding rows and decode them into the activation dtype.
-/// Embed has no q4_1 form (its weight is f32/f16/s8/u8), so the lookup decodes
-/// one 32-value block at a time — the same bytes the lm_head GEMM reads when
-/// the table is tied.
+/// Embed's block-packed form writes f16 only, so an f32 activation cannot come
+/// from the operator; the lookup decodes one 32-value block at a time — the
+/// same bytes the lm_head GEMM reads when the table is tied.
 void embed_rows(const Q4Matrix& table, std::span<const int64_t> tokens, void* dst, DataType dt)
 {
     float values[q4_1_block_elems];

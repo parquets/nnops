@@ -2,11 +2,11 @@
 /// @brief Naive CPU reference for depthwise transposed 2D convolution
 ///        (dense order).
 ///
-/// The correctness baseline for both the dense-order and the NHWC
-/// kernels: plain nested loops over (batch, channel, output pixel, tap), one
-/// task per (batch, channel) pair. The NHWC tests feed the same values
-/// in the other order and compare after converting the result back, so this
-/// file only ever reads the dense [C, 1, KH, KW] filter.
+/// The correctness baseline for the NHWC kernel: plain nested loops over
+/// (batch, channel, output pixel, tap), one task per (batch, channel) pair.
+/// The tests feed the same values in the other order and compare after
+/// converting the result back, so this file only ever reads the dense
+/// [C, 1, KH, KW] filter.
 ///
 /// The gather form matches the kernel's indexing exactly: output (oh, ow) reads
 /// input (ih, iw) where oh + PH - kh·DH == ih·SH, so no output is ever visited

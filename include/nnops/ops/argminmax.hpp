@@ -4,7 +4,7 @@
 ///
 /// Returns the index as int64, with optional keepdims. The walk reads the axis
 /// stride and the strides of the dims around it, so any layout works — dense,
-/// NHWC/NDHWC, or a padded pitch. f32 and f16.
+/// NHWC/NDHWC, or a padded pitch. f32/f16 (and bf16 where carried).
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

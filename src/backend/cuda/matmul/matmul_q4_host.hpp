@@ -3,10 +3,10 @@
 ///        llama.cpp block-packed weight (plain C++, so a host translation unit
 ///        such as a benchmark can reach it).
 ///
-/// The kernel itself is nvcc-only (see matmul_q4_kernel.cuh); this interface is
-/// what matmul_q4.cu implements. Everything but the weight's own geometry is
-/// the dense 16-bit call: the batch axes, the epilogue and the split-K planes
-/// are the same fields, because the kernel is the same tile.
+/// The kernels are nvcc-only (matmul_q4.cu and matmul_q4_kernel.cuh); this
+/// interface is what matmul_q4.cu implements. Everything but the weight's own
+/// geometry is the dense 16-bit call: the batch axes, the epilogue and the
+/// split-K planes are the same fields on every route.
 
 #pragma once
 
@@ -27,13 +27,14 @@ struct Q4Call {
     int fmt = 0;
 };
 
-/// Launch the w4a16 kernel; false when the call is outside its pose (row or k
-/// extent not positive, or an element type that is not 16-bit).
+/// Launch the w4a16 kernel; false when the call is outside its pose (an extent
+/// not positive, or a format that is not block-packed).
 bool q4_dense_call(const Q4Call& call, cudaStream_t stream);
 
 /// One launch for a whole MoE stage over block-packed experts. The same
 /// group contract as the dense grouped entries: one device-side entry per
-/// expert, `experts` its length, and `call.gemm.m` the rows bound.
+/// expert, `experts` its length, and `call.gemm.m` the rows bound; f16 only (a
+/// bf16 call is declined).
 bool q4_grouped_call(const Q4Call& call, const GemmGroupEntry* group, int experts,
                      const int32_t* off, int32_t* mt_off, cudaStream_t stream);
 

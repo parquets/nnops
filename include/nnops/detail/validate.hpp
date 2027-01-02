@@ -145,8 +145,8 @@ inline bool desc_rows_compact(const TensorDesc& d) noexcept
 
 /// True for the element types that have a whole-element storage unit, i.e. the
 /// set the data-movement kernels instantiate (`for_each_data_type` on the CPU).
-/// The packed formats (f8, s4/u4, q4_1) have no per-element copy and are
-/// rejected by the operators that move elements.
+/// The packed formats (f8, s4/u4, the block-packed types) have no per-element
+/// copy and are rejected by the operators that move elements.
 constexpr bool is_movement_dtype(DataType d) noexcept
 {
     return d == DataType::f32 || d == DataType::f16 || d == DataType::bf16 ||

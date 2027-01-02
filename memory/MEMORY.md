@@ -1,10 +1,10 @@
 - [Project Architecture](project-architecture.md) — overall design, directory structure, key decisions
-- [SIMD Infrastructure](simd-infrastructure.md) — cross-platform SIMD abstraction layer (SSE, AVX2, NEON, scalar)
-- [GEMM Micro-Kernels](gemm-micro-kernels.md) — transpose, pack, and MMA primitives for aarch64 (NEON) and x86_64 (AVX2/FMA/F16C)
-- [Operators](operators.md) — all implemented operators, attributes, shapes, implementation patterns
+- [SIMD Infrastructure](simd-infrastructure.md) — cross-platform SIMD abstraction (f32/f16/s8/u8 + bf16, CPU feature detection)
+- [GEMM Micro-Kernels](gemm-micro-kernels.md) — pack/MMA tiles for aarch64 (NEON/BFMMLA/SDOT/SMMLA/SME) and x86_64 (AVX2/FMA/F16C/VNNI/qblock)
+- [Operators](operators.md) — implemented operator families, attributes, shapes, implementation patterns
 - [Reference Projects](reference-projects.md) — patterns adopted from onnxruntime, TensorRT, ComputeLibrary, OpenCV, nn_compute
-- [Test Infrastructure](test-infrastructure.md) — test harness, random data generation, benchmarks
-- [x86 CPU Assumptions](x86-cpu-assumptions.md) — x86_64 baseline ISA (F16C, SSE4.1, AVX2, FMA3 all guaranteed)
+- [Test Infrastructure](test-infrastructure.md) — test harness, references, models, benchmarks
+- [x86 CPU Assumptions](x86-cpu-assumptions.md) — x86_64 baseline ISA (SSE4.1, AVX2, FMA3, F16C, AVX-VNNI guaranteed)
 - [CUDA Infrastructure](cuda-infrastructure.md) — CUDA backend architecture, kernel patterns, build integration, operator coverage
-- [Pitch Design](pitch-design.md) — pitch-based row stride model replacing multi-dimensional strides (2026-07-22)
+- [Pitch Design](pitch-design.md) — pitch-based row stride model replacing multi-dimensional strides
 - [Hexagon Backend](hexagon-backend.md) — Hexagon DSP backend: host FastRPC/dspqueue session + DSP HVX skel, build, wire protocol

@@ -1,6 +1,6 @@
 /// @file test_flatten.cpp
-/// @brief Flatten tests — every accepted layout unpacks to dense contiguous
-/// Channel-first data of the input's logical rank and dtype.
+/// @brief Flatten tests — every accepted layout unpacks to dense row-major data
+/// in the input's logical rank and dtype.
 ///
 /// Coverage: an already-dense input (the memcpy identity path), NHWC with a
 /// partial / full / single channel plane and several batches, NDHWC for the 3D

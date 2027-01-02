@@ -5,16 +5,16 @@
 ///
 /// Deliberately separate from activation.hpp (ActivationType /
 /// ActivationAttributes): the standalone Activation operator stays free of a
-/// "None" sentinel, and future epilogue types (quantize/dequantize, clamp) have
-/// a home without polluting the activation concept. The Epilogue struct lives
-/// here so operator headers can embed it; apply_epilogue() (scalar and SIMD) is
-/// implemented in src/backend/cpu/simd_kernel/simd_epilogue.hpp.
+/// "None" sentinel, and the epilogue-only stages (quantize/dequantize, clamp)
+/// have a home without polluting the activation concept. The Epilogue struct
+/// lives here so operator headers can embed it; apply_epilogue() (scalar and
+/// SIMD) is implemented in src/backend/cpu/simd_kernel/simd_epilogue.hpp.
 ///
 /// Every live epilogue is stateless and applied per element as
 /// `activate(clamp(x, min_clip, max_clip))`: the clip bounds belong to the
 /// epilogue contract, for every operator, not just MatMul. The quantization
-/// fields below are the per-channel Dequantize/Requantize stage and are not
-/// live yet.
+/// fields below are the per-channel Requantize/Dequantize stage, applied after
+/// the activation; the QDQ round trip runs before the clip.
 
 #include <algorithm>
 #include <cmath>
@@ -89,8 +89,7 @@ struct Epilogue {
     // whole chain into the epilogue must keep that pair: the round trip is a
     // real re-quantization of the output, not an approximation of one, and
     // dropping it changes the value the following quantize sees (ORT keeps it
-    // too — see docs/nnops-quantization-improvements.md). `qdq_scale <= 0`
-    // disables the stage; otherwise the round trip is
+    // too). `qdq_scale <= 0` disables the stage; otherwise the round trip is
     //
     //   x ← (clamp(round_half_even(x / qdq_scale) + qdq_zero_point,
     //              qdq_min, qdq_max) − qdq_zero_point) · qdq_scale
@@ -176,7 +175,7 @@ inline int32_t epilogue_quant_zero(const Epilogue& ep, int64_t row) noexcept {
 float apply_epilogue(const Epilogue& ep, float x);
 
 /// Apply an epilogue at a channel index. Activation types ignore @p channel;
-/// quantization epilogues (future) use per-channel or per-tensor parameters.
+/// the quantization stage uses per-channel or per-tensor parameters.
 float apply_epilogue(const Epilogue& ep, float x, int64_t channel);
 
 }  // namespace nnops

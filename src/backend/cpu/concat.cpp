@@ -1,5 +1,5 @@
 /// @file concat.cpp
-/// @brief Copy-based CPU implementation of Concat (f32/f16).
+/// @brief Copy-based CPU implementation of Concat (any whole-element dtype).
 ///
 /// Driven by the logical axis, so dense and NHWC tensors share one
 /// walk. Every tensor is split into *lines* — the run that is physically

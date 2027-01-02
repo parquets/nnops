@@ -3,7 +3,7 @@
 ///        — s8 per-channel weight × u8/s8/f16/f32 activation → f32/f16 or s8/u8
 ///        output (dense order).
 ///
-/// The correctness baseline for the quantized kernel in both layouts. Gather
+/// The correctness baseline for the quantized NHWC kernel. Gather
 /// form, matching the forward route's output-driven indexing: an output pixel
 /// (oh, ow) reads input (ih, iw) where oh + PH - kh·DH == ih·SH and likewise
 /// for w, so no scatter and no save/restore of the destination. Loops over

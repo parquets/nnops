@@ -1,8 +1,9 @@
 /// @file bcast.cuh
 /// @brief The NumPy-broadcast walk the elementwise operators share.
 ///
-/// Compare, Logical and Where take operands of different ranks and shapes, and
-/// the output is the broadcast of all of them. The walk is the movement
+/// Compare, Logical, Where and Eltwise's broadcast form take operands of
+/// different ranks and shapes, and the output is the broadcast of all of them.
+/// The walk is the movement
 /// engine's: the output is flat, each operand's offset for an output row comes
 /// from one mixed-radix decode (`move_offset`), and inside the row the operand
 /// advances by a constant stride — its last-axis step, which is 0 when that

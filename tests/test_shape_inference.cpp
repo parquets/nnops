@@ -1,5 +1,5 @@
 /// @file test_shape_inference.cpp
-/// @brief getOutputTensorDesc tests across the operator set.
+/// @brief Output-descriptor query tests (<op>_output_desc) across the operator set.
 ///
 /// The helpers check an output descriptor's rank and dims (validate_output also
 /// pins layout) and storage_bytes >= nbytes (check_storage_consistent).

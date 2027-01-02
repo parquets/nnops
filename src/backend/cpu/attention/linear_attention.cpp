@@ -73,8 +73,8 @@
 /// SIMD: every stage is vectorized across the value dimension (j), with the key
 /// dimension (i) broadcast as a scalar — the shape ORT's MLAS NEON kernel
 /// (FusedTokenSinglePassNeon) uses. The state, the delta and the readout
-/// accumulators are f32 even for f16 input; f16 appears only at the I/O
-/// boundary, where the T-typed load/store wrappers widen and narrow rows.
+/// accumulators are f32 even for f16/bf16 input; those types appear only at the
+/// I/O boundary, where the T-typed load/store wrappers widen and narrow rows.
 ///
 /// The convolution, when weights are supplied, is a causal depthwise conv1d over
 /// the packed Q | K | V channels. The weights are transposed once per task into a

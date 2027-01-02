@@ -1,8 +1,9 @@
 /// @file compare.cpp
 /// @brief CPU Compare and Logical — one broadcast walk, u8 results.
 ///
-/// Compare reads f16 through s_load so the relation runs on the float value,
-/// never on the bit pattern. A NaN compares false against everything, including
+/// Compare runs the relation on the float value, never on the bit pattern: f16
+/// is widened on the scalar path and compared in native f16 lanes (or widened)
+/// on the vector path. A NaN compares false against everything, including
 /// itself, which is what IEEE does and what every relation here inherits.
 /// Logical treats a nonzero word as true; the byte types are read as raw bytes.
 ///
@@ -107,8 +108,9 @@ void compare_run_general(const T* a, const T* b, uint8_t* o, int64_t run, int64_
     }
 }
 
-/// Wide operand vector for the compare body: f16 compares natively in
-/// v_f16x8 (NEON FCMP on 8 lanes, no f32 widening); f32 and bf16 widen to f32.
+/// Wide operand vector for the compare body: f16 goes through v_f16x8 (NEON
+/// FCMP on 8 lanes, no f32 widening; x86 F16C converts); f32 and bf16 widen
+/// to f32.
 template <typename T> struct CompareVec {
     using V = simd::v_f32x8;
     static V load(const T* p) { return simd::v_load_f32(p); }

@@ -1,9 +1,9 @@
 /// @file eltwise.cpp
 /// @brief SIMD-optimized CPU implementation of element-wise binary operations.
 ///
-/// Supports both f32 and f16 via a single templated implementation.
-/// Processing is tiled in groups of TILE_M rows and dispatched via
-/// ComputeContext::cpu.run.
+/// Supports f32, f16 and (on aarch64) bf16 via a single templated
+/// implementation. Processing is tiled by the shared row×column grid in
+/// common/elementwise.hpp and dispatched via ComputeContext::cpu.run.
 ///
 /// Quantized input/output (s8/u8 → s8/u8) is supported through a fused path: both
 /// inputs are dequantized (int → f32), the binary op is applied in f32, and the

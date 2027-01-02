@@ -1,5 +1,5 @@
 /// @file test_concat.cpp
-/// @brief Unit tests for Concat (CPU) on dense and NHWC tensors.
+/// @brief Unit tests for Concat (CPU and CUDA) on dense and NHWC tensors.
 ///
 /// The NHWC cases are a convert → concat → convert-back roundtrip compared
 /// against concat_ref on the dense inputs; the C-axis ones exercise the

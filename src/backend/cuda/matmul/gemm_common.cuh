@@ -298,8 +298,9 @@ inline int pick_split_k(const GemmParams& p, int bM, int bN, int bK, int capacit
     return (starved || cheap) ? int(splits) : 1;
 }
 
-/// The reduce pass's scratch: the shared private-pool allocator
-/// (common/workspace.hpp), under the names the GEMM family already uses.
+/// The reduce pass's scratch: the shared stream-ordered workspace allocator
+/// (common/workspace.hpp) — the caller's arena when installed, else the private
+/// pool — under the names the GEMM family already uses.
 using GemmWorkspace = DeviceWorkspace;
 
 inline GemmWorkspace gemm_workspace_alloc(int64_t bytes, cudaStream_t stream)

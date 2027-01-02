@@ -3,12 +3,14 @@
 ///
 /// Element-wise operations — flat grid-stride loop over all elements,
 /// plus a row-by-row kernel for multi-dimensional pitch-aware tensors.
-/// All 9 operations: Exp, Log, Sin, Cos, Tan, Tanh, Abs, Neg, Sqrt.
+/// All 32 operations: Exp, Log, Sin, Cos, Tan, Tanh, Abs, Neg, Sqrt, Erf,
+/// Round, Ceil, Floor, Recip, Sign, Exp2, Log2, Log10, Asin, Acos, Atan, Sinh,
+/// Cosh, Asinh, Acosh, Atanh, Erfc, Square, Rsqrt, Trunc, Expm1 and Log1p.
 ///
 /// f32, f16 and bf16 run the element functions above. The quantized route takes
 /// an s8/u8 input and output and fuses dequantize → op → requantize around the
 /// same device functions, walking dense rows of the last dim as the CPU's fused
-/// transform does. add_to and the integer-valued Round/Ceil/Floor have no
+/// transform does. add_to and the integer-valued Round/Ceil/Floor/Trunc have no
 /// quantized meaning and are refused, as on the CPU.
 ///
 /// Workspace: not used.

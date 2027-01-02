@@ -46,7 +46,7 @@ namespace nnops::backend::cpu {
 using namespace nnops::simd;
 
 // =========================================================================
-//  Element helpers — one f32 arithmetic surface over f32 and f16
+//  Element helpers — one f32 arithmetic surface over f32, f16 and bf16
 // =========================================================================
 
 template <typename T> constexpr DataType dtype_of() noexcept

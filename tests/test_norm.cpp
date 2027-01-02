@@ -1,7 +1,7 @@
 /// @file test_norm.cpp
-/// @brief Norm operator tests (CPU reference) — BatchNorm, LayerNorm, RMSNorm,
-///        GroupNorm and L2Norm through the shared Norm class / NormAttributes,
-///        distinguished by NormType. Class API only.
+/// @brief Norm operator tests (CPU and CUDA) — BatchNorm, LayerNorm, RMSNorm,
+///        RMSNormGated, GroupNorm and L2Norm through norm() and NormAttributes,
+///        dispatched on NormType.
 ///
 /// The quantized section (s8/u8 X) is the part that needs context. X carries its
 /// own PerTensor/PerToken params: the kernel dequantizes one row at a time, runs

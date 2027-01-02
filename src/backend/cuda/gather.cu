@@ -26,7 +26,7 @@
 /// In-range indices — including the negative wrap — read exactly what the CPU
 /// reads.
 ///
-/// Data f32/f16/s8/u8/s32/s64, indices s64/s32.
+/// Data f32/f16/bf16/s8/u8/s32/s64, indices s64/s32.
 
 #include "index_check.cuh"
 #include "move_common.cuh"

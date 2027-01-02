@@ -113,7 +113,8 @@ vkCmdPushConstants(cmd, pipeline.layout, COMPUTE,         // ③ 同一个 layou
 ┌─────────────────────────────────────────────────────────────────┐
 │                      nnops 调度层                                │
 │  src/ops/<op>.cpp                                                │
-│  resolve_kernel() → case Backend::Vulkan: return vulkan_xxx     │
+│  switch (ctx.backend) → case Backend::Vulkan:                    │
+│      return backend::vulkan::<op>_vulkan(...)                    │
 └──────────────────────────┬──────────────────────────────────────┘
                            │ 函数指针
 ┌──────────────────────────▼──────────────────────────────────────┐
@@ -146,7 +147,7 @@ vkCmdPushConstants(cmd, pipeline.layout, COMPUTE,         // ③ 同一个 layou
 | 决策 | 说明 |
 |------|------|
 | Pipeline 缓存 | 全局单例，按 `(device, SPIR-V, spec_op, spec_add_to, num_bindings)` 缓存 |
-| Descriptor Set | 每次 `compute()` 从用户提供的 Pool 分配，submit 后通过 Pool Reset 回收 |
+| Descriptor Set | 每次算子调用（如 `eltwise()`）从用户提供的 Pool 分配，submit 后通过 Pool Reset 回收 |
 | 内存管理 | 算子不做内存分配——用户负责 `VkBuffer` + `VkDeviceMemory` 的完整生命周期 |
 | 着色器嵌入 | SPIR-V 以 `constexpr uint32_t[]` 编译期内嵌，零运行时文件 I/O |
 | 特化常量 | 操作类型(OP)和 add_to 标志在管线创建时固化，编译器消除死分支 |
@@ -159,7 +160,7 @@ vkCmdPushConstants(cmd, pipeline.layout, COMPUTE,         // ③ 同一个 layou
 
 ```cpp
 struct ComputeContext {
-    Backend expected_backend = Backend::CPU;  // 目标后端
+    Backend backend = Backend::CPU;            // 目标后端
     CpuBackend cpu;                           // CPU 后端: parallel_for + num_threads + thread_id
     void* cuda_stream = nullptr;              // CUDA 流
 
@@ -408,7 +409,7 @@ private:
 
 ```cpp
 VulkanPipeline get_or_create(const PipelineKey& key) {
-    // ① 读锁：快速路径 — 命中缓存直接返回
+    // ① 加锁：快速路径 — 命中缓存直接返回
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = cache_.find(key);
@@ -418,13 +419,17 @@ VulkanPipeline get_or_create(const PipelineKey& key) {
     // ② 无锁：创建管线（昂贵操作，不阻塞其他线程的缓存读取）
     VulkanPipeline pipeline = create_pipeline(key);
 
-    // ③ 写锁：Double-check — 另一个线程可能抢先创建了相同管线
+    // ③ 加锁：Double-check — 另一个线程可能抢先创建了相同管线
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = cache_.find(key);
         if (it != cache_.end()) {
-            // 放弃冗余管线，返回已有结果
-            destroy_pipeline_objects(key.device, pipeline);
+            // 放弃冗余管线，返回已有结果（创建失败时句柄为空，无需销毁）
+            if (pipeline.pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(key.device, pipeline.pipeline, nullptr);
+                vkDestroyPipelineLayout(key.device, pipeline.layout, nullptr);
+                vkDestroyDescriptorSetLayout(key.device, pipeline.set_layout, nullptr);
+            }
             return it->second;
         }
         cache_[key] = pipeline;
@@ -438,10 +443,10 @@ VulkanPipeline get_or_create(const PipelineKey& key) {
 ```
 应用启动
   │
-  ├─ 首次 compute() → VulkanPipelineCache::get_or_create()
+  ├─ 首次算子调用（如 eltwise()）→ VulkanPipelineCache::get_or_create()
   │   └─ 缓存未命中 → create_pipeline() → 存入 cache_
   │
-  ├─ 后续 compute() (相同 key) → get_or_create()
+  ├─ 后续算子调用（相同 key）→ get_or_create()
   │   └─ 缓存命中 → 直接返回 (加锁 + 查找，微秒级)
   │
   └─ 应用退出前
@@ -644,7 +649,7 @@ VulkanTestEnv()
 ```
 begin_cmd()
   └─→ 构建 ComputeContext (设置 vulkan_* 字段)
-      └─→ 调用算子 compute()
+      └─→ 调用算子函数（如 eltwise()）
           └─→ submit_and_wait()
               └─→ copy_from_device() 验证结果
 ```
@@ -719,8 +724,7 @@ void eltwise_vulkan(
     const EltwiseAttributes& attrs,
     TensorView& /*output*/,
     std::span<const TensorView> inputs,
-    const ComputeContext& ctx,
-    void* /*workspace*/)
+    const ComputeContext& ctx)
 {
     // ① 获取总元素数并空检查
     const int64_t total = inputs[0].numel();
@@ -751,6 +755,10 @@ void eltwise_vulkan(
     key.num_bindings = 3;  // A, B, output
 
     VulkanPipeline pipeline = VulkanPipelineCache::instance().get_or_create(key);
+    if (pipeline.pipeline == VK_NULL_HANDLE) {
+        fprintf(stderr, "eltwise_vulkan: failed to create pipeline\n");
+        return;
+    }
 
     // ⑤ 录制调度命令
     ComputePushConstants pc = { static_cast<int32_t>(total) };
@@ -793,10 +801,10 @@ void eltwise_vulkan(
    .vulkan_descriptor_pool    │                      │
    .vulkan_buffers    = bufs  │                      │
                               │                      │
-④ op->compute(output, inputs, │  ctx)                 │
+④ eltwise(attrs, out, a, b,   │  ctx)                 │
                               │  ┌──────────────────┐ │
-                              │  │ resolve_kernel() │ │
-                              │  │ → vulkan_xxx()   │ │
+                              │  │ switch backend   │ │
+                              │  │ → <op>_vulkan()  │ │
                               │  └────────┬─────────┘ │
                               │           │           │
                               │  ┌────────▼─────────┐ │

@@ -4,10 +4,11 @@
 ///        -> temporal patchify.
 ///
 /// Input is a dense u8 byte buffer holding one or more raw frames (RGB8,
-/// RGBA8, GRAY8, NV12 or YUV420P). Output is a dense [patch_rows, patch_dim]
-/// f32/f16 tensor in Qwen2-VL patch layout: patch_rows ordered by
-/// (temporal_chunk, grid_y, grid_x), patch_dim ordered by
-/// [channel][temporal_slot][patch_y][patch_x].
+/// RGBA8, GRAY8, GRAY_ALPHA8, NV12 or YUV420P). PatchTensor mode (the default)
+/// writes a dense [patch_rows, patch_dim] f32/f16 tensor in Qwen2-VL patch
+/// layout: patch_rows ordered by (temporal_chunk, grid_y, grid_x), patch_dim
+/// ordered by [channel][temporal_slot][patch_y][patch_x]. Tensor mode writes
+/// [1, C, H, W] (Dense) or [1, H, W, C] (NHWC) for classification/detection.
 
 #include "nnops/core/compute_context.hpp"
 #include "nnops/core/status.hpp"
@@ -63,7 +64,8 @@ struct ImagePreprocessAttributes {
     /// Bytes between consecutive frames; 0 = tightly packed single-frame size.
     int64_t frame_stride_bytes = 0;
 
-    /// smart-resize target; must be positive and divisible by patch_size.
+    /// smart-resize target; PatchTensor mode requires a positive extent
+    /// divisible by patch_size (Tensor mode only requires positive).
     int64_t out_height = 0;
     int64_t out_width = 0;
     int64_t patch_size = 0;
@@ -82,7 +84,8 @@ struct ImagePreprocessAttributes {
 
     // ---- Tensor mode (image classification / detection) ----
     ImagePreprocessMode mode = ImagePreprocessMode::PatchTensor;
-    /// Tensor mode storage layout: Dense = NCHW [1,3,H,W], NHWC = [1,H,W,C].
+    /// Tensor mode storage layout: Dense = channel-first [1,C,H,W],
+    /// NHWC = [1,H,W,C], with C = output_channels.
     TensorLayout output_layout = TensorLayout::Dense;
     ImageResizeMode resize_mode = ImageResizeMode::Stretch;
     /// Letterbox pad value in raw pixel units (0..255), normalized with
@@ -101,8 +104,10 @@ ImageLetterboxGeometry image_letterbox_geometry(
 ImageCenterCropGeometry image_center_crop_geometry(
     const ImagePreprocessAttributes& attrs) noexcept;
 
-/// Output desc: [temporal_chunks * (out_height/patch) * (out_width/patch),
-///               3 * temporal_patch_size * patch * patch].
+/// Output desc. PatchTensor mode: [temporal_chunks * (out_height/patch) *
+/// (out_width/patch), 3 * temporal_patch_size * patch * patch]. Tensor mode:
+/// [1, C, out_height, out_width] (Dense) or [1, out_height, out_width, C]
+/// (NHWC), C = output_channels.
 Status image_preprocess_output_desc(const ImagePreprocessAttributes& attrs,
                                     const TensorDesc& input, TensorDesc& out);
 

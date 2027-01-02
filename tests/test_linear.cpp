@@ -25,7 +25,10 @@
 /// pack-free kernel, which a panel-formatted B cannot, so there only the numbers
 /// are compared. The int8 blob is the same panels cut into k segments, read by
 /// an s8 activation only; its raw arm always takes the tiled GEMM, so those two
-/// outputs are bit-identical at every size.
+/// outputs are bit-identical at every size. A Q4_0/Q4_1 weight (N%8 == 0,
+/// K%32 == 0) prepacks into the compact decode blob MatMul's prepack produces;
+/// its M=1 route is the w4a8 decode, so it only agrees with the raw weight to
+/// the activation-quantization bound.
 
 #include "nnops/ops/linear.hpp"
 #include "backend/cpu/matmul/matmul_helper.h"    // the blob geometry / plan kc"
@@ -1328,8 +1331,9 @@ NNOPS_TEST(linear_q4_1_rank1_and_batch) {
 NNOPS_TEST(linear_q4_1_has_packed_blob) {
     // A q4_1 weight prepacks into the compact decode blob (N%8 == 0, K%32 == 0):
     // the same nibble-transposed blob the MatMul prepack produces, which the
-    // single-row decode kernel reads in place. The packed call must agree with
-    // the raw weight call at M = 1 bit for bit.
+    // single-row decode kernel reads in place. At M = 1 the packed call takes
+    // the w4a8 route while the raw weight stays on the fused decode-to-f32
+    // route, so the two agree only to the activation quantization.
     Q4Weight w = make_q4_weight(8, 64, 61);
     const int64_t wshape[] = {8, 64};
     TensorView wv(wshape, DataType::q4_1, w.bytes.data());
@@ -1809,10 +1813,12 @@ NNOPS_TEST(cuda_linear_batched_add_to) {
 
 NNOPS_TEST(cuda_linear_q4) {
     // w4a16: the weight is a llama.cpp block stream, the activation f16. The
-    // CPU route reads the same bytes, so it stays the oracle; the shapes walk
-    // the decode's edges — one row (a decode GEMM), a whole tile, a k that ends
-    // mid-block, a pitched activation, and both destinations (plain and
-    // add_to, whose residual lands after the activation).
+    // oracle is the exact decoded host reference (the CPU q4 route quantizes
+    // the activation to q8 for K >= 256, so it is not an exact oracle here);
+    // the shapes walk the decode's edges — one row (a decode GEMM), a whole
+    // tile, a k that ends mid-block, a pitched activation, and both
+    // destinations (plain and add_to, whose residual lands after the
+    // activation).
     Epilogue relu;
     relu.type = EpilogueActivateType::Relu;
 
@@ -1887,10 +1893,6 @@ NNOPS_TEST(cuda_linear_q4_bf16) {
     }
     NNOPS_EXPECT_TRUE(worst <= 2e-2f);
 }
-
-// ============================================================
-// Offline-quantized activations (fp x with QuantParams × s8 weight)
-// ============================================================
 
 // ============================================================
 // The gated form (SwiGLU / GeGLU)

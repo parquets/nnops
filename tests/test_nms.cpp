@@ -1,5 +1,5 @@
 /// @file test_nms.cpp
-/// @brief NonMaxSuppression on the CPU backend.
+/// @brief NonMaxSuppression on the CPU and CUDA backends.
 ///
 /// Hand cases pin the greedy order, the strict `IoU > threshold` rule, the
 /// per-class independence, the TopK pre-selection and the two box encodings.

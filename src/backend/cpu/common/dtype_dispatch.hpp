@@ -30,7 +30,8 @@ namespace nnops::backend::cpu {
 
 /// Invoke `fn` with `std::type_identity<T>{}` for each dtype the indexing and
 /// data-movement kernels carry (f32, f16, bf16, s8, u8, s32, s64). Returns
-/// false, calling nothing, for any other dtype (f8, s4/u4, q4_1).
+/// false, calling nothing, for any other dtype (f8, s4/u4, the block-packed
+/// formats).
 template <typename Fn> bool for_each_data_type(DataType t, Fn&& fn)
 {
     switch (t) {

@@ -3,11 +3,11 @@
 ///
 /// Covers the interleaved and split-half layouts, mRoPE sections with
 /// per-section bases, 2-D through 4-D shapes, the f16 path, and the edge cases
-/// (zero input, single position). The position offset and the three
-/// long-context scaling modes (Linear, Dynamic NTK, YaRN) are checked against
-/// a scalar reference that spells the HuggingFace formulas out again, and the
-/// offset also against the shift property (a one-row call at offset k equals
-/// row k of a run starting at 0).
+/// (zero input, single position). The position offset and the four
+/// long-context scaling modes (Linear, Dynamic NTK, YaRN, Llama3) are checked
+/// against a scalar reference that spells the HuggingFace formulas out again,
+/// and the offset also against the shift property (a one-row call at offset k
+/// equals row k of a run starting at 0).
 
 #include "nnops/ops/rope.hpp"
 #include "ops/validate_api.hpp"

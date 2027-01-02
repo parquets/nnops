@@ -9,7 +9,7 @@
 /// keeps the wider N tile. The raw weight stream is read in place, so no
 /// per-call panel decode or scratch weight copy is needed.
 ///
-/// Only transposed B ([N][K], the Linear weight layout), 16-bit activations
+/// Only transposed B ([N][K], the Linear weight layout), f32/f16 activations
 /// and K a multiple of the 32-value block take this route; everything else
 /// falls through to the packed route.
 

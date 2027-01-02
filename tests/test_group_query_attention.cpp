@@ -4,11 +4,12 @@
 /// reference::attention_ref is f32 only, so f16 is compared against
 /// the f32 reference on the same values with the arch-aware kF16AccumTol.
 ///
-/// The operator has two input contracts, selected by `causal`:
-///   - explicit (causal = false): Q, K, V and an external mask — the ViT /
+/// The operator has two input contracts, one per function (the test's local
+/// `causal` flag picks between them):
+///   - attention(): explicit Q, K, V and an external mask — the ViT /
 ///     encoder form, tested in merged and per-head layouts with padding masks,
 ///     additive bias, broadcast bias and packed documents;
-///   - cache (causal = true): Q and a [B, H_kv, S, D] cache the caller wrote —
+///   - causal_attention(): Q and a [B, H_kv, S, D] cache the caller wrote —
 ///     the decoder form, tested across prefill, decode, per-batch positions and
 ///     the standard / flash / decode routes, in fp and int8.
 ///

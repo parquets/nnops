@@ -21,18 +21,20 @@
 /// two-(or three-)layer MLP stacked along a leading expert axis, and the
 /// per-expert GEMMs drive the library's MatMul (transpose_b).
 ///
-/// Implemented today on both backends: f32/f16, all three router_gating
-/// functions, routed_scaling_factor, the Relu/Gelu/Silu/Identity activations,
-/// and the gated forms SwiGLU / GeGLU in all three layouts — `Separate` (two
-/// matrices), and the fused `Interleaved`/`Block` ones, where fc1 holds both
-/// halves and one GEMM covers them. The CPU route reads block-packed q4_1
-/// expert weights; the CUDA route reads dense f32/f16 weights and, for an f16
-/// activation, the block-packed Q4_0/Q4_1/Q8_0 forms on its w4a16 engine.
-/// use_sparse_mixer exists in the interface but is rejected by an assertion.
+/// Implemented today on both backends: f32/f16 (plus bf16 on the AArch64 CPU),
+/// all three router_gating functions, routed_scaling_factor, the
+/// Relu/Gelu/Silu/Identity activations, and the gated forms SwiGLU / GeGLU in
+/// all three layouts — `Separate` (two matrices), and the fused
+/// `Interleaved`/`Block` ones, where fc1 holds both halves and one GEMM covers
+/// them. The CPU route reads block-packed Q4_0/Q4_1/Q8_0 expert weights; the
+/// CUDA route reads dense f32/f16 weights and, for an f16 activation, the
+/// block-packed Q4_0/Q4_1/Q8_0 forms on its w4a16 engine. use_sparse_mixer
+/// exists in the interface but is not implemented (CPU asserts it is off; CUDA
+/// returns unsupported).
 ///
 /// Inputs, as the named slots of MoEInputs (an optional slot is omitted by
 /// leaving it default — an empty TensorView):
-///   input                  [num_tokens, hidden_size]     f32/f16
+///   input                  [num_tokens, hidden_size]     f32/f16 (bf16 on AArch64 CPU)
 ///   router_probs           [num_tokens, num_experts]     raw LOGITS
 ///   fc1_experts_weights    [E, fc1_out, hidden_size]     gate (or gate+value)
 ///   fc1_experts_bias       [E, fc1_out]                  optional
@@ -155,8 +157,9 @@ struct MoEAttributes {
 
 /// The operator's inputs, one named slot each. A slot left default is absent
 /// (an empty TensorView) — the same "omit by leaving it empty" the positional
-/// form had, answered by name instead of by index. The first four fields plus
-/// fc2_experts_weights are required; the rest are optional.
+/// form had, answered by name instead of by index. input, router_probs,
+/// fc1_experts_weights and fc2_experts_weights are required; the rest are
+/// optional (fc1_experts_bias may be an empty view).
 template <class T>
 struct MoEInputsT {
     T input;

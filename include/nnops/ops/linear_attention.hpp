@@ -18,8 +18,8 @@
 /// Steps 1-4 are per value head, step 5 per query head: ORT's `update_rule =
 /// "gated_delta"`. llama.cpp's ggml_gated_linear_attn omits the delta term.
 ///
-/// The CPU kernel runs this two ways: the direct per-token loop, and above a
-/// chunk length the equivalent chunked (WY) form, which folds the decay into a
+/// The CPU kernel runs this two ways: the direct per-token loop, and from 64
+/// tokens up the equivalent chunked (WY) form, which folds the decay into a
 /// cumulative product over the chunk and pays it in two state passes instead of
 /// three. Both compute this recurrence — they differ only in how the sum over a
 /// chunk is associated, so results agree to f32 rounding and never bitwise.
@@ -32,7 +32,7 @@
 /// Inputs, named; the four required ones carry the sequence and the optional
 /// two follow it:
 ///   query  [B,H_q,S,Dk]   key [B,H_k,S,Dk]   value [B,H_v,S,Dv]
-///   gate   [B,H_v,S,Dk] log-space decay
+///   gate   [B,H_v,S,Dk] log-space decay (a last dim of 1 broadcasts over Dk)
 ///   conv_weight  [C,1,K] optional
 ///   beta   [B,H_v,S] optional update rate, default 1.0
 /// `{query,key,value,gate,beta}` does not ask for beta without a conv — beta

@@ -1,5 +1,5 @@
 /// @file test_argminmax.cpp
-/// @brief ArgMax / ArgMin (CPU): hand-verified indices, brute-force cross-checks,
+/// @brief ArgMax / ArgMin (CPU and CUDA): hand-verified indices, brute-force cross-checks,
 /// and the descriptor surface.
 
 #include "nnops/ops/argminmax.hpp"

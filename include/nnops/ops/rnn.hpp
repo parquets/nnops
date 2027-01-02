@@ -1,12 +1,14 @@
 #pragma once
 /// @file rnn.hpp
-/// @brief RNN operator (ONNX RNN): one vanilla recurrent layer, f32 or f16.
+/// @brief RNN operator (ONNX RNN): one vanilla recurrent layer, f32, f16 or
+///        bf16 where the backend carries it.
 ///
 ///   H_t = activation(clip(X_t W^T + H_{t-1} R^T + Wb + Rb))
 ///
 /// with X_t [B, I], W [G*H = H, I], R [H, H] and `clip` applied to the
 /// pre-activation input of the activation (0 = no clipping). Both weights are
-/// packed into the GEMM's uniform RHS panels once per compute().
+/// packed into the GEMM's uniform RHS panels once per compute() unless a
+/// prepacked blob supplies them.
 ///
 /// The layer is laid out to keep the matmul hot. The input projection
 /// X[0..T] × W^T runs as ONE GEMM per chunk of timesteps — M = chunk·B, so its
@@ -33,7 +35,7 @@
 /// quantized inside the kernel. Symmetric only — zero_point must be 0 and a
 /// per-channel scale is refused, both with `unsupported`, since the kernel
 /// carries none of the zero-point correction terms. Prepacking an s8 W and R
-/// produces an s8 blob whose biases are stored f32 (see rnn.hpp's kernel notes).
+/// produces an s8 blob whose biases are stored f32 whatever the compute dtype.
 ///
 /// Inputs (ONNX order, an absent optional is an empty view):
 ///   0 X [T,B,I]  1 W [D,H,I]  2 R [D,H,H]  3 B [D,2H]

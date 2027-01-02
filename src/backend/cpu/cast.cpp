@@ -11,9 +11,10 @@
 ///
 /// The float-like pairs are converted eight lanes at a time through the SIMD
 /// layer's widening/narrowing load/store (F16C / NEON fcvt; bf16 is a shift),
-/// s8/u8 → f32 uses the 8-lane widen, and f32 → s32/s8/u8 uses a vector
-/// truncation with the saturation patched in. Only int64 — and the int→int
-/// pairs, which go through int64 — keep the scalar body.
+/// s8/u8 → f32 uses the 8-lane widen, f32 → s32/s8/u8 a vector truncation
+/// with the saturation patched in (native on NEON), and an s8/u8 identity cast
+/// is a 16-byte copy. Everything else — int64, int32 sources, any half/bf16 →
+/// int pair, int → int — keeps the scalar body.
 ///
 /// Semantics (ONNX Cast / onnxruntime): float→int truncates toward zero and
 /// saturates; NaN maps to 0; int→int goes through int64; float→float rounds to

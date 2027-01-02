@@ -1,5 +1,5 @@
 /// @file test_cast.cpp
-/// @brief Cast operator tests (CPU backend).
+/// @brief Cast operator tests (CPU and CUDA backends).
 ///
 /// The interesting cases are the ones a plain static_cast gets wrong: float →
 /// int truncates toward zero and saturates instead of wrapping, an int64 index

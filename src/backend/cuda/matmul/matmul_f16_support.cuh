@@ -459,10 +459,11 @@ __global__ void f16_gemm_reduce_kernel(F16Params p)
 }
 
 
-/// The production tile menu, four rows. It was fifteen during the
-/// f16-accumulate calibration; the retired arms (8- and 16-warp 128x128 CTAs,
-/// skew panels, 2-stage rings) each cost four poses by two accumulators of
-/// compile time and none of them beat these rows on a shape a model poses.
+/// The production tile menu, six rows, plus the two grouped-only thin shapes
+/// below. It was fifteen during the f16-accumulate calibration; the retired
+/// arms (8- and 16-warp 128x128 CTAs, skew panels, 2-stage rings) each cost
+/// four poses by two accumulators of compile time and none of them beat these
+/// rows on a shape a model poses.
 /// The 2026-12 branch-free fill + `.cg` re-opened the question and lost it
 /// again -- a CTA wide enough to halve the panel reads still paid for its
 /// single resident block -- until the cross-tile fragment pipeline changed the
@@ -674,8 +675,9 @@ inline bool f16_grid_fills(const F16Call& call, const TileDesc& tile)
     return blocks >= int64_t(sm);
 }
 
-/// A dynamic shared memory request above 48 KB needs the opt-in, once per
-/// instantiation; a static `__shared__` array could not carry these tiles.
+/// A dynamic shared memory request above 48 KB needs the opt-in, cached per
+/// (kernel, device) in the device helper; a static `__shared__` array could not
+/// carry these tiles.
 /// The device block the kernels read, from the host call. Shared with the q4
 /// twin, which poses the same call over a block-packed B.
 inline F16Params f16_params_from(const F16Call& call)

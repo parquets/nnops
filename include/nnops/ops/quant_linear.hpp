@@ -8,8 +8,9 @@
 /// Three granularities — PerTensor, PerToken, PerChannel — picked from the
 /// scale shape and `axis` (ONNX conventions); see resolve_quant_granularity.
 /// Layout-agnostic: the kernels treat the tensor as a flat row-major numel()
-/// array, so no layout tag is interpreted. Floats f32/f16;
-/// integers s8/u8.
+/// array (rows must be compact — a padded row pitch is unsupported), so no
+/// layout tag is interpreted. Floating operands are f32/f16 (bf16 where
+/// carried; a bf16 dequantize request reads as f32); integers s8/u8.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

@@ -6,13 +6,14 @@
 /// `aarch64/quant.hpp` (NEON) — `quantization<T>` / `dequantization<T>`;
 /// quantization rounds half-to-even (ONNX default).
 ///
-/// Every tensor is treated as a flat row-major `numel()` array; packed and
-/// No layout tag is interpreted. Granularity maps onto the kernel's
-/// per-row M x N shape:
+/// Every tensor is treated as a flat row-major `numel()` array; no layout tag
+/// is interpreted. Granularity maps onto the kernel's per-row M x N shape:
 ///   PerTensor  -> M=1,           N=numel
 ///   PerToken   -> M=numel/last,  N=last (one scale per row)
 ///   PerChannel -> M=shape[axis], N=inner, with the dims before `axis` as the
-///                 `outer` groups parallelized over.
+///                 `outer` groups
+/// The pool splits the work by element chunks (per-tensor), row groups
+/// (per-token) or outer group (per-channel).
 ///
 /// f16 input/output is converted to/from f32 at the boundary, so this file
 /// always calls the f32 overloads.

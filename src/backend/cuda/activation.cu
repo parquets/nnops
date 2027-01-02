@@ -7,11 +7,11 @@
 /// Elu, HardSigmoid, Softplus, Selu, Mish, GeluExact, QuickGelu, CELU,
 /// Shrink, Threshold and BNLL.
 ///
-/// The op moves two elements per unit of work and does one scalar function on
-/// each, so it is a bandwidth kernel and the loads are 128-bit lanes: a 2-byte
-/// dtype fills a warp's 128 B transaction with 8 per thread, a 4-byte one with
-/// 4. The row base has to sit on the 16 B bound for that, so a row that does not
-/// — and the tail of one that does — walks the scalar loop.
+/// The op does one scalar function per element and moves a 128-bit lane per
+/// thread step, so it is a bandwidth kernel: a thread loads 4 f32 or 8 2-byte
+/// elements per step, a warp's 16 B-per-thread access is four 128 B
+/// transactions. The row base has to sit on the 16 B bound for that, so a row
+/// that does not — and the tail of one that does — walks the scalar loop.
 ///
 /// f32, f16 and bf16 run the element functions above. The quantized route takes
 /// an s8/u8 input and output and fuses the two conversions around the same

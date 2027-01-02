@@ -512,8 +512,9 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
 
     // Few rows past the register list: the chunked route, so one row can fill
     // the device. Below that the register list is both faster and free of the
-    // scratch block (whose stream-ordered allocation measured ~0.1 ms per call
-    // on the default stream, more than this route saves at small k).
+    // scratch block (its stream-ordered allocation is ~2 us through the private
+    // workspace pool, while the default-stream fallback measured ~0.1 ms per
+    // call, more than this route saves at small k).
     constexpr int64_t kFewRows = 64;
     constexpr int64_t kChunkTarget = 2048;
     if (w.rows <= kFewRows && w.axis_dim >= 4096) {

@@ -2,9 +2,10 @@
 /// @file slice.hpp
 /// @brief Slice operator — extract a sub-tensor along specified axes.
 ///
-/// Equivalent to numpy/torch `x[start:end:step, ...]` on the listed axes;
-/// unlisted axes are kept in full. For each listed axis the output dim is
-/// ceil((end - start) / step) after clamping to the input extent. Logical order.
+/// Equivalent to numpy/torch `x[start:end:step, ...]` on the listed axes
+/// (positive steps only); unlisted axes are kept in full. For each listed axis
+/// the output dim is ceil((end - start) / step) after clamping to the input
+/// extent (0 when end <= start). Logical order.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

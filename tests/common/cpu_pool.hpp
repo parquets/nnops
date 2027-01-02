@@ -1,5 +1,5 @@
 #pragma once
-/// @file bench_pool.hpp
+/// @file cpu_pool.hpp
 /// @brief Which CpuBackend the multithreaded bench rows run on.
 ///
 /// The benchmarks carry two interchangeable schedulers for the same hooks:

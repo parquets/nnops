@@ -12,9 +12,9 @@
 /// per-batch offset is counted in blocks rather than elements.
 ///
 /// Two routes share the file: the packed plan serves every M; on x86_64 the
-/// fused small-M kernels (fused_max_m_trans = 16 for [N][K], _copy = 8 for
-/// [K][N]) decode straight into the reduction. matmul_q4_1_small_m and
-/// matmul_q4_1_fused_small_m sweep that route's edges.
+/// fused small-M kernels (fused_max_m_trans = 16 for f32 and 32 for f16 on
+/// [N][K], _copy = 8 for [K][N]) decode straight into the reduction.
+/// matmul_q4_1_small_m and matmul_q4_1_fused_small_m sweep that route's edges.
 
 #include "nnops/ops/matmul.hpp"
 #include "nnops/core/compute_context.hpp"

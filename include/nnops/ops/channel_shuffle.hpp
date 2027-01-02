@@ -8,16 +8,16 @@
 ///
 ///   out[n, c, ...] = in[n, (c % G)·(C/G) + c/G, ...]
 ///
-/// where G = `groups` acts on the *logical* channel axis: axis 1 for a
-/// channel-first descriptor, the last axis for a channel-last (NHWC/NDHWC)
-/// one. With several inputs the tensors are first concatenated along that axis
+/// where G = `groups` acts on the *logical* channel axis: axis 1 for a dense
+/// descriptor, the last axis for a channel-last (NHWC/NDHWC) one (rank >= 3).
+/// With several inputs the tensors are first concatenated along that axis
 /// — the ShuffleNet block's branch join — and the result is shuffled, so the
 /// concat's intermediate buffer is never written or read.
 ///
-/// The storage order picks the kernel's shape, not its meaning: a channel-first
-/// tensor copies one contiguous channel plane per output channel; a
-/// channel-last one walks pixels. Both are exact permutations — no arithmetic,
-/// so the operator is dtype-generic and safe for quantized storage.
+/// The storage order picks the kernel's shape, not its meaning: a dense tensor
+/// copies one contiguous channel plane per output channel; a channel-last one
+/// walks pixels. Both are exact permutations — no arithmetic, so the operator
+/// is dtype-generic and safe for quantized storage.
 ///
 /// `groups == 1` is a plain channel concat, which is what lets a graph builder
 /// collapse the pair without special-casing it.

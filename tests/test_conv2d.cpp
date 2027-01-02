@@ -1,14 +1,15 @@
 /// @file test_conv2d.cpp
-/// @brief The CPU Conv2D route on NHWC activations, against an independent OIHW reference.
+/// @brief Conv2D tests (CPU and CUDA) on NHWC activations.
 ///
 /// Activations are NHWC and the weight HWIO (TensorFlow's [KH][KW][IC/G][OC]
-/// filter), floating point (f32/f16) and quantized. The reference
+/// filter), floating point (f32/f16) and quantized. The CPU reference
 /// (reference/conv2d_ref) implements OIHW itself, independent of the kernel's
-/// order, so every case compares values that were written through a different
-/// layout; the conversion between them is only plumbing, and a case that fails
-/// is a kernel bug.
+/// order, so every CPU case compares values that were written through a
+/// different layout; the conversion between them is only plumbing, and a case
+/// that fails is a kernel bug. The CUDA cases at the end of the file compare
+/// against the CPU route.
 ///
-/// Contracts these cases pin beyond "matches the reference":
+/// Contracts the CPU cases pin beyond "matches the reference":
 /// - A prepacked filter is invisible. conv2d_prepack_weight is query then
 ///   fill: an empty output view describes the buffer, the caller owns and
 ///   sizes it, and the packed run must agree with the raw one byte for byte —
@@ -2061,7 +2062,7 @@ NNOPS_TEST(conv2d_i8_hand_exact) {
 NNOPS_TEST(conv2d_i8_mixed_float_refused) {
     // A quantized filter quantizes its activation per call and requantizes into
     // the same float, so a floating-point activation and output are one type.
-    // getOutputTensorDesc answers an fp activation with the activation's dtype
+    // conv2d_output_desc answers an fp activation with the activation's dtype
     // whatever output_dtype says; a view asking for the other float type is
     // refused rather than converted.
     const int64_t IC = 4, IH = 6, OC = 8;

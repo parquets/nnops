@@ -21,9 +21,9 @@
 /// `quantize_row_q8_0_ref`, bit for bit. The blocks are self-describing, so no
 /// QuantParams are involved.
 ///
-/// `pack_q4` fuses the unpack, the dequantization and the f32 → f16 narrowing:
-/// each block is read once into a 32-float stack buffer and the values are
-/// written straight to the output. This is the portable scalar
+/// `pack_q4` fuses the unpack, the dequantization and (for an f16 output) the
+/// f32 → f16 narrowing: each block is read once into a 32-float stack buffer and
+/// the values are written straight to the output. This is the portable scalar
 /// reference; the CPU backends' GEMM routes use the vectorized pack kernels in
 /// src/backend/cpu/{aarch64,x86_64}/pack_q4.hpp, which fuse the same decode into
 /// the RHS panel pack so a quantized weight never passes through a dense buffer.

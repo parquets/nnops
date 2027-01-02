@@ -8,8 +8,8 @@
 /// in f32 lanes: f16 widens on load (v_load_f32) and narrows once on store,
 /// which also keeps the two outputs of a pair from rounding independently.
 ///
-/// Interleaved (LLaMA): scalar. A SIMD form would need a per-pair shuffle
-/// (v_interleave / v_swap_adjacent) the abstraction does not provide.
+/// Interleaved (LLaMA): scalar per pair; it has not been ported to the
+/// deinterleave/interleave primitives the abstraction provides.
 ///
 /// Angles are computed by the CPU backend and passed as cos_table / sin_table,
 /// rotary_dim/2 entries per position: for split-half, index d is the angle of

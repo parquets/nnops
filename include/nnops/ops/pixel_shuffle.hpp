@@ -23,9 +23,10 @@
 /// PixelShuffle(b, DCR) is the identity.
 ///
 /// Both are pure element permutations: any dtype the movement family carries
-/// (f32 / f16 / s8 / u8 / s32 / s64, plus bf16 on aarch64) works, and a pitched
-/// NHWC view is walked by its strides. Rank 4 only — the 3-D (NDHWC) forms a
-/// video backbone would want are not implemented.
+/// (f32 / f16 / s8 / u8 / s32 / s64, plus bf16 where the backend carries it —
+/// AArch64 CPU builds and CUDA) works, and a pitched NHWC view is walked by its
+/// strides. Rank 4 only — the 3-D (NDHWC) forms a video backbone would want are
+/// not implemented.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

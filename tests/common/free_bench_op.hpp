@@ -2,7 +2,7 @@
 
 #include "common/desc_span_api.hpp"
 /// @file free_bench_op.hpp
-/// @brief The object shape the GEMM benchmarks still write, over the free API.
+/// @brief The object shape the operator benchmarks still write, over the free API.
 ///
 /// The library exposes operators as free functions only. A benchmark that
 /// keeps one configured operator alive across a timing loop is holding "these

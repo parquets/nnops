@@ -7,9 +7,10 @@
 /// aarch64; this header picks the set via NNOPS_ARCH_* and exposes it as `arch`,
 /// so consumer code stays free of #ifdef. Conventions that hold for every dtype:
 ///
-///  - A packs down the arch's MR cascade ({6,4,1} on x86, {8,4,1} on aarch64;
-///    int8 uses the same levels). B packs into uniform nr_max-wide panels with
-///    the columns past nc zero-filled, one mma_pack_align (64-byte) slot apart.
+///  - A packs down the arch's MR cascade ({6,4,2,1} on x86, {8,4,1} on
+///    aarch64; int8 uses {6,4,1} on x86). B packs into uniform nr_max-wide
+///    panels with the columns past nc zero-filled, one mma_pack_align (64-byte)
+///    slot apart.
 ///  - int8 always takes a hardware integer MMA (VNNI u8×s8 on x86, SDOT
 ///    s8×s8 on aarch64, SMMLA on aarch64 when the build enabled i8mm
 ///    — NNOPS_ENABLE_I8MM — and FEAT_I8MM is present and not disabled). Only
@@ -20,8 +21,9 @@
 ///    kernel accumulates in f16; kc 256 at K=4096 moved the worst deviation
 ///    0.183 -> 0.230), f32 keeping the same cap. int8's 512 is a tuning
 ///    choice on an int32 accumulator: 256 measured 3-13% slower, never faster.
-///  - B is always packed. A is packed for int8, for transpose_a, or when K
-///    exceeds PACK_A_K_THRESHOLD; the split runs on N when N > M, else on M.
+///  - The planned routes pack B (tile_mma_direct also takes B in place). A is
+///    packed for int8 and bf16, for transpose_a, or when K exceeds
+///    PACK_A_K_THRESHOLD; the split runs on N when N > M, else on M.
 
 #include "nnops/detail/simd/cpu_features.hpp"  // NNOPS_ARCH_X86_64 / NNOPS_ARCH_AARCH64
 #include "nnops/ops/matmul.hpp"                // MatMulAttributes
@@ -825,9 +827,10 @@ void tile_pack_lhs_sme(bool trans, int mc, int kc, float* dst, const float* src,
 void tile_pack_lhs_sme(bool trans, int mc, int kc, half* dst, const half* src, int lds) noexcept;
 void tile_pack_rhs_sme(bool trans, int nc, int kc, float* dst, const float* src, int lds) noexcept;
 void tile_pack_rhs_sme(bool trans, int nc, int kc, half* dst, const half* src, int lds) noexcept;
-// A Q4_1 B decoded into the same panels — the ZA route's counterpart to
-// tile_pack_rhs_q4. The tile origin is in elements, @p src_row_blocks is the
-// B row pitch in 20-byte blocks, and @p scale (MatMul's alpha) rides the decode.
+// A block-packed B (Q4_0/Q4_1/Q8_0) decoded into the same panels — the ZA
+// route's counterpart to tile_pack_rhs_q4. The tile origin is in elements,
+// @p src_row_blocks is the B row pitch in blocks of @p fmt, and @p scale
+// (MatMul's alpha) rides the decode.
 void tile_pack_rhs_q4_sme(bool trans, int n_start, int nc, int k_start, int kc, float* dst,
                           const void* src, int64_t src_row_blocks, float scale,
                           DataType fmt) noexcept;
@@ -911,14 +914,14 @@ struct MatMulPackedB {
     int64_t ldd = 0;   ///< panel stride: elements (fp), bytes (int8)
     int64_t np = 0;    ///< ceil(N / nr)
     int64_t seg = 0;   ///< k segment length (int8, and f32/f16 panel blobs); 0 = the whole K
-    int64_t total = 0; ///< the blob's numel: np × ldd, × ⌈K/seg⌉ for int8
+    int64_t total = 0; ///< the blob's numel: np × ldd, × ⌈K/seg⌉ for a segmented blob
 
     bool ok() const noexcept { return total > 0; }
 };
 
 /// The blob's geometry for a product N wide and K deep. `ok()` is false for a
-/// dtype with no packed RHS route (anything but f32, f16 and s8), and for a
-/// non-positive extent.
+/// dtype with no packed RHS route (anything but f32, f16 — and bf16 on aarch64 —
+/// and s8), and for a non-positive extent.
 ///
 /// A float blob is cut into k segments of `seg` rows (a divisor of K), so one
 /// segment's panels sit contiguously at the per-call pack's stride — that is
@@ -958,7 +961,8 @@ int64_t sme_kc_for(DataType dtype) noexcept;
 /// @p sme_int8 is set — the prepack cannot see the activation, and an fp
 /// activation's quantizing route reads the segmented panel blob instead. The
 /// ops pass their `output_dtype`'s integrality here; a caller that supplies the
-/// weight for an fp-output compute leaves it false.
+/// weight for an fp-output compute leaves it false. A transposed Q4_0/Q4_1
+/// weight (N % 8 == 0, K % 32 == 0) takes the compact decode blob instead.
 TensorDesc matmul_packed_b_desc(const TensorDesc& raw, bool transpose_b, bool sme_int8 = false);
 
 /// Decode an SME-layout s8 blob back to a dense [K][N] row-major matrix. Only
@@ -981,7 +985,7 @@ bool matmul_packed_b_matches(const TensorDesc& packed, int64_t K) noexcept;
 void matmul_packed_b_pack(const TensorView& raw, TensorView& packed, bool transpose_b,
                           const ComputeContext& ctx, bool segmented = true);
 
-/// Fill @p packed with the compact single-row Q4 decode blob (see
+/// Fill @p packed with the compact single-row Q4_0/Q4_1 decode blob (see
 /// matmul_q4_decode.cpp): same 4-bit size as the raw weight stream, transposed
 /// per 8-column group. Returns false when the operands are outside the format.
 bool matmul_q4_decode_pack(const TensorView& raw, TensorView& packed,
@@ -1013,8 +1017,9 @@ struct MatMulPlan {
 };
 
 /// Resolve the tile sizes, the split direction and the packed-A/B scratch layout.
-/// Covers f32, f16, s8|u8 A × s8 B, and a f32/f16 A with a Q4_1 B — plus a bf16
-/// A with a Q4_1 B on aarch64; all-zero for any other dtype.
+/// Covers f32, f16, s8|u8 A × s8 B, and a f32/f16 A with a block-packed
+/// (Q4_0/Q4_1/Q8_0) B — plus a bf16 A with a block-packed B on aarch64;
+/// all-zero for any other dtype.
 ///
 /// @p use_thread_slots: when the backend reports worker ids, one scratch slot
 /// per worker thread instead of one per block (a thread has one block live).
@@ -1032,8 +1037,9 @@ MatMulPlan get_matmul_plan(const MatMulAttributes& attrs, const TensorDesc& a_de
 /// The same plan for the SME tiles: mc 64, nc in 64-column blocks (up to 1024,
 /// enough to fill the pool), kc per dtype, A always packed. The packed-A region
 /// is ceil(mc/16) blocks — the ZA kernel's own row geometry, not the NEON MR
-/// ladder — and B's stride is the 64-column block. A Q4_1 B is served too: its
-/// panels are T-sized once decoded, so they are sized by A's dtype. An all-zero
+/// ladder — and B's stride is the 64-column block. A block-packed
+/// (Q4_0/Q4_1/Q8_0) B is served too: its panels are T-sized once decoded, so
+/// they are sized by A's dtype. An all-zero
 /// plan means the operand pair is not one the SME tiles serve (non-f32/f16/i8,
 /// or a bf16 activation).
 MatMulPlan get_matmul_plan_sme(const MatMulAttributes& attrs, const TensorDesc& a_desc,

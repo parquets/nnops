@@ -9,35 +9,38 @@
 /// OIHW [OC, IC/G, KH, KW] raw filter directly; both orders fill the same
 /// PackedHWIO / Winograd U blob, which is what compute() then consumes.
 ///
-/// Data types: f32/f16 on every input and output (the floating-point route), or
-/// the quantized route — an s8 weight with per-channel QuantParams against a
-/// u8/s8/f16/f32 activation with per-tensor QuantParams, producing fp or s8/u8
-/// output (see output_dtype and is_quantized_conv2d()). The bias dtype follows
-/// the output: [OC] in the output's fp dtype on an fp destination, [OC] int32
-/// (the raw accumulate, added before the activation, never scaled) on s8/u8.
+/// Data types: f32/f16 (and bf16 where the backend carries it) on every input
+/// and output (the floating-point route), or the quantized route — an s8
+/// weight with per-channel QuantParams against a u8/s8/f16/f32 activation with
+/// per-tensor QuantParams, producing fp or s8/u8 output (see output_dtype and
+/// is_quantized_conv2d()). The bias dtype follows the output: [OC] in the
+/// output's fp dtype on an fp destination, [OC] int32 (the raw accumulate,
+/// added before the activation, never scaled) or f32 (which routes the
+/// write-back through the float path) on s8/u8.
 ///
 /// Routes are explicit. ImplicitGemm is the general tiled im2col + GEMM path and
 /// handles any geometry, with a raw weight or its packed panels. Winograd is
 /// the F(2x2, 3x3) or F(4x4, 3x3) fast path, valid only for k3s1 at any
 /// dilation and only when conv2d() is handed the transform-domain U from
-/// conv2d_prepack_weight(), not the raw weight. Depthwise is the groups == OC == IC/G
-/// case and reads the raw [KH][KW][1][OC] weight; it serves the fp pair and,
-/// on the CPU, an s8/u8 weight against a pre-quantized u8/s8 activation of the
-/// same type with an fp destination (the dequantizing store — an integer
-/// destination would need a bias in the int32 accumulate domain, so it stays on
-/// the implicit GEMM). A weight that does not belong to the named route is
-/// refused at the call's entry, never silently rerouted. Shape inference is
-/// unaffected: conv2d_output_desc reads the raw weight, so the caller passes the
-/// raw weight there and U only to compute.
+/// conv2d_prepack_weight(), not the raw weight. Depthwise is the groups == OC
+/// and IC/G == 1 case (groups > 1) and reads the raw [KH][KW][1][OC] weight;
+/// it serves the fp pair and the quantized pair on both backends: an s8/u8
+/// weight against a pre-quantized u8/s8 activation, with an fp or integer
+/// destination on the CPU (and an fp or integer destination, but no residual
+/// stage, on CUDA's s8-filter twin). A weight that does not belong to the named
+/// route is refused at the call's entry, never silently rerouted. Shape
+/// inference is unaffected: conv2d_output_desc reads the raw weight, so the
+/// caller passes the raw weight there and U only to compute.
 ///
 /// winograd_applicable() is the library's recommendation, not a validity gate:
 /// a caller that wants Winograd anyway sets algorithm = Winograd. It requires
 /// k3s1, at least 32 input channels per group, and a 7x7 plane floor — for a
-/// dilated kernel, the floor applies to one phase's decimated subgrid
-/// (ceil(IH/d) × ceil(IW/d)), because the d×d phases are each an ordinary 3×3
-/// convolution on their own subgrid. The transforms cost a fixed amount per
-/// tile per channel, so the 2.25x multiply saving needs wide K to pay for them (a
-/// wash at 8 channels, ~1.2x at 32, 1.5-1.6x at 128-256). The spatial pose has
+/// dilated kernel, the floor applies to the input plane decimated by the
+/// dilation (floor(IH/d) × floor(IW/d), integer division), because the d×d
+/// phases are each an ordinary 3×3 convolution on their own subgrid. The
+/// transforms cost a fixed amount per tile per channel, so the 2.25x multiply
+/// saving needs wide K to pay for them (a wash at 8 channels, ~1.2x at 32,
+/// 1.5-1.6x at 128-256). The spatial pose has
 /// no deinterleaving load, no strided column store and no 8-lane tile packing
 /// (its tiles are flattened, so a 7x7 plane's 16 tiles are exactly 16), and
 /// beats the implicit GEMM at every IC >= 32 shape down to 7x7: 0.50-0.59x of
@@ -64,7 +67,7 @@ namespace nnops {
 enum class ConvAlgorithm : uint8_t {
     ImplicitGemm = 0,  ///< Tiled im2col + GEMM (any geometry, raw or packed weight)
     Winograd,          ///< F(2×2, 3×3) / F(4×4, 3×3), k3s1 (any dilation), requires prepacked U
-    Depthwise,         ///< groups == OC == IC/G == 1, raw [KH][KW][1][OC] weight
+    Depthwise,         ///< groups == OC and IC/G == 1 (groups > 1), raw [KH][KW][1][OC] weight
 };
 
 /// Winograd transform order (the output tile side). Recommend lets the prepack
@@ -93,7 +96,8 @@ struct Conv2DAttributes {
     /// Setting any entry of either array switches the operator to this explicit
     /// form (a zero then means no pad on that side); see detail/padding.hpp.
     /// The implicit-GEMM and depthwise routes support it. Winograd keeps its
-    /// k3s1 symmetric-only restriction and rejects an explicit asymmetric pad.
+    /// k3s1 symmetric-padding-only restriction and rejects any explicit
+    /// padding form.
     std::array<int64_t, 2> padding_begin = {0, 0};
     std::array<int64_t, 2> padding_end = {0, 0};
 
@@ -115,9 +119,9 @@ struct Conv2DAttributes {
     /// Anything else — a round trip, a clip bound, another activation — needs
     /// the value as a float, so the write-back dequantizes, applies the
     /// epilogue and requantizes through the destination's QuantParams; a bias
-    /// may then be f32 as well as int32 (see the bias rules under
-    /// output_dtype). It is the same sequence the fp destination applies, and
-    /// the route stays the same one.
+    /// may be f32 as well as int32 (an f32 bias also takes the float path; see
+    /// the bias rules under output_dtype). It is the same sequence the fp
+    /// destination applies, and the route stays the same one.
     Epilogue epilogue{};
 
     /// Accumulate into the existing output instead of overwriting (residual
@@ -130,9 +134,9 @@ struct Conv2DAttributes {
     /// The pre-activation form is the ResNet block's `relu(conv + shortcut)`,
     /// which otherwise needs a separate add and activation. Only meaningful with
     /// add_to. The routes that hold a float at that point implement it — the fp
-    /// ones, Winograd's dynamic-quant route and the depthwise store into an fp
-    /// destination — while the integer-output quantized GEMM and the CUDA routes
-    /// refuse it rather than apply the residual on the wrong side.
+    /// routes on CPU and CUDA, Winograd's dynamic-quant route and the CPU
+    /// depthwise quantized store (either destination) — while the quantized
+    /// implicit GEMM and the CUDA quantized routes refuse add_to altogether.
     bool residual_pre_activation = false;
 
     // ---- quantized route (is_quantized_conv2d(weight): s8 weights) ----------
@@ -151,10 +155,11 @@ struct Conv2DAttributes {
     ///                        s_w·s_x/out_scale, rounded to nearest-even,
     ///                        clamped to the storage range; the product is f32).
     ///                        Honoured for every activation dtype. The bias is
-    ///                        int32 (the raw accumulate) for a plain epilogue,
-    ///                        or f32 when the epilogue needs a float (a round
-    ///                        trip, a clip bound, another activation) — the
-    ///                        value the bias joins is then float.
+    ///                        int32 (the raw accumulate) or f32; an f32 bias or
+    ///                        an epilogue that needs a float (a round trip, a
+    ///                        clip bound, another activation) routes the
+    ///                        write-back through the float path, where the
+    ///                        bias is added to the dequantized value.
     /// Any other value is refused by the kernel plan (s32 included: the raw
     /// MatMulInteger destination exists on MatMul, not on Conv2D).
     DataType output_dtype = DataType::f32;
@@ -166,9 +171,10 @@ struct Conv2DAttributes {
 
     /// Route. The caller picks it; `ImplicitGemm` is the universal route and is
     /// the default. `Winograd` requires a k3s1 fp weight (any dilation) and the
-    /// U blob from conv2d_prepack_weight(); `Depthwise` requires groups == OC == IC/G == 1 and the
-    /// raw [KH][KW][1][OC] weight. A weight that does not belong to the named
-    /// route is refused at validate(), never silently rerouted.
+    /// U blob from conv2d_prepack_weight(); `Depthwise` requires groups == OC
+    /// and IC/G == 1 (groups > 1) and the raw [KH][KW][1][OC] weight. A weight
+    /// that does not belong to the named route is refused at validate(), never
+    /// silently rerouted.
     ConvAlgorithm algorithm = ConvAlgorithm::ImplicitGemm;
 
     /// Winograd transform order. Recommend (the default) lets the prepack query
@@ -268,7 +274,7 @@ bool winograd_dynamic_quant_applicable(const Conv2DAttributes& attrs,
 /// depthwise one (groups == OC and IC/G == 1, channel-last).
 bool depthwise_applicable(const Conv2DAttributes& attrs, const TensorDesc& weight);
 
-/// The order a prepack would build for this output plane and team size. Pure:
+/// The order a prepack would build for this plane and team size. Pure:
 /// it depends on nothing else, and the chosen order is observable in the U
 /// descriptor's leading dimension (16 for F23, 36 for F43).
 ///
@@ -311,11 +317,12 @@ Status conv2d(const Conv2DAttributes& attrs, TensorView& out, TensorView input,
               TensorView weight, TensorView bias, const ComputeContext& ctx = {});
 
 /// Prepack query: the blob to allocate for this route, or unsupported when the
-/// route has no packed form (Depthwise). `activation` is optional and is read
-/// only to pick the Winograd order under WinogradOrder::Recommend; the query
-/// reads metadata only. An extent unknown at prepack time is -1 in its
-/// dimension (an absent activation is both unknown), and either unknown half
-/// resolves the order to F(2,3) — a blob every plane can still use.
+/// route has no packed form (Depthwise, and on CUDA every non-quantized route).
+/// `activation` is optional and is read only to pick the Winograd order under
+/// WinogradOrder::Recommend; the query reads metadata only. An extent unknown
+/// at prepack time is -1 in its dimension (an absent activation is both
+/// unknown), and either unknown half resolves the order to F(2,3) — a blob
+/// every plane can still use.
 Status conv2d_prepack_weight_desc(const Conv2DAttributes& attrs, const TensorView& weight,
                                   std::optional<TensorDesc> activation,
                                   const ComputeContext& ctx, TensorDesc& out);

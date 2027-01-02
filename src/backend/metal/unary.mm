@@ -1,10 +1,10 @@
-/// @file unary_metal.mm
+/// @file unary.mm
 /// @brief Metal unary kernels (f32/f16).
 ///
-/// The op code handed to MSL mirrors UnaryType's declaration order, which is
-/// kept explicit here rather than cast so a reordering of the enum is a compile
-/// error instead of a quiet mis-dispatch. Requires ComputeContext::metal_buffers
-/// with [input, output].
+/// The op code handed to MSL mirrors UnaryType's declaration order, spelled out
+/// here rather than cast so a new enumerator is flagged by the exhaustive
+/// switch instead of landing on a default code. Requires
+/// ComputeContext::metal_buffers with [input, output].
 
 #include "metal_common.hpp"
 

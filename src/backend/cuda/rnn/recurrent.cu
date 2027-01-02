@@ -18,8 +18,16 @@
 /// timestep, which is also how the CPU driver walks the timeline. A GRU without
 /// linear_before_reset needs two passes per step — h~'s operand r ⊙ H_{t-1} does
 /// not exist until r does — so its first phase leaves z and r ⊙ H_{t-1} behind
-/// for the second, exactly as on the CPU. Every launch is on the caller's
-/// stream, so the phase order is the stream's.
+/// for the second, exactly as on the CPU. A launch is on the caller's stream,
+/// so the phase order is the stream's; a bidirectional layer outside a capture
+/// and without a caller scratch arena runs its second direction on a
+/// per-(thread, device) auxiliary stream joined by events.
+///
+/// Small non-quantized layers fuse the timeline instead: one persistent block
+/// per batch row — or a cooperative grid over the hidden axis for a wide hidden
+/// — walks the chunk with the state in shared memory and the per-step recurrent
+/// product as warp dots. The dense GEMM + step route above serves the quantized
+/// layers and the shapes the shared-memory state will not hold.
 ///
 /// f32, f16 and bf16 on the fp engine, and the CPU's W8A8 form: an s8 W and R
 /// put both products on the int8 MMA (matmul_i8_host.hpp), with the activation

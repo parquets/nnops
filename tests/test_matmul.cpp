@@ -3131,9 +3131,9 @@ NNOPS_TEST(matmul_packed_a_bad_remainder_threaded) {
 
 NNOPS_TEST(matmul_threaded_multi_block_slots) {
     // M-split with far more m-blocks than workers, so a thread reuses its
-    // packed-B slot across the blocks it claims. balance_tile makes blocks ==
-    // nthreads below MC_MAX * nthreads = 768 * nthreads, so slot mode needs a big
-    // M; every row below is in the thousands. The "ta" rows carry the same shape
+    // packed-B slot across the blocks it claims. balance_tile targets
+    // 2 * nthreads blocks below MC_MAX * nthreads = 768 * nthreads, so slot
+    // mode needs a big M; every row below is in the thousands. The "ta" rows carry the same shape
     // as "nn" with A stored transposed. The result must stay bit-identical.
     struct Case { const char* name; int64_t M, K, N; bool ta; int nthreads; };
     const Case cases[] = {
@@ -4888,12 +4888,14 @@ NNOPS_TEST(cuda_matmul_epilogue_forced) {
 }
 
 NNOPS_TEST(cuda_matmul_epilogue_tags) {
-    // Every activation, through the engines' compile-time tags. The shapes must
-    // pass the f32 grid gate (128x128 default tile, so 7*6 = 42 blocks against
-    // 38 SMs): the older forced shapes above are 512x640 = 20 blocks and are
-    // declined into the fallback engine, which is why this sweep exists. The
-    // tag path is also where the exact-GELU and sigmoid tables are read, so the
-    // oracle check covers their interpolation error too.
+    // Every activation, through the engines' compile-time tags. The shape must
+    // pass the f32 grid gate (the 64x64 default tile: 14·12 = 168 blocks
+    // against 38 SMs) and the f16 gate, which applies only below K = 256 (168
+    // against the plain row's 152 slots). The older forced shapes above are
+    // 512x640 (80 blocks, which f16 declines) and 517x129 (27 blocks, which
+    // f32 declines), which is why this sweep exists. The tag path is also where
+    // the exact-GELU and sigmoid tables are read, so the oracle check covers
+    // their interpolation error too.
     const EpilogueActivateType acts[] = {
         EpilogueActivateType::None,      EpilogueActivateType::Relu,
         EpilogueActivateType::Relu6,     EpilogueActivateType::Gelu,
@@ -5731,7 +5733,8 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
     from_device(dout, out_dev);
 
     // Deep-K rows add the panel's f16 rounding of the decoded block weights to
-    // the f16 accumulation error, so the bound grows a little with K.
+    // the error (accumulation is f32, the destination f16), so the bound grows
+    // a little with K.
     const int64_t kdim = attrs.transpose_a ? ashape[ashape.size() - 2] : ashape.back();
     expect_same(out_dev, out_ref, kF16AccumTol + 2e-5f * static_cast<float>(kdim), 2e-2f,
                 what);

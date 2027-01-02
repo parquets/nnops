@@ -2,8 +2,9 @@
 /// @file topk.hpp
 /// @brief TopK operator — top-k (or bottom-k) values and indices along an axis.
 ///
-/// Dense and spatial layouts, f32/f16 input. Two outputs: Values (same dtype,
-/// axis dim replaced by k) and Indices (int64, same shape as Values).
+/// Dense and spatial layouts, f32/f16 (bf16 where carried) input. Two outputs:
+/// Values (same dtype, axis dim replaced by k) and Indices (int64, same shape
+/// as Values).
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -26,7 +27,7 @@ struct TopKAttributes {
     /// Axis along which to select (negative values wrap; default last).
     int64_t axis = -1;
 
-    /// Number of top elements to select (k >= 1).
+    /// Number of top elements to select (1 <= k <= the axis length).
     int64_t k = 1;
 
     /// If true, Values are sorted (descending for Max, ascending for Min).

@@ -1,9 +1,9 @@
 /// @file test_unary.cpp
-/// @brief Unary operator unit tests, CPU backend.
+/// @brief Unary operator unit tests, CPU and CUDA backends.
 ///
 /// Desk-checked scalar cases for Exp/Log/Sin/Cos/Tanh/Abs/Neg/Sqrt on small
 /// rank-1 tensors, compared against std:: or literal values (Sin/Cos feed 0,
-/// pi/2 and pi). The f32 cases first check getOutputTensorDesc preserves rank,
+/// pi/2 and pi). The f32 cases first check unary_output_desc preserves rank,
 /// dims, dense layout and dtype; the f16 cases check the output dtype. `add_to`
 /// is the accumulating form: the output buffer arrives pre-filled and the op
 /// adds into it instead of overwriting. Random data sweeps for Abs and Exp and

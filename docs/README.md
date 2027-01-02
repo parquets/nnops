@@ -63,9 +63,11 @@ non-owning data pointer, a `QuantParams`, and a byte **pitch** between rows.
   artifact buffers use it.
 - A pitch larger than the dense row is first-class: padded/aligned rows are
   supported and appear throughout the CPU routes.
-- Weight layouts are fixed by the operator: `HWIO`, `DHWIO`, `HWCM`, or the
-  opaque `Packed*` tags produced by prepack. A packed tag is never accepted as
-  an activation, and a packed blob is refused by any call it was not packed for.
+- Weight layouts are fixed by the operator: `HWIO` (or `OIHW` for a 2-D conv
+  filter, which `conv2d_prepack_weight` accepts and transforms into the same
+  blob), `DHWIO`, `HWCM`, or the opaque `Packed*` tags produced by prepack. A
+  packed tag is never accepted as an activation, and a packed blob is refused by
+  any call it was not packed for.
 
 ### 1.3 Execution context
 
@@ -73,11 +75,13 @@ non-owning data pointer, a `QuantParams`, and a byte **pitch** between rows.
 
 | Field | Meaning |
 |---|---|
-| `backend` | `Backend::CPU` (default), `CUDA`, `Vulkan`. A backend with no kernel returns `Status::unsupported`. |
-| `cpu` | The injected `parallel_for`, worker count and thread id. With none installed, operators run serially. |
+| `backend` | `Backend::CPU` (default), `CUDA`, `Vulkan`, `Metal`, `Hexagon`. A backend with no kernel returns `Status::unsupported`. |
+| `cpu` | The injected `parallel_for` (plus the optional capped `parallel_for_threads`), worker count, thread id and distinct slot count. With none installed, operators run serially. |
 | `scratch` | Optional caller `ScratchAllocator` (64-byte aligned, thread-safe). None falls back to aligned new/delete. There is no workspace size to compute. |
+| `cuda_scratch` | Optional caller `CudaScratchAllocator` for CUDA device scratch (stream-ordered, 256-byte aligned). None uses nnops' private stream-ordered workspace pool; graph capture requires an arena. |
 | `cuda_stream` | Opaque `cudaStream_t`. |
 | `cuda_validate_indices` | Default `true`: CUDA Gather/Scatter run a device index-range pre-pass and synchronize to return `invalid_argument` on an out-of-range index. `false` (or a capturing stream) skips the host round trip and takes the kernels' bounds-safe clamp. |
+| Vulkan / Metal / Hexagon | Backend handles: Vulkan command buffer, device, descriptor pool and `VkBuffer` list; `MTLBuffer` list; Hexagon session pointer and `HexagonBuffer` list (inputs first, output last). |
 
 Operators never allocate their outputs and never own a thread pool.
 
@@ -100,7 +104,8 @@ normalization, modulation and gate, and before `add_to`; a quantized-input Norm
 applies it in f32 before the output store or requantize.
 
 The optional quantization stage (`EpilogueQuantType::Requantize` /
-`Dequantize`, per output row) is read by the int8 output pass and by Norm: a
+`Dequantize`, per output row) is read by the quantized int8 output passes and by
+Norm (the CUDA conv/transpose routes also stage it through `epi_quant.h`): a
 QDQ graph can carry `(scale, zero_point)` in the attributes instead of on the
 tensor. The per-row table is `quant_scales` / `quant_zero_points` with
 `quant_param_count` entries; count 0 or 1 is per-tensor. Norm indexes that table
@@ -124,10 +129,14 @@ Accumulation into an existing destination has two spellings:
 | `add_to = true` | `y = epilogue(op) + residual` — writes into the existing output buffer. |
 | `add_to = true, residual_pre_activation = true` | `y = epilogue(op + residual)` — the residual joins the sum the clamp and activation see. This is the ResNet block's `relu(conv + shortcut)` order. |
 
-`residual_pre_activation` is implemented by the fp CPU routes. The routes that
-refuse it (rather than ignore it) are listed per operator below; the rule is:
-a route that requantizes between the accumulate and the write cannot fold an fp
-residual on the right side, so it refuses.
+`residual_pre_activation` is implemented by the fp CPU routes and by the
+quantized CPU routes that dequantize before the epilogue (Linear's int8 and
+block-packed routes, MatMul's dequantizing output, Conv2D's dynamic-quant
+Winograd and depthwise store into an fp destination); `depthwise_conv` also
+honours it on CUDA. On CUDA the other conv/GEMM routes refuse it, and a route
+that requantizes straight from the integer accumulate cannot fold an fp residual
+on the right side, so it refuses — the refusals are listed per operator below.
+`conv1d` and `conv3d` have no such attribute.
 
 MatMul has no `add_to`; it spells the residual with `beta = 1` and/or
 `residual_pre_activation = true`.
@@ -163,18 +172,21 @@ Prepack is caller-driven because the caller owns the buffer:
 2. `<op>_prepack_weight(attrs, weight, dst, ctx)` fills it from the raw weight.
 
 A blob is opaque, immutable, and tied to the geometry it was packed for — the
-compute call refuses a blob whose K/N no longer matches. Packing the whole K once
-is what removes the per-call RHS pack; it also means `alpha` (which otherwise
-rides the RHS pack) must be 1 on a prepacked fp GEMM.
+compute call refuses a blob whose K/N no longer matches. Packing at load time is
+what removes the per-call RHS pack; it also means `alpha` (which otherwise rides
+the RHS pack) must be 1 on a prepacked fp or block-packed GEMM (the s8 blobs
+ignore `alpha`).
 
 ### 1.7 Error handling
 
 Every call validates its whole contract at the top: tensor count, rank, dtype,
 layout, attributes, quant parameters, view/descriptor agreement and backend
 availability. There is no half-validated call. The result is a `Status`
-(`ok`, `invalid_argument`, `unsupported`, `not_initialized`, `out_of_memory`,
-`internal`, `device_error`); a rejected call writes nothing, so the caller can fix the call and
-retry.
+(`ok`, `invalid_argument`, `unsupported`, `not_initialized` — a prerequisite is
+absent, including an uninitialized or unavailable CUDA runtime/device,
+`out_of_memory`, `internal`, `device_error` — a CUDA runtime or launch failure
+that is not one of the other codes); a rejected call writes nothing, so the
+caller can fix the call and retry.
 
 ---
 
@@ -202,8 +214,10 @@ Dtype summary:
 | `transpose_conv2d`, `depthwise_transpose_conv2d` | `f32` / `f16` | `s8` weight × same activation menu |
 | `transpose_conv3d` | `f32` / `f16` | none |
 
-`bf16` rides the fp routes as a first-class activation on aarch64 (and on the
-CUDA f16 routes), per the root README.
+`bf16` rides the fp routes where the backend carries it: on AArch64 across the
+GEMM/conv/attention/norm routes, and on CUDA through dedicated bf16 16-bit
+GEMM tiles and bf16 device paths (the validity gate is per backend, so a CUDA
+build on x86-64 still refuses bf16 on `Backend::CPU`).
 
 ### 2.2 Shape formulas
 
@@ -253,6 +267,7 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
 | Field | Meaning |
 |---|---|
 | `kernel_size`, `stride`, `dilation`, `padding` | `std::array<int64_t,2>`, `{H, W}`. |
+| `padding_begin`, `padding_end` | Explicit ONNX `pads` split by end; setting any entry switches to this form. ImplicitGemm and Depthwise support it; Winograd (symmetric-pad only) refuses it. |
 | `groups` | Grouped convolution; `IC` and `OC` must divide by it. |
 | `auto_pad` | `NOTSET`, `SAME_UPPER`, `SAME_LOWER`, `VALID`. |
 | `epilogue` | Fused activation / clip / requantize. |
@@ -268,8 +283,8 @@ Status conv2d_prepack_weight(const Conv2DAttributes& attrs, const TensorView& we
 
 | `algorithm` | Valid when | Weight | Backend |
 |---|---|---|---|
-| `ImplicitGemm` | any geometry | raw HWIO, or `PackedHWIO` / `PackedHWIOSme` (`PackedHWIOCuda` for the quantized CUDA route) | CPU, CUDA |
-| `Winograd` | k3s1, dilation 1 | the transform-domain **U** from `conv2d_prepack_weight`: fp for the fp route, s8 for the dynamic-quant route | CPU only |
+| `ImplicitGemm` | any geometry | raw HWIO (or OIHW for prepack), or `PackedHWIO` / `PackedHWIOSme` (`PackedHWIOCuda` for the quantized CUDA route) | CPU, CUDA |
+| `Winograd` | k3s1, any dilation, symmetric pad | the transform-domain **U** from `conv2d_prepack_weight`: fp for the fp route, s8 for the dynamic-quant route | CPU only |
 | `Depthwise` | `groups == OC == IC/G == 1` | raw `[KH][KW][1][OC]` | CPU, CUDA |
 
 The route is explicit: the caller names it and `validate()` refuses a weight
@@ -284,7 +299,7 @@ channel. The library exposes its recommendation as a pure decision, not a gate:
 
 | Helper | Question |
 |---|---|
-| `winograd_applicable(attrs, ic_per_group, ih, iw)` | k3s1, `ic_per_group >= 32`, plane `>= 7×7`. |
+| `winograd_applicable(attrs, ic_per_group, ih, iw)` | k3s1, symmetric pad, `ic_per_group >= 32`, per-phase plane `>= 7×7` (for a dilated kernel the floor applies to the decimated subgrid `ceil(I/d)`). |
 | `winograd_dynamic_quant_applicable(attrs, ic_per_group, oc_per_group, ih, iw, num_workers)` | The dynamic-quant route's fence, priced against the int8 implicit GEMM. |
 | `wino_pick_order(out_h, out_w, num_workers)` | Which order `Recommend` resolves to (`F43` from 28×28 up, or 14×14 on ≤ 4 workers; an unknown extent is `-1` and resolves to `F23`). |
 | `depthwise_applicable(attrs, weight)` | Whether the weight has the depthwise geometry. |
@@ -314,12 +329,12 @@ activation route:
 
 #### Prepack and the quantized route
 
-- `ImplicitGemm` prepack: the filter as MatMul's whole-K `PackedB` panels (or
-  `PackedHWIOSme` on an AArch64 SME machine). The tiny-weight stem geometry —
-  a square 3×3/5×5/7×7 over at most four channels — answers `unsupported` on
-  NEON, because the direct plane kernel reads the raw weight in place. On CUDA
-  the fp route has no blob (raw weight only); the quantized CUDA route packs
-  into `PackedHWIOCuda`.
+- `ImplicitGemm` prepack: the filter as k-major `PackedHWIO` panels over the
+  whole k dimension (or `PackedHWIOSme` on an AArch64 SME machine). The
+  tiny-weight stem geometry — a square 3×3/5×5/7×7 over at most four channels
+  — answers `unsupported` on non-SME builds, because the direct plane kernel
+  reads the raw weight in place. On CUDA the fp route has no blob (raw weight
+  only); the quantized CUDA route packs into `PackedHWIOCuda`.
 - `Winograd` prepack: the transform-domain U. `activation` in the query is
   optional and read only to pick the order under `WinogradOrder::Recommend`; the
   query reads metadata only. An extent unknown at prepack time is `-1` in its
@@ -335,13 +350,16 @@ Quantized route (`is_quantized_conv2d(weight.dtype)`):
   activation the output follows the activation's dtype and `output_dtype` is
   ignored; the two must be one float type.
 - `output_dtype = s8` / `u8` requantizes with the output's `QuantParams`
-  (scale `s_w·s_x/out_scale`, round half away from zero, clamped). The bias is
-  then **int32** (the raw accumulate, added before the activation, never
-  scaled).
+  (scale `s_w·s_x/out_scale`, rounded to nearest even, clamped). The bias is
+  **int32** (the raw accumulate, added before the activation, never scaled)
+  for a plain epilogue; when the epilogue needs a float (a round trip, a clip
+  bound, an activation other than Relu) the bias may be f32 as well.
 - The bias on an fp destination is `[OC]` in the output's fp dtype.
-- `add_to` is supported; `residual_pre_activation` is refused (the dynamically
-  quantized Winograd route dequantizes before the epilogue, so it follows the fp
-  rules there). `s32` output is refused — the raw MatMulInteger destination
+- `add_to` is supported; `residual_pre_activation` is refused on the plain
+  quantized GEMM (and on CUDA), while the fp CPU routes, Winograd's
+  dynamically quantized route (it dequantizes before the epilogue, so it
+  follows the fp rules) and the depthwise store into an fp destination
+  implement it. `s32` output is refused — the raw MatMulInteger destination
   exists on MatMul, not on Conv2D.
 
 ### 2.4 Conv1D
@@ -358,12 +376,16 @@ the activation is lifted from `[N, L, C]` to `[N, 1, L, C]` and the Conv2D
 implicit-GEMM kernel is called with a `{1, K}` kernel. The lift keeps the
 caller's pitch and layout.
 
-- Attributes: scalar `kernel_size`, `stride`, `dilation`, `padding`, `groups`,
-  `auto_pad`, `epilogue`, `add_to`, and the same `output_dtype` /
-  `act_quant_dtype` quantized-route fields as Conv2D.
-- Reused from Conv2D: the im2col/GEMM tiling, the int8 route, and the depthwise
-  hand-off (a group of one input and one output channel runs the depthwise
-  kernels on the raw weight).
+- Attributes: scalar `kernel_size`, `stride`, `dilation`, `padding`, plus
+  `padding_begin` / `padding_end`, `groups`, `auto_pad`, `epilogue`, `add_to`,
+  and the same `output_dtype` / `act_quant_dtype` quantized-route fields as
+  Conv2D. There is no `residual_pre_activation` attribute. On an `s8`/`u8`
+  destination only Relu applies to the int32 accumulate before the requant;
+  the clip range and the other activations are fp-epilogue only and are
+  ignored there.
+- Reused from Conv2D: the im2col/GEMM tiling, the int8 route, and the fp
+  depthwise hand-off (a group of one input and one output channel runs the
+  depthwise kernels on the raw weight; int8 stays on the implicit-GEMM route).
 - **Not offered**: Winograd (its square tile has no 1-wide analogue) and
   prepacked weights (the weight already is the `[OC][IC/G·K]` matrix the GEMM
   reads). There is no prepack query.
@@ -402,11 +424,15 @@ Routes:
 `conv3d_recommend(attrs, weight)` chooses Depthwise for the depthwise geometry,
 else ImplicitGemm.
 
-Quantized route: same field names and semantics as Conv2D, with one difference —
-**`add_to` is refused** on the integer path (there is no residual fold), so
-`residual_pre_activation` is refused with it. The s8 prepack blob is each
-group's dense k-major matrix, because MatMul's segmented s8 panels fold one
-activation convention's shift into the blob.
+Quantized route: the same `output_dtype` / `act_quant_dtype` fields and
+semantics as Conv2D, with one difference — **`add_to` is refused** on the
+integer path (there is no residual fold). Conv3D has no
+`residual_pre_activation` attribute, and its Depthwise route reads fp weights
+only. Prepack is CPU-only (`PackedDHWIO` / `PackedDHWIOSme`; Depthwise answers
+`unsupported`). The s8 prepack blob is each group's dense k-major matrix,
+because MatMul's segmented s8 panels fold one activation convention's shift
+into the blob. Like Conv2D it also accepts explicit `padding_begin` /
+`padding_end`.
 
 ### 2.6 DepthwiseConv
 
@@ -427,13 +453,17 @@ rank 5 is 3D.
   a contiguous run of C channels, which the channel-lane kernel loads as one
   vector.
 - Attributes carry `kernel_size` / `stride` / `dilation` / `padding` as size-3
-  arrays (`KD`/`SD`/`DD`/`PD` are ignored for a 2D input), plus `epilogue`,
-  `add_to` and `residual_pre_activation`.
-- Quantized route: `s8` weight with PerChannel params, activation and output
-  PerTensor; fp or `s8`/`u8` destination.
+  arrays `[KD, KH, KW]`. For a rank-4 (2D) input `KD` must be 1 and `PD` 0
+  (otherwise `invalid_argument`); the D stride/dilation entries are not read,
+  plus `epilogue`, `add_to` and `residual_pre_activation`.
+- Quantized route: `s8` or `u8` weight with PerChannel params against an
+  `s8`/`u8`/fp activation with PerTensor params; fp or `s8`/`u8` destination.
+  The quantized bias is f32 on an integer destination and the destination's fp
+  type on an fp one.
 - `residual_pre_activation` folds the destination's old contents into the sum
-  before the clamp and activation on every CPU route; the CUDA kernel refuses it
-  rather than adding the residual on the wrong side.
+  before the clamp and activation on every CPU route and on the CUDA fp
+  kernel; the CUDA quantized twin refuses `add_to` (and has no pre-activation
+  order).
 
 ### 2.7 Transposed convolutions
 
@@ -450,30 +480,37 @@ Status transpose_conv2d(const TransposeConv2DAttributes& attrs, TensorView& out,
 
 - Weight `[IC, OC/G, KH, KW]`; activation and output NHWC; `padding` is
   *subtracted* from the output (the opposite of regular conv) and
-  `output_padding` disambiguates the size.
+  `output_padding` disambiguates the size. Explicit asymmetric padding is
+  refused; only the symmetric form is implemented.
 - Routes: `ColGemm` (default, any geometry) and `Depthwise`
-  (`groups == IC == OC`, raw `[C][1][KH][KW]` weight).
+  (`groups == IC == OC`, raw `[C][1][KH][KW]` weight, fp only — the quantized
+  route stays on ColGemm).
 - `transpose_conv2d_recommend` / `depthwise_applicable` mirror Conv2D's policy
   helpers.
 - Quantized route: `s8` weight; **`add_to` is refused**, so
-  `residual_pre_activation` is too.
+  `residual_pre_activation` is too. The fp routes implement the pre-activation
+  order on both backends.
 
 **TransposeConv3D** — the 3-D form in ONNX's ConvTranspose convention:
 
 - Weight `[IC, OC/G, KD, KH, KW]`; activation and output NDHWC.
-- `f32`/`f16` only — there is no quantized 3-D route, and the operator is
-  refused on any other layout or dtype.
-- Grouped, dilated and strided, with `output_padding`.
+- `f32`/`f16` only — there is no quantized 3-D route, and both kernels refuse
+  any other dtype (bf16 passes the dtype gate but the kernel answers
+  `unsupported`); the operator is also refused on any other layout.
+- Grouped, dilated and strided, with `output_padding`, `add_to` and
+  `residual_pre_activation` (both fp, CPU and CUDA).
 
 **DepthwiseTransposeConv2D** — per-channel transposed convolution:
 
 - Weight `[KH][KW][C]` (`HWCM`, TensorFlow's depthwise order with the
   multiplier dropped), or the `[C, 1, KH, KW]` form a grouped TransposeConv2D
-  carries (the entry repacks it).
+  carries (fp only; the entry repacks it — the int8 route reads its scales off
+  the per-channel weight in place).
 - Bias `[C]`; output `[N, OH, OW, C]` with
   `OH = (IH - 1)·SH - 2·PH + DH·(KH - 1) + OP_h + 1` and likewise for W.
 - Quantized route: `s8` weight with per-channel params, activation and output
-  per-tensor; **`add_to` is refused**.
+  per-tensor; **`add_to` is refused**. The fp routes implement
+  `residual_pre_activation` on CPU and CUDA.
 - The CPU driver hoists the stride-residue facts out of the pixel loop — the
   `(kh, ih)` row pairs for one output row and the `(kw, shift)` column pairs for
   one residue class — then runs a boundary-free vector loop over the class steps.
@@ -482,10 +519,10 @@ Status transpose_conv2d(const TransposeConv2DAttributes& attrs, TensorView& out,
 
 | Capability | conv1d | conv2d | conv3d | depthwise_conv | transpose_* |
 |---|---|---|---|---|---|
-| `add_to` | ✅ | ✅ | ✅ (fp; refused on int8) | ✅ | ✅ (refused on int8) |
-| `residual_pre_activation` | ✅ | ✅ (fp; refused on int8) | ✅ (fp; refused on int8) | ✅ (CPU; CUDA refuses) | ✅ (fp; refused on int8) |
-| Winograd | ❌ | ✅ (k3s1, prepacked U) | ❌ | ❌ | ❌ |
-| Prepack | ❌ | ✅ | ✅ | ❌ | ❌ |
+| `add_to` | ✅ | ✅ | ✅ (fp; refused on int8) | ✅ (CUDA int8 refuses) | ✅ (refused on int8) |
+| `residual_pre_activation` | ❌ (no attribute) | ✅ (CPU fp routes, dynamic-quant Winograd, depthwise→fp; refused on plain int8 and CUDA) | ❌ (no attribute) | ✅ (CPU all routes; CUDA fp) | ✅ (fp CPU/CUDA; refused on int8) |
+| Winograd | ❌ | ✅ (k3s1, any dilation, symmetric pad, prepacked U) | ❌ | ❌ | ❌ |
+| Prepack | ❌ | ✅ (CPU; CUDA int8 only) | ✅ (CPU only) | ❌ | ❌ |
 | int8 route | ✅ | ✅ | ✅ | ✅ | ✅ (except 3D) |
 
 ---
@@ -523,7 +560,7 @@ C = epilogue(alpha · (A × B) + bias + beta · C_old)
 | `transpose_a`, `transpose_b` | Operand transposes. |
 | `alpha` | Scale for `A×B` only. Folded into the RHS pack on fp routes; **ignored on integer routes**, since requantization belongs in the output `QuantParams`. |
 | `beta` | Scale for old C; 0 overwrites, 1 accumulates. |
-| `residual_pre_activation` | Use the `beta = 1` order before the epilogue on every CPU route, integer ones included; `beta` is then unused. |
+| `residual_pre_activation` | Use the `beta = 1` order before the epilogue on every CPU route, the integer GEMM included when the output is f32/f16; `beta` is then unused. Integral outputs (s32/s8/u8) and CUDA refuse it. |
 | `output_dtype` | Integer-path destination: `s32` (default, MatMulInteger semantics), `s8`/`u8` (requantize with the output's `QuantParams`), `f32`/`f16` (dequantize). Ignored for fp × fp. |
 | `act_quant_dtype` | Integer storage for on-the-fly activation quantization (`f32`/`f16` × `s8` with active `QuantParams`): `s8` or `u8`. |
 | `epilogue` | Fused activation / clip / requantize. |
@@ -532,26 +569,37 @@ Dtype routes:
 
 | A | B | Output |
 |---|---|---|
-| `f32` / `f16` | `f32` / `f16` | A's dtype (block weights Q4_0/Q4_1/Q8_0 decode into the same routes) |
-| `bf16` | `bf16` | aarch64 float routes; CUDA f16 routes (device-side bf16) |
+| `f32` / `f16` | `f32` / `f16` | A's dtype (block weights Q4_0/Q4_1/Q8_0 decode into the same routes; a f32 activation against a block weight stays on the CPU) |
+| `bf16` | `bf16` | aarch64 float routes; CUDA bf16 GEMM tiles and device paths |
 | `s8` / `u8` | `s8` | `s32` / `s8` / `u8` / `f32` / `f16` per `output_dtype` |
 | `f32` / `f16` with active `QuantParams` | `s8` | A's dtype (quantize-activation, dequantize-output) |
-| `f16` / `bf16` (CUDA) | block-packed q4_0/q4_1/q8_0 | w4a16: B decode fused into the panel fill |
+| `f16` / `bf16` (CUDA) | block-packed q4_0/q4_1/q8_0 | w4a16: B decode fused into the panel fill (f32 activation is refused) |
 
 Helpers: `is_int8_matmul(a, b)` and `is_fp_quant_matmul(a, b, a_qp)` are the
 operator's and the backend's shared definition of the two integer routes.
 
 Prepack:
 
-- CPU only: a non-CPU backend answers `unsupported` (CUDA reads B raw and has no
-  panel format of its own).
-- The blob is MatMul's whole-K `PackedB` panels (`PackedB`), or `PackedBSme` on
-  an AArch64 SME machine. Packing at full K makes the panel stride depend on K,
-  not the call's k-block, so `alpha` must be 1.
-- The segmented **s8** blob has its panel correction block read at the call's kc,
-  so the plan pins kc to one segment; only an `s8` activation can read it.
-- On SME, an `s8` weight prepacked for an integral destination takes the ZA blob
-  instead: raw B, whole K, `s8` and `u8` activations both.
+- **CPU** supports f32, f16, s8 and (with `transpose_b`, N a multiple of 8 and
+  K a multiple of 32) the block-packed q4_0/q4_1 weights; **CUDA** supports a
+  rank-2 s8 B only (`PackedBCudaQuant`: the k-contiguous copy, its column sums
+  and the per-channel arrays, packed once at plan time). Any other weight
+  answers `unsupported`.
+- A dense **f32/f16** weight takes segmented `PackedB` panels: a float blob is
+  cut into k segments of a divisor of K (largest divisor at most 128, at least
+  32; otherwise the whole K), and the plan pins kc to one segment. On an
+  AArch64 SME machine a dense f32/f16 weight takes `PackedBSme` instead (the
+  ZA kernels' whole-K layout). Because the pack runs once at load time,
+  `alpha` must be 1.
+- The segmented **s8** blob has its panel correction block read at the call's
+  kc, so the plan pins kc to one segment (`seg = min(K, 512)`); only an `s8`
+  activation can read it. On SME, an `s8` weight prepacked for an integral
+  destination takes the ZA blob instead: raw B, whole K, `s8` and `u8`
+  activations both (an fp output decodes it once).
+- The **q4_0/q4_1** prepack blob is the compact decode blob: the same 4-bit
+  size as the raw stream, nibble-transposed per 8-column group so the
+  single-row kernel unpacks a group straight into its int8 dot vector. The
+  query requires `transpose_b`, N % 8 == 0 and K % 32 == 0.
 - A packed B carries N but no K: the check takes K from A, and the backend's
   numel check catches a blob packed against another K.
 
@@ -575,7 +623,7 @@ the output `[..., N]`, leading dims preserved. It is MatMul with `transpose_b`.
 |---|---|
 | `epilogue` | Fused activation / clip. |
 | `add_to` | Residual accumulate. |
-| `residual_pre_activation` | `epilogue(x·wᵀ + bias + residual)`; implemented on every CPU route — fp, q4_1 and int8. The gated form and the CUDA kernel refuse it. |
+| `residual_pre_activation` | `epilogue(x·wᵀ + bias + residual)`; implemented on every CPU route — fp, block-packed and int8 (dequantizing fp output; an integral destination refuses, as on MatMul). The gated form and the CUDA kernel refuse it. |
 | `output_dtype` | Quantized destination: `f32`/`f16` dequantize, `s32`/`s8`/`u8` stay integral. Ignored for fp operands. |
 | `gated` + `gate_*` | SwiGLU / GeGLU form; see below. |
 
@@ -594,19 +642,27 @@ with both halves clamped to `±gate_limit` when the limit is finite.
 `alpha = 1, beta = 0, limit = +inf`; GPT-OSS uses 1.702 / 1.0 / 7.0. This is the
 same combine the MoE operator applies inside an expert, so a dense FFN's
 gate/up pair costs one GEMM and one output pass instead of a GEMM, a split and
-two elementwise passes. fp operands only.
+two elementwise passes. The weight is a dense fp tensor matching the activation
+dtype, or a block-packed q4_0/q4_1 weight decoded into an f16 activation (CPU;
+CUDA also accepts q8_0).
 
 #### Prepack
 
-CPU only: a non-CPU backend answers `unsupported` and reads the raw `[N, K]`
-weight in place.
-
-- `f32`/`f16`: the GEMM's uniform nr-wide panels over the whole K, which removes
-  the per-call RHS pack — and why `alpha` must be 1 (Linear has no alpha).
-- `s8`: the same panels cut into `⌈K/512⌉` k segments, read by an `s8`
-  activation only. The buffer must carry the source weight's `QuantParams`.
-- Any other dtype — `u8` and the block-packed q4_1 among them — has no packed
-  form and the query answers `unsupported`.
+- **CPU** packs f32, f16, s8 and block-packed q4_0/q4_1 weights; **CUDA** packs
+  a rank-2 s8 weight only (into `PackedBCudaQuant`, since Linear is MatMul with
+  `transpose_b`). Every other weight — `u8` and q8_0 among them — has no packed
+  form, and a non-CPU backend with such a dtype answers `unsupported` and reads
+  the raw `[N, K]` weight in place.
+- `f32`/`f16`: segmented `PackedB` panels (a divisor of K, at most 128 and at
+  least 32, else whole-K), which removes the per-call RHS pack; the plan pins
+  kc to one segment, and `alpha` must be 1 (Linear has no alpha). On an SME
+  machine they take `PackedBSme` instead.
+- `s8`: the same panels cut into k segments of at most 512 elements, read by an
+  `s8` activation only. The buffer must carry the source weight's `QuantParams`.
+  On SME, an `s8` weight prepacked for an integral `output_dtype` takes the
+  `PackedBSme` ZA blob instead (an fp output decodes it once).
+- `q4_0`/`q4_1`: the compact decode blob, available when N % 8 == 0 and
+  K % 32 == 0.
 
 ### 3.3 QuantizeLinear / DequantizeLinear
 
@@ -628,8 +684,10 @@ DequantizeLinear: y = (x - zero_point) * scale
 - `output_dtype` selects the integer type for QuantizeLinear (`s8`/`u8`) and the
   float type for DequantizeLinear (`f32`/`f16`; an integer value is read as
   `f32`).
+- `scale` is f32 and `zero_point` is `s8`/`u8`.
 - Layout-agnostic: the kernels treat the tensor as a flat row-major `numel()`
-  array.
+  array, so both operands must have compact rows (a padded pitch is refused
+  with `unsupported`).
 
 ---
 
@@ -642,9 +700,11 @@ because the two orders have the same shape signature:
 
 | `AttentionHeadLayout` | Order |
 |---|---|
-| `Auto` (default) | rank 3 merged; rank 4 = `BHSD` |
-| `BHSD` | `[B, H, S, D]` — onnxruntime's cache-major BNSH; the KV cache always uses this order |
-| `BSHD` | `[B, S, H, D]` — HuggingFace's order |
+| `Auto` (default) | rank 3 merged `[B, S, H·D]`; rank 4 = `BHSD` |
+| `BSHD` | `[B, S, H, D]` — HuggingFace's order, where heads sit between sequence and head dimension |
+
+`BHSD` (`[B, H, S, D]`, onnxruntime's cache-major BNSH) is the implicit rank-4
+order under `Auto`. The KV cache always uses BHSD regardless of `head_layout`.
 
 `H_kv == H` is ordinary multi-head attention — there is no separate MHA
 operator; `kv_num_heads` selects the degenerate case. `H_kv == 1` is
@@ -666,12 +726,12 @@ scores = Q·Kᵀ·scale (+ bias);   output = softmax(scores, -1)·V
 
 | Input slot | Shape | Notes |
 |---|---|---|
-| `query` | `[B, Sq, H·D]` or rank 4 per `head_layout` | |
+| `query` | `[B, Sq, H·D]` or rank 4 per `head_layout`; with `fused_qkv`, `[B, Sq, 3, H, D]` | `fused_qkv = true` reads the three axis-2 slices of a fused qkv projection; key and value must be empty. |
 | `key` | `[B, Sk, H_kv·D]` | `Sk` may differ from `Sq` (cross-attention). |
 | `value` | `[B, Sk, H_kv·D]` | Same layout as key. |
 | `attention_bias` | `[Sq, Sk]` or `[B|1, H|1, Sq, Sk]` | Float additive; extent-1 axes broadcast and are never expanded. |
 | `key_padding_mask` | int32 `[B, Sk]` or `[B, Sq, Sk]` | Nonzero = keep. `[B]` is not a mask but each batch's valid key-run length. |
-| `head_sink` | float `[H]` | One extra logit per query head in the softmax denominator (virtual key, value zero), so a row hidden everywhere reads zeros rather than NaN. |
+| `head_sink` | `[H]` in Q's dtype | One extra logit per query head in the softmax denominator (virtual key, value zero), so a row hidden everywhere reads zeros rather than NaN. |
 | `cu_seqlens_q`, `cu_seqlens_k` | int32 `[segments + 1]` | Packed documents: segment `s` owns query rows `[cu_q[s], cu_q[s+1])` and key rows `[cu_k[s], cu_k[s+1])`. Exclusive with the masks. |
 | `output_gate` | shaped like the output | Multiply the result by `act(gate)` in one in-place pass. |
 
@@ -695,9 +755,11 @@ Semantics:
 | `num_heads` | Query heads (H). |
 | `kv_num_heads` | Key/value heads; 0 means `num_heads`, otherwise `H % H_kv == 0`. Query head `h` reads kv head `h / (H / H_kv)`. |
 | `scale` | 0 means `1/sqrt(D)`. |
-| `head_layout` | `Auto`, `BHSD`, `BSHD`. |
+| `head_layout` | `Auto` (rank-4 = BHSD), `BSHD`. |
+| `fused_qkv` | Read the query as a `[B, Sq, 3, H, D]` fused projection instead of three tensors. Explicit contract only. |
 | `output_gate` | `EpilogueActivateType` for the output gate; `Sigmoid` is the Qwen3-Next form, `None` disables. |
 | `mask_filter_value` | Value a padded key takes in an integer `key_padding_mask`. |
+| `quantize_kv` | Dynamic int8 K/V for Q·Kᵀ on the explicit form (fp K/V, flash route, no past, separate K/V tensors, eligible head width). A hint, not a contract. Off by default. |
 
 ### 4.3 `causal_attention()` — KV cache
 
@@ -721,7 +783,7 @@ position.
 | `kv_seqlens` | int32 `[B]` | Valid rows in batch b's cache. Absent, every batch runs to `Skv`. |
 | `position_ids` | int64 `[B]` | Absolute position of each batch's first query row; rows consecutive. Overrides the bottom-right default (`kv_seqlens[b] - Sq`). |
 | `k_scale`, `v_scale` | f32 | Present exactly when the cache is int8. |
-| `head_sink` | `[H]` | As in `attention()`. |
+| `head_sink` | `[H]` in Q's dtype | As in `attention()`. |
 | `output_gate` | shaped like the output | As in `attention()`. |
 
 | Attribute | Meaning |
@@ -731,6 +793,9 @@ position.
 | `sink_tokens` | StreamingLLM sinks: the first N positions stay visible to every row, so a row reads `[0, N) ∪ [i - window + 1, i]`. 0 disables; only meaningful with a window. |
 | `quantize_query` | Dynamically quantize each query row for Q·Kᵀ on the integer MMA. Flash route only, and only for a query-key width the integer pack's k group divides and fits in one k block. A hint, not a contract. |
 | `quantize_pv` | Round the probability tile to s8 (255 levels; the tile is already in `[0,1]` after the row-max subtraction). Lossier than `quantize_query`; independent of it. Same eligibility minus the head width. |
+
+`fused_qkv` and `quantize_kv` belong to the explicit form and are not read by
+`causal_attention()`.
 
 **int8 cache.** The cache dtype is the query's (`f32`/`f16`) or `s8`. An `s8`
 cache is symmetric — stored integer times its scale — with scales fixed by
@@ -828,6 +893,14 @@ Steps 1–4 are per value head, step 5 per query head (ORT's
 | `conv_weight` | optional `[C, 1, K]` |
 | `beta` | optional `[B, H_v, S]`, default 1.0 |
 
+| Attribute | Meaning |
+|---|---|
+| `head_dim` | Key/query width `Dk` (default 64): the state's rows and the gate width. `Dv` comes from V. |
+| `num_heads` | Query heads `H_q` (default 8). |
+| `num_kv_heads` | Key heads `H_k` (default 0 = `num_heads`). |
+| `scale` | 0 means `1/sqrt(Dk)`. |
+| `conv_kernel_size` | Expected tap count of `conv_weight` (default 4); checked against the blob, does not enable the conv — the conv runs iff `conv_weight` is present. |
+
 `H_k = num_kv_heads` (or `num_heads` when 0); `H_v` and `Dv` come from V, with
 `H_v % H_k == 0`; and `H_q % H_v == 0` (one or more query heads read one state).
 
@@ -843,9 +916,11 @@ Steps 1–4 are per value head, step 5 per query head (ORT's
 - **Outputs**: `result [B, H_q, S, Dv]`, `state [B, H_v, Dk, Dv]` (read and
   overwritten).
 - The CPU kernel runs the direct per-token loop, and above a chunk length the
-  equivalent chunked (WY) form. Both compute the same recurrence; they differ
-  only in how the sum over a chunk is associated, so results agree to f32
-  rounding and never bitwise.
+  equivalent chunked (WY) form. On CUDA the chunked-WY route applies only to a
+  narrow pose (f16, Dk = Dv = 128, one query head per state, a whole number of
+  chunks). Both forms compute the same recurrence; they differ only in how the
+  sum over a chunk is associated, so results agree to f32 rounding and never
+  bitwise.
 
 ### 4.6 `rope()` — rotary position embedding
 
@@ -877,7 +952,10 @@ x'[i1] = x[i1]·cos(theta_i) + x[i0]·sin(theta_i)
 | `base` | Rotary base (default 10000). |
 | `interleaved` | true: adjacent pairs (LLaMA); false: split-half pairs (GPT-NeoX). |
 | `rotary_dim` | Rotating lanes; 0 means the whole head. Lanes past it are copied through. |
+| `active_rotary_pairs` | Cap on the rotating pairs (Gemma 4 proportional RoPE); 0 rotates every pair of `rotary_dim/2`. |
+| `inv_freq_factors` | Optional LongRoPE per-pair frequency factors, length `rotary_dim/2`. |
 | `mrope_section_dims`, `mrope_section_bases` | mRoPE: per-section dims (sum to `rotary_dim`) and per-section bases. |
+| `bshd` | Rank-4 layout: false is `[B, H, S, D]` (BHSD, default), true is `[B, S, H, D]` (BSHD). Rank-4 only when true. |
 | `position_offset` | Absolute position of row 0; ignored when `position_ids` is supplied. |
 | `scaling_type` | `None`, `Linear`, `Dynamic` (NTK), `YaRN`, `Llama3`. |
 | `scaling_factor`, `original_max_position` | Context-extension factor and the pivot for Dynamic/YaRN. |
@@ -921,9 +999,9 @@ bool softmax_supports_inplace(const TensorDesc& input, const TensorDesc& out) no
 | `log_softmax` | Compute log-softmax instead of softmax. |
 | `temperature` | Logits are divided by T (> 0; T > 1 flatter, T < 1 sharper). |
 
-`f32`/`f16` only; `NHWC`/`NDHWC`. The walk is stride-driven, so `Dense` and
-channel-last both work. On CPU, `out` may take the storage of an input with the
-same element geometry.
+`f32`/`f16` input (bf16 is admitted where the backend carries it); `Dense`,
+`NHWC` and `NDHWC` all work because the walk is stride-driven. On CPU, `out` may
+take the storage of an input with the same element geometry.
 
 ---
 
@@ -934,14 +1012,14 @@ same element geometry.
 | `conv1d` | ✅ | ✅ | Lift onto Conv2D. |
 | `conv2d` | ✅ all routes | ✅ ImplicitGemm, Depthwise | Winograd is CPU-only; CUDA refuses `Winograd` and `residual_pre_activation`. |
 | `conv3d` | ✅ | ✅ | |
-| `depthwise_conv` | ✅ | ✅ | CUDA refuses `residual_pre_activation`. |
+| `depthwise_conv` | ✅ | ✅ | CPU and CUDA fp support `residual_pre_activation`; the CUDA quantized route refuses `add_to`. |
 | `transpose_conv2d` | ✅ | ✅ | |
-| `transpose_conv3d` | ✅ | ✅ | fp only. |
+| `transpose_conv3d` | ✅ | ✅ | fp only (`f32`/`f16`). |
 | `depthwise_transpose_conv2d` | ✅ | ✅ | |
-| `matmul` | ✅ | ✅ | `residual_pre_activation` is CPU-only (and fp-output only); CUDA kernels carry at most four batch axes (rank ≤ 6). Prepack is CPU-only. |
-| `linear` | ✅ | ✅ | Gated form is fp-operands only; `residual_pre_activation` is refused by the gated form and by CUDA. Prepack is CPU-only. |
+| `matmul` | ✅ | ✅ | `residual_pre_activation` is CPU-only (and fp-output only); CUDA kernels carry at most four batch axes (rank ≤ 6). Prepack: CPU (f32/f16/s8 + q4_0/q4_1 decode) and CUDA s8 (`PackedBCudaQuant`). |
+| `linear` | ✅ | ✅ | Gated form takes dense fp operands or a block-packed q4_0/q4_1 weight decoded into f16 (CUDA also q8_0); `residual_pre_activation` is refused by the gated form and by CUDA; CUDA kernels carry at most rank 6. Prepack: CPU (f32/f16/s8 + q4_0/q4_1 decode) and CUDA s8 (`PackedBCudaQuant`). |
 | `quant_linear` | ✅ | ✅ | |
-| `attention`, `causal_attention` | ✅ | ✅ | The int8 cache and the `quantize_query` / `quantize_pv` hints have CPU and CUDA kernels. |
+| `attention`, `causal_attention` | ✅ | ✅ | The int8 cache and the `quantize_query` / `quantize_pv` / `quantize_kv` hints have CPU and CUDA kernels. |
 | `multi_latent_attention` | ✅ | ✅ | |
 | `linear_attention` | ✅ | ✅ | Direct and chunked (WY) forms on both backends; CUDA has its own decode and chunked-prefill kernels. |
 | `rope` | ✅ | ✅ | In-place only on CPU. |
@@ -953,10 +1031,10 @@ Data types:
 
 | Class | Types |
 |---|---|
-| fp activations | `f32`, `f16`; `bf16` on aarch64 (and CUDA f16 routes) |
+| fp activations | `f32`, `f16`; `bf16` where the backend carries it (AArch64 CPU, and CUDA through bf16 tiles/device paths) |
 | integer activations | `s8`, `u8` |
-| weights | `f32`, `f16`, `s8`, and the block-packed `q4_0` / `q4_1` / `q8_0` for MatMul/Linear |
-| destinations | `f32`, `f16`, `s8`, `u8`, `s32` (MatMulInteger only) |
+| weights | `f32`, `f16`, `s8` (plus `u8` for depthwise); block-packed `q4_0` / `q4_1` / `q8_0` for MatMul/Linear and Embed |
+| destinations | `f32`, `f16`, `s8`, `u8`; `s32` for the MatMul/Linear raw integer accumulate (Conv2D/Conv3D refuse it) |
 
 A call whose dtype/route pair is not implemented returns `Status::unsupported`;
 it is never converted silently.
@@ -973,7 +1051,7 @@ separate activation pass nor a separate residual add.
 |---|---|---|
 | `epilogue` | Conv / MatMul / Linear / depthwise / Norm | `activate(clamp(qdq(x)))` (+ optional quantize stage) during write-back. |
 | `add_to` | Conv / Linear / depthwise / transpose | Residual without a separate add kernel. |
-| `residual_pre_activation` | fp CPU routes | `relu(conv + shortcut)` in one pass. |
+| `residual_pre_activation` | fp CPU routes, plus the quantized CPU routes that dequantize before the epilogue; CUDA fp `depthwise_conv` | `relu(conv + shortcut)` in one pass. |
 | Epilogue quantization stage | int8 output pass | QDQ output parameters in the attributes or on the view. |
 | `gated` Linear | `linear.hpp` | SwiGLU/GeGLU gate × value in one GEMM + one output pass. |
 | `output_gate` | `attention`, `causal_attention` | Qwen-style `sigmoid(gate) · output` in place. |

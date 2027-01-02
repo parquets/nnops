@@ -1,16 +1,15 @@
 /// @file matmul_f16.cuh
 /// @brief A hand-written 16-bit GEMM: raw PTX (mma.sync / ldmatrix / cp.async)
-///        instead of a library tile. The per-warp value tile is the search's to
-///        pick: a 64x32 tile is reachable here, and
+///        instead of a library tile. The per-warp value tile and the CTA shape
+///        are compile-time knobs (`F16TileShape`); the tile menu and the host's
+///        automatic pick live in matmul_f16_support.cuh and matmul_f16.cu.
 ///
-///
-/// ncu puts the resulting kernel at ~66% of the shared-memory pipe with no pipe
+/// ncu puts the 32x32 warp tile at ~66% of the shared-memory pipe with no pipe
 /// above 90% -- shared-memory traffic and occupancy, not the tensor pipe, are
-/// what the 32x32 tile costs. Hand-writing the shared-memory-to-register path
-/// lifts that limit: the default tile runs a 128x128x32 CTA on four warps as a
-/// 2x2 grid, so each warp owns a 64x64 value tile and the ldmatrix traffic per
-/// MAC halves. The register mapping is spelled out below from the m16n8k16
-/// layout.
+/// what that tile costs. The deep row re-cuts the CTA as a 128x128x32 tile on
+/// four warps as a 2x2 grid, so each warp owns a 64x64 value tile and the
+/// ldmatrix traffic per MAC halves. The register mapping is spelled out below
+/// from the m16n8k16 layout.
 ///
 /// The CTA shape is a template parameter (`F16TileShape`) rather than a set of
 /// constants, so the search instantiates a handful and the host picks one: the
@@ -617,8 +616,9 @@ __device__ __forceinline__ void f16_acc16_pipe_tile_u32(
     have = true;
 }
 
-/// The kernels themselves live in the translation unit that launches them
-/// (matmul_f16.cu), so a caller that only needs the tile
-/// shapes and the device primitives does not re-parse them.
+/// The kernel entry points live in matmul_f16_kernel.cuh and are instantiated
+/// by the per-tile translation units (matmul_f16_tile_*.cu, matmul_bf16_tile_*.cu),
+/// so a caller that only needs the tile shapes and the device primitives does
+/// not instantiate them.
 
 } // namespace nnops::backend::cuda

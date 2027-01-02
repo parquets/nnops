@@ -2,10 +2,11 @@
 /// @brief Common utilities for CUDA kernels — helpers, math, reductions.
 ///
 /// Design:
-///   - BLOCK_SIZE = 256 threads per block (standard occupancy-friendly choice)
-///   - WARP_SIZE = 32 (all current NVIDIA GPUs)
+///   - kCudaBlockSize = 256 threads per block (standard occupancy-friendly choice)
+///   - kCudaWarpSize = 32 (all current NVIDIA GPUs)
 ///   - Reduction helpers: generic warp_reduce/block_reduce + sum/max/min wrappers
-///   - f16 support via __half type with float accumulators
+///   - f16/bf16 support via __half/__nv_bfloat16 with float accumulators
+///   - 128-bit vector load/store and channel-lane helpers, with alignment tests
 ///   - ceil_div for grid sizing
 ///   - All kernels follow the CPU reference semantics exactly
 
@@ -413,8 +414,8 @@ __device__ inline float block_reduce_min(float val, float* shared) noexcept
 inline void cuda_check(cudaError_t err, const char* file, int line)
 {
     if (err != cudaSuccess) {
-        // In a real implementation this would log + abort.
-        // For now, no-op (project doesn't use exceptions).
+        // Legacy fire-and-forget check: the error is dropped here. Routes that
+        // return a Status report device failures through cuda_launch_status().
         (void)file;
         (void)line;
     }

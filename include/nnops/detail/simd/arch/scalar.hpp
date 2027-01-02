@@ -12,9 +12,9 @@
 /// trick (no hardware conversion): subnormals are renormalized by adding and
 /// subtracting a magic float.
 ///
-/// Comparisons return 0xFFFFFFFF (a NaN bit pattern) for true and 0 for false,
-/// the SSE/NEON compare convention, so compare results match the SIMD backends
-/// bit for bit.
+/// f32 comparisons return 0xFFFFFFFF (a NaN bit pattern) for true and 0 for
+/// false, and f16 masks 0xFFFF per lane — the SSE/NEON compare convention, so
+/// compare results match the SIMD backends bit for bit.
 ///
 /// v_s8x16 and v_u8x16 are storage only — load, store, set1, zero. No scalar
 /// int8 arithmetic is provided.

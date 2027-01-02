@@ -4,231 +4,77 @@ description: "CUDA backend architecture, kernel design patterns, build integrati
 metadata:
   node_type: memory
   type: project
-  modified: 2026-07-25
+  modified: 2027-01-02
 ---
 
 # CUDA Backend Infrastructure
 
-The CUDA backend provides GPU-accelerated kernels for 10 operators, all hand-written from scratch with no cuBLAS or cuDNN dependency. Only `cuda_runtime.h` and `cuda_fp16.h` are required.
+The CUDA backend implements GPU kernels for essentially every operator family in the library (conv, GEMM/Linear/MoE, attention, recurrent, norm/elementwise/movement, resize/pooling, preprocess), hand-written with raw CUDA/PTX and no cuBLAS/cuDNN dependency (the only benchmark arm links cuBLAS for comparison). Requires `cuda_runtime.h` / `cuda_fp16.h` / `cuda_bf16.h`.
 
-**Why:** Zero-dependency CUDA kernels keep the library self-contained and avoid version lock-in with NVIDIA's libraries. Hand-written kernels also allow consistent patterns across operators (pitch-aware access, add_to support, f16/f32 dispatch).
+**Why:** Zero-dependency kernels keep the library self-contained and avoid version lock-in. One shared set of launch/status/workspace helpers keeps pitch-awareness, `add_to`, epilogue and error handling consistent.
 
 **How to apply:**
-- All CUDA sources live in `src/backend/cuda/` — one `.cu` file per operator + `cuda_common.cuh`
-- Dispatch is wired via `#ifdef NNOPS_HAS_CUDA` blocks in `src/ops/<name>.cpp`
-- Every operator follows a two-layer entry pattern: `void <op>_cuda(...)` dispatches on dtype → `void <op>_cuda_impl<T>(...)` launches the kernel
-- All arithmetic is done in `float` — f16 inputs are loaded via `s_load()` (convert to float), computed in float, stored via `s_store()` (convert back to half)
-- Build is optional: `cmake -DNNOPS_BUILD_CUDA=ON`
+- All CUDA sources live in `src/backend/cuda/` — one `.cu` per operator family, shared `.cuh` helpers, split tile files under `matmul/` and `conv/`
+- Dispatch is wired via `#ifdef NNOPS_HAS_CUDA` in `src/ops/<name>.cpp` (or `NNOPS_DECLARE_CUDA`)
+- Entry points follow the nnops Status contract: validate in `src/ops/`, then `Status <op>_cuda(...)` in the backend; launch errors return `cuda_launch_status()` → `cuda_error_status(cudaGetLastError())`
+- Build is optional: `cmake -DNNOPS_BUILD_CUDA=ON` (default arch `CMAKE_CUDA_ARCHITECTURES 80`); no CUTLASS/CuTe dependency (the f16/bf16/f32/i8/q4 dense GEMMs are raw PTX tiles)
+- Workspace comes from `ComputeContext::cuda_scratch` when installed, else the private stream-ordered pool; `CudaScratchScope` binds the context thread-locally for helpers
 
 ## Architecture Overview
 
-### Common Header (`cuda_common.cuh`)
+### Common Headers
 
-Located at [src/backend/cuda/cuda_common.cuh](src/backend/cuda/cuda_common.cuh) (147 lines).
+- `src/backend/cuda/cuda_common.cuh` — `kCudaBlockSize` (256), `kCudaWarpSize`, `ceil_div`, `cuda_launch_status()`, vector load/store, warp/block reductions, stream-capture check
+- `src/backend/cuda/common/cuda_status.hpp` — `cuda_error_status(cudaError_t)` maps to `out_of_memory` / `invalid_argument` / `unsupported` / `not_initialized` / `device_error` (`internal` stays for library invariants)
+- `src/backend/cuda/common/workspace.hpp` — `DeviceScratch` / `DeviceWorkspace` (`workspace_alloc` / `workspace_free`), private `workspace_pool()` with 128 MiB release threshold, graph-capture refusal without a caller arena, `trim_workspace_pool()`
+- `src/backend/cuda/common/device.hpp` — per-device cached SM count, L2 size, max opt-in shared memory
+- `src/backend/cuda/index_check.cuh` — device index-range pre-pass for Gather/Scatter when `ctx.cuda_validate_indices` is true (host synchronize; capture clamps instead)
+- `src/backend/cuda/qdq_stage.hpp`, `epi_quant.h`, `quant_activation.cuh`, `quant_math.cuh`, `matmul/matmul_epilogue.cuh` — epilogue/QDQ/quant helpers
+- `src/backend/cuda/move_common.cuh`, `matmul/matmul_dense_host.hpp`, `conv/conv_i8_common.cuh` — shared movement / GEMM / int8-conv plumbing
 
-| Symbol | Value / Purpose |
-|---|---|
-| `kCudaBlockSize` | 256 (default threads per block) |
-| `kCudaWarpSize` | 32 |
-| `ceil_div(a, b)` | Integer ceiling division template |
-| `half_to_float(h)` | Wrapper around `__half2float` |
-| `float_to_half(f)` | Wrapper around `__float2half` |
-| `s_load(ptr)` | Scalar load with auto f16→f32 conversion (mirrors CPU SIMD `s_load`) |
-| `s_store(ptr, val)` | Scalar store with auto f32→f16 conversion (mirrors CPU SIMD `s_store`) |
-| `warp_reduce_sum(val)` | Warp-level sum via `__shfl_down_sync` |
-| `warp_reduce_max(val)` | Warp-level max via `__shfl_down_sync` |
-| `block_reduce_sum(val)` | 2-phase: warp reduce → shared memory merge of warp leaders |
-| `block_reduce_max(val)` | Same 2-phase pattern for max |
-| `CUDA_CHECK(call)` | Error-checking macro — currently a no-op (placeholder) |
+### Kernel Patterns
 
-### Kernel Entry Point Pattern
+- Dense GEMM: raw PTX `mma.sync` tiles (`matmul_f16.cuh` / `matmul_f32.cuh` / `matmul_i8_*`), per-tile `.cu` files (plain/raster/deep/wide/narrow/mega/narrow-m) so ptxas optimizes one family per TU; bf16 rides the same register paths with different opcodes (`matmul_bf16_tile_*.cu`); w4a16 q4/q8 decode is fused into the B panel fill (`matmul_q4.cu`)
+- Convolution: implicit-GEMM tiles (`conv2d.cu`, `conv3d.cu`, `transpose_conv2d.cu`, `transpose_conv3d.cu`), depthwise/pooling channel-vector kernels, deformable bilinear A fill; int8 twins share `conv_i8_common.cuh`
+- Attention: one tiled online-softmax kernel behind `attention.cu` (FFMA / m16n8k16 / m16n8k32 / absorbed-MLA tiles, decode path, int8 cache, `quantize_query`/`quantize_pv`/`quantize_kv`); linear attention has a direct register kernel and a chunked-WY route (`linear_attention.cu`, `linear_attention_wy.cu`)
+- Norm: `norm.cu` implements all Norm types with modulation, RMSNormGated, residual pre-add and the full epilogue; softmax/other elementwise kernels use a row-resident shared-memory fast path when it pays
+- Errors: `cuda_launch_status()` after launches; allocation failure returns `out_of_memory`; capture-unsafe host round trips return `unsupported`
 
-Every `.cu` file follows this exact two-layer pattern:
+### Data Types
 
-```cpp
-// Layer 1 — dtype dispatch (f32/f16 only)
-void <op>_cuda(
-    const <Op>Attributes& attrs,
-    TensorView& output,
-    std::span<const TensorView> inputs,
-    const ComputeContext& ctx,
-    void* /*workspace*/)   // <— workspace unused for all 10 operators
-{
-    switch (inputs[0].data_type()) {
-    case DataType::F32: return <op>_cuda_impl<float>(...);
-    case DataType::F16: return <op>_cuda_impl<__half>(...);
-    default: NNOPS_ASSERT(false);
-    }
-}
-
-// Layer 2 — extract dims/strides, configure grid/block, launch kernel
-template <typename T>
-void <op>_cuda_impl(...) {
-    cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
-    dim3 grid = ...;
-    dim3 block = min(actual_dim, kCudaBlockSize);
-    <op>_kernel<<<grid, block, shared_bytes, stream>>>(...);
-}
-```
-
-- Block size: `kCudaBlockSize = 256`, clamped to `min(actual_dim, 256)` when the dimension is smaller
-- Grid size: capped at 65535 (pre-Volta max grid dimension)
-- Stream: obtained from `ctx.cuda_stream` (passed as `void*`, cast to `cudaStream_t`)
-
-### Device Function Pointer Dispatch
-
-Two operators use device-side function pointer tables for compile-time variant selection:
-
-- **Activation** ([activation.cu](src/backend/cuda/activation.cu)): `device_fn<ActivationType> get_activation_fn(TYPE)` returns function pointer to one of 8 math functions
-- **Unary** ([unary.cu](src/backend/cuda/unary.cu)): `device_fn<UnaryType> get_unary_fn(TYPE)` returns function pointer to one of 9 math functions
-
-The other operators use a `switch` statement inside the kernel (Eltwise, Pooling) or dedicated single-purpose kernels (Softmax, LayerNorm, RMSNorm, BatchNorm, CumSum, DepthwiseConv2D).
-
-### Shared Memory Usage
-
-Only three operators use shared memory for block-level reductions:
-
-| Operator | Shared Memory per Block | Purpose |
+| Type | Native CUDA type | Notes |
 |---|---|---|
-| Softmax | `block_size * sizeof(float)` | ReduceMax + ComputeSum via warp→shared reduction |
-| LayerNorm | `block_size * sizeof(WelfordStats)` | Welford partial merge (mean + M2) |
-| RMSNorm | `block_size * sizeof(float)` | Sum-of-squares reduction |
+| f32 | `float` | native |
+| f16 | `__half` | native fp16 MMA / F16C-like conversion; f32 accumulate |
+| bf16 | `__nv_bfloat16` | bf16 MMA (f32 accumulate); device paths on conv/attention/norm/elementwise |
+| s8/u8 | `int8_t`/`uint8_t` | s8 MMA, fused quant/dequant routes |
+| q4_0/q4_1/q8_0 | llama.cpp blocks | w4a16 MatMul/Linear (f16/bf16 activation) |
 
-Welford stats struct for LayerNorm: `{float mean, float m2, int count}` with Chan et al.'s parallel merge formula.
+### Build Integration
 
-The other 7 operators (Activation, BatchNorm, Pooling, CumSum, DepthwiseConv2D, Eltwise, Unary) launch with 0 shared memory bytes.
+- Top-level `CMakeLists.txt`: `option(NNOPS_BUILD_CUDA ... OFF)`, `NNOPS_CUDA_F16_MEGA` (OFF; compiles the 256x256 f16 megatile row)
+- `src/CMakeLists.txt`: `enable_language(CUDA)`, `CMAKE_CUDA_STANDARD 20` (required), `CMAKE_CUDA_ARCHITECTURES 80` default, explicit `NNOPS_CUDA_SOURCES`, `--split-compile=4` global + `--split-compile=1` on small TUs, header object dependencies via `GLOB_RECURSE` (nvcc `-MD` issue), `target_compile_definitions(nnops_cpu PUBLIC NNOPS_HAS_CUDA)`, `nnops_cuda` linked into `nnops_cpu`
+- Tests link `CUDA::cudart` when the backend is on; only `bench_cuda_matmul` links `CUDA::cublas`
 
-### Temporary Device Allocations
+### Operator Coverage
 
-Some operators allocate temporary device memory internally via `cudaMalloc`/`cudaFree`:
+All three conv families (incl. transposed/depthwise/deformable/pooling), MatMul/Linear/MoE (dense f32/f16/bf16, int8, fp×s8 dq, w4a16, gated linear), Quantize/DequantizeLinear, attention/causal/MLA/linear attention, RNN/LSTM/GRU (fp + W8A8), all Norm types + softmax, activation/unary/eltwise/clamp/cast/compare/where/cumsum/reduce/argminmax/topk, gather/scatter/pad/split/tile/concat/permute/flatten/slice/pixel_shuffle/embed, resize/grid_sample/roi_align/NMS, rope, and image/audio preprocess.
 
-- **BatchNorm** (spatial mode): `d_new_scale` + `d_new_bias` (C floats each) — precomputed fused params
-- **Softmax** (general axis): `d_offsets` (norm_size int64_t) — pre-computed inner offsets
-- **LayerNorm** (general axis): Same offset pattern as Softmax
-- **RMSNorm** (general axis): Same offset pattern
-
-All use `cudaMalloc` + `cudaMemcpyAsync` on the operator's stream, then `cudaFree` after kernel completion.
-
-### Fast Path vs General Path
-
-Three normalization operators (Softmax, LayerNorm, RMSNorm) use a dual-kernel strategy:
-
-- **Fast path kernel** (`<op>_kernel`): For axis == rank-1 (contiguous tail) — the 99% LLM case. No offset indirection needed.
-- **General path kernel** (`<op>_general_kernel`): For arbitrary axis. Pre-computes inner offsets on host, copies to device, then uses them for indirect access.
-
-Activation and Unary also use dual kernels:
-- `<op>_flat_kernel`: Grid-stride loop for rank <= 1
-- `<op>_kernel`: Row-by-row pitch-aware processing for rank >= 2
-
-### Data Type Support
-
-| Type | Native CUDA type | Compute precision |
-|---|---|---|
-| f32 | `float` | Native float |
-| f16 | `__half` | Load as float, compute in float, store as half |
-
-No native `__half` math is used — all arithmetic is in `float`, maintaining numerical precision at a performance cost. The `s_load`/`s_store` helpers encapsulate the conversion.
-
-### Pitch-Aware Access
-
-Activation and Unary kernels use `row_stride_elems()` for pitch-aware memory access when tensors have rank >= 2. This mirrors the CPU SIMD approach (see [[simd-infrastructure]] and [[pitch-design]]). Other operators use explicit stride arithmetic matching the tensor layout.
-
-## Operator Inventory (10 operators)
-
-| # | Operator | File | Lines | Key Features |
-|---|---|---|---|---|
-| 1 | Softmax | [softmax.cu](src/backend/cuda/softmax.cu) | 315 | 3-pass (max→exp+sum→norm), shared memory, fast/general paths |
-| 2 | LayerNorm | [layer_norm.cu](src/backend/cuda/layer_norm.cu) | 309 | 2-pass Welford, shared memory, fast/general paths |
-| 3 | RMSNorm | [rms_norm.cu](src/backend/cuda/rms_norm.cu) | 252 | 2-pass (sum_sq→norm), shared memory, fast/general paths |
-| 4 | Activation | [activation.cu](src/backend/cuda/activation.cu) | 209 | Device fn pointer dispatch, flat/row kernels, 8 types |
-| 5 | BatchNorm | [batch_norm.cu](src/backend/cuda/batch_norm.cu) | 211 | Inference-only, spatial/non-spatial modes, fused params |
-| 6 | Pooling | [pooling.cu](src/backend/cuda/pooling.cu) | 257 | Unified 2D/3D, switch-based dispatch, 4 pool types |
-| 7 | CumSum | [cumsum.cu](src/backend/cuda/cumsum.cu) | 161 | Sequential per-thread scan, upper/lower dimension decomposition |
-| 8 | DepthwiseConv2D | [depthwise_conv2d.cu](src/backend/cuda/depthwise_conv2d.cu) | 225 | Per-channel channel-first, epilogue fusion (8 activation types), stride/dilation/padding |
-| 9 | Eltwise | [eltwise.cu](src/backend/cuda/eltwise.cu) | 134 | Flat grid-stride, switch-based, 4 ops (Add/Sub/Mul/Div) |
-| 10 | Unary | [unary.cu](src/backend/cuda/unary.cu) | 183 | Device fn pointer dispatch, flat/row kernels, 9 ops |
-
-## Operators NOT Yet Implemented on CUDA
-
-These operators return `nullptr` for `Backend::CUDA`:
-
-| Operator | Status |
-|---|---|
-| Conv2D | `return nullptr; // backend::cuda::conv2d_cuda` — scaffolded but not implemented |
-| Conv3D | `return nullptr; // backend::cuda::conv3d_cuda` — scaffolded but not implemented |
-| MatMul | `return nullptr;` — no scaffolding |
-| Linear | `return nullptr;` — no scaffolding |
-| Attention | No `NNOPS_HAS_CUDA` block in dispatch file — not scaffolded |
-
-## Build Integration
-
-**Top-level CMakeLists.txt:**
-- `option(NNOPS_BUILD_CUDA "Build CUDA backend" OFF)` — disabled by default
-- AVX2 flags guarded to CXX only (`$<$<COMPILE_LANGUAGE:CXX>:...>`) to avoid nvcc errors
-
-**src/CMakeLists.txt:**
-- When enabled: `enable_language(CUDA)`, `CMAKE_CUDA_STANDARD 20`
-- All 10 `.cu` files listed in `NNOPS_CUDA_SOURCES`
-- Creates `nnops_cuda` STATIC library, links publicly to `nnops_cpu`
-- `target_compile_definitions(nnops_cpu PUBLIC NNOPS_HAS_CUDA)` — makes the define available to all consumers
-- `target_link_libraries(nnops_cpu PUBLIC nnops_cuda)` — CUDA kernels linked into CPU library
-
-**tests/CMakeLists.txt:**
-- `find_package(CUDAToolkit REQUIRED)` when CUDA enabled
-- Each per-file test demo links `CUDA::cudart` (via `nnops_add_test_demo` in `tests/CMakeLists.txt`)
-
-### Dispatch Wiring Pattern
-
-Each operator's dispatch file (`src/ops/<name>.cpp`) uses:
-
-```cpp
-#ifdef NNOPS_HAS_CUDA
-namespace backend::cuda {
-    void <op>_cuda(
-        const <Op>Attributes& attrs,
-        TensorView& output,
-        std::span<const TensorView> inputs,
-        const ComputeContext& ctx,
-        void* workspace);
-}
-#endif
-
-// In resolve_<op>_kernel():
-#ifdef NNOPS_HAS_CUDA
-    case Backend::CUDA:
-        return backend::cuda::<op>_cuda;
-#endif
-```
-
-Downstream consumers only link against `nnops_cpu` — the CUDA backend is transparent when `NNOPS_BUILD_CUDA=ON`.
+Vulkan and Metal currently cover only elementwise/unary; Hexagon covers eltwise.
 
 ## Key Design Decisions
 
-1. **No external CUDA libraries** — no cuBLAS, no cuDNN. All kernels are hand-written to keep the library self-contained and avoid version lock-in.
+1. **No external CUDA math libraries** — kernels are hand-written; only CUDA runtime headers.
+2. **Raw PTX dense GEMM** — the CuTe/CUTLASS based GEMM was replaced by hand-written PTX tiles (f16/bf16/f32/int8/q4); no CUTLASS checkout is needed.
+3. **C++20 for CUDA** (vs C++23 for CPU) — avoids nvcc compatibility issues.
+4. **Status-based error reporting** — `cuda_error_status` classifies runtime/launch errors; `device_error` is distinct from `internal`.
+5. **Caller-arena scratch with pool fallback** — `CudaScratchAllocator` supports graph capture/replay; without it the private pool avoids per-call OS allocations.
+6. **`nnops_cpu` owns the CUDA linkage** — consumers link one unified library.
 
-2. **Float-only compute** — f16 inputs are promoted to float for all arithmetic, then truncated on store. This sacrifices some throughput for numerical consistency with the CPU path.
+## Commit History (early)
 
-3. **C++20 for CUDA** (vs C++23 for CPU) — avoids nvcc compatibility issues with bleeding-edge C++ features.
+- `039384d` — first CUDA backend (8 operators)
+- `fc49e15` — Unary CPU+CUDA
+- later commits added conv/GEMM/attention/recurrent/preprocess, raw-PTX tiles, int8/bf16/w4a16, Status propagation
 
-4. **CUDA_CHECK is a no-op** — error checking is scaffolded but not implemented. Production use would need `cudaGetLastError()` checks after each kernel launch.
-
-5. **No workspace required** — all 10 operators work with zero workspace bytes. Temporary allocations are handled internally with `cudaMalloc`/`cudaFree`.
-
-6. **`nnops_cpu` owns the CUDA linkage** — the CUDA library is compiled separately but linked into `nnops_cpu`, so consumers see a single unified library.
-
-7. **add_to support** — 8 of 10 operators support output accumulation (all except Softmax and CumSum, which had it removed 2026-07-25).
-
-8. **C++20 `std::span`** used for input tensor lists — consistent with the CPU backend.
-
-## Commit History
-
-- `039384d` — `feat(cuda): add CUDA backend for 8 operators` (Softmax, LayerNorm, RMSNorm, Activation, BatchNorm, Pooling, CumSum, DepthwiseConv2D) — 17 files, 2209 insertions
-- `fc49e15` — `feat(unary): add element-wise unary math operator with CPU and CUDA backends` — 5 files, 869 insertions (added Unary CUDA kernel)
-- Eltwise CUDA kernel was added separately alongside the eltwise operator
-
-## Related Memory
-
-- [[operators]] — full operator catalog with shapes, attributes, and all backend implementations
-- [[project-architecture]] — directory structure, backend dispatch model
-- [[simd-infrastructure]] — CPU SIMD layer; CUDA `s_load`/`s_store` mirrors the CPU API
-- [[pitch-design]] — pitch-aware row access shared between CPU and CUDA kernels
+See also [[project-architecture]], [[pitch-design]], [[operators]].

@@ -1,13 +1,13 @@
 /// @file matmul_qblock_fused.cpp
 /// @brief Fused block-quant small-M MatMul — decode straight into the product.
 ///
-/// The packed route re-decodes every Q4 block into uniform panels, writes
-/// them to scratch and reads them back. At small M there are too few
-/// output rows to amortise that round trip, so this route skips it: no packed
-/// B, no workspace, no k-blocking — each kernel sweeps K once and decodes B in
-/// registers. The kernels are per-arch (mma_qblock.hpp: AVX2+FMA on x86_64,
-/// NEON on aarch64; f32/f16 everywhere, plus bf16 on aarch64); a format or
-/// dtype with no kernel falls through to the packed route.
+/// The packed route re-decodes every block (Q4_0/Q4_1/Q8_0) into uniform
+/// panels, writes them to scratch and reads them back. At small M there are too
+/// few output rows to amortise that round trip, so this route skips it: no
+/// packed B, no workspace, no k-blocking — each kernel sweeps K once and decodes
+/// B in registers. The kernels are per-arch (mma_qblock.hpp: AVX2+FMA on
+/// x86_64, NEON on aarch64; f32/f16 everywhere, plus bf16 on aarch64); a format
+/// or dtype with no kernel falls through to the packed route.
 ///
 /// The walk: one flat task list over (batch, n tile), a tile being two
 /// 32-value blocks; inside a tile the rows go out one panel at a time, the
@@ -15,7 +15,7 @@
 ///
 /// Admission is the block policy's measured per-layout M limit
 /// (arch::Q4_1Block::fused_max_m_trans / _trans_f16 / _copy in mma_qblock.hpp;
-/// Q4_0 shares the same limits);
+/// Q4_0 and Q8_0 share the same limits);
 /// past it the driver falls through to the packed route. qblock_fused_max_m_override is
 /// the benchmark-only cap on that test: negative keeps the policy's limits, 0
 /// disables the route (how a ladder pins itself to the packed arm), > 0 caps M.

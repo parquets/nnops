@@ -1,6 +1,6 @@
 #pragma once
 /// @file conv2d_common.cuh
-/// @brief CUDA Conv2D internals shared by the two translation units.
+/// @brief CUDA Conv2D internals shared by the 2-D convolution translation units.
 ///
 /// The route is split one file per arithmetic family, as the CPU backend's conv
 /// files are:
@@ -10,9 +10,10 @@
 ///   - conv2d_i8.cu  — the quantized kernel pair (16x8x32 s8 MMA), its split-K
 ///                     reduce, and its own prepacked weight (PackedHWIOCuda).
 ///
-/// Both walk the same activation geometry and cut the same reduction, so what
-/// is genuinely common lives here: the parameter block, the A-tile row walk,
-/// the tap decode, the output addressing and the split-K planner. Everything is
+/// Both walk the same activation geometry and cut the same reduction, and the
+/// transposed and deformable routes read the same parameter block, so what is
+/// genuinely common lives here: the parameter block, the A-tile row walk, the
+/// tap decode, the output addressing and the split-K planner. Everything is
 /// device-inline in an internal namespace, so each TU instantiates exactly what
 /// its kernels call.
 
@@ -27,9 +28,10 @@
 namespace nnops::backend::cuda {
 
 /// The parameter block every 2-D convolution route reads: Conv2D's float and
-/// quantized families, and the transposed routes' residue classes (which add
-/// only `classes` to it). Pointer fields are the operator's; strides are in
-/// elements, and the batch/group index rides blockIdx.z.
+/// quantized families, DeformableConv2D (whose DcnParams derives from it), and
+/// the transposed routes' per-class geometry (a TClass embeds one). Pointer
+/// fields are the operator's; strides are in elements, and the batch/group
+/// index rides blockIdx.z.
 struct ConvParams {
     const void* input = nullptr;
     const void* weight = nullptr;

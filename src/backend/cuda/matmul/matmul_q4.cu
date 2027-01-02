@@ -1,10 +1,12 @@
 /// @file matmul_q4.cu
-/// @brief The w4a16 GEMM's entry point: the block-packed weight, the 16-bit
-///        activation, and the pose checks around them.
+/// @brief The w4a16 GEMM's host front end and decode kernels: the block-packed
+///        weight, the 16-bit activation, and the pose checks around them.
 ///
-/// Both 16-bit element types are instantiated here — eight kernels in all
-/// (four poses each), the same tile and the same decode, so neither type pays
-/// for a translation unit of its own.
+/// Both 16-bit element types are instantiated here. The routes are the dense
+/// tile's block-decode fill (matmul_q4_kernel.cuh), the w4a8 int8 prefill (f16
+/// only), and the decode engines: the warp-per-row GEMV, the MMVQ-style direct
+/// and tile-staged dp4a loops, and the narrow-m column loop. The tile pose also
+/// serves a whole MoE stage.
 
 #include "matmul_q4_kernel.cuh"
 #include "matmul_q4_host.hpp"
@@ -561,12 +563,12 @@ __global__ __launch_bounds__(128) void q4_warp_split_dp4a_kernel(
 
 // ---- w4a8 int8 tensor-core prefill -----------------------------------------
 //
-// Prefill (M > 16) decodes each Q4 block to int8 in the B panel and runs the
-// SM80 m16n8k32 s8 MMA: one mma instruction per 32-value block instead of two
-// f16 atoms per block, and the decode is eight nibble word operations rather
-// than 32 fp16 conversions. The per-32-block scales are applied after each
-// integer mma into a float accumulator, so the result stays exact to the Q4
-// format's block scales (Q4_0's -8 folds into a dot with the activation block
+// Prefill (M > 16, f16 only) decodes each Q4 block to int8 in the B panel and
+// runs the SM80 m16n8k32 s8 MMA: one mma instruction per 32-value block instead
+// of two f16 atoms per block, and the decode is eight nibble word operations
+// rather than 32 fp16 conversions. The per-32-block scales are applied after
+// each integer mma into a float accumulator, so the result stays exact to the
+// Q4 format's block scales (Q4_0's -8 folds into a dot with the activation block
 // sum, Q4_1's minimum into a second dot). A prepass quantizes the activation
 // rows to q8 per 32-value block into a stream-ordered workspace.
 

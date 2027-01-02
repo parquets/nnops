@@ -20,12 +20,16 @@
 ///  - Panels sit at the caller's `ldd`, never end to end.
 ///
 /// Two RHS modes: a per-call pack whose stride comes from the k-block length,
-/// and a MatMulPackedB blob packed outside the call. Those strides disagree, so
-/// the blob route hands the kernel one panel per call and steps panels itself —
-/// except on the 1-row rung, where one call takes two panels and reads the
-/// caller's stride (a negative ldb below -1) instead of its own.
-/// The int8 blob adds a second axis — its panels come in k segments, because the
-/// per-panel correction block is read at the call's kc (see matmul_packed_b_geom).
+/// and a MatMulPackedB blob packed outside the call. A whole-K blob's panels
+/// sit `ldd` apart, so the blob route hands the kernel one panel per call and
+/// steps panels itself — except on the 1-row rung, where one call takes two
+/// panels and reads the caller's stride (a negative ldb below -1) instead of
+/// its own. A segmented blob (int8 always; f32/f16 when K has a usable divisor)
+/// repeats its panel sequence per k segment, and the plan pins kc to one
+/// segment so a segment's panels sit at the per-call pack's stride and the
+/// whole N block goes to one kernel call (see matmul_packed_b_geom). The int8
+/// segments exist because the per-panel correction block is read at the call's
+/// kc.
 ///
 /// tile_mma_direct's bias seeds the accumulator instead of reading C: `bias` is
 /// one value per output row, `col_bias` one per output column (NHWC
@@ -398,7 +402,7 @@ void tile_pack_rhs(bool trans, int nc, int kc, bfloat16* dst, int ldd, const bfl
 }
 #endif
 
-// ---- Block-packed RHS (q4_0 / q4_1) --------------------------------------
+// ---- Block-packed RHS (q4_0 / q4_1 / q8_0) --------------------------------
 // The f32/f16 panel layout matches tile_pack_rhs; bf16 uses the BFMMLA layout
 // pack_bf16.hpp defines. The MMA route never sees the blocks either way.
 
@@ -973,8 +977,9 @@ MatMulPlan get_matmul_plan(const MatMulAttributes& attrs, const TensorDesc& a_de
     const auto dt_a = a_desc.dtype;
     const auto dt_b = b_desc.dtype;
 
-    // A block-packed B (q4_1) is self-describing, so A only has to be a float
-    // type. bf16 joins on aarch64, where it decodes into the BFMMLA layout.
+    // A block-packed B (Q4_0/Q4_1/Q8_0) is self-describing, so A only has to be
+    // a float type. bf16 joins on aarch64, where it decodes into the BFMMLA
+    // layout.
     const bool block_rhs = is_block_packed_dtype(dt_b) &&
                            (dt_a == DataType::f32 || dt_a == DataType::f16 ||
                             (nnops::detail::bf16_cpu_enabled && dt_a == DataType::bf16));
@@ -1139,8 +1144,8 @@ MatMulPlan get_matmul_plan_sme(const MatMulAttributes& attrs, const TensorDesc& 
     const DataType dt_a = a_desc.dtype;
     const DataType dt_b = b_desc.dtype;
     const bool i8_pair = is_int8_matmul(dt_a, dt_b);
-    // A Q4_1 B decodes into the activation's element type, so it rides the fp
-    // pair without being one.
+    // A block-packed B (Q4_0/Q4_1/Q8_0) decodes into the activation's element
+    // type, so it rides the fp pair without being one.
     const bool fp_pair = (dt_a == DataType::f32 || dt_a == DataType::f16) &&
                          (dt_b == dt_a || is_block_packed_dtype(dt_b));
     if ((!i8_pair && !fp_pair) || a_desc.rank < 2 || b_desc.rank < 2) {
@@ -1194,8 +1199,8 @@ MatMulPlan get_matmul_plan_sme(const MatMulAttributes& attrs, const TensorDesc& 
     plan.kc = kc;
     plan.split_n = true;
     plan.pack_a = true;
-    // Panels are sized by the decoded element type: a Q4_1 B is its A's dtype
-    // once unpacked.
+    // Panels are sized by the decoded element type: a block-packed B is its
+    // A's dtype once unpacked.
     plan.ldd_b = sme_b_panel_stride(dt_a, kc);
     plan.ldd_a = sme_a_panel_stride(dt_a, kc);
     plan.np_a = i8_pair ? (mc + aarch64::sme_mr - 1) / aarch64::sme_mr :

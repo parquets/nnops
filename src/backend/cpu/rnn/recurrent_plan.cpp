@@ -26,11 +26,11 @@ int64_t gcd64(int64_t a, int64_t b) noexcept
 
 int64_t lcm64(int64_t a, int64_t b) noexcept { return (a / gcd64(a, b)) * b; }
 
-/// The input projection's column tile. int8 has no prepacked B, so the panels
-/// are addressed per k-block slab; a ~512-wide column tile keeps one task's
-/// int32 accumulator small (and is a whole number of nr-wide panels, which is
-/// what lets the kernel address a column block as a panel index — so it is
-/// rounded down to one: 512 is 32 panels at nr 16, but not at nr 12).
+/// The input projection's column tile. int8 B is addressed as per-k-block
+/// slabs; a ~512-wide column tile keeps one task's int32 accumulator small
+/// (and is a whole number of nr-wide panels, which is what lets the kernel
+/// address a column block as a panel index — so it is rounded down to one:
+/// 512 is 32 panels at nr 16, but not at nr 12).
 constexpr int64_t kQ8ProjNc = (512 / NR_MAX_I8) * NR_MAX_I8;
 
 /// A tile smaller than this does less MMA work than the dispatch around it

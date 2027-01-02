@@ -3,7 +3,7 @@
 /// @brief The 8-bit requantizing store the int8 MMA kernels share: s8×s8
 /// accumulators written as the destination's bytes.
 ///
-///     out = sat(round_away((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
+///     out = sat(round_even((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
 ///
 /// Relu is a floor of zero before the scale — the compensated accumulate is the
 /// true product, so its sign is the activation's. `vqmovn`/`vqmovun` saturate at

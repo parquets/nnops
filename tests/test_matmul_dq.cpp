@@ -15,10 +15,11 @@
 /// never materialized: the A pack quantizes the fp values itself ("fused A").
 /// An N-split re-packs A per n-block, so it cannot fuse.
 ///
-/// Traps: matmul_cpu folds Relu/Relu6 into min_clip/max_clip unconditionally,
-/// overwriting a caller's bound (the reference does not fold) — a Relu case
-/// takes no custom bounds; and the epilogue order is compensate, dequantize,
-/// clip, activate.
+/// Traps: matmul_cpu folds Relu/Relu6 into min_clip/max_clip by intersecting
+/// them with the caller's bounds (max(lo, 0), min(hi, 6)); the reference clamps
+/// to the caller's bounds and then applies the activation, which is the same
+/// rule, so a Relu case may pass custom bounds. The epilogue order is
+/// compensate, dequantize, clip, activate.
 
 #include "nnops/ops/matmul.hpp"
 #include "nnops/detail/half.hpp"

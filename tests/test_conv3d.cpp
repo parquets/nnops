@@ -1,5 +1,5 @@
 /// @file test_conv3d.cpp
-/// @brief Conv3D correctness tests — NDHWC, f32 and f16.
+/// @brief Conv3D correctness tests (CPU and CUDA) — NDHWC, f32/f16 and int8.
 ///
 /// Two kinds of case: hand-computed small shapes that pin exact output values,
 /// and random cases against reference::conv3d_channel_first_ref

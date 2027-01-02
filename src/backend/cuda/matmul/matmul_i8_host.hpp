@@ -1,12 +1,13 @@
 /// @file matmul_i8_host.hpp
 /// @brief The declaration of the hand-written int8 tile's dispatch, kept apart
-///        from the kernel so the forty-eight instantiations live in one
-///        translation unit instead of every one that includes matmul_i8_kernel.cuh.
+///        from the kernel so the forty-eight instantiations live in the four
+///        matmul_i8_tiles_*.cu translation units instead of every one that
+///        includes matmul_i8_kernel.cuh.
 ///
-/// The pose gate the callers rely on: an s32/s8/u8/f32/f16 destination, s8 or u8
-/// A, and a word-addressable source for whichever fill has to transpose. A false
-/// return means the caller keeps its own engine, so this never fails a call --
-/// it only declines it.
+/// The pose gate the callers rely on: an s32/s8/u8/f32/f16/bf16 destination, s8
+/// or u8 A, and a word-addressable source for whichever fill has to transpose.
+/// A false return means the caller keeps its own engine, so this never fails a
+/// call -- it only declines it.
 
 #pragma once
 

@@ -5,7 +5,9 @@
 /// both ranks equal and swaps only the axis coordinate; GatherND reads a K-tuple
 /// into the leading data axes. Indices are s64/s32 and may be negative (wrapping
 /// from the end of the axis). The element copy is bit-exact for f16 and s64.
-/// Out-of-range indices are rejected rather than read.
+/// Out-of-range indices are rejected rather than read by default; on CUDA a
+/// caller can turn the host check off (or run under graph capture), where the
+/// kernel clamps the index instead.
 
 #include "nnops/ops/gather.hpp"
 #include "common/test_harness.hpp"

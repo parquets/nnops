@@ -97,7 +97,7 @@ TensorView make_q_nd(std::span<const int64_t> shape, DataType dt, void* data, co
     return TensorView(shape, dt, data, TensorLayout::Dense, qp);
 }
 
-// The shape getOutputTensorDesc resolved, as a span for make_q_nd.
+// The shape matmul_output_desc resolved, as a span for make_q_nd.
 std::span<const int64_t> desc_shape(const TensorDesc& d) {
     return std::span<const int64_t>(d.dims.data(), static_cast<size_t>(d.rank));
 }

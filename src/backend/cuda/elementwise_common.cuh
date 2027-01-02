@@ -1,6 +1,6 @@
 /// @file elementwise_common.cuh
-/// @brief The row/flat geometry and vector loop every elementwise operator
-///        shares (Activation, Unary, Eltwise, Clamp).
+/// @brief The row/flat geometry and vector loop the elementwise operators
+///        share (Activation, Unary, Eltwise).
 ///
 /// A rank-1 (or scalar) tensor runs the flat grid; a higher-rank tensor walks
 /// rows of the last logical axis (for an NHWC/NDHWC view, the spatial line

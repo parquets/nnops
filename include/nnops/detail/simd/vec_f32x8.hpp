@@ -8,8 +8,10 @@
 ///   - AArch64:                NEON emulated (two float32x4_t)
 ///   - otherwise:              scalar fallback
 ///
-/// For runtime dispatch of AVX2 kernels, compile the consuming .cpp with /arch:AVX2
-/// (or -mavx2 -mfma) and guard the call site with CpuFeatures::get().has(CpuIsa::AVX2).
+/// This build passes AVX2/FMA flags to every x86_64 TU (AVX2 is the baseline),
+/// so the AVX branch is always the one selected. A multi-ISA build would
+/// isolate AVX2 code in its own translation unit and dispatch on
+/// CpuFeatures::get().has(CpuIsa::AVX2).
 
 #if defined(NNOPS_ARCH_X86_64)
 

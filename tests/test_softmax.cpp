@@ -1,6 +1,6 @@
 /// @file test_softmax.cpp
-/// @brief Softmax operator tests (CPU): softmax and log-softmax
-///        along an axis, temperature and f16, on NHWC storage only.
+/// @brief Softmax operator tests (CPU and CUDA): softmax and log-softmax
+///        along an axis, temperature and f16, on NHWC and dense storage.
 ///
 /// The layout tests run every axis of a 4-D tensor against a reference that
 /// walks the same physical indexing (NHWC [N][H][W][C]) in its own code, so an

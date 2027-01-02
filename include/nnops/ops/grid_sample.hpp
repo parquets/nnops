@@ -5,7 +5,7 @@
 /// The image tensor is NHWC/NDHWC; the output carries its layout.
 /// The grid is a dense f32 tensor of normalized coordinates in [-1, 1]: -1 is
 /// the outer left/top/front border and 1 the right/bottom/back one. f32/f16
-/// images only.
+/// images (bf16 on AArch64 CPU) only.
 ///
 /// 2D: Input [N, IH, IW, C], Grid [N, OH, OW, 2] → Output [N, OH, OW, C]
 /// 3D: Input [N, ID, IH, IW, C], Grid [N, OD, OH, OW, 3] → Output [N, OD, OH, OW, C]

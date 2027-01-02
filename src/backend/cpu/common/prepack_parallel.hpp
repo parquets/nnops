@@ -6,9 +6,10 @@
 /// through the full inference pool oversubscribes them (and on a hybrid CPU
 /// leaves the big cores waiting for little-core stragglers), while a region
 /// with only a few KB of weight gains nothing from a fork/join at all. This
-/// helper caps the team to the fast-core count and keeps tiny weights serial;
-/// the backend's own parallel_for hook remains the fallback when no capped
-/// variant was installed.
+/// helper caps the team to the fast-core count (at least four participants when
+/// the pool offers them, or 8 without a fast-core count) and keeps tiny weights
+/// serial; the backend's own parallel_for hook remains the fallback when no
+/// capped variant was installed.
 
 #include "nnops/core/compute_context.hpp"
 #include "nnops/detail/simd/cpu_features.hpp"

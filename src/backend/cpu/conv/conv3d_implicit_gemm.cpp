@@ -1,6 +1,6 @@
 /// @file conv3d_implicit_gemm.cpp
-/// @brief CPU Conv3D (NDHWC, f32/f16) — im2col → GEMM, with the
-///        scalar gather as the fallback. The quantized route is
+/// @brief CPU Conv3D (NDHWC, f32/f16, plus bf16 on aarch64) — im2col → GEMM,
+///        with the scalar gather as the fallback. The quantized route is
 ///        conv3d_implicit_gemm_i8.cpp; what the two share is in
 ///        conv3d_implicit_gemm_internal.h.
 ///
@@ -383,9 +383,9 @@ Status conv3d_impl(const ConvChannels& gm, TensorView& output, std::span<const T
 //
 // DHWIO already stores each group's weight in the GEMM's k-major order, so the
 // blob is not a transpose — it is the pack MatMul would otherwise rebuild on
-// every call: the whole-K B panels for an fp weight, the group's compact
-// matrix for an s8 one, and on an SME machine the ZA kernels' whole-K block
-// layout instead of either. MatMul reads a ZA blob in place and its tile plan
+// every call: MatMul's segmented B panels for a float weight, the group's
+// compact matrix for an s8 one, and on an SME machine the ZA kernels' whole-K
+// block layout instead of either. MatMul reads a ZA blob in place and its tile plan
 // takes both GEMMs to the engine; without one the same GEMM packs B per call
 // and, on a MatMul blob, the ZA route is out of reach. The geometry is a
 // function of the attributes and the weight's own dims, never the activation,

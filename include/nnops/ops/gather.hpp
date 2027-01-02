@@ -5,8 +5,11 @@
 ///        (an index tuple into the leading axes).
 ///
 /// Indices are s64 or s32 and may be negative, wrapping from the end of the
-/// gathered axis. Data may be f32/f16/s8/u8/s32/s64 — a gather moves elements
-/// without touching them. Logical order.
+/// gathered axis; an index outside the wrapped range returns
+/// Status::invalid_argument (CUDA clamps instead when index validation is
+/// disabled or the stream is capturing). Data may be f32/f16, bf16 where
+/// carried, s8/u8/s32/s64 — a gather moves elements without touching them.
+/// Logical order.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

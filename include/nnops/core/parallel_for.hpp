@@ -109,8 +109,9 @@ struct CpuBackend {
     /// Current worker id, or 0 with no hook.
     int current_thread_id() const { return thread_id ? thread_id() : 0; }
 
-    /// Scratch slots: thread_slots()/thread_count() when both hooks are
-    /// installed, else 0 (callers fall back to per-task scratch).
+    /// Scratch slots: thread_slots()/thread_count() when num_threads and
+    /// thread_id are both installed, else 0 (callers fall back to per-task
+    /// scratch).
     int thread_slot_count() const {
         if (!(num_threads && thread_id)) { return 0; }
         return thread_slots ? thread_slots() : thread_count();

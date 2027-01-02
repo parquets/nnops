@@ -5,8 +5,8 @@
 /// f32 has no tensor-core path on this target (TF32 was measured at 15.3 TFLOPS
 /// against 16.2 for plain FMA, and at a precision the operator contract does not
 /// allow), so this is the classic register-blocked kernel: a cp.async panel
-/// ring, a per-thread 8x8 (or 8x4) accumulator, and the k loop unrolled four
-/// deep so each panel read is one 16 B vector.
+/// ring, a per-thread 8x8 (or 8x4 / grouped-thin 4x4) accumulator, and the k
+/// loop unrolled four deep so each panel read is one 16 B vector.
 ///
 /// The layout is the one the FFMA ratio wants. Per four k values a lane reads
 /// `LaneRow` A vectors and `LaneCol` B vectors and issues
@@ -209,8 +209,9 @@ __device__ __forceinline__ void f32_gemm_tile(const float* sA, const float* sB, 
 }
 
 
-/// The kernels themselves live in the translation unit that launches them
-/// (matmul_f32.cu), so a caller that only needs the tile
-/// shapes and the device primitives does not re-parse them.
+/// The kernel entry points live in matmul_f32_kernel.cuh and are instantiated
+/// by the per-tile translation units (matmul_f32_tile*.cu), so a caller that
+/// only needs the tile shapes and the device primitives does not instantiate
+/// them.
 
 } // namespace nnops::backend::cuda

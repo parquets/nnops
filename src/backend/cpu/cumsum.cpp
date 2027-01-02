@@ -8,10 +8,12 @@
 ///
 /// Two exact-order layouts keep the recurrence off the scalar latency chain
 /// without changing a single addition:
-///   - lower_dim_size >= 8: the eight lanes are eight independent positions in
-///     the lower axes (unit stride), updated together in one f32x8 register.
-///   - lower_dim_size == 1 (axis innermost): eight slices run in lockstep in
-///     scalar registers, so each slice still adds its elements in axis order.
+///   - lower_dim_size > 1: the lower axes are contiguous lanes, streamed in
+///     64-lane chunks (eight f32x8 vectors in flight) with an 8-lane block and
+///     scalar tail for the last partial chunk.
+///   - lower_dim_size == 1 (axis innermost): four slices run in lockstep in
+///     scalar registers when the axis is long enough to fill the pool,
+///     otherwise one slice per task; each slice still adds in axis order.
 /// Every lane/slice performs the same ordered f32 additions as the scalar form.
 
 #include "nnops/ops/cumsum.hpp"

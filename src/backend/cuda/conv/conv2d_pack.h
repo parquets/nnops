@@ -1,6 +1,6 @@
 /// @file conv2d_pack.h
 /// @brief The CUDA int8 conv's prepacked weight: its descriptor query and its
-///        pack pass, the pair conv2d_prepack drives.
+///        pack pass, the pair conv2d_prepack_weight drives.
 ///
 /// The blob is PackedHWIOCuda — per group, one 64-row by 64-byte panel per (k
 /// tile, oc block), rows `LD = BK + 16` bytes apart, so a row of it is exactly

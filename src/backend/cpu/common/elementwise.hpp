@@ -4,12 +4,12 @@
 ///        Eltwise, Clamp) — row geometry, tiled float dispatch, and the fused
 ///        dequantize → op → quantize path.
 ///
-/// The four operators share one shape: a pitch-aware row loop tiled into groups
-/// of `tile_m` rows and dispatched via `ComputeContext::cpu.run`, plus (for
-/// Activation/Unary/Eltwise) a quantized path that dequantizes the int input(s)
-/// to f32, runs the float op, and requantizes the result. This header is the
-/// single source of truth for that boilerplate; each operator supplies only its
-/// op dispatch switch.
+/// The four operators share one shape: a pitch-aware row loop tiled by a
+/// row×column grid sized from the element count and team, dispatched via
+/// `ComputeContext::cpu.run`, plus (for Activation/Unary/Eltwise) a quantized
+/// path that dequantizes the int input(s) to f32, runs the float op, and
+/// requantizes the result. This header is the single source of truth for that
+/// boilerplate; each operator supplies only its op dispatch switch.
 ///
 /// Two rules the helpers encode:
 ///  - A channel-last "row" is one whole spatial line — W pixels × C channels —
@@ -76,10 +76,10 @@ inline RowGeometry rowwise_geometry(const TensorView& input, const TensorView& o
     return {last_dim, num_rows, input.row_stride_elems(), output.row_stride_elems()};
 }
 
-/// Elements per task along a row. A task is `tile_m` rows by `kColTile`
-/// columns, so a tensor that is *one* row — a 1-D activation, a bias vector, a
-/// flattened head — still fills the pool: 1M elements used to be one task and
-/// ran at single-core speed however many threads the caller installed.
+/// Legacy fixed column-tile width; the grid below now sizes row and column
+/// tiles from the element count and team. A tensor that is *one* row — a 1-D
+/// activation, a bias vector, a flattened head — still fills the pool through
+/// its column tiles.
 constexpr int64_t kColTile = 4096;
 
 /// Tile grid for a row-wise elementwise pass. The old fixed 32-row tile left

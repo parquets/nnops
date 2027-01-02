@@ -1,5 +1,5 @@
 /// @file test_clamp.cpp
-/// @brief Clamp operator tests (CPU backend) — hand-checked bounds, a missing
+/// @brief Clamp operator tests (CPU and CUDA backends) — hand-checked bounds, a missing
 ///        min or max, add_to, f32/f16, and an NHWC input.
 ///
 /// Clamp is elementwise, so a re-layout cannot change a value: the NHWC

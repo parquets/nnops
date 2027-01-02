@@ -179,7 +179,7 @@ static inline HVX_Vector hx_vh_div(HVX_Vector a, HVX_Vector b)
 }
 #endif
 
-/* ---------- scalar helpers (tails + pow path) ---------- */
+/* ---------- scalar helpers (tails, pow, and pre-v79 f16 div) ---------- */
 
 static inline float hx_sf_op(int32_t op, float x, float y)
 {

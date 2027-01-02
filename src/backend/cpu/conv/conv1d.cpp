@@ -8,8 +8,8 @@
 /// instead of the weight (wide_split_chunks in conv2d_implicit_gemm.cpp), which
 /// is what makes a 1D call faster than the same values lifted by hand.
 ///
-/// The rank-3 view is NWC with an HWIO weight — the memory order only, the
-/// logical dims stay [N, C, L].
+/// The rank-3 view is [N, L, C] with an HWIO weight — the channel-last dims
+/// are the storage order.
 ///
 /// The one thing that cannot be delegated: a depthwise geometry takes the 2D
 /// op's routing to the depthwise kernels, and this file bypasses the op.

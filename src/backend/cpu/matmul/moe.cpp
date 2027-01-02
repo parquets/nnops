@@ -206,7 +206,8 @@ void moe_cpu_impl(const MoEAttributes& attrs, TensorView& output,
     }
 
     // The weights may be block-packed, so they are addressed as bytes: one row
-    // is H (or I) values, which is `pitch()` bytes — 20 per 32 values for Q4_1.
+    // is H (or I) values, which is `pitch()` bytes — one 32-value block
+    // (18/20/34 bytes for Q4_0/Q4_1/Q8_0).
     const DataType fc1_dt = fc1_w.data_type();
     const DataType fc2_dt = fc2_w.data_type();
     const DataType fc3_dt = has_fc3_w ? inputs[6].data_type() : fc1_dt;

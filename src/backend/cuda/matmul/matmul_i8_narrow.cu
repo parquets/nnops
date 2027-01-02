@@ -32,7 +32,7 @@ constexpr int kI8NarrowStages = 2;
 
 /// Split-K: the column axis alone gives N/128 blocks (32 at N=4096), a third of
 /// a wave. Mirrors the fp narrow heuristic: a half split per 512 k, capped at
-/// sixteen, then capped so the f32 planes stay inside the cache.
+/// sixteen, then capped so the int32 planes stay inside the cache.
 int i8_narrow_splits(const GemmParams& p)
 {
     const int forced = splitk_env();

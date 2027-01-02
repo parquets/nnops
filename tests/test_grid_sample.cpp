@@ -1,12 +1,14 @@
 /// @file test_grid_sample.cpp
 /// @brief GridSample tests on NHWC activations.
 ///
-/// Every case runs the free function end-to-end on an NHWC input:
+/// The CPU cases run the free function end-to-end on an NHWC input:
 ///   dense -> NHWC view -> GridSample -> dense copy
-/// and checks the dense-order result against known values where the sample
-/// position is predictable, else only finiteness. The grid stays dense.
-/// Covers bilinear/nearest, zeros/border/reflection padding, align_corners,
-/// add_to (residual onto a pre-filled output), batch, 3D, and an odd C.
+/// and check the dense-order result against known values where the sample
+/// position is predictable, else only finiteness. The grid stays dense. The
+/// CUDA cases at the end compare against the CPU route on the same NHWC
+/// inputs. Covers bilinear/nearest, zeros/border/reflection padding,
+/// align_corners, add_to (residual onto a pre-filled output), batch, 3D, and
+/// an odd C.
 
 #include "nnops/ops/grid_sample.hpp"
 #include "common/test_harness.hpp"

@@ -1,6 +1,6 @@
 /// @file matmul_epilogue_lut.cu
-/// @brief The exact-GELU Phi table: one host copy, uploaded into one device
-///        buffer on the first call and shared by every engine.
+/// @brief The exact-GELU Phi table: a statically initialized `__device__`
+///        array shared by every engine.
 ///
 /// Phi(x) = 0.5(1+erf(x/sqrt2)) on 1024 nodes over [-6, 6]; entry i holds
 /// {node i, node i+1}, so the interpolator's lerp is one 8 B load instead of two

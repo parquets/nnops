@@ -8,7 +8,7 @@
 /// broadcast operand keeps the scalar walk, where each of its loads is a repeat
 /// anyway.
 ///
-/// Branches: f32, f16, s8, u8, s32, s64.
+/// Branches: f32, f16, bf16, s8, u8, s32, s64.
 
 #include "bcast.cuh"
 #include "nnops/ops/where.hpp"

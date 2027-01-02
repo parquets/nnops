@@ -1302,7 +1302,7 @@ inline void conv_reduce(ConvParams& p, detail::GemmWorkspace ws, cudaStream_t st
 
 /// The split workspace, the grid, the launch and the reduce pass every tile
 /// shares. The caller keeps its own shared-memory opt-in, which is cached per
-/// kernel instantiation.
+/// (kernel, device).
 template <class S, class Elem, class Kernel>
 inline void conv_launch_tile(Kernel kernel, ConvParams& p, cudaStream_t stream, int smem,
                              int wave_div, int min_tiles = 4, int min_k = 0)

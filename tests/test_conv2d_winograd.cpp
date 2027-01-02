@@ -8,9 +8,9 @@
 /// its fences: winograd_applicable's admission and wino_pick_order's F(2,3) /
 /// F(4,3) decision.
 ///
-/// The end-to-end Winograd-vs-reference cases live in
-/// test_conv2d, where the activation, the HWIO filter and the prepacked U are
-/// all NHWC.
+/// The fp end-to-end Winograd-vs-reference cases live in test_conv2d, where the
+/// activation, the HWIO filter and the prepacked U are all NHWC; the
+/// dynamically quantized activation route and its oracle live here.
 ///
 /// Winograd and direct convolution are algebraically equal but not bit-identical
 /// (the transform reorders the sums and, at f16, adds a rounding step), so those

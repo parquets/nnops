@@ -14,10 +14,11 @@
 /// Bias [C] is optional. The output is [N, OH, OW, C] with
 /// OH = (IH - 1)·SH - 2·PH + DH·(KH - 1) + OP_h + 1, and likewise for W.
 ///
-/// Data types: f32/f16 on every operand. A weight of s8 selects the quantized
-/// route: per-channel weight QuantParams, per-tensor activation and output
-/// parameters, an int32 accumulate, and either a dequantized f32/f16 or a
-/// requantized s8/u8 destination (see output_dtype).
+/// Data types: f32/f16 (and bf16 where the backend carries it) on every operand.
+/// A weight of s8 selects the quantized route: per-channel weight QuantParams,
+/// per-tensor activation and output parameters, an int32 accumulate, and
+/// either a dequantized f32/f16 or a requantized s8/u8 destination (see
+/// output_dtype).
 ///
 /// The gather form is used, so every output pixel is accumulated once and
 /// add_to needs no save/restore pass — nor does the pre-activation order, which
@@ -74,9 +75,9 @@ struct DepthwiseTransposeConv2DAttributes {
     /// Order of the add_to term relative to the epilogue:
     ///   false: y = epilogue(conv) + residual
     ///   true:  y = epilogue(conv + residual)
-    /// Only meaningful with add_to. The fp CPU routes — both layouts — and the
-    /// reference implement it; the quantized route refuses add_to, so it has no
-    /// pre-activation form either.
+    /// Only meaningful with add_to. The fp CPU and CUDA routes implement it;
+    /// the quantized route refuses add_to, so it has no pre-activation form
+    /// either.
     bool residual_pre_activation = false;
 
     // ---- quantized route (s8 weight, u8/s8/f16/f32 activation) --------------
@@ -89,7 +90,7 @@ struct DepthwiseTransposeConv2DAttributes {
     ///                        dtype and this value is ignored; with a
     ///                        pre-quantized (u8/s8) activation it is honoured.
     ///   s8 / u8:             requantize with the output's QuantParams (scale
-    ///                        s_w·s_x/out_scale, round half away from zero,
+    ///                        s_w·s_x/out_scale, round to nearest-even,
     ///                        clamped to the storage range; the product is f32).
     ///                        Honoured for every activation dtype; the bias is
     ///                        then int32 rather than the output dtype.

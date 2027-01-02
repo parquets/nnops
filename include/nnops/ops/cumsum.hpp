@@ -29,7 +29,10 @@ Status cumsum_output_desc(const CumSumAttributes& attrs, const TensorDesc& input
 Status cumsum(const CumSumAttributes& attrs, TensorView& out, TensorView input,
               const ComputeContext& ctx = {});
 
-/// In-place contract: the CPU kernels read before they store.
+/// In-place contract: the CPU inclusive kernels read before they store; the
+/// exclusive kernel writes the running sum before loading the current element
+/// (so exclusive in-place is not safe, though this predicate does not see
+/// `exclusive`).
 bool cumsum_supports_inplace(const TensorDesc& input, const TensorDesc& out) noexcept;
 
 }  // namespace nnops

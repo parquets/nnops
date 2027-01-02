@@ -1,6 +1,7 @@
 #pragma once
 /// @file gru.hpp
-/// @brief GRU operator (ONNX GRU): gated recurrent unit, f32 or f16.
+/// @brief GRU operator (ONNX GRU): gated recurrent unit, f32, f16 or bf16 where
+///        the backend carries it.
 ///
 ///   z_t = f(clip(X_t Wz^T + H_{t-1} Rz^T + Wbz + Rbz))
 ///   r_t = f(clip(X_t Wr^T + H_{t-1} Rr^T + Wbr + Rbr))

@@ -457,9 +457,9 @@ __device__ __forceinline__ void f16_gemm_body(const F16Params& p, int blk_m_in =
     // One buffer for both phases: the panels until the k loop ends, the staging
     // buffer after it. The loop's closing barrier is what makes the hand-off
     // legal without a second block of shared memory. Dynamic rather than static,
-    // so one launch path covers every tile: the host does the opt-in once and
-    // passes the size it computed from the very same constant the kernel
-    // indexes with.
+    // so one launch path covers every tile: the host does the opt-in (cached per
+    // kernel and device) and passes the size it computed from the very same
+    // constant the kernel indexes with.
     extern __shared__ __align__(16) unsigned char f16_smem_raw[];
     Elem* const smem = reinterpret_cast<Elem*>(f16_smem_raw);
     Elem* const sAbase = smem;

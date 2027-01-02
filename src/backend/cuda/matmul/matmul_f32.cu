@@ -61,22 +61,14 @@ bool f32_dense_call(const F32Call& call_in, cudaStream_t stream, bool force)
         return false;
     }
 
-    // The wide CTA is a documented loser here: 128x256 with 512 threads puts the
-    // block at one per SM and costs 20% at 4096^3 (18.84 against 15.52 ms), so
-    // both poses take the 128x128 tile.
+    // The menu is three rows: Tile1 (128x64, four warps, raster strip), Tile2
+    // (the same tile without the raster strip), and Tile9 (64x64, four blocks
+    // per SM). The wide CTA is a documented loser here: 128x256 with 512
+    // threads puts the block at one per SM and costs 20% at 4096^3 (18.84
+    // against 15.52 ms).
     if (tile == kDefaultTile) {
-        // Both 128x128 tiles keep the raster strip; what the block count picks
-        // is the warp count. Eight warps share one A panel and win the small and
-        // the large grids (1024^3 6.72 against 6.24 TFLOPS, 4096^3 8.85 against
-        // 8.57); four warps pack better in between (2048^3 9.29 against 8.02).
         const int64_t blocks = ((call.m + Tile2::BM - 1) / Tile2::BM) *
                                ((call.n + Tile2::BN - 1) / Tile2::BN) * call.batch;
-        // Three regimes, each measured in one warm state: under a wave (fewer
-        // than 32 blocks) the small four-warp tile wins on footprint alone
-        // (512^2: 0.062 against 0.084 ms); then the pose picks between the
-        // three-block 64x128 tile and the four-warp 128x128 one. Deeper cp.async
-        // rings (three stages on 128x128, four on 64x128) both lost -- the ring
-        // is not what limits this kernel now.
         // A short reduction never amortises a 128-wide tile's fill and
         // epilogue, and the 64x64 four-block tile is the row that does: it wins
         // from 128^3 up through 1024^3 in both poses, where the last is a tie
@@ -86,23 +78,20 @@ bool f32_dense_call(const F32Call& call_in, cudaStream_t stream, bool force)
         if (call.k <= 1024) {
             return detail::f32_run_tile9(call, stream);
         }
+        // Under a wave (fewer than 32 blocks) the unrastered tile wins on
+        // footprint alone (512^2: 0.062 against 0.084 ms).
         if (blocks < 32) {
             return detail::f32_run_tile2(call, stream);
         }
-        // ncu on cuBLAS's 1024^3 launch is what settled this: it runs 256 blocks
-        // of 128 threads and reaches 68% of the SM pipe, where our 128x128 grid
-        // is 64 blocks on 1.68 waves and sits at 52%. The 64x128 tile doubles the
-        // block count for the same bytes per block, which is the same wave fill
-        // at half the tile (1024^3: 7.41 against 6.45 TFLOPS).
-        // Below a full wave of the 128x128 tile (114 slots) the 64x64 tile is
+        // Below a full wave of the 128x64 tile (114 slots) the 64x64 tile is
         // the one that fills the machine: four blocks a SM, so 1024^3's 256
         // blocks are 1.68 waves against 1.12 (7.78 against 7.16 TFLOPS for the
         // n-major pose, 6.36 against 6.11 for the k-major one).
         if (blocks < 114) {
             return detail::f32_run_tile9(call, stream);
         }
-        // Past that the four-warp 128x64 tile leads both poses. Matching the
-        // 64x128 orientation for the n-major pose was tried and measured 2%
+        // Past that the four-warp 128x64 raster tile leads both poses. Matching
+        // the 64x128 orientation for the n-major pose was tried and measured 2%
         // worse (1.19 against 1.17 of cuBLAS), so the axis order is not what
         // separates the two kernels -- ncu puts ours 29% heavier in instructions
         // at equal occupancy, which is code generation inside the k loop.

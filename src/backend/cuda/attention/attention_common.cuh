@@ -1,13 +1,12 @@
 #pragma once
 /// @file attention_common.cuh
-/// @brief The contract the two CUDA attention kernels share — the head-geometry
+/// @brief The contract the CUDA attention kernels share — the head-geometry
 ///        description, the three storage orders' strides, the float / s8 K/V
 ///        accessors and the output-gate activation.
 ///
 /// Split out of attention.cu (the layout follows cuda/conv's conv2d_common.cuh
-/// and cuda/matmul's gemm_common.cuh) so attention_kernel.cuh (the tiled
-/// prefill kernel) and attention_decode.cuh (the one-row decode kernel) read the
-/// same description and the same mask semantics.
+/// and cuda/matmul's gemm_common.cuh) so the tiled prefill, decode and
+/// tensor-core tiles read the same description and the same mask semantics.
 
 #include "backend/common/attention_geometry.hpp"
 #include "backend/common/attention_window.hpp"

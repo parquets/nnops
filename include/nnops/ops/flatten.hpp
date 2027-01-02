@@ -5,7 +5,8 @@
 /// The counterpart of `np.ascontiguousarray()` / `.contiguous()`: the logical
 /// element order is preserved and pitch padding removed, so the output is a
 /// dense tensor in logical order with the input's shape and dtype. Inputs may
-/// be dense or spatial (NHWC/NDHWC), 2D or 3D, padded or not; f32 and f16.
+/// be dense or spatial (NHWC/NDHWC), 2D or 3D, padded or not, and carry any
+/// movement dtype (f32/f16/s8/u8/s32/s64, plus bf16 where carried).
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

@@ -3,8 +3,8 @@
 /// @brief Architecture detection and SIMD abstraction entry point.
 ///
 /// This is the backward-compatible include for code that uses the original
-/// arch-detection macros. For the full SIMD vector API, include the
-/// subdirectory header directly:
+/// arch-detection macros; it also pulls in the full SIMD vector API from the
+/// subdirectory header:
 ///   #include "nnops/detail/simd/simd.hpp"
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__amd64)

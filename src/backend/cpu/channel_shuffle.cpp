@@ -12,9 +12,9 @@
 /// The mapping is the torch/torchvision shuffle: output channel c reads the
 /// concatenated channel (c % G)·(C/G) + c/G. The concatenated channel then
 /// names one input and a channel inside it through the inputs' prefix sums.
-/// Channel-last f32 handles the common two-group zip and four-group transpose
-/// with SIMD; other channel-last cases hoist each operand's pixel base pointer
-/// out of the channel loop.
+/// Channel-last handles the common two-group zip for f32/f16 and the four-group
+/// transpose for f32 with SIMD; other channel-last cases hoist each operand's
+/// pixel base pointer out of the channel loop.
 
 #include "nnops/ops/channel_shuffle.hpp"
 #include "common/dtype_dispatch.hpp"

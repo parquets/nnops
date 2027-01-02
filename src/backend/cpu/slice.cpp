@@ -1,14 +1,13 @@
 /// @file slice.cpp
-/// @brief SIMD-optimized CPU implementation of Slice.
-///
-/// For dense data, slice is a strided sub-tensor extraction.
+/// @brief CPU implementation of Slice — a strided sub-tensor extraction.
 ///
 /// Optimization tiers:
 ///   1. Inner-dim contiguous (innermost output dim maps to step-1 input):
 ///      memcpy per output row — optimal.
 ///   2. General n-D: scalar strided copy, parallel over outer dims.
 ///
-/// Both paths use ctx.cpu.run over outer-row index.
+/// Both paths use ctx.cpu.run over outer-row index. Every whole-element dtype
+/// runs the same walk.
 
 #include "nnops/ops/slice.hpp"
 #include "common/dtype_dispatch.hpp"

@@ -43,10 +43,14 @@ enum class TensorLayout : uint8_t {
 
     // ---- Winograd-transformed weight, spatial ----
     PackedWinoWeightLast = 6,  ///< the U for a spatial activation, as the
-                               ///< GEMM's B panels [16][⌈IC/G ÷ KC⌉][G·⌈OC/G ÷ nr⌉][ldd],
-                               ///< each [KC][nr] k-major, OC zero-padded to panels;
-                               ///< KC divides IC/G, nr is the arch's panel width.
-                               ///< Opaque outside the Winograd kernel.
+                               ///< GEMM's B panels [pos][⌈IC/G ÷ KC⌉][G·⌈OC/G ÷ nr⌉][ldd],
+                               ///< pos 16 (F(2,3)) or 36 (F(4,3)) — the leading dim
+                               ///< carries the order; each [KC][nr] k-major, OC
+                               ///< zero-padded to panels. The s8 dynamic-quant U
+                               ///< carries a correction block (x86) and nr f32
+                               ///< scales in each ldd slot. KC divides IC/G, nr is
+                               ///< the arch's panel width (32 on SME). Opaque
+                               ///< outside the Winograd kernel.
 
     // ---- Spatial depthwise weight ----
     HWCM = 7,  ///< [KH][KW][C] (3D: [KD][KH][KW][C]) — TF depthwise filter with
@@ -58,12 +62,14 @@ enum class TensorLayout : uint8_t {
     // k-major panel of nr OC per k block). Opaque outside the im2col kernel: the
     // descriptor's shape is [OC, ⌈elements / OC⌉] so shape inference still reads
     // the output-channel count; panel geometry is resolved from the attributes
-    // and the filter's dims, never indexed by hand.
+    // and the filter's dims, never indexed by hand. An s8 blob appends a
+    // per-output-channel int32 sums table after the panels.
     PackedHWIO = 9,
 
     // PackedHWIOSme — the same filter for the AArch64 SME tiles: per group,
-    // ic block and 64-column oc block, the ZA B layout ([oc block][k][64] with
-    // f16 K pairs interleaved), whole-K so compute() needs no per-call B pack.
+    // ic block and oc block (32 columns for f32/f16, 64 for s8), the ZA B
+    // layout ([K][32] for f32, [⌈K/2⌉][64] for f16's K pairs, [⌈K/4⌉][256] for
+    // s8's four-K groups), whole-K so compute() needs no per-call B pack.
     // Opaque, like PackedHWIO; only the im2col route reads it.
     PackedHWIOSme = 13,
 
@@ -77,18 +83,20 @@ enum class TensorLayout : uint8_t {
 
     // PackedDHWIO — the 3-D filter for conv3d_prepack_weight: one sub-blob per
     // group, each that group's [IC/G·KD·KH·KW][OC/G] B matrix. An fp filter is
-    // stored as MatMul's whole-K PackedB panels; an s8 one as the group's dense
-    // k-major matrix (a u8 or fp activation reads it too, which MatMul's
+    // stored as MatMul's segmented PackedB panels; an s8 one as the group's
+    // dense k-major matrix (a u8 or fp activation reads it too, which MatMul's
     // segmented s8 panels — packed for one activation convention — cannot).
     // Opaque outside the Conv3D kernel; 17 because 15 and 16 are taken.
     PackedDHWIO = 17,
 
     // PackedDHWIOSme — the same container in the AArch64 SME tiles' B layout:
-    // per group, the ZA kernel's whole-K [⌈OC/G ÷ 64⌉][k][64] block (f16 K
-    // pairs, s8 four-K groups interleaved), which MatMul reads in place instead
-    // of packing B into its own panels every call. Produced only when the
-    // engine is available; compute() then routes each group's GEMM through the
-    // ZA plan. Opaque, like PackedDHWIO.
+    // per group, the ZA kernel's whole-K block — [⌈OC/G ÷ 32⌉][K][32] for f32,
+    // [⌈OC/G ÷ 32⌉][⌈K/2⌉][64] for f16's interleaved K pairs, and
+    // [⌈OC/G ÷ 64⌉][⌈K/4⌉][256] for s8's four-K groups — which MatMul reads in
+    // place instead of packing B into its own panels every call. Produced only
+    // when the engine is available and the group's K is at least 64; compute()
+    // then routes each group's GEMM through the ZA plan. Opaque, like
+    // PackedDHWIO.
     PackedDHWIOSme = 18,
 
     // PackedBCudaQuant — the CUDA int8 GEMM's constant B, packed once at plan
@@ -112,27 +120,34 @@ enum class TensorLayout : uint8_t {
 
     // ---- Prepacked matmul RHS (matmul / linear prepack) ----
     //
-    // The GEMM's B operand, packed over its *whole* K once at load time instead of
-    // into pooled scratch every call: ceil(N / nr) panels of nr columns, each
-    // [K][nr] k-major with the tail zero-filled, panels `ldd` elements apart.
-    // Packing at full K makes `ldd` depend on K, not the call's k-block, so the
-    // plan's kc stays free (it depends on M, N and the worker count); the MMA
-    // walks one panel at a time (tile_mma_pack at the blob's stride). alpha
-    // cannot ride the pack (it is per call), so a prepacked B requires
-    // alpha == 1. Shape is
+    // The GEMM's B operand, packed once at load time instead of into pooled
+    // scratch every call. Its geometry is matmul_packed_b_geom's: f32/f16
+    // panels of nr columns, each [K][nr] k-major with the tail zero-filled,
+    // cut into k segments of a divisor of K (no longer than the k-block cap,
+    // at least 32) when one exists — a segmented blob keeps each k block's
+    // panels contiguous at the per-call pack's stride and pins kc to one
+    // segment; a whole-K blob places panels `ldd` apart and is walked one
+    // panel at a time. s8 uses the same panels cut into ⌈K/512⌉ segments (with
+    // the x86 per-panel correction block), read by an s8 activation only. The
+    // compact q4_0/q4_1 decode blob keeps the raw [N, K] shape and size,
+    // nibble-transposed per 8-column group. AArch64 bf16 uses the BFMMLA
+    // operand layout. alpha cannot ride a load-time pack (it is per call), so
+    // a prepacked B requires alpha == 1. Shape is
     // [N, ⌈elements / N⌉], N first so shape inference reads the output's last dim.
     PackedB = 10,
 
     // ---- Prepacked matmul RHS, AArch64 SME (f32 / f16 / s8) ----
     //
-    // The same idea as PackedB, in the layout the ZA kernels want: 64 contiguous
-    // output columns per k, `[⌈N/64⌉][K][64]` for f32 (`[⌈N/64⌉][⌈K/2⌉][128]`
-    // for f16's interleaved K pairs, `[⌈N/64⌉][⌈K/4⌉][256]` for s8's four-K
-    // groups), tail columns zero-filled. Packed once at load time, it needs no
-    // per-call RHS pack. Small M reads the fp forms too — inside one 64-column
-    // block the f32 blob is a plain [K][64] row-major matrix, which is exactly
-    // what the GEMV wants (ldb = 64, one call per block). The s8 blob is only
-    // produced for an integral destination (see matmul_prepack_weight_desc).
+    // The same idea as PackedB, in the layout the ZA kernels want: f32/f16 use
+    // 32-column blocks, s8 the SMOPA kernel's 64-column blocks:
+    // `[⌈N/32⌉][K][32]` for f32, `[⌈N/32⌉][⌈K/2⌉][64]` for f16's interleaved K
+    // pairs, `[⌈N/64⌉][⌈K/4⌉][256]` for s8's four-K groups, tail columns
+    // zero-filled. Packed once at load time, it needs no per-call RHS pack.
+    // Small M reads the fp forms too — inside one 32-column block the f32 blob
+    // is a plain [K][32] row-major matrix, which is exactly what the GEMV wants
+    // (ldb = 32, one call per block). The s8 blob is produced only for an
+    // integral destination (see matmul_prepack_weight_desc), accepts s8 and u8
+    // activations, and an fp output decodes it once.
     PackedBSme = 11,
 
     // ---- Prepacked recurrent weights (rnn / gru / lstm prepack) ----
@@ -264,14 +279,16 @@ constexpr bool is_sme_conv3d_weight(TensorLayout layout) noexcept {
     return layout == TensorLayout::PackedDHWIOSme;
 }
 
-/// True for the prepacked matmul RHS; opaque, addressed by matmul_packed_b_geom.
+/// True for the prepacked matmul RHS; opaque, addressed by
+/// matmul_packed_b_geom() (or matmul_packed_b_sme_geom() for PackedBSme).
 constexpr bool is_packed_matmul_b(TensorLayout layout) noexcept {
     return layout == TensorLayout::PackedB || layout == TensorLayout::PackedBSme;
 }
 
 /// True for the CUDA int8 GEMM's constant-B blob. Like the CPU blobs it
-/// carries N but no K (the reduction comes from A); unlike them its geometry
-/// is (N, ⌈total / N⌉) and only the CUDA integer engine reads it.
+/// carries N but no K (the reduction comes from A); its shape is
+/// [N, ⌈total / N⌉], its bytes are the k-contiguous copy plus the column
+/// sums and per-channel arrays, and only the CUDA integer engine reads it.
 constexpr bool is_cuda_matmul_b(TensorLayout layout) noexcept {
     return layout == TensorLayout::PackedBCudaQuant;
 }

@@ -412,11 +412,12 @@ inline int64_t winograd_order_override()
     return order;
 }
 
-/// The im2col route's prepacked filter (PackedHWIO), made once per
-/// weight buffer by the same two-step prepack as the U above. Both im2col
-/// drivers — fp and int8 — read the blob in place, so what it removes is the
-/// per-call pack: the shared arena copy a fitting weight would otherwise need,
-/// and on a starved plane a pack per task.
+/// The im2col route's prepacked filter (PackedHWIO, or the ZA layout
+/// PackedHWIOSme on an SME host), made once per weight buffer by the same
+/// two-step prepack as the U above. Both im2col drivers — fp and int8 — read
+/// the blob in place, so what it removes is the per-call pack: the shared
+/// arena copy a fitting weight would otherwise need, and on a starved plane a
+/// pack per task.
 ///
 /// The algorithm is pinned to ImplicitGemm so the product is unambiguous: the
 /// Winograd branch asks for U, and this branch is the one that asked for panels.
@@ -865,9 +866,10 @@ inline Buf global_avg_pool(const TensorView& x)
 /// above. What it removes is the per-call RHS pack: every forward would
 /// otherwise repack the whole [N, K] weight into the GEMM's uniform panels.
 ///
-/// A weight with no packed form (u8, or anything but f32/f16/s8) comes back
-/// raw, which is what compute() takes anyway. An s8 weight packs here too, but
-/// only an s8 activation may hand the result to compute().
+/// A weight with no packed form (u8, bf16, or an integer type other than s8)
+/// comes back raw, which is what compute() takes anyway; f32, f16, s8 and the
+/// Q4 block formats pack. An s8 weight packs here too, but only an s8
+/// activation may hand the result to compute().
 inline const TensorView& packed_linear_weight(const TensorView& w)
 {
     static std::map<const void*, detail::WeightCopy> cache;

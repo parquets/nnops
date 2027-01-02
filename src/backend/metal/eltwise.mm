@@ -1,4 +1,4 @@
-/// @file eltwise_metal.mm
+/// @file eltwise.mm
 /// @brief Metal binary elementwise kernels (f32/f16).
 ///
 /// Same-shape operands only: the Metal path declines broadcasting and leaves it

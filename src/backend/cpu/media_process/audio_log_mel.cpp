@@ -3,9 +3,12 @@
 ///
 /// Real-input FFT for even n_fft (pack even/odd samples into a complex FFT of
 /// length n_fft/2, then unpack). Complex transforms use an iterative radix-2
-/// FFT with precomputed per-stage twiddles and SIMD butterflies, and Bluestein
-/// for arbitrary transform lengths (e.g. n_fft=400 packs to 200 -> 512-point
-/// Bluestein). Mel filters are stored sparse per row.
+/// FFT with precomputed per-stage twiddles and SIMD butterflies for a power of
+/// two, a recursive radix-2/5 mixed DFT for other 2^a·5^b lengths (e.g.
+/// n_fft=400 packs to 200), and Bluestein padded to the next power of two for
+/// arbitrary lengths. Mel filters are stored as one dense row per bin but only
+/// each row's [start, end) non-zero span is read. Frames are independent and
+/// run over the pool with per-worker scratch.
 
 #include "nnops/ops/audio_preprocess.hpp"
 

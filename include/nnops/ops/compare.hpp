@@ -4,10 +4,10 @@
 ///
 /// Both broadcast their operands under the NumPy rules and emit u8, the
 /// library's bool: 0 or 1 per element. Compare takes two operands of one dtype
-/// (f32/f16/s32/s64); a NaN compares equal to nothing and greater/less to
-/// nothing, so a NaN input yields 0 for every relation. Logical takes one
-/// operand (Not) or two, treats a nonzero byte as true, and accepts s8/u8/s32/
-/// s64.
+/// (f32/f16, bf16 where carried, s32/s64); a NaN compares equal to nothing and
+/// greater/less to nothing, so a NaN input yields 0 for every relation.
+/// Logical takes one operand (Not) or two, treats a nonzero value as true, and
+/// accepts s8/u8/s32/s64.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

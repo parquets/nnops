@@ -1,5 +1,5 @@
 /// @file test_topk.cpp
-/// @brief TopK on the CPU backend: values and indices along an axis.
+/// @brief TopK on the CPU and CUDA backends: values and indices along an axis.
 ///
 /// Each hand-checked case spells out the values it expects and where they come
 /// from; the random cases rebuild the answer by sorting. Covers k, negative-axis
@@ -558,7 +558,7 @@ NNOPS_TEST(topk_negative_axis) {
 }
 
 // ============================================================
-// Class API
+// Two-output call: topk_desc answers both descriptors, topk_run runs it
 // ============================================================
 
 NNOPS_TEST(topk_class_api) {

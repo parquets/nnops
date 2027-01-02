@@ -110,7 +110,8 @@ inline v_f32x4 v_div(const v_f32x4& a, const v_f32x4& b) {
     return v_f32x4(_mm_div_ps(a.val, b.val));
 }
 inline v_f32x4 v_fmadd(const v_f32x4& a, const v_f32x4& b, const v_f32x4& c) {
-    // SSE has no FMA; the AVX2 build supplies the fused form.
+    // SSE has no FMA. The AVX2 namespace defines its own fused v_fmadd, but
+    // the exported simd::v_f32x4 is sse's, so this is the form it gets.
     return v_f32x4(_mm_add_ps(_mm_mul_ps(a.val, b.val), c.val));
 }
 

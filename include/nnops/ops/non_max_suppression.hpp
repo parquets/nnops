@@ -4,8 +4,8 @@
 ///
 /// ONNX NonMaxSuppression with the usual fused TopK pre-selection:
 ///
-///   boxes  [B, N, 4]        f32 | f16
-///   scores [B, C, N]        f32 | f16
+///   boxes  [B, N, 4]        f32 | f16 (bf16 on AArch64 CPU)
+///   scores [B, C, N]        f32 | f16 (bf16 on AArch64 CPU)
 ///   max_output_boxes_per_class [1]  s32 | s64   optional
 ///   iou_threshold              [1]  f32         optional
 ///   score_threshold            [1]  f32         optional
@@ -22,8 +22,8 @@
 /// the selected count depends on data, and this library sizes every output at
 /// plan time, so the caller allocates a capacity and reads back how much of it
 /// the call used. `cap` in the suggested descriptor is the upper bound
-/// B·C·min(N, top_k); a caller is free to allocate less, and the kernel stops
-/// at the capacity it is given.
+/// B·C·(top_k > 0 ? min(N, top_k) : N); a caller is free to allocate less, and
+/// the kernel stops at the capacity it is given.
 ///
 /// `top_k` is the fused TopK step: before the O(n²) suppression, each
 /// (batch, class) keeps only its k highest-scoring candidates above the score
@@ -34,10 +34,12 @@
 /// [y1, x1, y2, x2], 1 its center form [x_center, y_center, width, height].
 /// Boxes and scores must share a dtype; the arithmetic is f32 either way.
 ///
-/// The suppression runs one (batch, class) at a time on the calling thread —
-/// the output positions of class k depend on how many rows classes 0..k-1
-/// wrote, so classes cannot append concurrently without a second compaction
-/// pass. Parallelise across images at the call site when B > 1.
+/// The suppression runs per (batch, class). The CPU route spreads that grid
+/// over ctx.cpu's pool when the caller's capacity holds every class's worst
+/// case and the per-task scratch stays inside its budget (32 MiB); otherwise it
+/// runs serially on the calling thread. The output rows are written in
+/// (batch, class) order by one pass after the parallel computation, so class k's
+/// positions still follow classes 0..k-1.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -83,7 +85,8 @@ inline NonMaxSuppressionInputsDesc non_max_suppression_descs(const NonMaxSuppres
 }
 
 /// Both output descriptors in one query: indices are [cap, 3] s64 (cap is the
-/// suggested upper bound B*C*min(N, top_k)) and num_selected is [1] s64.
+/// suggested upper bound B*C*(top_k > 0 ? min(N, top_k) : N)) and num_selected
+/// is [1] s64.
 Status non_max_suppression_output_desc(const NonMaxSuppressionAttributes& attrs,
                                        const NonMaxSuppressionInputsDesc& inputs,
                                        TensorDesc& indices, TensorDesc& num_selected);

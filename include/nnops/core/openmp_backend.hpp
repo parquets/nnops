@@ -11,8 +11,8 @@
 /// ctx.cpu.run is called per kernel and per-call spawning measures its own
 /// start-up on short calls. thread_id is omp_get_thread_num(); in a serialized
 /// nested region (a host app already inside an OpenMP loop) every worker reports
-/// 0 — install num_threads only there, which makes thread_slot_count() return 0
-/// so operators fall back to per-task scratch.
+/// 0 — install only the num_threads hook there (no thread_id), which makes
+/// thread_slot_count() return 0 so operators fall back to per-task scratch.
 ///
 /// Up to the fast-core count the split is schedule(static), one contiguous chunk
 /// per worker; past it the grid is over-subscribed and claimed. An equal share

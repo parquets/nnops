@@ -1,10 +1,13 @@
-/// Unit tests for the llama.cpp Q4_1 block decoder (`pack_q4`).
+/// Unit tests for the llama.cpp block-packed weight formats (Q4_1, Q4_0 and
+/// Q8_0): the decode/quantize helpers and the x86 RHS panel kernel.
 ///
 /// Blocks are built in llama.cpp's layout — 16 nibble bytes, value j in the low
 /// nibble of byte j and value j + 16 in the high — then `pack_q4` must recover
 /// `d * q + m` for every lane. The cases cover every quant value 0..15 in both
 /// nibble halves, f32 and f16 destinations, a partial trailing block, multiple
-/// blocks with different d/m, and an unaligned source pointer.
+/// blocks with different d/m, and an unaligned source pointer. The quantize
+/// half mirrors quantize_row_q4_1_ref and its Q4_0/Q8_0 twins; the x86_64
+/// section checks the RHS panel packer against the scalar decode.
 
 #include "nnops/detail/q4.hpp"
 #include "nnops/detail/simd/cpu_features.hpp" // NNOPS_ARCH_X86_64 / _AARCH64

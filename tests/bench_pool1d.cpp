@@ -2,7 +2,7 @@
 /// @brief Pool1D against Pooling on the identical lift — the acceptance bench
 ///        for the 1D route, in both quantized types.
 ///
-/// Pool1D *is* 2D pooling on the [N, C, 1, L] lift with a {1, K} window, so the
+/// Pool1D *is* 2D pooling on the [N, 1, L, C] lift with a {1, K} window, so the
 /// only thing to prove is that wrapping the 2D operator costs nothing. Each row
 /// is therefore one tensor image handed to two operators: the 1D op, and the
 /// Pooling call the caller would have made had they shaped the rank-4 views

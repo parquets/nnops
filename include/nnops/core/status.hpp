@@ -24,17 +24,20 @@ enum class Status : uint8_t {
     /// The call is well-formed but this backend has no implementation for it
     /// (dtype, layout, quantization granularity, fusions such as add_to).
     unsupported,
-    /// A prerequisite the caller must supply is absent (for example a packed
-    /// weight where the kernel reads only the packed form). No operator
-    /// returns it today; the code is kept for the callers that carry it.
+    /// A prerequisite the caller must supply is absent. CUDA returns it for an
+    /// uninitialized runtime or a missing/unavailable device (initialization
+    /// error, unloading runtime, insufficient driver, no device, devices
+    /// unavailable, initialization-related driver errors); everything else
+    /// maps to device_error.
     not_initialized,
     out_of_memory,
     /// A library invariant failed. Reaching this is a bug in nnops.
     internal,
-    /// A backend device or driver call failed: the call was well-formed and
-    /// the library did not violate its own invariants, but the device reported
-    /// an error (a CUDA runtime/launch failure such as an asynchronous fault,
-    /// a lost or unknown device error, or an unrecoverable driver error).
+    /// A backend device or driver call failed — the default mapping for
+    /// unclassified CUDA runtime/launch/driver failures (an asynchronous fault,
+    /// a launch failure, a lost or unknown device error, an unrecoverable
+    /// driver error). The call was well-formed and the library did not
+    /// violate its own invariants.
     device_error,
 };
 

@@ -6,8 +6,9 @@
 /// `c_KV` has kv_lora_rank channels and `k_pe` has qk_rope_head_dim. In the
 /// absorbed form the talker matrices are folded into the projections, so the
 /// query is already `[q_nope·W_UK | q_pe]` — the same width as the latent row —
-/// and the value is the leading kv_lora_rank channels of that same row. The
-/// operator therefore takes two inputs, not three, and never materializes a
+/// and the value is the leading `v_head_dim` channels of that same row
+/// (defaulting to kv_lora_rank). The operator therefore takes two inputs, not
+/// three, and never materializes a
 /// per-head K or V:
 ///
 ///   scores = Q·KVᵀ·scale (+ mask);  output = softmax(scores, -1)·KV[:, :v_head_dim]
@@ -16,7 +17,8 @@
 ///   query  [B, Sq, H·Dkv]     or [B, H,    Sq, Dkv]
 ///   key    [B, Sk, H_kv·Dkv]  or [B, H_kv, Sk, Dkv]
 ///   attention_bias  optional additive mask, flat [Sq, Sk] shared by every
-///       batch and head, or a per-head bias [B, H, Sq, Sk].
+///       batch and head, or a per-head bias [B, H, Sq, Sk] (Sk is the total
+///       key run: Sk_new + Sk_past when past_key is present).
 /// with Dkv = kv_lora_rank + qk_rope_head_dim, H_kv = kv_num_heads (1 for the
 /// DeepSeek models — one latent head shared by every query head).
 ///
@@ -36,8 +38,10 @@
 ///   value [B, Sk, H_kv·vd]  or [B, H_kv, Sk, vd]
 ///   attention_bias, past_key / past_value, seqlens_k, position_ids,
 ///   cu_seqlens_q / cu_seqlens_k — all optional, see below.
-/// `kv_lora_rank` only supplies the default v_head_dim here; the latent width is
-/// positional, it is checked against the tensor shapes.
+/// `kv_lora_rank` sets the latent width (with `qk_rope_head_dim`) in the
+/// absorbed form; in the un-absorbed form it only supplies the default
+/// v_head_dim. The given widths are checked against the tensor shapes rather
+/// than inferred from them.
 ///
 /// `scale` is *not* inferred from the latent width: MLA keeps the non-absorbed
 /// scale, 1/sqrt(qk_nope_head_dim + qk_rope_head_dim), so the default here uses

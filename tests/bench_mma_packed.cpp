@@ -6,7 +6,7 @@
 /// mr-1, so a partial tile is the full-height kernel over fewer live rows. Each
 /// level is timed at every `mr = 1..MR` and charged the live tile
 /// (mr x nc x kc x 2 flops), so a per-mr row is comparable to the full-height
-/// one. Menus: {6,4,1} on x86, {8,4,1} on aarch64.
+/// one. Menus: {6,4,2,1} on x86, {8,4,1} on aarch64.
 ///
 /// Two A layouts per dtype and K: packed-AB, with A as [kc][MR] (one MR-wide
 /// slot per k, the layout the A packers write), and packed-B, with A row-major

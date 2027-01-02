@@ -32,7 +32,7 @@ inline int64_t plan_slot_count(int num_threads, bool use_thread_slots, int64_t t
 }
 
 /// Per-dtype plan resolution, shared by get_attention_plan's dispatch below.
-/// f32 and f16 differ in NR, Kc and element size, exactly as in matmul.
+/// The fp dtypes differ in NR, Kc and element size, exactly as in matmul.
 template <class T>
 AttentionPlan attention_plan_for(const AttentionConfig& cfg, std::span<const TensorDesc> inputs,
                                  int num_threads, bool use_thread_slots)

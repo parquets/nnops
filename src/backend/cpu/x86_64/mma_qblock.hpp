@@ -2,15 +2,15 @@
 /// @file mma_qblock.hpp
 /// @brief Fused block-quant dot kernels for the small-M MatMul route.
 ///
-/// The packed-B route decodes a Q4_1 block into a dense panel and then reads
-/// that panel back in the MMA. At M=1 the panel is consumed by exactly one
-/// row, so the round trip is the whole call. These kernels skip the panel: a
-/// block is decoded into registers and multiplied straight into the
-/// accumulator, read once (20 B) and never written back.
+/// The packed-B route decodes a block (Q4_0/Q4_1/Q8_0) into a dense panel and
+/// then reads that panel back in the MMA. At M=1 the panel is consumed by
+/// exactly one row, so the round trip is the whole call. These kernels skip the
+/// panel: a block is decoded into registers and multiplied straight into the
+/// accumulator, read once and never written back.
 ///
 /// A block policy (`Q4Block`) supplies the stride, the width and the two decode
 /// entry points — registers for the k body, a scratch array for the trailing
-/// partial block — so a second block format costs one policy and no kernel.
+/// partial block — so a new block format costs one policy and no kernel.
 ///
 /// Two physical B layouts, each with its natural loop shape:
 ///

@@ -2,7 +2,7 @@
 /// @brief CUDA Linear throughput — the dense GEMM with its [N, K] weight.
 ///
 /// Linear is MatMul with transpose_b fixed, so on the device it runs the same
-/// 64x64x64 tile as bench_cuda_matmul; the rows here are the shapes a graph
+/// dense GEMM menu as bench_cuda_matmul; the rows here are the shapes a graph
 /// actually feeds it (a hidden-size projection, an FFN expansion, a classifier
 /// head) plus the batched form [B, S, K] whose leading dims flatten into M.
 ///

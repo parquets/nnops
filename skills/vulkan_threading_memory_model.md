@@ -808,7 +808,7 @@ VK_ACCESS_2_SHADER_READ_BIT                     // 所有 shader 读取
 VK_ACCESS_2_SHADER_WRITE_BIT                    // 所有 shader 写入
 VK_ACCESS_2_TRANSFER_WRITE_BIT                  // transfer 写入
 
-// 对于 compute-to-compute 的 buffer barrier（nnops 最常见模式）：
+// 对于 compute-to-compute 的 buffer barrier（跨 dispatch 依赖的写法；nnops 当前未使用）：
 VkBufferMemoryBarrier2 buf_barrier = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
     .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1387,7 +1387,7 @@ void cpu_read_from_ring(PersistentRingBuffer* rb, size_t offset,
 调用方：
   vkAllocateCommandBuffers + vkBeginCommandBuffer
   │
-  ├─ operator compute()
+  ├─ operator 函数（如 eltwise()）
   │    ├─ vkCmdBindPipeline
   │    ├─ vkAllocateDescriptorSets / vkUpdateDescriptorSets
   │    ├─ vkCmdBindDescriptorSets
@@ -1404,7 +1404,8 @@ void cpu_read_from_ring(PersistentRingBuffer* rb, size_t offset,
   - 算子只录制，不负责 begin/end/submit；一个 command buffer
     里可以录制多个算子（测试里通常是"一算子一提交"）。
   - 代码里没有显式 vkCmdPipelineBarrier：vkQueueWaitIdle 已经
-    把前一批命令完整执行完，跨 dispatch 的内存依赖由队列空闲保证。
+    把前一批命令完整执行完，跨提交的 dispatch 依赖由队列空闲保证
+    （若在同一 command buffer 内连续录制多个算子，仍需显式 barrier）。
   - 没有 fence：vkQueueWaitIdle 比 fence 更粗暴，但语义足够。
 
 特点：
@@ -1417,7 +1418,7 @@ void cpu_read_from_ring(PersistentRingBuffer* rb, size_t offset,
 
 | 改进 | 收益 | 难度 |
 |------|------|:---:|
-| **Timeline Semaphore 替代 Fence** | 更灵活的非阻塞查询，无需 fence reset | 低 |
+| **Fence / Timeline Semaphore 替代 vkQueueWaitIdle** | 更灵活的非阻塞等待与查询，无需整队列阻塞 | 低 |
 | **Synchronization2 替代旧 barrier API** | 更清晰的 64-bit stage/access mask | 低 |
 | **Persistent mapped staging buffer** | 去除 map/unmap 开销（readback 热路径） | 中 |
 | **异步 readback 流水线** | 读回帧 N 的同时执行帧 N+1 | 中 |

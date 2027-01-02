@@ -29,16 +29,16 @@
 ///   key                       [B, Sk, H_kv·D]  same layout as query; Sk may
 ///                             differ from Sq
 ///   value                     [B, Sk, H_kv·D]  same layout as key
-///   attention_bias            float additive, [Sq, Sk] shared by every batch
-///                             and head or [B|1, H|1, Sq, Sk] (an extent-1 axis
-///                             broadcasts and is never expanded)
+///   attention_bias            query-dtype additive, [Sq, Sk] shared by every
+///                             batch and head or [B|1, H|1, Sq, Sk] (an extent-1
+///                             axis broadcasts and is never expanded)
 ///   key_padding_mask          int32 keep-mask, nonzero = keep: a padded key
 ///                             takes mask_filter_value. [B, Sk] is one row per
 ///                             batch, [B, Sq, Sk] one row per query row. Rank 1
 ///                             [B] is not a mask but the batch's valid key-run
 ///                             length (right padding is truncated, every batch
 ///                             may sit at its own position)
-///   head_sink                 float [H]: one extra logit per query head in
+///   head_sink                 query-dtype [H]: one extra logit per query head in
 ///                             the softmax denominator (a virtual key whose
 ///                             value is zero); a row hidden everywhere then
 ///                             reads zeros rather than NaN
@@ -77,13 +77,14 @@
 ///                                two may differ (a draft row can sit past its
 ///                                visible prefix).
 ///   k_scale, v_scale             f32, present exactly when the cache is int8
-///   head_sink                    [H]
+///   head_sink                    query-dtype [H]
 ///   output_gate                  shaped like the output
 ///
-/// The cache dtype is the query's (f32 / f16) or s8. An s8 cache is symmetric —
-/// the stored integer times its scale is the value — and the scales come from
-/// whoever wrote the cache (the append quantizes and records them), so they
-/// stay fixed across steps:
+/// The cache dtype is the query's (f32 / f16, or bf16 where carried) or s8; the
+/// CPU int8-cache path accepts f32/f16 queries only, CUDA also bf16. An s8
+/// cache is symmetric — the stored integer times its scale is the value — and
+/// the scales come from whoever wrote the cache (the append quantizes and
+/// records them), so they stay fixed across steps:
 ///   - per token: [B, H_kv, Skv], one scale per cache row — the default;
 ///   - per tensor: numel 1, one scale for the whole cache.
 /// The operator dequantizes on the fly (the K scale folds into the score, the

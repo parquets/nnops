@@ -480,7 +480,7 @@ i8mm_tail(int32_t* C, int ldc, int mr, int live, int kg, const int8_t* A, const 
 //
 // The same accumulators written as the destination's bytes instead of int32:
 //
-//   out = sat(round_away((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
+//   out = sat(round_even((acc + bias[n]) * (s_a/s_out * s_b[n])) + zp_out)
 //
 // Relu is a floor of zero before the scale — the compensated accumulate is the
 // true product, so its sign is the activation's. `vqmovn`/`vqmovun` saturate at

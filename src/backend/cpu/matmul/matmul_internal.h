@@ -17,8 +17,9 @@
 ///   - matmul_small.cpp         — the naive SIMD kernel below
 ///                                GEMM_FAST_PATH_THRESHOLD MACs, and the direct
 ///                                GEMV at M <= GEMV_M_MAX;
-///   - matmul_qblock_fused.cpp  — the fused Q4_0/Q4_1 decode route (x86_64 and
-///                                aarch64; M <= 16 trans, 8 copy by default).
+///   - matmul_qblock_fused.cpp  — the fused Q4_0/Q4_1/Q8_0 decode route
+///                                (x86_64 and aarch64; M capped by the arch
+///                                policy: up to 32 trans, 8 copy).
 ///
 /// The AArch64 SME tiles are not a separate driver: they are a route variant
 /// (SmeFpRoute in matmul.cpp, SmeI8Route in matmul_i8.cpp) on the same
@@ -105,7 +106,8 @@ inline MatMulDims matmul_dims(const MatMulAttributes& attrs, const TensorView& a
             attrs.transpose_b ? b.shape(b.rank() - 1) : b.shape(b.rank() - 2)};
 }
 
-/// A block-packed B (q4_1) at a per-batch offset already counted in blocks.
+/// A block-packed B (Q4_0/Q4_1/Q8_0) at a per-batch offset already counted in
+/// blocks.
 inline const uint8_t* block_rhs_at(const uint8_t* base, int64_t block_off, DataType dt) noexcept
 {
     return base + block_off * static_cast<int64_t>(data_type_stride_unit(dt));
@@ -175,14 +177,16 @@ struct BatchWalk {
 };
 
 /// The caller's prepacked RHS (MatMul/Linear ::prepackWeights) as one object.
-/// A float blob is a single whole-K panel sequence; an int8 blob is the same
-/// sequence repeated per k segment, because its per-panel correction block is
-/// read at the call's kc. Routes turn a (k-block, panel) pair into a pointer and
-/// a kernel pitch — the two routes disagree on both.
+/// A segmented blob (int8 always; f32/f16 when K has a usable divisor, see
+/// matmul_packed_b_geom) repeats the panel sequence per k segment: int8
+/// because its per-panel correction block is read at the call's kc, f32/f16
+/// because a segment's panels then sit at the per-call pack's stride. A
+/// whole-K blob is one panel sequence. Routes turn a (k-block, panel) pair
+/// into a pointer and a kernel pitch — the two routes disagree on both.
 struct PackedBView {
     const void* base = nullptr;
     int64_t ldd = 0; // panel pitch: elements for fp, bytes for int8
-    int64_t np = 0;  // panels per segment (int8 only)
+    int64_t np = 0;  // panels per segment
     int64_t seg = 0; // k segment length (int8, f32/f16 blobs; 0 = the whole K)
 
     bool ok() const noexcept { return base != nullptr; }

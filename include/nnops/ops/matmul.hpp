@@ -5,18 +5,21 @@
 /// C = epilogue(alpha × (A × B) + bias + beta × C_old). The optional third
 /// input is a per-column [N] bias; it sits between the product and the
 /// activation and is never scaled by alpha. Its dtype follows the output — the
-/// output's fp dtype on an fp destination, int32 on an integer one, where it is
-/// added to the compensated int32 accumulate before the activation.
-/// `residual_pre_activation` folds old C into the same sum on every route,
-/// including the integer ones that ignore beta.
+/// output's fp dtype on an fp destination, int32 on an integer one (or f32 on
+/// an s8/u8 destination, which routes the write-back through the float path),
+/// where it is added to the compensated int32 accumulate before the activation.
+/// `residual_pre_activation` folds old C into the same sum on every CPU route
+/// that writes an fp output — the int8 routes included, which ignore beta
+/// otherwise; an integer destination refuses it.
 ///
 /// Routes: f32/f16 × f32/f16 (including Q4_0/Q4_1/Q8_0 block weights), s8|u8 × s8 with
-/// output_dtype s32/s8/u8 (integral) or f32/f16 (dequantized), and an fp
-/// activation carrying QuantParams × s8 (quantized on the fly). On aarch64
-/// bf16 takes the float routes too, including a Q4_0/Q4_1/Q8_0 B decoded into the
-/// BFMMLA operand layout. On CUDA a 16-bit activation against a block-packed B
-/// is the w4a16 kernel (the decode is fused into the B panel fill); a f32
-/// activation against one stays on the CPU. N-D batched with
+/// output_dtype s32/s8/u8 (integral) or f32/f16 (dequantized), and an
+/// f32/f16 activation carrying QuantParams × s8 (quantized on the fly). On the CPU,
+/// bf16 takes the float routes on aarch64, including a Q4_0/Q4_1/Q8_0 B
+/// decoded into the BFMMLA operand layout; CUDA also runs dense bf16. On CUDA
+/// a 16-bit activation against a block-packed B is the w4a16 kernel (the
+/// decode is fused into the B panel fill); a f32 activation against one is
+/// unsupported on CUDA (CPU only). N-D batched with
 /// numpy-style broadcasting on the leading dims; a batch-free B (rank two,
 /// leading dims of one, or a packed blob) folds those axes into M — every batch
 /// element multiplies the same B, so [..., M, K] x [K, N] is one GEMM rather
@@ -24,19 +27,22 @@
 /// fp routes; the integer routes ignore it, since requantization belongs in the
 /// output QuantParams.
 ///
-/// prepack is a caller-driven pair: matmul_prepack_weight_desc() answers the blob that
-/// sizes the buffer (unsupported when this B has no packed form), and
-/// matmul_prepack_weight() fills the caller's storage. A float blob is cut into
-/// k segments of a divisor of K (see matmul_packed_b_geom), so one segment's
-/// panels are contiguous at the pack's own stride; the plan pins kc to a
-/// segment. That is why alpha, which otherwise rides the RHS pack, must be 1.
-/// The segmented int8 blob has its panel correction block read at the call's
-/// kc, so its plan pins kc to one segment instead, and only an s8 activation
-/// can read it. On an SME machine an
-/// s8 weight prepacked for an integral output takes the ZA blob instead: raw B,
-/// whole K, s8 and u8 activations both, and an fp output decodes it once. A
-/// packed B carries N but no K: the check takes K from A, and the
-/// backend's numel check catches a blob packed against another K.
+/// prepack is a caller-driven pair: matmul_prepack_weight_desc() answers the
+/// blob that sizes the buffer (unsupported for a weight/backend pair with no
+/// packed form), and matmul_prepack_weight() fills the caller's storage. CPU
+/// blobs: a dense f32/f16 weight takes panels cut into k segments of a divisor
+/// of K (see matmul_packed_b_geom; whole-K when there is none) or, on an SME
+/// machine, the ZA whole-K PackedBSme form; AArch64 bf16 takes the BFMMLA
+/// PackedB layout; an s8 weight takes the segmented panels with the x86
+/// per-panel correction block, readable by an s8 activation only, or on SME
+/// (for an integral output) the ZA blob, which takes s8 and u8 activations and
+/// which an fp output decodes once; a q4_0/q4_1 weight takes the compact
+/// PackedB decode blob (transpose_b, N % 8 == 0, K % 32 == 0). A CUDA s8
+/// weight packs to PackedBCudaQuant. alpha, which otherwise rides the RHS
+/// pack, must be 1 for a packed f32/f16, bf16 or q4 blob (the s8 routes ignore
+/// alpha). A packed B other than the q4 decode blob carries N but no K: the
+/// check takes K from A, and the backend's numel check catches a blob packed
+/// against another K; the q4 blob is shaped [N, K] and checks K directly.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -64,16 +70,16 @@ struct MatMulAttributes {
     /// Add the old C to the product before the epilogue — epilogue(A×B + bias +
     /// C_old), the ResNet pre-activation order — so the clamp and the activation
     /// see the residual. The destination is read before it is written, so it
-    /// must hold the residual on entry. The routes run the beta = 1 order on
-    /// every CPU route, the integer ones included (they ignore beta natively);
-    /// when this is set, `beta` is not used. Only an fp output is supported (a
-    /// requantized residual would need its own add).
+    /// must hold the residual on entry. Every CPU route that writes an fp output
+    /// runs the beta = 1 order, the int8 routes included (they ignore beta
+    /// natively); when this is set, `beta` is not used. An integer destination
+    /// refuses it (a requantized residual would need its own add).
     bool residual_pre_activation = false;
 
     /// Integer-path output type: s32 (default) is the raw int32 accumulate
     /// (MatMulInteger semantics); s8/u8 requantize it with the output's
-    /// QuantParams (round half away from zero, clamped, f32 product) and take
-    /// an int32 bias, or an f32 one — a real value the dequantizing write-back
+    /// QuantParams (round to nearest-even, clamped, f32 product) and take an
+    /// int32 bias, or an f32 one — a real value the dequantizing write-back
     /// adds, which is how a quantized graph's folded activation and bias land;
     /// f32/f16 dequantize it. Ignored for fp × fp, whose output follows the
     /// input dtype.
@@ -115,8 +121,9 @@ Status matmul_output_desc(const MatMulAttributes& attrs, const TensorDesc& a,
 Status matmul(const MatMulAttributes& attrs, TensorView& out, TensorView a,
               TensorView b, TensorView bias, const ComputeContext& ctx = {});
 
-/// Prepack query: the blob to allocate for this B, or unsupported when the
-/// route has no packed form (a non-CPU backend, or a dtype with none).
+/// Prepack query: the blob to allocate for this B, or unsupported when this
+/// backend/weight pair has no packed form (u8 and q8_0 weights, and backends
+/// other than CPU or CUDA-s8, have none).
 Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorView& weight,
                                   const ComputeContext& ctx, TensorDesc& out);
 

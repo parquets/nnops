@@ -45,8 +45,8 @@
 /// The quantized twin at the bottom of this file is the same shape of answer
 /// for an s8/u8 plane: the tap update becomes a four-lane dot product, the
 /// filter is packed once per call, and the requantizing store is fused. It is
-/// AArch64-only (the dot is `vdotq_s32`) and defers to the SME GEMM where one
-/// exists, like the float stem.
+/// built for AArch64 (the dot is `vdotq_s32`) and x86 AVX-VNNI (`vpdpbusd`),
+/// and defers to the SME GEMM where one exists, like the float stem.
 
 #include "backend/cpu/common/common_utils.hpp"
 #include "nnops/detail/simd/simd.hpp"
@@ -630,9 +630,9 @@ void stem_conv_row_i8(TOut* NNOPS_RESTRICT orow, const TAct* NNOPS_RESTRICT in, 
             }
             const float32x4_t f0 = vcvtq_f32_s32(v);
             const float32x4_t f = vmulq_f32(f0, vld1q_f32(scale + oc));
-            // FCVTAS: nearest, ties away from zero. With a zero output zero
-            // point the saturating narrow is the clamp, exactly as in the row
-            // epilogue.
+            // VCVTN: nearest, ties to even (ONNX QuantizeLinear). With a zero
+            // output zero point the saturating narrow is the clamp, exactly as
+            // in the row epilogue.
             const int32x4_t qv =
                 zp_out != 0 ? vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(f, vmin), vmax)), vzp) :
                               vcvtnq_s32_f32(f);

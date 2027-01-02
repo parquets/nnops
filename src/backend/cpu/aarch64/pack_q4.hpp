@@ -1,6 +1,6 @@
 #pragma once
 /// @file pack_q4.hpp
-/// @brief AArch64 NEON Q4_0/Q4_1 decode and packed-B kernels.
+/// @brief AArch64 NEON Q4_0/Q4_1/Q8_0 decode and packed-B kernels.
 ///
 /// Three llama.cpp block formats covering 32 values each. Q4_0 and Q4_1 share
 /// 16 nibble bytes (byte j's low nibble is value j, its high nibble value j +

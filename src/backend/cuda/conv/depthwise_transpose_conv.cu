@@ -18,10 +18,10 @@
 /// local memory (a 32-128 byte stack frame on every windowed instantiation),
 /// which costs more than the loads it saves.
 ///
-/// The other lever the CPU route has is not here: the weight is read in place.
-/// Its [C][1][KH][KW] order costs a strided load per tap, but a per-call
-/// [KH][KW][C] repack plus its launch does not pay for itself on kernels this
-/// short.
+/// On the float path the other lever the CPU route has is not here: the weight
+/// is read in place. Its [C][1][KH][KW] order costs a strided load per tap, but
+/// a per-call [KH][KW][C] repack plus its launch does not pay for itself on
+/// kernels this short.
 ///
 /// A geometry the 16 B lane cannot take — a channel count the
 /// vector does not divide, or a row it cannot align to — falls to a second
@@ -30,8 +30,10 @@
 /// the CPU's is. It is a fallback, not a route: nothing picks it on a shape the
 /// lane can already do.
 ///
-/// f32, f16 and bf16. The operator entry at the bottom of the file is what wires all
-/// of this to DepthwiseTransposeConv2D.
+/// f32, f16 and bf16 on the float path. The quantized route sits after its
+/// operator entry: an s8 weight (raw, packed per call into [tap][C] in the
+/// workspace), an s8/u8 activation or an fp activation quantized on the fly,
+/// and f32/f16/s8/u8 destinations; add_to is refused.
 
 #include "transpose_conv_common.cuh"
 #include "conv_i8_common.cuh"

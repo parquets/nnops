@@ -38,15 +38,16 @@
 ///  * An fp activation is quantized into a compact plane once per call, never
 ///    inside the gather: the gather repeats once per oc block, and only the
 ///    materialized plane lets a 1x1 conv take the pointwise route.
-///  * On AArch64 SME a raw f32/f16/s8 weight with a wide oc block (four
-///    64-column ZA tiles) takes the MOPA kernels: B is packed once per call into
-///    the ZA layout, per (group, task oc start, ic block) — the task starts need
-///    not be 64-aligned — and each pixel tile's A is packed into [m/16][k][16].
-///    Below that width the per-tile A pack and the half-empty 64-column blocks
-///    lose to the NEON panels, so the route stays there. A caller's PackedHWIO
-///    blob is the NEON layout and stays there too; its SME form
-///    (PackedHWIOSme) is produced by prepackWeights for the same wide-OC fp
-///    weights, so the packed path needs no per-call B pack either.
+///  * On AArch64 SME a raw f32/f16/s8 weight with a wide enough oc block (at
+///    least one ZA block wide: 32 columns for fp, 64 for s8) takes the MOPA
+///    kernels: B is packed once per call into the ZA layout, per (group, task
+///    oc start, ic block) — the task starts need not be ZA-block aligned — and
+///    each pixel tile's A is packed into [m/16][k][16]. Below that width the
+///    per-tile A pack and the half-empty blocks lose to the NEON panels, so the
+///    route stays there. A caller's PackedHWIO blob is the NEON layout and
+///    stays there too; its SME form (PackedHWIOSme) is produced by
+///    prepackWeights for the same wide-OC weights, so the packed path needs no
+///    per-call B pack either.
 ///
 /// Plan heuristics, measured at one thread unless stated (this host, 6P+8E):
 ///
@@ -367,13 +368,13 @@ inline FpFinish fp_finish(const Conv2DAttributes& attrs, bool has_bias) noexcept
 }
 
 /// The tiny weight: at most four input channels under a square 3x3/5x5/7x7
-/// takes the direct plane kernel — no gather, no panel, no plan. It is a NEON
-/// answer: the kernel is already at the NEON FMA ceiling, and the same shape on
-/// the SME GEMM runs 3-5x faster (a 3-channel 7x7 stem measured 240 against
-/// 100 GFLOPS at one thread), so an SME machine keeps the GEMM. A raw weight
-/// arrives here only when the machine has no SME; otherwise prepackWeights has
-/// already handed compute() the ZA panels. Returns true when the call was
-/// handled.
+/// takes the direct plane kernel — no gather, no panel, no plan. It is aimed at
+/// NEON-class cores: the kernel is already at the NEON FMA ceiling, and the
+/// same shape on the SME GEMM runs 3-5x faster (a 3-channel 7x7 stem measured
+/// 240 against 100 GFLOPS at one thread), so an SME machine keeps the GEMM. A
+/// raw weight arrives here only when the machine has no SME; otherwise
+/// prepackWeights has already handed compute() the ZA panels. Returns true when
+/// the call was handled.
 template <class T> bool try_stem(const FpConvCtx<T>& c)
 {
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
@@ -440,7 +441,7 @@ template <class T> bool try_stem(const FpConvCtx<T>& c)
 
 /// The shared SME weight prepack (once per call). Blocks inside a region are
 /// `slot_max` apart, and the start list is the tasks' own oc tiling —
-/// `ocn_block` need not be a 64-column multiple, so a per-chunk layout could
+/// `ocn_block` need not be a ZA-block multiple, so a per-chunk layout could
 /// not be addressed.
 template <class T> void pack_sme_weight_shared(FpConvCtx<T>& c, SmeFpShared<T>& s)
 {
@@ -561,9 +562,10 @@ bool init_fp_ctx(FpConvCtx<T>& c, const Conv2DAttributes& attrs, TensorView& out
     c.oc_per_group = c.OC / c.G;
 
 #if defined(NNOPS_ARCH_SME)
-    // Only wide-OC blocks fill four 64-column ZA tiles; below that the per-tile
-    // A pack and the half-empty B blocks lose to the NEON panels. A caller's
-    // prepacked HWIO blob is the NEON layout and stays there too.
+    // Only an oc block at least one ZA block wide (sme_fp_nr for fp) fills the
+    // tiles; below that the per-tile A pack and the half-empty B blocks lose to
+    // the NEON panels. A caller's prepacked HWIO blob is the NEON layout and
+    // stays there too.
     constexpr bool sme_dtype = std::is_same_v<T, float> || std::is_same_v<T, half>;
     c.use_sme = sme_dtype && (c.sme_blob || (!c.prepacked && aarch64::available_sme() &&
                                              c.oc_per_group >= aarch64::sme_fp_nr));
@@ -703,8 +705,8 @@ FpBPanel<T> fp_pick_b(const FpConvCtx<T>& c, int64_t g, int64_t icn, int64_t icn
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
         if (c.use_sme) {
             if (c.sme_blob) {
-                // The prepacked blob's block for (group, ic block, 64-column oc
-                // block); consecutive oc blocks are one region apart.
+                // The prepacked blob's block for (group, ic block, oc block);
+                // consecutive oc blocks are one region apart.
                 const int64_t slice =
                     (g * c.pg.num_ic_blocks + icn / c.icn_block) * c.pg.num_oc_blocks +
                     ocn / c.pg.nr;
@@ -906,7 +908,7 @@ template <class T> void run_fp_task(const FpConvCtx<T>& c, int64_t t)
     const int64_t r0 = chunk * c.OH / c.oh_chunks;
     const int64_t r1 = (chunk + 1) * c.OH / c.oh_chunks;
     // An SME blob keeps the whole group on the weight axis (its plan sets
-    // oc_chunks 1): starts and the 64-column blocks then agree.
+    // oc_chunks 1): starts and the ZA blocks then agree.
     const int64_t oc_lo =
         c.sme_blob ? 0 : oc_chunk * c.pg.panels_oc / c.oc_chunks * c.pg.nr;
     const int64_t oc_hi =
@@ -1881,8 +1883,8 @@ TensorDesc conv_packed_weight_desc(const Conv2DAttributes& attrs, const TensorDe
         return TensorDesc{};
     }
 
-    // The ZA tiles only repay their blob when the oc block fills four 64-column
-    // blocks; below that the NEON panels are the better packed form.
+    // The ZA blob needs at least one ZA block of output channels; below that
+    // the NEON panels are the better packed form.
 #if defined(NNOPS_ARCH_SME)
     // The ZA routes' own widths: the float 2x2 tile is 32 columns wide, the
     // int8 SMOPA tile 64.
@@ -1994,10 +1996,10 @@ void pack_weight(const TensorView& weight, TensorView& packed, const ConvPackedW
 }
 
 #if defined(NNOPS_ARCH_SME)
-/// The ZA blob (PackedHWIOSme): one whole-K 64-column block per (group, ic
-/// block, oc block), so compute() reads it with no per-call pack. The block
-/// stride is the kdim_max slot; the last k block packs shorter but stays in it.
-/// The s8 twin lives with the quantized route.
+/// The ZA blob (PackedHWIOSme): one whole-K oc block (nr columns: 32 for fp,
+/// 64 for s8) per (group, ic block, oc block), so compute() reads it with no
+/// per-call pack. The block stride is the kdim_max slot; the last k block packs
+/// shorter but stays in it. The s8 twin lives with the quantized route.
 template <class T>
 void pack_weight_sme(const TensorView& weight, TensorView& packed, const ConvPackedWeight& g,
                      int64_t ic_per_group, int64_t oc_per_group, int64_t groups,

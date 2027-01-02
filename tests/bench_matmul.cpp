@@ -39,15 +39,17 @@
 /// start-up rather than the kernel; finding the knee between the two is what the
 /// size sweeps are for.
 ///
-/// Q4_1 right-hand side: B is a llama.cpp block stream (20 bytes per 32 values)
-/// and the pack step decodes blocks straight into the GEMM's packed panels, so no
-/// dense dequantized B is ever materialised. The arithmetic stays f32 (f16 for an
-/// f16 A), which keeps these rows comparable with the dense ones; what is under
-/// test is 0.625 bytes/value against 4 or 2 — pack/decode cost traded against
-/// weight bandwidth. The GEMV gate and the fused small-M kernels are the two ends
-/// of that trade, and the balance shifts with M. On an SME build the planned
-/// route decodes into the ZA panels instead; matmul_q4_sme_ab reads that engine
-/// against the generic one on the same stream.
+/// Q4_1 right-hand side: B is a llama.cpp block stream (20 bytes per 32 values).
+/// At decode and small M the fused kernels decode blocks straight into the
+/// reduction (or stream the raw blocks for a transposed B); past the small-M
+/// ceiling the prefill route repacks the stream into 8-column interleaved signed
+/// bytes and dots it against an activation quantized to q8 per 32-value block
+/// (w4a8), and on an SME build the ZA tiles decode into their own panels
+/// instead. No dense dequantized B is ever materialised, so what is under test
+/// is 0.625 bytes/value against 4 or 2 — pack/decode cost and weight bandwidth
+/// against the dense rows. The GEMV gate and the fused small-M kernels are the
+/// two ends of that trade, and the balance shifts with M; matmul_q4_sme_ab
+/// reads the ZA engine against the generic one on the same stream.
 ///
 /// dq route (fp activations × s8 weights, fp out): quantization parameters are
 /// fixed offline, A arrives as f32/f16, B is s8 with one scale per output
@@ -440,8 +442,11 @@ GeMMReport run_geMM_q4(const GeMMCase& c, const std::vector<int>& threads, int i
     const TensorDesc arr[] = {a_desc, b_desc};
     auto descs = op->getOutputTensorDesc(arr);
 
-    // The route the call will take. Past the fused small-M limits a Q4_1 B is
-    // the planned route, and on an SME machine that is the ZA plan.
+    // The route the call will take. Past the fused small-M limits a Q4_1 B
+    // takes the packed Q4 route (q8 activation, 8-column prefill, or the raw
+    // block stream on the decode/dot shapes), and on an SME machine that is
+    // the ZA plan. The plan fields below are the fp plan's geometry; the Q4
+    // prefill kernel has its own 8-column task split.
     [[maybe_unused]] constexpr bool sme_dtype = std::is_same_v<T, float> || std::is_same_v<T, half>;
     [[maybe_unused]] const int fused_max =
         c.tb ? (std::is_same_v<T, half> ? cpu::arch::Q4_1Block::fused_max_m_trans_f16 :
@@ -512,8 +517,8 @@ template <typename T> void bench_q4_case(const GeMMCase& c, DataType fmt = DataT
 }
 
 /// The Q4_1 twin of bench_sme_ab: the same block stream through the ZA tiles and
-/// through the generic tiled engine, one op object, interleaved round by round.
-/// Both arms fuse the decode into their own panel layout, so the ratio is the
+/// through the generic engine, one op object, interleaved round by round. Both
+/// arms decode the stream into their own operand layout, so the ratio is the
 /// kernel plus the two packs — a shape the ZA route declines (M or N below its
 /// gate) reads 1.000.
 template <typename T>
@@ -2122,8 +2127,8 @@ NNOPS_BENCH(matmul_q8_0_decode)
 NNOPS_BENCH(matmul_q4_sme_ab)
 {
     // The ZA tiles against the generic engine on the same block stream, both
-    // physical B layouts. M is past the fused small-M limits, so the planned
-    // route is the one under test.
+    // physical B layouts. M is past the fused small-M limits, so the generic
+    // engine's packed Q4 route is the one under test.
     bench_q4_sme_ab<float>("f32", 512, 2048, 2048, /*tb=*/true);
     bench_q4_sme_ab<float>("f32", 512, 2048, 2048, /*tb=*/false);
     bench_q4_sme_ab<float>("f32", 128, 4096, 4096, /*tb=*/true, 4, 8);
@@ -2332,9 +2337,10 @@ NNOPS_BENCH(matmul_q4_m_ladder_tb) {
     m_ladder_q4<float>("f32", 2048, 2048, ms, {1, 4}, 100.0, /*tb=*/true);
 }
 
-// The deployment pair: Q4_1 weights with an f16 activation. The fused small-M
-// route was written against f32 A, so this arm always packs a panel first —
-// the same ladder on f32 A (above) is what the route would give.
+// The deployment pair: Q4_1 weights with an f16 activation. On x86_64 the
+// transposed fused small-M row runs f16 up to 32 rows
+// (fused_max_m_trans_f16); past that ceiling the arm packs panels per call,
+// and the f32 ladder above shows the fused shape.
 NNOPS_BENCH(matmul_q4_m_ladder_f16) {
     const std::vector<int64_t> ms{1, 2, 4, 8, 16, 32, 64, 128, 256};
     m_ladder_q4<half>("f16", 4096, 4096, ms, {1, 4}, 100.0, /*tb=*/true);

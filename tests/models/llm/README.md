@@ -32,22 +32,25 @@ and a tied output projection on the 0.5B.
 
 | step | operator |
 |---|---|
-| token embedding | q4_1 row decode (`Embed` has no q4_1 form) |
+| token embedding | q4_1 row decode (the demo decodes rows itself; `Embed` now also reads packed q4_0/q4_1/q8_0 tables) |
 | attention pre-norm | `Norm` RMSNorm |
 | q/k/v projections | `Linear`, q4_1 weight + f32/f16 bias |
 | [S,H,D] → [H,S,D] | `Permute` (0,2,1,3) |
-| RoPE | `RoPE`, `interleaved = false`, rotary_dim = head_dim, position_ids input |
+| RoPE | `RoPE`, `interleaved = false`, rotary_dim = 0 (whole head), position_ids input |
 | cache append | caller-owned q8 quantization (below) |
-| attention | `GroupQueryAttention`, `causal = true`, s8 cache + f32 scales |
+| attention | `causal_attention`, `num_heads` / `kv_num_heads`, s8 cache + f32 scales (causal range from `kv_seqlens`/`position_ids`) |
 | output projection | `Permute` back, `Linear` q4_1 |
 | residual | `Eltwise` Add |
 | FFN | `Norm`, `Linear` gate (Silu epilogue), `Linear` up, `Eltwise` Mul, `Linear` down |
 | residual | `Eltwise` Add |
 | final norm + LM head | `Norm` on the last row, `Linear` q4_1 (tied table quantized) |
 
-`Linear`'s fused gated form only accepts matching fp operands, so the SwiGLU
-combine is an explicit Mul over two q4_1 projections. Everything else is one
-operator call per step.
+`Linear`'s fused gated form accepts a dense fp weight matching the activation
+dtype, or a block-packed q4_0/q4_1 weight decoded into f16 (CPU; CUDA also
+q8_0) — never a q4_1 weight against the demo's f32 activations. The demo keeps
+the SwiGLU combine as an explicit Mul over two q4_1 projections; the f16 block
+form was measured slower for the 0.5B shape (see Headroom 4). Everything else
+is one operator call per step.
 
 ## Weights
 
@@ -73,7 +76,7 @@ The cache is continuous, not paged: per layer one `[H_kv, capacity, D]` s8
 plane and one `[H_kv, capacity]` f32 scale plane, allocated up front. A step
 quantizes its new K/V rows symmetrically — `scale = amax / 127` per
 (head, token) — writes them at `length`, and passes the whole planes to
-`GroupQueryAttention` with `kv_seqlens = length` and `position_ids = length`.
+`causal_attention` with `kv_seqlens = length` and `position_ids = length`.
 The operator derives the causal row range from those two values; rows past the
 valid prefix are never read. Prefill and decode are the same `run` call with a
 different token count.
@@ -158,12 +161,13 @@ Measured against the rest of the operator set, in order of what it is worth:
    worse. The 20-byte block straddles cache lines, but the prefetchers already
    cover it; the remaining lever is weight layout, not compute.
 4. **FFN fusion does not pay.** Sending gate+up as one [2I, H] q4_1 weight
-   through `Linear`'s gated form (after letting its validation accept a
-   block-packed weight) measured 614.8 ms vs 599.8 at 512, 6T — 2.5% slower in
-   three interleaved A/B pairs, decode unchanged. Nothing redundant is
-   removed: the same MACs and the same weight stream, plus an [S, 2I] fp
-   temporary and a combine pass. Folding silu*up into down's A pack would save
-   one [S, I] write and read, ~2% of a prefill, for a new operator.
+   through `Linear`'s gated form (its validation accepts a block-packed
+   q4_0/q4_1 weight only for an f16 activation) measured 614.8 ms vs 599.8 at
+   512, 6T — 2.5% slower in three interleaved A/B pairs, decode unchanged.
+   Nothing redundant is removed: the same MACs and the same weight stream, plus
+   an [S, 2I] fp temporary and a combine pass. Folding silu*up into down's A
+   pack would save one [S, I] write and read, ~2% of a prefill, for a new
+   operator.
 
 ### Where the time goes
 
@@ -223,10 +227,10 @@ f32 4.2e-4 relative, f16 5.2e-3 (q8 cache + f16 rounding).
 
 `--backend cuda` runs the same graph on the device. Activations must be f16:
 the q4_1 device route is w4a16 and the 16-bit tile is the whole engine
-(`linear_q4_cuda`). The two host boundaries stay host code — the embedding
-lookup decodes q4_1 rows, and the q8 cache is quantized from a per-(head,
-token) amax — so each layer downloads its new K/V rows and uploads the
-quantized ones. Weights upload once: 294 MB in 43 ms.
+(`linear_cuda`'s `q4_gemm_route`). The two host boundaries stay host code — the
+embedding lookup decodes q4_1 rows, and the q8 cache is quantized from a
+per-(head, token) amax — so each layer downloads its new K/V rows and uploads
+the quantized ones. Weights upload once: 294 MB in 43 ms.
 
 On an RTX 3060 Ti, qwen2.5-0.5b, f16:
 
@@ -246,16 +250,17 @@ amax) is the next step there, not a faster GEMM.
 
 Two findings from wiring it up:
 
-- **RoPE was 46% of a prefill.** The op copies `position_ids` back to the host
-  on every call to size its Dynamic-scaling plan; a pageable readback plus a
-  stream sync costs ~1.35 ms on this host, and the graph calls RoPE twice a
+- **RoPE was 46% of a prefill.** The op used to copy `position_ids` back to the
+  host on every call to size its Dynamic-scaling plan; a pageable readback plus
+  a stream sync costs ~1.35 ms on this host, and the graph calls RoPE twice a
   layer. It now reads the positions on the device unless the scaling is
   Dynamic, which is the only plan that needs the maximum: 136 -> 70.9 ms at
   512, decode 73 -> 12.0 ms.
 - **`cudaMallocAsync`/`cudaFreeAsync` cost 0.3 ms a call here** (measured
-  standalone). RoPE still builds its angle table and plan with them every
-  call — about 10 ms of a prefill. A per-stream cached scratch would remove
-  it.
+  standalone), and the early RoPE built its angle table and plan with them
+  every call — about 10 ms of a prefill. The current backend takes workspace
+  from `ComputeContext::cuda_scratch` (or the private stream-ordered pool) and
+  caches the host pair plan per attribute set, so that per-call cost is gone.
 
 The per-phase `--profile` table is not meaningful on this backend: the timers
 synchronise after each operator so the clock sees the kernel, and the syncs
@@ -264,8 +269,10 @@ change the stream-ordered allocator's behaviour (the profiled run reports
 
 ## Limits
 
-- The CUDA run needs f16 activations and an operator set that has no gated
-  `Linear`; the CPU run has no such limits.
+- The CUDA run needs f16 activations (the q4_1 device route is w4a16). The
+  demo's graph does not use gated `Linear` (the library's CUDA `Linear` does
+  implement it for dense f32/f16 and block-packed q4_0/q4_1/q8_0 weights with
+  f16 activations); the CPU run has no such limits.
 - Greedy decoding; no sampler, no tokenizer, no chat template.
 - Weights are random. Logits and generated ids are deterministic for a seed
   but meaningless.

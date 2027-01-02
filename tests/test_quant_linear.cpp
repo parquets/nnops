@@ -1,5 +1,5 @@
 /// @file test_quant_linear.cpp
-/// @brief QuantizeLinear / DequantizeLinear tests (CPU backend) — saturation,
+/// @brief QuantizeLinear / DequantizeLinear tests (CPU and CUDA backends) — saturation,
 ///        zero point, the three granularities, and a quantize/dequantize
 ///        roundtrip.
 ///

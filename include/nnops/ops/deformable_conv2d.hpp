@@ -3,7 +3,7 @@
 /// @brief DeformableConv2D — 2D deformable convolution (DCN v1/v2) over NHWC
 ///        activations, matching ONNX DeformConv (opset 19).
 ///
-/// Inputs (all floating point, f32 or f16 on the CPU route):
+/// Inputs (all floating point, f32 or f16 on both routes):
 ///   X       [N, IH, IW, IC]                       NHWC activation
 ///   W       [KH, KW, IC/G, OC]                     HWIO filter, OC last
 ///   offset  [N, OH, OW, 2 * OG * KH * KW]          NHWC, see below

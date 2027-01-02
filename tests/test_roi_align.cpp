@@ -1,5 +1,5 @@
 /// @file test_roi_align.cpp
-/// @brief RoiAlign on the CPU backend.
+/// @brief RoiAlign on the CPU and CUDA backends.
 ///
 /// A hand case pins the bilinear semantics (the 2×2 image pooled to 1×1 is its
 /// mean; the legacy coordinate mode lands on the border pixel), then a naive

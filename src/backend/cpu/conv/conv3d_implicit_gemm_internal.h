@@ -5,8 +5,9 @@
 /// Conv3D is im2col → GEMM at both ranks of "dtype", split one file per
 /// arithmetic family as Conv2D is:
 ///
-///   - conv3d_implicit_gemm.cpp    — the float route (f32/f16), its scalar
-///                                   gather fallback and the entry point;
+///   - conv3d_implicit_gemm.cpp    — the float route (f32/f16, plus bf16 on
+///                                   aarch64), its scalar gather fallback and
+///                                   the entry point;
 ///   - conv3d_implicit_gemm_i8.cpp — the quantized route: an s8 weight against
 ///                                   a pre-quantized u8/s8 (or per-call
 ///                                   quantized fp) activation, int32 accumulate.
@@ -88,8 +89,8 @@ inline bool conv3d_weight_is_matrix(const TensorView& w, const ConvChannels& gm)
            w.stride_elems(2) == gm.IC_per_G * gm.OC;
 }
 
-/// One group's sub-blob in the prepacked weight: MatMul's whole-K PackedB
-/// panel set for an fp weight, the group's dense k-major matrix for an s8 one
+/// One group's sub-blob in the prepacked weight: MatMul's segmented PackedB
+/// panel set for a float weight, the group's dense k-major matrix for an s8 one
 /// — or, for PackedDHWIOSme, MatMul's ZA whole-K block layout for either.
 struct Conv3DPackedWeight {
     int64_t group_elems = 0; ///< elements one group occupies
@@ -98,7 +99,8 @@ struct Conv3DPackedWeight {
 };
 
 /// The blob's geometry. Empty for a dtype with no packed form, which is
-/// anything but f32/f16/s8. @p sme selects the ZA block layout
+/// anything but f32/f16 (and bf16 on aarch64) and s8. @p sme selects the ZA
+/// block layout
 /// (PackedDHWIOSme); it is the caller's blob tag, never inferred, so a blob
 /// packed one way is never read as the other.
 Conv3DPackedWeight conv3d_packed_weight_geom(int64_t karea, int64_t ic_per_group,

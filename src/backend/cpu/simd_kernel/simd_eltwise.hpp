@@ -4,9 +4,9 @@
 ///
 /// Each function operates on an m-row × n-column tile with pitch (stride
 /// in elements) for both inputs and output. The API is type-generic via
-/// v_load_f32/v_store_f32 dispatch — instantiate with `float` or `half` (f16).
-/// The vector loop computes in f32 lanes for every float storage type and
-/// narrows once on store.
+/// v_load_f32/v_store_f32 dispatch — instantiate with `float`, `half` (f16) or
+/// `bfloat16` (where the CPU carries it). The vector loop computes in f32 lanes
+/// for every float storage type and narrows once on store.
 ///
 /// Usage:
 ///   #include "simd_kernel/simd_eltwise.hpp"

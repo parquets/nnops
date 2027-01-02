@@ -1,9 +1,11 @@
 /// @file activation.cpp
 /// @brief SIMD-optimized CPU implementation of activation functions.
 ///
-/// All 8 activation types are vectorized with the nnops SIMD abstraction layer.
-/// Supports both f32 (v_f32x8) and f16 (v_f16x8) via a single templated implementation.
-/// Processing is tiled in groups of TILE_M rows and dispatched via
+/// The 19 activation types are vectorized with the nnops SIMD abstraction layer;
+/// PRelu takes a slope input and runs its own channel-mixing path. Supports f32,
+/// f16 and (on aarch64) bf16 via a single templated implementation; the vector
+/// loop widens every float storage type to f32 lanes. Processing is tiled by
+/// the shared row×column grid in common/elementwise.hpp and dispatched via
 /// ComputeContext::cpu.run.
 ///
 /// Quantized input/output (s8/u8 → s8/u8) is supported through a fused path: the

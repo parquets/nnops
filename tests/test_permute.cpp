@@ -1,5 +1,5 @@
 /// @file test_permute.cpp
-/// @brief Unit tests for the CPU Permute operator.
+/// @brief Unit tests for the Permute operator (CPU and CUDA).
 ///
 /// The operator picks one of two routes from `perm`: a general n-D strided copy
 /// (a per-row memcpy when the innermost output dim maps to input stride 1), and

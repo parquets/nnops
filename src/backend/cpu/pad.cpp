@@ -1,12 +1,13 @@
 /// @file pad.cpp
-/// @brief CPU Pad — per-axis source maps, then one strided copy per element.
+/// @brief CPU Pad — per-axis source maps, then dense-run block copies.
 ///
 /// Padding is a gather with a per-axis map, so the driver builds each axis's map
 /// once (an in-range index, or -1 for a Constant fill) and a chunked odometer
 /// walks the output, summing index·stride. Every mode but Constant maps into
-/// range, so only Constant needs the marker branch. The element copy is a plain
-/// assignment — half bits travel untouched, and int dtypes never round-trip
-/// through float.
+/// range, so only Constant needs the marker branch. The trailing dense run of
+/// each output unit is one memcpy (or one constant fill when it lands in the
+/// pad); the bytes are copied untouched — half bits travel as-is, and int dtypes
+/// never round-trip through float.
 
 #include "nnops/ops/pad.hpp"
 #include "nnops/detail/assert.hpp"

@@ -3,17 +3,18 @@
 ///
 /// A recurrent layer's time is not one number. The input projection is a real
 /// GEMM and scales with T·B, but the recurrent product and the gate pass are
-/// serial in t, so a decode row (T = 1, small B) is a latency chain of a
-/// hundred small launches and a prefill row (large T) is dominated by the
-/// projection. Each row therefore reports both the whole op's GFLOPS — using
-/// 2·T·D·B·G·H·(I+H), the same count bench_rnn uses — and microseconds per
-/// timestep per direction, which is what a generation loop actually waits on.
+/// serial in t, so a decode row (T = 1, small B) is a latency chain and a
+/// prefill row (large T) is dominated by the projection. Each row therefore
+/// reports both the whole op's GFLOPS — using 2·T·D·B·G·H·(I+H), the same
+/// count bench_rnn uses — and microseconds per timestep per direction, which
+/// is what a generation loop actually waits on.
 ///
-/// The device route keeps the CPU decomposition: one chunked projection GEMM,
-/// then one recurrent GEMM and one elementwise gate pass per phase per
-/// timestep. A GRU without linear_before_reset runs two phases, so its step
-/// count is twice the others'; that is visible in the per-step column and is
-/// the honest number for that reading.
+/// The device route keeps the CPU decomposition's arithmetic — one chunked
+/// projection GEMM, then each timestep's H·R^T and gate pass — but fuses a
+/// direction's whole timeline into one persistent kernel per projection chunk
+/// (a wide hidden axis splits over several SMs). A GRU without
+/// linear_before_reset runs two phases; the fused kernel carries both, so the
+/// per-step column is arithmetic, not two launches.
 ///
 /// Only compiled under NNOPS_HAS_CUDA.
 
@@ -392,8 +393,7 @@ NNOPS_BENCH(cuda_rnn_step_knobs) {
 /// plus whatever the chain pays between kernels. This section fits that split:
 /// the same geometry at several T gives the marginal step, and the step
 /// product alone (a bare MatMul of the same shape) gives the kernel. The
-/// difference is the epilogue and the launch gap, which is what a fused or
-/// persistent step would return.
+/// difference is the epilogue and the persistent kernel's per-step overhead.
 NNOPS_BENCH(cuda_rnn_step_floor) {
     print_cuda_header("CUDA recurrent step — marginal step vs the bare product");
 

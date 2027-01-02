@@ -53,9 +53,10 @@ struct GemmEpilogue {
     const float2* act_lut = nullptr;
 };
 
-/// The exact-GELU Phi table's device copy, uploaded once per process and shared
-/// by every engine; null when the upload failed, in which case the epilogues
-/// fall back to `erff`. Defined in matmul_epilogue_lut.cu.
+/// The exact-GELU Phi table's device copy for the current device, resolved
+/// once per device and shared by every engine; null when the symbol address
+/// could not be resolved, in which case the epilogues fall back to `erff`.
+/// Defined in matmul_epilogue_lut.cu.
 const float2* gelu_phi_lut();
 
 /// Everything a dense GEMM needs besides the element type and the two
@@ -134,11 +135,11 @@ inline GemmEpilogue gemm_epilogue(const Epilogue& epi)
 }
 
 /// One expert's slice of a grouped GEMM — MoE's per-expert FFN, where every
-/// expert has its own row count and its own A/B/C base. The dense tile reads
-/// this in place of the batch axis; `blockIdx.z` selects the entry and the grid
-/// carries an upper bound on the rows, so no expert offset ever comes back to
-/// the host. Plain data on purpose: one array lives in device memory and the
-/// kernels read it by index.
+/// expert has its own row count and its own A/B/C base. The grouped tile looks
+/// its expert up from the flat m-tile index through the device-built mt_off
+/// prefix (moe_plan.cuh), and the grid carries an upper bound on the tiles, so
+/// no expert offset ever comes back to the host. Plain data on purpose: one
+/// array lives in device memory and the kernels read it by index.
 struct GemmGroupEntry {
     const void* a = nullptr;
     const void* b = nullptr;

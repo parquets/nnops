@@ -6,15 +6,18 @@
 /// fits one tile and N is a few dozen — leaves most of the machine idle,
 /// because there is no third axis left to cut. The launcher then cuts the
 /// reduction instead: blockIdx.z carries batch·k_splits + split, each block owns
-/// a proportional range of the k tiles, and it writes its f32 accumulator tile
-/// to a scratch plane instead of running the epilogue. A second kernel sums the
-/// planes and applies the epilogue once, so alpha, bias, beta·C, the clamp, the
-/// activation and the residual keep their single-pass order. Only the narrow
-/// tiles split — the wide-tile gates already require a grid that fills the
-/// machine — and the scratch is stream-ordered from a private, retained memory
-/// pool (the default pool releases on every free, which measured at 1.45 ms a
-/// pair on WDDM). `detail::cuda_splitk` forces or disables it for a bench; -1
-/// means the heuristic.
+/// a proportional range of the k tiles, and it writes its f32 (or f16/int32 on
+/// the engines that plane in that width) accumulator tile to a scratch plane
+/// instead of running the epilogue. A second kernel sums the planes and applies
+/// the epilogue once, so alpha, bias, beta·C, the clamp, the activation and the
+/// residual keep their single-pass order. Each engine's own heuristic decides
+/// whether a tile splits: the tile rows cut a starved, deep grid, and
+/// `f16_splits` / `f32_splits` decline once the grid is half a wave or more.
+/// The scratch is stream-ordered through the shared workspace allocator: the
+/// caller's arena when ComputeContext::cuda_scratch is set, else the private,
+/// retained memory pool (the default pool releases on every free, which measured
+/// at 1.45 ms a pair on WDDM). `detail::cuda_splitk` forces or disables it for a
+/// bench; -1 means the heuristic.
 ///
 /// What lives here is the reduce pass alone; each engine keeps its own k-split
 /// heuristic and launches this pass over its planes.

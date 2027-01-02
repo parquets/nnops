@@ -4,8 +4,8 @@
 ///
 /// Attribute semantics live in pooling.hpp. What this file adds is auto_pad:
 /// SAME_UPPER / SAME_LOWER / VALID are resolved here into explicit leading
-/// padding, because the kernels only see a resolved pad. f32/f16 and the
-/// quantized s8/u8 pairs (whose lane is the channel).
+/// padding, because the kernels only see a resolved pad. f32/f16 (plus bf16 on
+/// aarch64) and the quantized s8/u8 pairs (whose lane is the channel).
 
 #include "nnops/ops/pooling.hpp"
 #include "nnops/detail/assert.hpp"

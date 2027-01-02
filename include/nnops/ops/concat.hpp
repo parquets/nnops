@@ -4,7 +4,8 @@
 ///
 /// N >= 2. All inputs share rank, dtype and layout; every non-axis dimension
 /// must match, and the output axis dimension is their sum. Layout-agnostic:
-/// every layout is walked by its logical axis; f32 and f16.
+/// every layout is walked by its logical axis; f32, f16 (bf16 where carried),
+/// s8, u8, s32 and s64.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

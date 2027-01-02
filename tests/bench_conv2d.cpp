@@ -17,7 +17,7 @@
 /// it runs the DepthwiseConv operator, whose layouts are the ones a depthwise
 /// layer actually dispatches with (bench_depthwise has that operator's table).
 ///
-/// Three more comparisons ride the same instrument:
+/// Four more comparisons ride the same instrument:
 ///  - Winograd vs implicit GEMM on the same NHWC activation, with U
 ///    prepacked outside every timer; only k3s1 routes to Winograd.
 ///  - Winograd's dynamic s8 activation vs the int8 implicit GEMM on the same
@@ -221,7 +221,7 @@ const std::vector<Shape>& mobilenetv2_shapes() {
 }
 
 // ============================================================
-// Floating-point A/B: one layer in both layouts
+// Floating-point layer runner for the graph table
 // ============================================================
 
 template <class T>
@@ -1065,8 +1065,9 @@ struct AbPacked {
         const TensorView ins[] = {in_v, w_v, b_v};
         bconv_run(attrs, out_v, ins, ctx);
     }
-    /// A narrow 3x3..7x7 filter has no packed form by design — the direct route
-    /// convolves the raw filter — so the caller must not read a packed timing.
+    /// A narrow 3x3..7x7 filter has no packed form on the direct route, which
+    /// convolves the raw filter (only an SME host packs that shape) — so the
+    /// caller must not read a packed timing there.
     bool has_packed = false;
 
     void run_packed(const ComputeContext& ctx) {

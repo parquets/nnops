@@ -88,9 +88,10 @@ Status moe(const MoEAttributes& attrs, TensorView& out, const MoEInputs& inputs,
     if (!detail::dtype_in<DataType::f32, DataType::f16>(ctx.backend, dt0)) {
         return Status::unsupported;
     }
-    // The three expert weights (fc1, fc2, fc3) may be block-packed — Q4_1 is
-    // what MatMul already takes as a right-hand side — while the activations,
-    // the biases and the router stay in the activation dtype.
+    // The three expert weights (fc1, fc2, fc3) may be block-packed
+    // (Q4_0/Q4_1/Q8_0) — the forms MatMul already takes as a right-hand side —
+    // while the activations, the biases and the router stay in the activation
+    // dtype.
     for (size_t i = 0; i < n; ++i) {
         if (slots[i].is_empty() || slots[i].data_type() == dt0) {
             continue;

@@ -1,8 +1,10 @@
 #pragma once
 /// @file q4_exact_ref.hpp
 /// @brief Exact host oracle for the CUDA w4a16 tests: decode the block-packed
-///        weight to f32 and accumulate in f32, matching what the CUDA q4 kernels
-///        compute (f16 activations widened to f32, block weights decoded to f32).
+///        weight to f32 and accumulate in f32, the arithmetic the CUDA q4
+///        kernels aim at (f16 activations widened to f32, block weights decoded
+///        to f32). The 16-bit tile panels round the decoded weights to f16 on
+///        the way in; the tests' tolerances cover that rounding.
 ///
 /// The CPU q4 routes are not an exact oracle for these cases: for K >= 256 the
 /// CPU quantizes the activation to q8 per 32-value block (w4a8), while the CUDA

@@ -10,9 +10,11 @@
 /// folds sum and sum-of-squares over the row, then applies the affine pass with
 /// the row's own element offsets. The row is the dims from `axis` on, so an axis
 /// short of the last one is the same kernel with a decoded offset group; a
-/// pre-added residual rides the same walk, one row at a time. A row that fits in
-/// shared memory is left there by the folding pass, so the affine pass re-reads
-/// it from smem instead of global memory.
+/// pre-added residual rides the same walk, one row at a time. A row that
+/// `row_resident_worth` keeps resident — it fits the shared-memory budget and
+/// is large enough that the affine pass would have missed L1 — is left in
+/// shared memory by the folding pass, so the affine pass re-reads it from smem
+/// instead of global memory.
 ///
 /// Every walk here is a scalar `s_load`/`s_store` unless its group flattens
 /// dense and lands on the 16 B bound, in which case a 128-bit lane covers 4

@@ -5,7 +5,8 @@
 /// bfloat16 (Brain Floating Point) uses the same 8-bit exponent as float32,
 /// but only 7 bits of mantissa (vs 23 for f32). This makes conversion trivial:
 ///   bf16 → f32: left-shift 16 bits (pad mantissa with zeros)
-///   f32 → bf16: truncate lower 16 bits (optionally round-to-nearest-even)
+///   f32 → bf16: round to nearest even into the upper 16 bits (no truncating
+///               variant is provided)
 ///
 /// Reference: IEEE 754-2008, Google Brain bfloat16 specification.
 

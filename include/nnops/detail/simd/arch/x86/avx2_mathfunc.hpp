@@ -5,8 +5,10 @@
 /// Based on avx_mathfun by Giovanni Garberoglio (zlib license), which is
 /// itself derived from sse_mathfun by Julien Pommier.
 ///
-/// On MSVC, delegates to SVML (_mm256_exp_ps, _mm256_sin_ps, etc.).
-/// On other compilers, uses the Cephes polynomial approximation algorithms.
+/// On MSVC, delegates to SVML (_mm256_exp_ps, _mm256_sin_ps, etc.), except
+/// tanh256_ps which uses the Cephes rational polynomial (SVML's tanh measured
+/// slower for the same accuracy). On other compilers, uses the Cephes
+/// polynomial approximation algorithms.
 
 #if !defined(NNOPS_ARCH_X86_64)
   #error "avx2_mathfunc.hpp requires x86_64 architecture"

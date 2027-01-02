@@ -1,16 +1,15 @@
 /// @file matmul_i8.cuh
-/// @brief A hand-written integer GEMM: raw PTX (mma.sync / cp.async) rather than
-///        a library tile, for the raw s32 MatMulInteger destination.
+/// @brief A hand-written integer GEMM: raw PTX (mma.sync / ldmatrix / cp.async)
+///        rather than a library tile, for the MatMulInteger destinations.
 ///
 /// The int8 atom differs from the 16-bit one in two ways that shape this kernel.
 /// It carries four times the k per instruction (`m16n8k32`), and its operands are
-/// four *bytes* per register, so `ldmatrix` — 16-bit granularity — cannot feed
-/// it: every fragment is one `LDS.32` at `row * LD + k + 4*(lane%4)`. That is one
-/// instruction where the 16-bit path needs a quarter of one, so the panel layout
-/// exists to keep those reads bank-clean rather than to keep ldmatrix fed. A
-/// 16 B pad on a 64 B row does exactly that: the eight rows a fragment read
-/// touches start 20 words apart, which is 4 mod 8, so their four-word spans walk
-/// the 32 banks without overlapping.
+/// four *bytes* per register. The fragments still load through `ldmatrix`: the
+/// instruction is typed 16-bit but moves 16-byte rows, and one 32-bit register
+/// is two halves — four consecutive int8, exactly one fragment register. A
+/// 16 B pad on a 64 B row keeps every row 16 B aligned for the cp.async vectors
+/// and puts the eight lane rows of a fragment read on eight disjoint bank quads
+/// (LD/4 = 4 mod 8).
 ///
 /// Both panels are k-major, in arrival order: A `[m][k]` is already that shape
 /// whenever A is row-major, and a `[k][n]` B is turned over by the byte 4x4
@@ -222,8 +221,8 @@ __device__ __forceinline__ void i8_gemm_tile(const int8_t* sA, const int8_t* sB,
 }
 
 
-/// The kernels themselves live in the translation unit that launches them
-/// (matmul_i8.cu), so a caller that only needs the tile
-/// shapes and the device primitives does not re-parse them.
+/// The kernel entry points live in matmul_i8_kernel.cuh and are instantiated by
+/// the four matmul_i8_tiles_*.cu translation units, so a caller that only needs
+/// the tile shapes and the device primitives does not instantiate them.
 
 } // namespace nnops::backend::cuda

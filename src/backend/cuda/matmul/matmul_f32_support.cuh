@@ -21,8 +21,7 @@ namespace nnops::backend::cuda {
 namespace {
 
 /// The candidate tiles: the three the automatic rule can name. The sweep that
-/// chose them retired the rest (a 128x256 CTA, a 64x64 CTA for shallow grids, a
-/// deeper ring, a 128-thread pair), and each one here costs twelve epilogue-tag
+/// chose them retired the rest, and each one here costs twelve epilogue-tag
 /// kernels times four poses times two products (the product and the split-K
 /// reduce) -- which is why the menu lives on three translation units' worth of
 /// ptxas.
@@ -30,8 +29,8 @@ namespace {
 /// A-transposed instantiation lands at 177 registers and the driver gives it
 /// two blocks a SM where the row-major one gets three (ncu: 16.4% against 23.7%
 /// occupancy, and the whole 15% between the poses).
-using Tile1 = F32TileShape<8, 8, 2, 2, 16, 2, 4, 8, 4, 3>; ///< 128x128, 4 warps
-using Tile2 = F32TileShape<8, 8, 2, 2, 16, 2, 4, 0, 4, 3>; ///< the same, no raster
+using Tile1 = F32TileShape<8, 8, 2, 2, 16, 2, 4, 8, 4, 3>; ///< 128x64, 4 warps, raster strip
+using Tile2 = F32TileShape<8, 8, 2, 2, 16, 2, 4, 0, 4, 3>; ///< the same, no raster strip
 /// The 1024^3 fix: a 64x64 CTA on 128 threads with an 8x4 lane tile. Its 20.5 KB
 /// of panels and ~110 registers let four blocks live on an SM (152 slots), so
 /// the 256 blocks a 1024^3 grid makes are 1.68 waves instead of 1.12 -- the
@@ -78,11 +77,12 @@ inline int f32_splits(const F32Call& call, const TileDesc& tile)
     }
     // The cut exists to fill the machine, and the plane it costs is f32 like
     // the operands. On the ONNX shapes the starved, deep-K products are the
-    // ones that pay: 197x768x3072 (12 blocks of the 128x128 tile, K=3072) goes
-    // 2474 -> 4455 GFLOPS cut four ways, and 196x384x1536 (6 blocks) 1101 ->
-    // 2720 cut eight. A grid within a third of the resident slots already
-    // spreads over every SM, and there the planes and the second wave lose
-    // (1370x384x1536, 33 blocks: -11% cut four).
+    // ones that pay: with the earlier 128x128 tile menu, 197x768x3072 (12
+    // blocks, K=3072) went 2474 -> 4455 GFLOPS cut four ways and 196x384x1536
+    // (6 blocks) 1101 -> 2720; the current 128x64 tile makes twice the blocks,
+    // so the automatic rule cuts fewer shapes. A grid within a third of the
+    // resident slots already spreads over every SM, and there the planes and
+    // the second wave lose (1370x384x1536, 33 blocks: -11% cut four).
     const int64_t slots = int64_t(sm) * std::max(tile.min_blocks, 1);
     if (forced <= 1) {
         if (blocks * 3 > slots || k_tiles < 24) {

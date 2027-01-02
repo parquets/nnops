@@ -283,8 +283,9 @@ NNOPS_TEST(eltwise_hexagon_contracts)
 
 NNOPS_TEST(eltwise_hexagon_vtcm_pipeline)
 {
-    // > 3 DMA chunks (chunk = 64 KB) plus a non-vector tail, exercising the
-    // VTCM double-buffered path for both dtypes, add_to and scalar broadcast.
+    // The kernel's DMA chunk is 256 KB, so these sizes (about 200 KB of f32 or
+    // 100 KB of f16) fit one chunk: eltwise_vtcm declines a single-chunk call
+    // and the cases run on the direct HVX path, with a non-vector tail.
     const int64_t nf32 = 3 * (64 * 1024 / 4) + 777;
     const int64_t nf16 = 3 * (64 * 1024 / 2) + 777;
     check_case<float>(EltwiseType::Add, false, nf32, 51);

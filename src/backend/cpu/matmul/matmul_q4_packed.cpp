@@ -9,7 +9,7 @@
 /// v_dpbusd to AVX2/VNNI on x86_64, NEON SDOT on AArch64, and portable loops
 /// elsewhere; this file contains no architecture switches.
 ///
-/// Only transposed B ([N][K], Linear's weight layout), 16-bit activations and
+/// Only transposed B ([N][K], Linear's weight layout), f32/f16 activations and
 /// K a multiple of 32 take this route. It is intended for the prefill shape
 /// (M >= 16); decode keeps the raw-block dot route.
 

@@ -3,10 +3,10 @@
 ///
 /// The image tensor is NHWC/NDHWC; the grid is always dense f32
 /// ([N, (OD,) OH, OW, 2|3]), because its last axis is a coordinate pair/triple,
-/// not a channel. The dispatch is one task per output row block and keeps the
-/// SIMD lane on C, so a pixel interpolates all its channels at once. The grid
-/// coordinate is per output position, so zeros padding is all-or-nothing across
-/// the channel vector.
+/// not a channel. The dispatch is one task per output plane (3D) or output row
+/// block (2D) and keeps the SIMD lane on C, so a pixel interpolates all its
+/// channels at once. The grid coordinate is per output position, so zeros
+/// padding is all-or-nothing across the channel vector.
 
 #include "nnops/ops/grid_sample.hpp"
 #include "nnops/core/parallel_for.hpp"

@@ -94,7 +94,7 @@ void apply_epilogue_pass(const MatMulAttributes& attrs, TensorView& output, cons
 }
 
 #if defined(NNOPS_ARCH_AARCH64)
-/// One 64-column block of an f16 SME blob: [ceil(K/2)][128], column j's K pair
+/// One 32-column block of an f16 SME blob: [ceil(K/2)][64], column j's K pair
 /// at 2j and 2j+1. `vld2q_f16` de-interleaves 8 columns' two K values in one
 /// instruction, so a paired K loop costs no extra traffic. C = alpha·A·B +
 /// beta·C, M <= 4 by construction.
@@ -211,7 +211,7 @@ void matmul_gemv(const MatMulAttributes& attrs, TensorView& output,
             const int width = n1 - n0;
             T* c_blk = c_base + c_off + n0;
             if constexpr (std::is_same_v<T, float>) {
-                // f32: one block is a row-major [Ki][64]; the column range is
+                // f32: one block is a row-major [Ki][32]; the column range is
                 // relative to it, and C moves with the block.
                 arch::matmul_gemv(Mi, Ni, Ki, a_base + a_off, lda, attrs.transpose_a, b_blk,
                                   block_w, /*trans_b=*/false, c_blk, ldc, attrs.alpha, beta, 0,
@@ -321,8 +321,10 @@ bool matmul_small_fp(const MatMulAttributes& attrs, TensorView& output,
         return false;
     }
     // A NEON panel blob is not a row-major matrix, so it goes to the tiled
-    // route. The SME blob is: inside one 64-column block it is plain [K][64]
-    // row-major, which is exactly what the GEMV reads — see matmul_gemv.
+    // route. The SME blob is: one 32-column oc block is a self-contained tile
+    // the GEMV reads directly — [K][32] row-major for f32 (matmul_gemv) and
+    // [ceil(K/2)][64] with column j's K pair adjacent for f16
+    // (gemv_blocked_f16).
     const bool sme_blob = b.layout() == TensorLayout::PackedBSme;
     if (is_packed_matmul_b(b.layout()) && !sme_blob) {
         return false;

@@ -1,4 +1,4 @@
-/// Unit tests for CumSum (CPU): inclusive/exclusive, reverse, and a scan over a
+/// Unit tests for CumSum (CPU and CUDA): inclusive/exclusive, reverse, and a scan over a
 /// middle axis. Each case asks cumsum_output_desc() for the shape, allocates the
 /// caller-owned output and runs cumsum().
 

@@ -1,17 +1,19 @@
 #pragma once
 /// @file pack_q4_sme.hpp
-/// @brief AArch64 SME Q4_0/Q4_1 decode into the ZA kernels' RHS layout.
+/// @brief AArch64 SME block-packed (Q4_0/Q4_1/Q8_0) decode into the ZA
+///        kernels' RHS layout.
 ///
-/// pack_q4.hpp decodes a Q4 block stream into the NEON panels — the uniform
+/// pack_q4.hpp decodes a block stream into the NEON panels — the uniform
 /// [k][nr] rectangles, or BFMMLA's operand layout. The ZA kernels read a
 /// different B, the [n/32][k][32] float block pack_f32_sme.hpp writes (or
 /// [n/32][pair][64] half pairs for f16), so the decode is re-targeted here
 /// rather than run into a dense matrix first, which would write and re-read the
 /// whole weight.
 ///
-/// `fmt` selects Q4_0 (18-byte blocks, nibbles − 8) or Q4_1 (20-byte blocks,
-/// d·q + m). Both share the 32-value block and nibble layout, so the panel math
-/// is one path; only the block byte pitch and the decode differ.
+/// `fmt` selects Q4_0 (18-byte blocks, nibbles − 8), Q4_1 (20-byte blocks,
+/// d·q + m) or Q8_0 (34-byte blocks, signed bytes); each is a 32-value block,
+/// so the panel math is one path and only the block pitch and the decode
+/// differ.
 ///
 /// Two directions, because B arrives either way:
 ///  - [K][N] (MatMul's default): every k row carries its own block stream, so
@@ -376,7 +378,7 @@ inline void pack_b_trans_f16_scalar(int n_start, int nc, int k_start, int kc, ha
 
 } // namespace q4_sme_detail
 
-/// Decode one k-block of a Q4 B into the ZA kernels' panel layout: f32
+/// Decode one k-block of a block-packed B into the ZA kernels' panel layout: f32
 /// [n/32][k][32], f16 [n/32][ceil(kc/2)][64]. @p trans means B is physically
 /// [N][K]; @p src_row_blocks is its row pitch in blocks of @p fmt.
 inline void pack_q4_b_sme(bool trans, int n_start, int nc, int k_start, int kc, float* dst,

@@ -1,18 +1,22 @@
 # How to Tune a CUDA GEMM on This Host
 
 A record of the method used to take the hand-written f32 SIMT GEMM
-(`src/backend/cuda/matmul/matmul_manual_f.cuh`) from 1.27x cuBLAS to 1.11x, and
-f16/bf16's PTX kernel to 0.98-1.10x. The method matters more than the numbers:
-most of the knobs turned out to be noise, and two changes carried everything.
+(`src/backend/cuda/matmul/matmul_f32_kernel.cuh`, with the tile pick and launch
+dispatch in `matmul_f32.cu` and one translation unit per tile family in
+`matmul_f32_tile{1,2,9,thin}.cu`) from 1.27x cuBLAS to 1.11x, and f16/bf16's PTX
+kernel (`matmul_f16_kernel.cuh`; the bf16 tiles reuse it) to 0.98-1.10x. The
+method matters more than the numbers: most of the knobs turned out to be noise,
+and two changes carried everything.
 
 ## 1. Measurement discipline first
 
 The host drifts **+-10% run to run**. Anything smaller than that is invisible
 unless the measurement is built to survive it:
 
-- **Interleave the arms.** `bench_vs_cublas` runs twelve samples alternating
-  which side leads, and prints the ratio of medians. Two arms timed to
-  completion separately disagree by 10-13% on identical code.
+- **Interleave the arms.** `bench_vs_cublas` (`tests/bench_cuda_matmul.cpp`)
+  runs twelve samples alternating which side leads, and prints the ratio of
+  medians. Two arms timed to completion separately disagree by 10-13% on
+  identical code.
 - **Compare inside one process, one warm state.** A tile sweep that runs every
   candidate back to back ranks them reliably; the same candidates across two
   processes do not.
@@ -43,12 +47,15 @@ Notes that cost time to learn:
   hardware counters fail with `ERR_NVGPUCTRPERM` until one elevated run.
 - `STACK:256` in `--dump-resource-usage` means an accumulator array fell into
   local memory. It happens from a *single* run-time index anywhere in the
-  kernel (here: the epilogue's `for (; c < LC; ++c)` tail). Unroll it away and
-  the frame drops to 8 bytes and the registers come back.
+  kernel (in that session: the epilogue's `for (; c < LC; ++c)` tail, since
+  rewritten as unrolled 4-column groups in `f32_gemm_writeback`). Unroll it away
+  and the frame drops to 8 bytes and the registers come back.
 - Static SASS histograms are only comparable between kernels with the same
-  epilogue. Ours has no bias/activation path, CuTe's carries the general one, so
-  its static count is dominated by `MUFU.EX2`/`RCP`. Use **dynamic** counts from
-  ncu for cross-kernel comparison, static ones only to find *where* in the code.
+  epilogue. Our GEMMs since carry the full fused epilogue (bias, beta/residual,
+  clamp, activations including the exact-GELU LUT in `matmul_epilogue_lut.cu`)
+  and the build no longer vendors CuTe/CUTLASS at all, so compare kernels
+  compiled with the same epilogue tag. Use **dynamic** counts from ncu for
+  cross-kernel comparison, static ones only to find *where* in the code.
 
 ## 3. The diagnostic ladder that worked
 
@@ -69,8 +76,12 @@ Each step is a symptom, the tool that named it, and the knob that fixed it.
    top of step 2.
 4. **Waves per SM 1.12 on a 128-block grid** (ncu launch stats) → a 64-block grid
    is under one wave and the second wave runs 14 blocks. Use a smaller CTA (more
-   blocks) or fewer CTAs per SM: a 64x64 tile with four resident blocks turned
-   1024^3 from 6.45k to 7.41k TFLOPS.
+   blocks) or fewer CTAs per SM: the 64x64 four-block tile (`Tile9` in
+   `matmul_f32_support.cuh`, 128 threads, 8x4 lane tile, ~110 registers) turns
+   the 1024^3 grid into 1.68 waves instead of 1.12 and measures 7.78 against
+   7.16 TFLOPS for the n-major pose (6.36 against 6.11 k-major); the 128x64
+   tiles (`Tile1`/`Tile2`) take over once the grid fills the machine
+   (`matmul_f32.cu` records 1024^3 7.41 against 6.45 for the wider tile).
 5. **A transposed pose 25 registers heavier than its twin** (resource usage) →
    two fragment arrays were declared, one per arrival order, and the unused one
    stayed live. One unified array plus `__launch_bounds__(threads, 3)` restored

@@ -11,7 +11,7 @@
 /// X[,scale[,bias]] (1-3: a channel-last per-(sample, channel) normalization
 /// over the spatial axes; the affine is optional, and bias needs scale);
 /// L2Norm X (1).
-/// With `add_residual`, one trailing input R is pre-added to X (see the
+/// With `add_residual`, an extra input R is pre-added to X (see the
 /// attribute). The output Y has X's shape.
 ///
 /// LayerNorm and RMSNorm take a 1-centered weight (`(1+w)`, `one_plus_weight`):
@@ -30,12 +30,12 @@
 /// broadcast against X under NumPy rules, so one fused pass covers a per-sample
 /// [B, D] condition, a per-token [B, S, D] one, or a single [D] vector.
 ///
-/// Quantized input (CPU): an s8/u8 X with PerTensor or PerToken params, for
-/// LayerNorm / RMSNorm / L2Norm with axis == rank-1 only — one normalization
-/// row is then exactly one quantization row. Y is f32/f16 (dequantized) or
-/// s8/u8 (requantized) per output_dtype, while scale and bias stay f32.
-/// BatchNorm, GroupNorm and InstanceNorm have no quantized route, and add_to is
-/// rejected on it.
+/// Quantized input (CPU and CUDA): an s8/u8 X with PerTensor or PerToken params,
+/// for LayerNorm / RMSNorm / L2Norm with axis == rank-1 only — one
+/// normalization row is then exactly one quantization row. Y is f32/f16 (or
+/// bf16 where carried) or s8/u8 per output_dtype, while scale and bias stay
+/// f32. BatchNorm, GroupNorm and InstanceNorm have no quantized route, and
+/// add_to is rejected on it.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -76,9 +76,9 @@ struct NormAttributes {
     /// BatchNorm: per-channel statistics (true) vs per-element (false).
     bool spatial = true;
 
-    /// Output storage on the quantized path: f32/f16 dequantizes, s8/u8
-    /// requantizes with the output view's params. Ignored for float inputs,
-    /// whose output follows X's dtype.
+    /// Output storage on the quantized path: f32/f16 (or bf16 where the backend
+    /// carries it) dequantizes, s8/u8 requantizes with the output view's params.
+    /// Ignored for float inputs, whose output follows X's dtype.
     DataType output_dtype = DataType::f32;
 
     /// Accumulate into the existing output instead of overwriting; rejected on
@@ -94,14 +94,14 @@ struct NormAttributes {
     bool one_plus_weight = false;
 
     /// Pre-add a residual before normalizing: `y = norm(X + R)`, the transformer
-    /// block's `norm(x + sublayer(x))` in one pass. R is the trailing input, in
-    /// X's slot order:
+    /// block's `norm(x + sublayer(x))` in one pass. R follows the type's own
+    /// slots and precedes the gate/modulation slots (see NormInputs):
     ///   LayerNorm  [X, scale, bias?, residual]  (4 inputs; bias may be empty)
-    ///   RMSNorm    [X, scale, residual]         (3)
+    ///   RMSNorm    [X, scale, residual]         (3, or 4 with gate)
     ///   L2Norm     [X, residual]                (1)
     /// R must match X's dims and dtype, and the normalized axis must be the
-    /// rank-1 contiguous tail; BatchNorm/GroupNorm and quantized X are rejected.
-    /// `add_to` still applies to the output, after the normalization.
+    /// rank-1 dense tail; InstanceNorm, BatchNorm, GroupNorm and quantized X are
+    /// rejected. `add_to` still applies to the output, after the normalization.
     bool add_residual = false;
 
     /// RMSNormGated (GatedDeltaNet's output norm): the result is multiplied by

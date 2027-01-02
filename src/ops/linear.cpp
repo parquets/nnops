@@ -3,8 +3,9 @@
 ///        dtype rule, and the packed-weight prepack.
 ///
 /// Linear is MatMul with a transposed RHS: the weight is [N, K] and the product is
-/// X × Wᵀ, so linear_prepack_weight() packs MatMul's transposed RHS over the whole K at
-/// load time. For an integer GEMM (s8/u8 A against s8 B) the output dtype follows
+/// X × Wᵀ, so linear_prepack_weight() packs MatMul's transposed RHS at load
+/// time (see MatMul for the float segment, Q4 decode and SME blobs). For an
+/// integer GEMM (s8/u8 A against s8 B) the output dtype follows
 /// output_dtype when it names a known type — f32/f16 dequantize, s32/s8/u8 stay
 /// integral — defaulting to f32; the fp path keeps the input dtype the shape
 /// helper already set.
@@ -176,8 +177,9 @@ Status linear_prepack_weight_desc(const LinearAttributes& attrs, const TensorVie
         return Status::unsupported;
     }
 
-    // An integral output says the weight will feed the integer route; an fp
-    // output keeps the segmented blob the dequantizing route reads.
+    // sme_int8: an integral output says an s8 weight will feed the integer
+    // route; an fp output keeps the segmented panel blob the dequantizing route
+    // reads. Other weight dtypes ignore it.
     const DataType odt = attrs.output_dtype;
     const bool sme_i8 =
         odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;

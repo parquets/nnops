@@ -8,11 +8,13 @@
 ///   3. Normalize — softmax: stored exp * inv_sum or recompute;
 ///      log_softmax: (x - max) - log(sum).
 ///
-/// Pass 1 writes the row to shared memory when the whole row fits under
-/// kCudaSmemBudget, so passes 2 and 3 read it there rather than from global
-/// memory: the op's traffic drops from three reads and two writes to one read
-/// and one write per element, and the recompute the two paths share stays as it
-/// is. A row longer than the budget keeps the global walk.
+/// Pass 1 writes the row to shared memory when `row_resident_worth` keeps it
+/// resident — the float row plus the reduction scratch fits under
+/// kCudaSmemBudget and the row is large enough that the later passes would have
+/// missed L1 — so passes 2 and 3 read it there rather than from global memory:
+/// the op's traffic drops from three reads and two writes to one read and one
+/// write per element, and the recompute the two paths share stays as it is. A
+/// row that fails either test keeps the global walk.
 ///
 /// The contiguous path moves a 128-bit lane per step (4 elements for f32, 8 for a
 /// 2-byte dtype) whenever the row base is 16 B aligned, and the scalar loop covers

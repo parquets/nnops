@@ -1,12 +1,12 @@
 #pragma once
 /// @file roi_align.hpp
-/// @brief RoiAlign — bilinear ROI pooling over an NHWC/NDHWC-style feature map.
+/// @brief RoiAlign — bilinear ROI pooling over an NHWC feature map.
 ///
 /// ONNX's RoiAlign, channel-last: every ROI is cut from one feature map,
 /// divided into an OH × OW grid of bins, and each bin averages (or maxes) a
 /// regular grid of bilinear samples:
 ///
-///   X     [N, H, W, C]        f32 | f16
+///   X     [N, H, W, C]        f32 | f16 (bf16 on AArch64 CPU)
 ///   rois  [R, 4]              f32, corner form (x1, y1, x2, y2)
 ///   batch [R]                 s32 | s64, optional — all zeros when absent
 ///   Y     [R, OH, OW, C]      X's dtype, NHWC

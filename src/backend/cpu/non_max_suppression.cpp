@@ -1,12 +1,16 @@
 /// @file non_max_suppression.cpp
 /// @brief CPU NonMaxSuppression — per-(batch, class) greedy IoU suppression.
 ///
-/// One (batch, class) at a time: score-threshold the candidates, keep the
-/// highest-scoring `top_k` (partial sort for a small k, quickselect + sort when
-/// k is a large slice — never a full sort of the anchors), then suppress boxes
-/// whose IoU with an already-kept box is above the threshold. The suppression
-/// scans eight kept boxes per vector: the selected set is held as separate
-/// x1/y1/x2/y2/area planes, so the check is max over lanes with no gathers.
+/// One (batch, class) at a time: score-threshold the candidates, then walk
+/// them in (score desc, box index asc) order until the capacity is kept. The
+/// walk is a prefix of the sorted order, so it runs a max-heap popped lazily
+/// instead of sorting every candidate; `top_k` caps how many candidates may be
+/// examined. A candidate is one 64-bit key (order-preserving score in the high
+/// half, inverted index in the low half), with a struct heap fallback beyond
+/// 2^32 boxes. Boxes whose IoU with an already-kept box is above the threshold
+/// are suppressed. The check scans eight kept boxes per vector: the selected
+/// set is held as separate x1/y1/x2/y2/area planes, so it is max over lanes
+/// with no gathers.
 ///
 /// The box corners and areas are decoded once per batch, not once per class and
 /// not once per comparison: the suppression loop then reads a packed
@@ -171,16 +175,14 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
         return bx;
     };
 
-    // Greedy suppression of one (batch, class): score-threshold, keep the best
-    // top_k, then suppress by IoU into `sel`. Returns the number of kept rows
-    // written to `kept` (at most keep_cap).
     // Greedy suppression of one (batch, class): score-threshold, then walk the
     // candidates in (score desc, index asc) order until keep_cap boxes are kept.
     // That walk is a prefix of the sorted order, so instead of sorting all m
     // candidates (the old O(m log m) cost, ~110k compares for 8400 boxes even
     // when 8 boxes are kept) a max-heap is built once and popped lazily: only
     // the examined candidates pay log m, and a full sort's order is reproduced
-    // exactly. top_k caps how many candidates may be examined.
+    // exactly. top_k caps how many candidates may be examined. Returns the
+    // number of kept rows written to `kept` (at most keep_cap).
     //
     // Each candidate is one 8-byte heap key: the float's order-preserving u32
     // (ascending: negative floats below positive ones, -0 normalized to +0) in

@@ -3,7 +3,8 @@
 ///
 /// Builds cos/sin tables once for all positions (shared across heads and
 /// batches), then rotates row by row with the kernels in
-/// simd_kernel/simd_rope.hpp. f32 and f16 via dtype dispatch.
+/// simd_kernel/simd_rope.hpp. f32 and f16 (and bf16 on aarch64) via dtype
+/// dispatch.
 ///
 /// Table layout: table[pos * half + pair_idx], half = rotary_dim/2. Interleaved:
 /// pair_idx = d/2, the pair is (2p, 2p+1). Split-half: pair_idx = d, the pair

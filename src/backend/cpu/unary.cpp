@@ -1,16 +1,17 @@
 /// @file unary.cpp
 /// @brief SIMD-optimized CPU implementation of element-wise unary operations.
 ///
-/// One templated implementation covers f32 and f16. The pitch-aware row/tile
-/// loop and the ComputeContext::cpu.run dispatch live in common/elementwise.hpp,
-/// so this file is just the op switch and the dtype/quant routing.
+/// One templated implementation covers f32, f16 and (on aarch64) bf16. The
+/// pitch-aware row/tile loop and the ComputeContext::cpu.run dispatch live in
+/// common/elementwise.hpp, so this file is just the op switch and the
+/// dtype/quant routing.
 ///
 /// Quantized input/output (s8/u8 → s8/u8) is a fused path: dequantize to f32,
 /// apply the op, requantize. Input and output must both be quantized (no
 /// float↔int mixing) and only PerTensor / PerToken granularity is supported;
 /// the dequant/requant work goes to the raw-intrinsic arch kernels in
 /// `x86_64/quant.hpp` / `aarch64/quant.hpp` (NOT `simd_kernel/simd_quant.hpp`).
-/// Float-meaning ops (Round/Ceil/Floor) reject quantized data types.
+/// Float-meaning ops (Round/Ceil/Floor/Trunc) reject quantized data types.
 
 #include "nnops/ops/unary.hpp"
 #include "nnops/detail/assert.hpp"

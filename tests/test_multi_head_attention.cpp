@@ -5,11 +5,11 @@
 /// There is no separate MHA operator: `kv_num_heads = 0` (or `num_heads`)
 /// makes attention() degenerate to MHA. This file keeps the MHA-shaped
 /// cases together; the grouped and multi-query cases live in
-/// test_group_query_attention.cpp. `causal = false` is explicit attention with
-/// an external mask, and `causal = true` is KV-cache attention over a
-/// [B, H, S, D] cache the caller wrote. The reference is f32 only, so f16 is
-/// compared against the f32 reference on the same values with the arch-aware
-/// kF16AccumTol.
+/// test_group_query_attention.cpp. attention() is explicit attention with an
+/// external mask, and causal_attention() is KV-cache attention over a
+/// [B, H, S, D] cache the caller wrote (the test's local `causal` flag picks
+/// between them). The reference is f32 only, so f16 is compared against the
+/// f32 reference on the same values with the arch-aware kF16AccumTol.
 ///
 /// The pack-scratch test calls get_attention_plan directly: the scratch is
 /// sized from uniform nr_max-wide panels while the loops pack a last block

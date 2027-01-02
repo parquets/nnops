@@ -58,10 +58,11 @@ __global__ void index_check_kernel(const I* __restrict__ idx, IndexCheckGeom g)
 }
 
 /// Check every element of @p indices against @p limit (or, when @p nd_limits
-/// is non-null, against the limit selected by the index tuple's last
-/// coordinate). s32/s64 indices; returns `invalid_argument` on an out-of-range
-/// value, matching the CPU. The caller should check the dtype dispatch first
-/// only if it prefers `unsupported` to win over a bad index.
+/// is non-null, against `nd_limits[j]` where j is the element's slot along the
+/// index tensor's last axis — the tuple position). s32/s64 indices; returns
+/// `invalid_argument` on an out-of-range value, matching the CPU. The caller
+/// should check the dtype dispatch first only if it prefers `unsupported` to
+/// win over a bad index.
 inline Status check_index_view(const TensorView& indices, int64_t limit,
                                const int64_t* nd_limits, const ComputeContext& ctx)
 {

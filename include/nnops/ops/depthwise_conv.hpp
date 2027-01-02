@@ -12,16 +12,16 @@
 ///
 /// The route reads the raw HWCM weight: every tap is a contiguous run of C
 /// channels, the pattern the channel-lane kernel loads as one vector. It covers
-/// f32/f16 and the quantized s8/u8 pairs (PerTensor activation, PerChannel
-/// weight), whose destination is either integer (requantized with the output
-/// QuantParams) or fp (the dequantizing store, which keeps the f32 accumulate
-/// and converts once).
+/// f32/f16 (and bf16 where the backend carries it) and the quantized s8/u8 pairs
+/// (PerTensor activation, PerChannel weight), whose destination is either
+/// integer (requantized with the output QuantParams) or fp (the dequantizing
+/// store, which keeps the f32 accumulate and converts once).
 ///
 /// The bias, the epilogue and the add_to residual all run in the output's domain,
 /// and `residual_pre_activation` folds the destination's old contents into the
-/// sum before the clamp and the activation on every route. The quantized pair's
-/// bias is f32 on an integer destination and the destination's own fp type on an
-/// fp one.
+/// sum before the clamp and the activation on the CPU routes and the CUDA fp
+/// route. The quantized pair's bias is f32 on an integer destination and the
+/// destination's own fp type on an fp one.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -34,8 +34,8 @@
 
 namespace nnops {
 
-/// The spatial arrays are size 3, [KD, KH, KW]; for a 2D input KD/SD/DD/PD are
-/// ignored.
+/// The spatial arrays are size 3, [KD, KH, KW]; for a 2D input KD must be 1 and
+/// PD 0 (invalid_argument otherwise), while SD and DD are ignored.
 struct DepthwiseConvAttributes {
     std::array<int64_t, 3> kernel_size = {1, 1, 1};
 
@@ -55,9 +55,9 @@ struct DepthwiseConvAttributes {
     ///   true:  y = epilogue(conv + residual)
     /// The pre-activation form is the ResNet block's `relu(dwconv + shortcut)`,
     /// which otherwise needs a separate add and activation. Only meaningful with
-    /// add_to. The CPU routes implement it — f32/f16 and the quantized s8/u8
-    /// pair — and the CUDA kernel refuses it rather than adding the residual on
-    /// the wrong side.
+    /// add_to. The CPU routes implement it — fp and the quantized s8/u8 pair —
+    /// as does the CUDA fp kernel; the CUDA quantized kernel refuses add_to
+    /// altogether rather than adding the residual on the wrong side.
     bool residual_pre_activation = false;
 
     static constexpr int64_t spatial_rank(int64_t input_rank) noexcept {

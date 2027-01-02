@@ -18,9 +18,9 @@
 /// beta·C_old term the tile is primed with both before the MMA.
 ///
 /// f32/f16 below GEMM_FAST_PATH_THRESHOLD MACs, or at M <= 4 (bar a transposed A
-/// against a transposed B), and a Q4_1 B at small M, skip the plan and sweep the
-/// product in one pass — matmul_small.cpp and matmul_qblock_fused.cpp (see
-/// matmul_internal.h).
+/// against a transposed B), and a block-packed (Q4_0/Q4_1/Q8_0) B at small M,
+/// skip the plan and sweep the product in one pass — matmul_small.cpp and
+/// matmul_qblock_fused.cpp (see matmul_internal.h).
 
 #include "matmul.h"
 #include "matmul_internal.h"  // dims / batch walk / PackedBView, shared declarations
@@ -87,7 +87,8 @@ template <class T> struct FpRoute {
         }
     }
 
-    /// One batch element's B: a dense view, or a Q4_1 block stream.
+    /// One batch element's B: a dense view, or a block-packed (Q4_0/Q4_1/Q8_0)
+    /// stream.
     struct B {
         const void* ptr;
         int ldb;
@@ -154,7 +155,7 @@ template <class T> struct FpRoute {
         if (b.blocked()) {
             // The destination type picks the panel layout: f32/f16 the uniform
             // [k][nr] rectangle, bf16 the BFMMLA operand layout (see
-            // pack_q4_rhs); b.block_dt picks Q4_0 or Q4_1.
+            // pack_q4_rhs); b.block_dt picks Q4_0, Q4_1 or Q8_0.
             tile_pack_rhs_q4(attrs.transpose_b, n_start, nc, k, kc, dst, ldd, b.ptr, b.row_blocks,
                              attrs.alpha, b.block_dt);
             return;
@@ -262,8 +263,8 @@ template <class T> struct SmeFpRoute : FpRoute<T> {
     static void pack_b(const MatMulAttributes& attrs, const B& b, int k, int kc, int n_start,
                        int nc, T* dst, int /*ldd*/, bool /*a_biased*/)
     {
-        // A Q4 B is a block stream: the decode fuses into the panel pack, so
-        // the kernels still read rows of T.
+        // A block-packed B is a block stream: the decode fuses into the panel
+        // pack, so the kernels still read rows of T.
         if (b.blocked()) {
             tile_pack_rhs_q4_sme(attrs.transpose_b, n_start, nc, k, kc, dst, b.ptr, b.row_blocks,
                                  attrs.alpha, b.block_dt);
@@ -298,14 +299,15 @@ namespace {
 // a table of operand pairs and output dtypes rather than a sequence of tests.
 
 /// A prepacked RHS (MatMul/Linear ::prepackWeights) is a float-panel blob —
-/// same dtype as A, f32 or f16, alpha 1 (alpha rode the per-call RHS pack, and
-/// a load-time blob has no slot for it) — or an int8 one. The segmented int8
-/// blob is s8-only and alpha-free: its panel correction block is the +128 A
-/// shift, which neither a u8 activation nor a fused fp one would reproduce. The
-/// SME int8 blob is raw B in the ZA layout, so it takes u8 too; an fp activation
-/// decodes it to a dense matrix for the dequantizing route. Its numel is the one
-/// thing that can be wrong — a blob packed against another K — so it is checked
-/// rather than trusted.
+/// same dtype as A, f32 or f16 (or bf16 on aarch64), alpha 1 (alpha rode the
+/// per-call RHS pack, and a load-time blob has no slot for it) — a compact Q4
+/// decode blob (f32/f16 A, alpha 1), or an int8 one. The segmented int8 blob
+/// is s8-only and alpha-free: its panel correction block is the +128 A shift,
+/// which neither a u8 activation nor a fused fp one would reproduce. The SME
+/// int8 blob is raw B in the ZA layout, so it takes u8 too; an fp activation
+/// decodes it to a dense matrix for the dequantizing route. Its numel is the
+/// one thing that can be wrong — a blob packed against another K — so it is
+/// checked rather than trusted.
 Status check_packed_b(const MatMulAttributes& attrs, const TensorView& a, const TensorView& b)
 {
     const DataType dt_a = a.data_type();
@@ -366,12 +368,13 @@ inline bool is_quantized_pair(DataType dt_a, DataType dt_b) noexcept
 }
 
 
-/// The float family: a dense f32/f16 product, with B the same type or a Q4_1
-/// block stream that decodes to it in the RHS pack. On aarch64 bf16 joins
-/// both: a dense bf16 product, or a Q4_1 B decoded into the BFMMLA layout.
-/// Two routes here never build a plan — the fused Q4_1 decode and the
-/// small-product sweep. The AArch64 SME tiles are a third route body, on the
-/// same planned skeleton (SmeFpRoute), with a plan of their own geometry.
+/// The float family: a dense f32/f16 product, with B the same type or a
+/// block-packed (Q4_0/Q4_1/Q8_0) stream that decodes to it in the RHS pack. On
+/// aarch64 bf16 joins both: a dense bf16 product, or a block-packed B decoded
+/// into the BFMMLA layout. Two routes here never build a plan — the fused
+/// block-quant decode and the small-product sweep. The AArch64 SME tiles are a
+/// third route body, on the same planned skeleton (SmeFpRoute), with a plan of
+/// their own geometry.
 Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
                           std::span<const TensorView> inputs, const ComputeContext& ctx)
 {
@@ -383,8 +386,8 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
                          (nnops::detail::bf16_cpu_enabled && dt_a == DataType::bf16);
     const bool block_b = is_block_packed_dtype(dt_b);
     const bool same_type = dt_b == dt_a;
-    // A bf16 B has one packed form, but a Q4_1 B decodes into bf16 on aarch64
-    // (tile_pack_rhs_q4's bf16 overload); anything else is not a pair.
+    // A bf16 B has one packed form, but a block-packed B decodes into bf16 on
+    // aarch64 (tile_pack_rhs_q4's bf16 overload); anything else is not a pair.
     if (dt_a == DataType::bf16 && !same_type && !block_b) {
         return Status::unsupported;
     }
@@ -403,13 +406,13 @@ Status matmul_dispatch_fp(const MatMulAttributes& attrs, TensorView& output,
     }
 
 #if defined(NNOPS_ARCH_SME)
-    // Dense f32/f16 on the ZA tiles, before the plan, plus a Q4_0/Q4_1 B
-    // decoded straight into those panels. The route packs A, so a transposed A
-    // is fine; alpha rides the generic RHS pack, which this route does not
-    // have — except for a Q4 decode, which folds it into every weight as the
-    // NEON route does. A raw B keeps the small-shape gate, but a prepacked blob
-    // has no other reader. This runs before the fused qblock route so the ZA
-    // tiles own the Q4 shapes they admit.
+    // Dense f32/f16 on the ZA tiles, before the plan, plus a block-packed
+    // Q4_0/Q4_1/Q8_0 B decoded straight into those panels. The route packs A,
+    // so a transposed A is fine; alpha rides the generic RHS pack, which this
+    // route does not have — except for a block decode, which folds it into
+    // every weight as the NEON route does. A raw B keeps the small-shape gate,
+    // but a prepacked blob has no other reader. This runs before the fused
+    // qblock route so the ZA tiles own the block shapes they admit.
     const bool sme_blob = b.layout() == TensorLayout::PackedBSme;
     const bool sme_pair = (dt_a == DataType::f32 || dt_a == DataType::f16) &&
                           (same_type || block_b);
@@ -609,7 +612,7 @@ Status matmul_dispatch_impl(const MatMulAttributes& attrs, TensorView& output,
     }
 
     // Fold pure-clamp activations into min_clip/max_clip, which kblock_clamp
-    // (and the Q4_1 routes) read directly. A normalization of the attributes
+    // (and the block-quant routes) read directly. A normalization of the attributes
     // that every route shares, so it happens before the family is picked.
     //
     // The fold *composes* with the descriptor's bounds, it does not replace

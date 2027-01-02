@@ -1,17 +1,17 @@
 /// @file test_moe.cpp
-/// @brief Tests for the MoE operator (CPU, f32/f16).
+/// @brief Tests for the MoE operator (CPU and CUDA, f32/f16 and Q4_1 weights).
 ///
 /// The kernel is checked against `reference::moe_ref`, which shares no code with
-/// it. Only the two threaded top-K cases inject a real thread pool
-/// (SimpleMoEPool) through ComputeContext; everything else runs on the default
-/// context, which is sequential. The pool rendezvouses its workers before any
-/// body runs, so they all start together — a broken kernel that accumulates
-/// into output[token] per expert only loses an update when two workers are
-/// inside their loops at once, so thread-creation stagger alone makes it merely
-/// probable. Measured against a knowingly broken kernel, the threaded pair
-/// caught it in about four runs out of five, hence the repeats. The structural
-/// proof lives in moe_hand_computed, which pins the two-phase arithmetic for
-/// k == 2 against an exact expected value.
+/// it. The threaded cases (the two top-K sweeps and the skewed-routing case)
+/// inject a real thread pool (SimpleMoEPool) through ComputeContext; everything
+/// else runs on the default context, which is sequential. The pool rendezvouses
+/// its workers before any body runs, so they all start together — a broken
+/// kernel that accumulates into output[token] per expert only loses an update
+/// when two workers are inside their loops at once, so thread-creation stagger
+/// alone makes it merely probable. Measured against a knowingly broken kernel,
+/// the threaded cases caught it in about four runs out of five, hence the
+/// repeats. The structural proof lives in moe_hand_computed, which pins the
+/// two-phase arithmetic for k == 2 against an exact expected value.
 
 #include "nnops/ops/moe.hpp"
 #include "nnops/core/compute_context.hpp"

@@ -4,10 +4,9 @@
 ///
 /// Two routes, named by the caller. ColGemm is the universal pixel/col-GEMM
 /// path. Depthwise is the groups == IC == OC geometry, whose weight is
-/// [IC, OC/G, KH, KW] = [C, 1, KH, KW]; the depthwise kernels read that form in
-/// place (the entry repacks it to the per-tap [KH][KW][C] order once per call).
-/// A weight that does not belong to the named route is refused, never silently
-/// rerouted.
+/// [IC, OC/G, KH, KW] = [C, 1, KH, KW]; the depthwise entry repacks it to the
+/// per-tap [KH][KW][C] order the kernels read, once per call. A weight that
+/// does not belong to the named route is refused, never silently rerouted.
 
 #include "nnops/ops/transpose_conv2d.hpp"
 #include "nnops/ops/depthwise_transpose_conv.hpp"

@@ -2,8 +2,10 @@
 /// @brief CPU Gather / GatherElements / GatherND — one address per element.
 ///
 /// All three are the same shape of loop: walk the output in logical order, map
-/// the tuple to a source offset, copy the element. The element copy is a plain
-/// assignment, so f16 bits and 64-bit integers never round-trip through float.
+/// the tuple to a source offset, copy the element or slice. Gather moves the
+/// trailing contiguous block of the gathered axis as one memcpy when it is
+/// dense on both sides (the embedding-lookup shape); the bytes are copied
+/// untouched, so f16 bits and 64-bit integers never round-trip through float.
 ///
 /// Negative indices wrap from the end of the gathered axis. The range is checked
 /// in a pre-pass (the walk itself has no way to fail mid-stream), so a bad index

@@ -28,14 +28,16 @@
 /// The fp route dequantizes, clips, then activates: the int8 MMA clamps int32,
 /// so the fp clip cannot ride the k loop the way fp's own MMA clamp does.
 ///
-/// Rounding is nearest, ties away from zero, in the scalar and both vector
-/// passes, so integer outputs match the reference byte for byte. The requant
-/// multiplies in f32 like MLAS's requantize — exact below 2^24, never off by
-/// enough to cross a clamp bound — and clamps before the truncating convert,
-/// whose out-of-range value is the integer indefinite. The AArch64 vector pass
-/// drops that clamp (and the zero-point add with it) when the destination's zero
-/// point is zero: FCVTAS saturates, so the narrowing lands on the same bytes and
-/// the clamp is dead weight there. x86's cvttps cannot make that trade.
+/// Rounding is nearest-even (ONNX QuantizeLinear's rounding, like MLAS's
+/// requantize), in the scalar and both vector passes, so integer outputs match
+/// the reference byte for byte. The requant multiplies in f32 like MLAS's
+/// requantize — exact below 2^24, never off by enough to cross a clamp bound —
+/// and clamps before the narrowing convert: x86's cvtps is nearest-even and the
+/// saturating packs clamp, while AArch64's vcvtnq is nearest-even and the
+/// saturating narrow (vqmovn/vqmovun) does the clamp. With a zero output zero
+/// point the AArch64 vector pass drops the explicit float min/max and the
+/// integer zero-point add, because the saturating narrowing lands on the same
+/// bytes.
 /// dq_epilogue_row skips a bias of exactly 0: x + 0 turns -0 into +0, and MatMul
 /// outputs are compared bitwise.
 

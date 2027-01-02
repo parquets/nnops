@@ -42,7 +42,7 @@ eltwise_f32.comp   ──glslc──→  eltwise_f32.spv   ──vkCreateCompute
 
 | GLSL 声明 | 最终去处 | 不一致的后果 |
 | --- | --- | --- |
-| `layout(local_size_x = 256) in;` | 编译进 SPIR-V | 无 C++ 对应项；dispatch 的 group 数要按它算 |
+| `layout(local_size_x = 256) in;` | 编译进 SPIR-V | C++ 侧 `kVulkanWorkgroupSize` 需与之一致；dispatch 的 group 数按它算 |
 | `layout(constant_id = 0) const int OP;` | `VkSpecializationMapEntry` | 特化值错位 → 逻辑错但可能不报错 |
 | `layout(set = 0, binding = N) buffer ...` | `VkDescriptorSetLayoutBinding` | binding 数量/类型不符 → 管线创建失败或绑错 buffer |
 | `layout(push_constant) uniform { ... }` | `VkPushConstantRange` + `vkCmdPushConstants` | 大小不符 → 创建失败；字段偏移不符 → 读到垃圾 |
@@ -160,7 +160,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
 
 - Vulkan 只保证 `maxComputeWorkGroupInvocations >= 128`，即**至少**能支持 128 个线程；实际上限因 GPU 而异，常见为 1024。
 - 每个维度的上限见 `maxComputeWorkGroupSize[0..2]`：`x` 一般可达 1024，`z` 通常只有 64。
-- 本项目固定使用 256（32 和 64 的公倍数，能填满常见 warp/wavefront，且低于所有设备的保证值）。
+- 本项目固定使用 256（32 和 64 的公倍数，能填满常见 warp/wavefront；它高于 Vulkan 只保证的 128 下限，依赖实际设备常见的 1024 上限）。
 - 选 workgroup 大小前应先查 `VkPhysicalDeviceLimits`，不要假设 1024 一定可用。
 
 ### 2.2 内置变量
@@ -340,7 +340,7 @@ Pipeline 创建时，驱动编译器将特化常量替换为实际值，然后�
 2. **死代码消除**：移除不可达分支的指令
 3. **循环展开启发式**：已知常量边界的循环可能被展开
 
-效果：**零运行时分支开销**。nnops 项目中一个 shader 覆盖所有算子变体（如 eltwise 的 Add/Sub/Mul/Div + add_to 标志 = 8 个 pipeline）。
+效果：**零运行时分支开销**。nnops 项目中一个 shader 覆盖所有算子变体（如 eltwise 一个 f32 shader 覆盖 Add/Sub/Mul/Div/Min/Max/Pow 7 种 op × add_to 标志 = 14 个 pipeline，f16 另一套再 14 个；unary 同理 9 × 2 = 18 个）。
 
 ---
 

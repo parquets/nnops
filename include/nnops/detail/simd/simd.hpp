@@ -4,7 +4,9 @@
 ///
 /// Type-safe wrappers around x86 SSE/AVX2 and ARM NEON intrinsics, in the
 /// spirit of OpenCV's Universal Intrinsics and onnxruntime's MLAS. Include
-/// this file to get every vector type plus the generic helpers below.
+/// this file to get the 128/256-bit vector types plus the generic helpers below
+/// (the 32-byte int8 dot vectors in vec_i8x32.hpp are a separate include, used
+/// directly by the block-quantized GEMMs).
 ///
 /// Layout:
 ///   vec_f32x4.hpp  128-bit f32 (SSE / NEON / scalar)
@@ -12,14 +14,15 @@
 ///   vec_f16x8.hpp  128-bit f16 (NEON FP16 / x86 F16C / scalar)
 ///   vec_s8x16.hpp  128-bit s8  (SSE / NEON / scalar)
 ///   vec_u8x16.hpp  128-bit u8  (SSE / NEON / scalar)
+///   vec_i8x32.hpp  32-byte int8 dot vectors (AVX2/VNNI, NEON SDOT, scalar)
 ///   arch/{scalar, x86/sse, x86/avx2, arm/neon}.hpp   backend implementations
 ///   cpu_features.hpp  runtime CpuFeatures detection
 ///
 /// The generic helpers are overloaded on the element pointer type so kernel
 /// code stays type-generic: float* → v_f32x8, half* → v_f16x8, int8_t* →
-/// v_s8x16, uint8_t* → v_u8x16. v_store is the backends' overload set plus a
-/// half* overload here that reinterprets to uint16_t*; s_load / s_store are the
-/// scalar fp16↔fp32 counterparts.
+/// v_s8x16, uint8_t* → v_u8x16, bfloat16* → v_f32x8. v_store is the backends'
+/// overload set plus a half* overload here that reinterprets to uint16_t*;
+/// s_load / s_store are the scalar fp16↔fp32 counterparts.
 
 #include "nnops/detail/simd/cpu_features.hpp"
 #include "nnops/detail/simd/vec_f32x4.hpp"
@@ -397,9 +400,10 @@ inline v_f32x8 v_cvt_f16_to_f32(const half* p) {
 }
 
 /// Load @p T elements as f32 lanes and store f32 lanes back as @p T. For
-/// float this is a plain v_load / v_store; for half it widens at load and
-/// narrows once at store, so a kernel whose constants or tables are f32 — or
-/// that must not round between operations — can be written once.
+/// float and bfloat16 v_load / v_store already widen and narrow; for half they
+/// widen at load and narrow once at store, so a kernel whose constants or
+/// tables are f32 — or that must not round between operations — can be written
+/// once.
 template <typename T>
 inline v_f32x8 v_load_f32(const T* p) {
     if constexpr (std::is_same_v<T, half>) { return v_cvt_f16_to_f32(p); }

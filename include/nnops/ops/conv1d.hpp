@@ -13,15 +13,15 @@
 /// Activation [N, L, IC] (channel-last), weight [K, IC/G, OC] (HWIO), bias [OC]
 /// optional, output [N, OL, OC].
 ///
-/// Data types: f32/f16 on every tensor (the floating-point route), or the
-/// quantized route — an s8 weight with per-channel QuantParams against a
-/// u8/s8/f16/f32 activation with per-tensor QuantParams, producing fp or s8/u8
-/// output (see output_dtype and is_quantized_conv1d()). The bias dtype follows
-/// the output, as on Conv2D.
+/// Data types: f32/f16 (and bf16 where the backend carries it) on every tensor
+/// (the floating-point route), or the quantized route — an s8 weight with
+/// per-channel QuantParams against a u8/s8/f16/f32 activation with per-tensor
+/// QuantParams, producing fp or s8/u8 output (see output_dtype and
+/// is_quantized_conv1d()). The bias dtype follows the output, as on Conv2D.
 ///
 /// Reused from Conv2D rather than reimplemented: the im2col/GEMM tiling, the
-/// int8 route, and the depthwise hand-off (a group of one input and one output
-/// channel runs the depthwise kernels on the raw weight, either layout).
+/// int8 route, and the depthwise hand-off (fp weights only; a group of one
+/// input and one output channel runs the depthwise kernels on the raw weight).
 /// Not offered: Winograd (its square tile has no 1-wide analogue) and
 /// prepacked weights (the weight already is the [OC][IC/G·K] matrix the GEMM
 /// wants, so there is no prepack query).
@@ -33,7 +33,9 @@
 /// the plan under-subscribes the pool, each chunk calling the same kernel on a
 /// sub-view; the chunks write disjoint output positions and read the same
 /// weight, so the result is bit-exact whatever the split. See
-/// src/backend/cpu/conv/conv1d.cpp for the rule.
+/// wide_split_chunks() in src/backend/cpu/conv/conv2d_implicit_gemm.cpp for
+/// the rule (a one-row output, long enough to amortize the halo and bounded by
+/// weight traffic).
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"
@@ -74,9 +76,11 @@ struct Conv1DAttributes {
     };
     AutoPad auto_pad = AutoPad::NOTSET;
 
-    /// Write-back post-processing. On an s8/u8 destination only Relu applies,
-    /// to the int32 accumulate before the requant; the clip range and the other
-    /// activations are fp-epilogue only and are ignored there.
+    /// Write-back post-processing. On an s8/u8 destination a plain epilogue
+    /// (None, or Relu alone) runs on the int32 accumulate before the requant;
+    /// anything else (a round trip, a clip bound, another activation)
+    /// dequantizes, applies the epilogue and requantizes — the same rules as
+    /// Conv2DAttributes::epilogue.
     Epilogue epilogue{};
 
     /// Accumulate into the existing output instead of overwriting (residual
@@ -93,7 +97,7 @@ struct Conv1DAttributes {
     ///                        pre-quantized (u8/s8) activation it is honoured.
     ///   s8 / u8:             requantize with the output's QuantParams. Honoured
     ///                        for every activation dtype; the bias is then int32
-    ///                        rather than the output dtype.
+    ///                        (or f32, which takes the float write-back path).
     /// Any other value is refused by the kernel plan.
     DataType output_dtype = DataType::f32;
 

@@ -9,15 +9,19 @@
 /// matmul_prepack_weight_desc / matmul_prepack_weight are the caller-driven pair: the query
 /// answers the descriptor that sizes the blob (unsupported when the B has no
 /// packed form, which is an answer rather than a failure), then the fill writes
-/// the caller's buffer. A float blob holds the whole K, which is what makes it
-/// independent of the per-call plan -- and why alpha, which otherwise rides the
-/// RHS pack, must be 1. The segmented int8 blob has its panel correction block
-/// read at the call's kc, so the plan pins kc to one segment instead, and only
-/// an s8 activation can read it. On an SME machine an s8 weight prepacked for
-/// an integral output takes the ZA blob instead: raw B, whole K, s8 and u8
-/// activations both, and an fp output decodes it once. A packed B carries N but
-/// no K: matmul_validate takes K from A, and the backend's numel check catches
-/// a blob packed against another K.
+/// the caller's buffer. A float blob is cut into k segments of a divisor of K
+/// (see matmul_packed_b_geom), so one segment's panels are contiguous at the
+/// pack's own stride; the plan pins kc to a segment. That is why alpha, which
+/// otherwise rides the RHS pack, must be 1. A Q4_0/Q4_1 weight packs into the
+/// compact decode blob (same 4-bit size, transposed per 8-column group). The
+/// segmented int8 blob has its panel correction block read at the call's kc, so
+/// its plan pins kc to one segment instead, and only an s8 activation can read
+/// it. On an SME machine a dense f32/f16 weight takes the ZA whole-K blob, and
+/// an s8 weight too when the output is integral: raw B, s8 and u8 activations
+/// both, and an fp output decodes it once. On CUDA the rank-2 s8 weight packs
+/// into the integer engine's constant-B blob; every other CUDA B stays raw. A
+/// packed B carries N but no K: matmul_validate takes K from A, and the
+/// backend's numel check catches a blob packed against another K.
 
 #include "nnops/ops/matmul.hpp"
 #include "nnops/detail/assert.hpp"
@@ -132,7 +136,7 @@ Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorVie
     if (weight.rank() < 2) {
         return Status::invalid_argument;
     }
-    // CUDA reads B raw (no panel format of its own).
+    // CUDA packs only the int8 engine's rank-2 weight; every other B stays raw.
     if (ctx.backend != Backend::CPU) {
 #if defined(NNOPS_HAS_CUDA)
         // The CUDA integer engine's constant B: the k-contiguous copy, its
@@ -150,8 +154,9 @@ Status matmul_prepack_weight_desc(const MatMulAttributes& attrs, const TensorVie
         return Status::unsupported;
     }
 
-    // An integral output says the weight will feed the integer route; an fp
-    // output keeps the segmented blob the dequantizing route reads.
+    // sme_int8: an integral output says an s8 weight will feed the integer
+    // route; an fp output keeps the segmented panel blob the dequantizing route
+    // reads. Other weight dtypes ignore it.
     const DataType odt = attrs.output_dtype;
     const bool sme_i8 =
         odt == DataType::s32 || odt == DataType::s8 || odt == DataType::u8;

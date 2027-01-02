@@ -2,9 +2,10 @@
 
 These are whole networks, not operator tests: `resnet18.cpp` and
 `mobilenetv2.cpp` rebuild the torchvision graph out of nnops operators and
-compare **every layer** against the activations PyTorch recorded for the same
-input. A mismatch names the layer that drifted, so a precision or dispatch bug
-is localized instead of showing up as "the logits are off".
+compare **every recorded checkpoint** (a layer or an inverted-residual block)
+against the activations PyTorch recorded for the same input. A mismatch names
+the checkpoint that drifted, so a precision or dispatch bug is localized
+instead of showing up as "the logits are off".
 
 The C++ side needs no Python at test time. Everything — weights, input, and
 reference activations — comes from an artifact directory exported once by
@@ -16,7 +17,9 @@ tests/models/data/<model>/data.bin        the tensors' raw f32 bytes, concatenat
 ```
 
 `tests/models/data/` is generated and git-ignored; regenerate it (or delete it and
-watch the tests skip).
+watch the tests skip). The runners require the fused graph (the default); unset
+`NNOPS_MODEL_FUSE` (or set it to 0) makes them exit 2, because the graph they
+build only exists with the BatchNorm fold.
 
 ## Exporting
 
@@ -49,29 +52,32 @@ or through CTest (`ctest -R model_`). Both are registered as tests and return
 **77** when the artifact is missing, which CTest reports as skipped, so a
 checkout without the exported data still has a green test run.
 
-Arguments: `model_resnet18 [artifact-dir] [--atol X] [--rtol Y] [--f16]`.
+Arguments (both runners): `model_resnet18|model_mobilenetv2 [artifact-dir]
+[--atol X] [--rtol Y] [--f16]`.
 
 `--f16` runs the graph with f16 activations and weights: the artifact stays f32
 (its `ref.*` tensors are the PyTorch checkpoints) and the runner converts the
 tensors the graph consumes, so the comparison still measures f16 against the
-full-precision reference. It also swaps in a wider default tolerance, because
-f16 rounds at every layer and the stack accumulates it — pass `--atol/--rtol`
-to tighten or loosen it. Both dtypes are registered with CTest
-(`model_resnet18`, `model_resnet18_f16`).
+full-precision reference. It also swaps in a wider default tolerance
+(ResNet-18 `atol 1.5e-1 / rtol 3e-2`, MobileNetV2 `atol 5e-1 / rtol 5e-2`),
+because f16 rounds at every layer and the stack accumulates it — pass
+`--atol/--rtol` to tighten or loosen it. Both dtypes are registered with CTest
+(`model_resnet18`, `model_resnet18_f16`, and the `model_mobilenetv2*` pair).
 
-After the checkpoint table each runner prints a profile of the timed pass
-(`common/model_prof.hpp`): wall clock **per layer** (the checkpoint names, so a
-slow one is named the way a failure would be) and **per operator**, with the
-convolution rows split by route (`conv2d/wino` vs `conv2d/im2col`) so the two
-can be priced against each other. Both tables are off during the untimed
-warm-up, and the layer table's `(other)` row is what the layers do not
-explain — the per-checkpoint comparison and the frees.
+The untimed verification pass prints the per-checkpoint rows. The timed pass
+then prints `forward: ... ms` and a profile (`common/model_prof.hpp`): wall clock
+**per layer** (the checkpoint names, so a slow one is named the way a failure
+would be) and **per operator**, with the convolution rows split by route
+(`conv2d/wino` vs `conv2d/im2col`) so the two can be priced against each other.
+Both tables are off during the untimed warm-up, and the layer table's
+`(other)` row is what the layers do not explain — the per-checkpoint comparison
+and the frees. The final summary line closes the report.
 
 ## What is compared
 
 | model | checkpoints |
 | --- | --- |
-| ResNet-18 | `conv1`, `bn1`, `relu`, `maxpool`, `layer{1..4}.{0,1}`, `avgpool`, `logits` |
+| ResNet-18 | `relu` (`conv1`+`bn1`+`relu` folded into one layer `conv1_bn1_relu`), `maxpool`, `layer{1..4}.{0,1}`, `avgpool`, `logits` (the exporter also records `conv1`/`bn1` for an unfused graph) |
 | MobileNetV2 | `features.0`, `features.1`..`features.17` (one per inverted-residual block), `features.18`, `logits` |
 
 The tolerance is the usual scaled one, element by element:
@@ -120,11 +126,12 @@ BatchNorm statistics are folded from the exported `running_mean` /
 ## The LLM demo (`tests/models/llm/`)
 
 The one runner here that is not a torchvision replay. `qwen2_model.cpp` builds
-a Qwen2/Qwen2.5 decoder out of the operator set — q4_1 projections and
-embedding, a dense q8 KV cache, f32 or f16 activations — from fake weights, so
-it needs no exported artifact. `--selftest` replays the prompt one token at a
-time and compares that against the prefill, which is what CTest runs as
-`llm_qwen2_selftest`; `--bench` measures prefill at 64..512 rows and one
+a Qwen2/Qwen2.5 decoder out of the operator set — q4_1 projections and a
+q4_1 embedding table (rows decoded by the demo), a dense q8 KV cache, f32 or
+f16 activations — from fake weights, so it needs no exported artifact.
+Attention goes through `causal_attention`. `--selftest` replays the prompt one
+token at a time and compares that against the prefill, which is what CTest runs
+as `llm_qwen2_selftest`; `--bench` measures prefill at 64..512 rows and one
 decoded token, and `--backend cuda` runs the same graph on the device (f16
 only, the q4_1 route there is w4a16).
 

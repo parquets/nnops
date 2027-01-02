@@ -1,269 +1,89 @@
 ---
 name: operators
-description: "List of implemented operators with their attributes, input/output specs, and implementation patterns"
+description: "Implemented operators, their attributes, shapes, and implementation patterns"
 metadata:
   node_type: memory
   type: project
   originSessionId: 2c7fb42c-b26c-4d7e-a6dd-2de30d713ad8
-  modified: 2026-07-25T02:45:03.094Z
+  modified: 2027-01-02T00:00:00.000Z
 ---
 
 # Implemented Operators
 
-All operators are free functions: `<op>(attrs, out, ins..., ctx)`, `<op>_output_desc(...)`, and for the weight operators the two-step `<op>_prepack_weight_desc` / `<op>_prepack_weight`. There is no operator class.
-Reference project patterns from onnxruntime (OpKernel + attributes struct), ComputeLibrary (IOperator + kernel dispatch), and TensorRT (plugin capability interfaces).
+All operators are free functions: `<op>(attrs, out, ins..., ctx)`, `<op>_output_desc(...)`, optional `<op>_prepack_weight_desc` / `<op>_prepack_weight`, and named-input ops also provide `<op>_descs(inputs)`. There is no operator class. Every operator returns `Status`. Full API reference for conv/GEMM/attention: `docs/README.md`.
+
+Spatial activations are channel-last only (`NHWC` / `NDHWC`); `Dense` is row-major for flat ops, GEMM operands, scratch and artifacts. `ComputeContext::backend` selects CPU/CUDA/Vulkan/Metal/Hexagon.
 
 ## Epilogue (Core Type)
 
-- **File:** `include/nnops/core/epilogue.hpp`
-- **Purpose:** Post-processing applied during output write-back, enabling operator fusion without a separate kernel launch. Intentionally separate from [[#Activation]] — keeps the standalone Activation operator clean (no None sentinel) and allows future non-activation types (quantize/dequantize).
-- **Types:** `EpilogueActivateType` enum — None, Relu, Gelu, Sigmoid, Tanh, LeakyRelu, Silu, HardSwish, Elu
-- **Struct:** `Epilogue` — `type` (default None=identity), `alpha` (LeakyRelu/Elu), `beta` (HardSwish), plus per-channel quantization fields (`quant_scales`, `quant_zero_points`, `quant_param_count`, `quant_axis` — reserved for future Dequantize/Requantize)
-- **API:** Two `apply_epilogue()` overloads — scalar `apply_epilogue(ep, x)` for activation types, and channel-aware `apply_epilogue(ep, x, channel)` for future per-channel quantization (activation types delegate to scalar overload)
-- **Users:** Conv2D, Conv3D, MatMul, Linear — each holds `Epilogue epilogue{};` in their attributes and applies it at the output write-back site
-- **Added:** 2026-07-21
+- **File:** `include/nnops/core/epilogue.hpp` (+ `src/backend/cpu/simd_kernel/simd_epilogue.hpp`, `src/backend/cuda/matmul/matmul_epilogue.cuh`, `src/backend/cuda/qdq_stage.hpp`)
+- **Types:** `EpilogueActivateType` — None, Relu, Gelu (tanh), Sigmoid, Tanh, LeakyRelu, Silu, HardSwish, Elu, Relu6, GeluExact
+- **Struct `Epilogue`:** `type`, `alpha` (LeakyRelu/Elu), `beta` (HardSwish), `min_clip`/`max_clip`, Q→DQ fold (`qdq_scale > 0`, `qdq_zero_point`, `qdq_min`, `qdq_max`), quantization stage (`quant` = None/Requantize/Dequantize + per-row `quant_scales`/`quant_zero_points`/`quant_param_count`)
+- **Order:** `quantize(activate(clamp(qdq(x), min_clip, max_clip)))`; clamp bounds apply to every operator (a pure Clip is `Epilogue{min_clip, max_clip}`)
+- **Users:** Conv1D/2D/3D, depthwise, transpose convs, MatMul, Linear, MoE, Norm (all types), DeformableConv2D — applied during write-back
+- **Residual order:** `add_to` adds after the epilogue; `add_to + residual_pre_activation` folds the old output into the sum before clip/activation
+- **Q→DQ fold:** `qdq_*` runs before the clip/activation; CPU attaches it to every epilogue route (fp and quantized) and CUDA applies the same stage via `qdq_stage.hpp`
 
-## Conv2D
+## Convolution family
 
-- **Files:** `include/nnops/ops/conv2d.hpp`, `src/ops/conv2d.cpp`, `src/backend/cpu/reference/conv2d_ref.cpp`
-- **Attributes:** `Conv2DAttributes` — kernel_size[2], stride[2], dilation[2], padding[2], groups, auto_pad, epilogue
-- **Input:** `[N, IC, IH, IW]`, weight `[OC, IC/G, KH, KW]`, optional bias `[OC]`
-- **Output:** `[N, OC, OH, OW]`
-- **CPU Reference:** 7-level nested loop, per-sample parallel via `parallel_for`; output write: `apply_epilogue(attrs.epilogue, sum, oc_global)`
+- **Conv2D:** `include/nnops/ops/conv2d.hpp`, `src/ops/conv2d.cpp`, CPU `src/backend/cpu/conv/conv2d_{implicit_gemm,winograd}.cpp` (+ `_i8` twins), CUDA `src/backend/cuda/conv/conv2d.cu` (+ `conv2d_i8.cu`). Input `[N, IH, IW, IC]`, weight HWIO `[KH, KW, IC/G, OC]` (prepack also accepts OIHW), bias `[OC]`, output `[N, OH, OW, OC]`. Routes: `ImplicitGemm` (CPU/CUDA), `Winograd` F(2,3)/F(4,3) k3s1 any dilation, CPU-only, needs prepacked U; `Depthwise` (groups == OC == IC/G == 1). Attributes: kernel/stride/dilation/padding, padding_begin/end, groups, auto_pad, epilogue, add_to, residual_pre_activation, algorithm, winograd_order, winograd_dynamic_quant, output_dtype, act_quant_dtype. Quantized route: s8 weight PerChannel × u8/s8/f16/f32 activation PerTensor → fp or s8/u8.
+- **Conv1D:** `conv1d.hpp` / `src/ops/conv1d.cpp` / `src/backend/cpu/conv/conv1d.cpp` / `src/backend/cuda/conv/conv1d.cu`. `[N, L, IC]` × `[K, IC/G, OC]` → `[N, OL, OC]`; lifted onto Conv2D with `{1, K}`. No Winograd, no prepack, no `residual_pre_activation`.
+- **Conv3D:** `conv3d.hpp` / `src/ops/conv3d.cpp` / CPU `conv3d_implicit_gemm.cpp` (+ `_i8`) / CUDA `conv3d.cu`. NDHWC `[N, ID, IH, IW, IC]`, weight DHWIO `[KD, KH, KW, IC/G, OC]`; routes ImplicitGemm / Depthwise; prepack CPU-only (`PackedDHWIO`, `PackedDHWIOSme`); quantized `add_to` refused; no `residual_pre_activation`.
+- **DepthwiseConv:** `depthwise_conv.hpp` / `src/ops/depthwise_conv.cpp` / CPU `conv/depthwise_conv.cpp` (+ `_i8`) / CUDA `depthwise_conv.cu` (+ `_i8`). Rank 4 (2D) or 5 (3D), weight HWCM `[KH][KW][C]` / `[KD][KH][KW][C]`, bias `[C]`; fp + quantized s8/u8 pairs; `residual_pre_activation` on CPU routes and CUDA fp; CUDA int8 refuses add_to.
+- **TransposeConv2D:** `transpose_conv2d.hpp` / `src/ops/transpose_conv2d.cpp` / CPU `conv/transpose_conv2d.cpp` (+ `_i8`) / CUDA `transpose_conv2d.cu`. Weight `[IC, OC/G, KH, KW]`, symmetric pad only; routes ColGemm / Depthwise (fp only); quantized route refuses add_to.
+- **TransposeConv3D:** `transpose_conv3d.hpp` / `src/ops/transpose_conv3d.cpp` / CPU `conv/transpose_conv3d.cpp` / CUDA `conv/transpose_conv3d.cu` (+ `depthwise_transpose_conv3d.cu`). Weight `[IC, OC/G, KD, KH, KW]`, NDHWC, f32/f16 only, add_to + residual_pre_activation.
+- **DepthwiseTransposeConv2D:** `depthwise_transpose_conv.hpp` / `src/ops/depthwise_transpose_conv.cpp` / CPU `conv/depthwise_transpose_conv.cpp` (+ `_i8`) / CUDA `depthwise_transpose_conv.cu`. Weight HWCM `[KH][KW][C]` or fp `[C,1,KH,KW]`; fp + s8 quantized; quantized refuses add_to.
+- **DeformableConv2D:** `deformable_conv2d.hpp`; NHWC, offset/mask inputs (DCN v1/v2), epilogue/add_to/residual_pre_activation, prepacked per-group filter (`PackedDeformHWIO`); f32/f16 only (no quantized route), CPU + CUDA.
 
-## Conv3D
+## GEMM / Linear / MoE
 
-- **Files:** `include/nnops/ops/conv3d.hpp`, `src/ops/conv3d.cpp`, `src/backend/cpu/reference/conv3d_ref.cpp`
-- **Attributes:** `Conv3DAttributes` — kernel_size[3], stride[3], dilation[3], padding[3], groups, auto_pad, epilogue
-- **Input:** `[N, IC, ID, IH, IW]`, weight `[OC, IC/G, KD, KH, KW]`, optional bias `[OC]`
-- **Output:** `[N, OC, OD, OH, OW]` (channel-first 3D layout)
-- **CPU Reference:** 9-level nested loop, per-sample parallel via `parallel_for`; output write: `apply_epilogue(attrs.epilogue, sum, oc_global)`
-- **Added:** 2026-07-21
-- **Note:** Same Impl/Pimpl pattern as Conv2D. Follows the 2D→3D upgrade pattern established by [[#Pooling]].
+- **MatMul:** `matmul.hpp`; N-D batched (NumPy broadcast), `alpha`/`beta`/`residual_pre_activation`/`output_dtype`/`act_quant_dtype`/`epilogue`. Routes: f32/f16 (plus q4_0/q4_1/q8_0 block weights), bf16 (aarch64, CUDA), s8/u8 × s8 integer, fp-with-QuantParams × s8, CUDA w4a16 (f16/bf16 × q4_0/q4_1/q8_0). Prepacks: CPU segmented f32/f16/s8 + q4_0/q4_1 compact decode blob (transpose_b, N%8==0, K%32==0), SME `PackedBSme`; CUDA s8 → `PackedBCudaQuant`.
+- **Linear:** `linear.hpp`; `X × Wᵀ + bias`, weight `[N, K]`, supports epilogue/add_to/residual_pre_activation, gated SwiGLU/GeGLU form (`gated`, `gate_activation`, `gate_alpha`, `gate_beta`, `gate_limit`) for dense fp or block-packed q4_0/q4_1 (f16; CUDA also q8_0). Prepacks mirror MatMul with transpose_b fixed. CPU `src/backend/cpu/matmul/linear.cpp`, CUDA `matmul/linear.cu`.
+- **MoE:** `moe.hpp`; routed FFN on the same GEMMs, dense fp experts and block-packed q4_1/Q4_0/Q4_1/Q8_0 (w4a16) on the CPU/CUDA routes; `moe_descs`.
+- **QuantizeLinear / DequantizeLinear:** `quant_linear.hpp`; granularity from scale shape + `axis` (PerTensor/PerToken/PerChannel), flat compact rows only; CPU + CUDA.
 
-## DepthwiseConv2D
+## Attention family
 
-- **Files:** `include/nnops/ops/depthwise_conv2d.hpp`, `src/ops/depthwise_conv2d.cpp`, `src/backend/cpu/depthwise_conv2d.cpp`, `src/backend/cpu/reference/depthwise_conv2d_ref.cpp`, `src/backend/cuda/depthwise_conv2d.cu`
-- **Attributes:** `DepthwiseConv2DAttributes` — kernel_size[2], stride[2], dilation[2], padding[2], epilogue, add_to
-- **Input:** `[N, C, IH, IW]`, weight `[C, 1, KH, KW]`, optional bias `[C]`
-- **Output:** `[N, C, OH, OW]` (channel-first layout)
-- **Formula:** Per-channel convolution — each input channel is convolved with its own independent KH×KW weight. No cross-channel mixing.
-- **CPU SIMD Kernel** (`src/backend/cpu/depthwise_conv2d.cpp`): Height-4 blocking (process 4 output rows simultaneously to reuse kernel weights), width SIMD via `simd_lane_for<T>` (8 lanes), region splitting (pad regions → scalar, interior → SIMD), kernel weight pre-load into registers, N×C parallel via `ctx.cpu.run`. Falls back to reference when SIMD unavailable.
-- **Data types:** f32 and f16 (templated `depthwise_conv2d_impl<T>`, dtype dispatch at entry)
-- **CUDA Kernel** ([depthwise_conv2d.cu](src/backend/cuda/depthwise_conv2d.cu)): Grid = N×C blocks, one per (sample, channel). Epilogue fusion via `device_apply_epilogue()` supporting all 8 activation types. Handles stride, dilation, padding. Optional bias. Supports add_to.
-- **Design reference:** nn_compute depthwise_conv (h4 blocking + w8 SIMD), onnxruntime MLAS sconv_nchw_depthwise (3×3 kernel specialization), ARM ComputeLibrary NEDepthwiseConvolutionLayer (stride/dilation handling)
-- **Added:** 2026-07-20 (CPU reference), 2026-07-23 (CPU SIMD + CUDA)
+- **Attention / CausalAttention:** `attention.hpp`, `attention_common.hpp`; `AttentionHeadLayout::{Auto, BSHD}` (rank-4 Auto = BHSD); named inputs via `attention_descs`/`causal_attention_descs`. Explicit form: query/key/value, attention_bias, key_padding_mask, head_sink, cu_seqlens, output_gate, fused_qkv, quantize_kv. Cache form: k_cache/v_cache `[B,H_kv,Skv,D]` BNSH, kv_seqlens, position_ids, k/v_scale, head_sink, output_gate; attributes softcap, local_window_size, sink_tokens, quantize_query, quantize_pv. CPU: `src/backend/cpu/attention/`; CUDA: `src/backend/cuda/attention/attention.cu`.
+- **MultiLatentAttention:** `multi_latent_attention.hpp`; absorbed (2 inputs) and un-absorbed (3 inputs) forms, chunked past_key/past_value, causal/position_offset/seqlens_k/position_ids/cu_seqlens.
+- **LinearAttention:** `linear_attention.hpp`; gated delta recurrence, state `[B,H_v,Dk,Dv]`, inputs query/key/value/gate/conv_weight/beta; attributes head_dim/num_heads/num_kv_heads/scale/conv_kernel_size; CPU `src/backend/cpu/attention/linear_attention.cpp`; CUDA direct + chunked-WY (`linear_attention.cu`, `linear_attention_wy.cu`).
+- **RoPE:** `rope.hpp`; fused Q/K RMSNorm (`scale`/`bias`), precomputed cos/sin tables, partial rotary, mRoPE, `active_rotary_pairs`, `inv_freq_factors`, `bshd`, scaling None/Linear/Dynamic/YaRN/Llama3, position_ids/position_offset, in-place on CPU only.
+- **Softmax:** `softmax.hpp`; axis/log_softmax/temperature; Dense + channel-last; f32/f16 (+bf16 where carried); in-place on CPU only.
 
-## Eltwise
+## Recurrent family
 
-- **Files:** `include/nnops/ops/eltwise.hpp`, `src/ops/eltwise.cpp`, `src/backend/cpu/eltwise.cpp`, `src/backend/cpu/reference/eltwise_ref.cpp`, `src/backend/cuda/eltwise.cu`
-- **Types:** Add, Sub, Mul, Div
-- **Attributes:** `EltwiseAttributes` — type, add_to
-- **Input (2):** A `[*]`, B `[*]` (same shape and dtype)
-- **Output:** C `[*]` (same shape and dtype)
-- **Formula:** `C[i] = A[i] op B[i]` for op ∈ {+, −, ×, ÷}
-- **SIMD Kernel** (`src/backend/cpu/eltwise.cpp`): Row-by-row pitch-aware processing with `simd_lane_for<T>` (8) wide SIMD + scalar tail. Uses generic API (`v_load`/`v_store`/`s_load`/`s_store`) to support both float and half in one code path. All 4 operations vectorized. Branch on op type hoisted outside row loop; add_to checked inside loop body.
-- **Data types:** f32 and f16 (templated `eltwise_impl<T>`, dtype dispatch at entry)
-- **CUDA Kernel** ([eltwise.cu](src/backend/cuda/eltwise.cu)): Flat grid-stride loop, single kernel with `switch` on `EltwiseType` containing the inner loop for each operation. Supports add_to.
-- **Added:** 2026-07-24
+- **RNN / LSTM / GRU:** `rnn.hpp`, `lstm.hpp`, `gru.hpp` (shared `recurrent.hpp`); one driver, caller-side prepacked weight blob (`PackedRecurrent`), gate-interleaved epilogue, fp + W8A8 int8; CPU `src/backend/cpu/rnn/`, CUDA `src/backend/cuda/rnn/recurrent.cu`.
 
-## Unary
+## Norm
 
-- **Files:** `include/nnops/ops/unary.hpp`, `src/ops/unary.cpp`, `src/backend/cpu/unary.cpp`, `src/backend/cpu/reference/unary_ref.cpp`, `src/backend/cuda/unary.cu`
-- **Types:** Exp, Log, Sin, Cos, Tan, Tanh, Abs, Neg, Sqrt
-- **Attributes:** `UnaryAttributes` — type (default: Exp), add_to
-- **Input (1):** X `[*]` (any shape)
-- **Output:** Y `[*]` (same shape and dtype)
-- **Formula:** `Y[i] = op(X[i])` for op ∈ {exp, ln, sin, cos, tan, tanh, abs, −, sqrt}
-- **SIMD Kernel** (`src/backend/cpu/unary.cpp`): Row-by-row pitch-aware processing with `simd_lane_for<T>` (8) wide SIMD + scalar tail. Uses generic API (`v_load`/`v_store`/`s_load`/`s_store`) to support both float and half. All 9 operations vectorized — transcendental ops (exp/log/sin/cos/tan/tanh) use SIMD intrinsics; algebraic ops (abs/neg/sqrt) use direct SIMD instructions. Branch on op type hoisted outside row loop; add_to checked inside loop body.
-- **Data types:** f32 and f16 (templated `unary_impl<T>`, dtype dispatch at entry)
-- **CUDA Kernel** ([unary.cu](src/backend/cuda/unary.cu)): Device function pointer dispatch via `get_unary_fn(UnaryType)` — returns `float (*)(float)` for each operation. Two launch strategies: `unary_flat_kernel` (grid-stride loop for rank ≤ 1) and `unary_kernel` (row-by-row pitch-aware for rank ≥ 2). Supports add_to.
-- **Added:** 2026-07-24 (CPU SIMD + CUDA); 2026-07-20 (CPU reference)
+- **Norm:** `norm.hpp`; one `NormAttributes` + `norm()` with `NormType::{BatchNorm, LayerNorm, RMSNorm, GroupNorm, InstanceNorm, L2Norm}`; named inputs via `norm_descs`. AdaLN / AdaLN-Zero / FiLM modulation, `add_residual`, RMSNormGated (`gate_activation`), `one_plus_weight`, full epilogue incl. quant stage. Quantized input: CPU, LayerNorm/RMSNorm/L2Norm axis == rank-1 only. CPU `src/backend/cpu/norm.cpp` (+ `simd_kernel/simd_norm.hpp`), CUDA `src/backend/cuda/norm.cu`.
 
-## Activation
-- **Types:** Relu, LeakyRelu, Sigmoid, Tanh, Gelu, Silu, HardSwish, Elu
-- **Attributes:** `ActivationAttributes` — type, alpha, beta
-- **Data types:** f32 (v_f32x8) and f16 (v_f16x8) via single templated implementation `activation_impl<T>`
-- **SIMD Kernel** (`src/backend/cpu/activation.cpp`): row-by-row pitch-aware processing with `simd_lane_for<T>` (8) wide SIMD + scalar tail. Uses generic API (`v_load`/`v_store`/`v_set1`/`s_load`/`s_store`) to support both float and half in one code path. All 8 activation types vectorized.
-- **Design Decisions:**
-  1. 无需 blend/select — 所有条件分支通过 v_max/v_min 分解消除：LeakyRelu = `max(x,0) + α*min(x,0)`，ELU = `max(x,0) + α*(exp(min(x,0))-1)`，Relu = `max(x,0)`
-  2. `simd_lane_for<T>` (f32→8, f16→8) — SIMD width selected at compile time by data type, all SIMD backends support lane=8
-  3. Row-by-row processing via `row_stride_elems()` respects pitch padding — no contiguous-tensor assumption
-  4. add_to 支持：load + accumulate + store 替代 plain store
-- **Dispatch:** `Backend::CPU` → `activation_cpu` → `activation_impl<float>` / `activation_impl<half>`（SIMD 优化），reference 保留用于正确性基线
-- **Note:** Standalone operator — distinct from [[#Epilogue (Core Type)]] which fuses activation into Conv/MatMul output write-back.
-- **Updated:** 2026-07-22 — templated for f16 support, pitch-aware rows, `simd_lane_for<T>`
+## Element-wise / selection / movement / reduction / detection
 
-## Pooling
-
-- **Files:** `include/nnops/ops/pooling.hpp`, `src/ops/pooling.cpp`, `src/backend/cpu/reference/pooling_ref.cpp`, `src/backend/cuda/pooling.cu`
-- **Types:** Max, Average, AverageExcludePad, Lp
-- **Attributes:** `PoolingAttributes` — `std::array<int64_t, 3>` for kernel/stride/padding/dilation (layout: `[KD, KH, KW]`)
-- **Input:** 2D `[N, C, IH, IW]` or 3D `[N, C, ID, IH, IW]`
-- **Note:** Upgraded from 2D-only to 2D/3D on 2026-07-20. Spatial rank auto-detected from input tensor rank (4→2D, 5→3D).
-
-## Linear
-
-- **Files:** `include/nnops/ops/linear.hpp`, `src/ops/linear.cpp`, `src/backend/cpu/reference/linear_ref.cpp`
-- **Attributes:** `LinearAttributes` — epilogue (added 2026-07-21; previously Linear had no attributes struct)
-- **Formula:** `output = input × weight^T + bias`
-- **Shapes:** input `[M, K]`, weight `[N, K]`, bias `[N]`, output `[M, N]`
-- **CPU Reference:** Triple-nested GEMM, per-row parallel; output write: `apply_epilogue(attrs.epilogue, sum, n)`
-- **Call:** `linear(attrs, out, input, weight, bias, ctx)`; bias may be an empty view.
-
-## MatMul
-
-- **Files:** `include/nnops/ops/matmul.hpp`, `src/ops/matmul.cpp`, `src/backend/cpu/reference/matmul_ref.cpp`
-- **Attributes:** `MatMulAttributes` — transpose_a, transpose_b, epilogue
-- **CPU Reference:** Triple-nested GEMM with transpose handling, per-row parallel; output write: `apply_epilogue(attrs.epilogue, sum, n)`
-
-## Attention
-
-- **Files:** `include/nnops/ops/attention.hpp`, `src/ops/attention.cpp`, `src/backend/cpu/reference/attention_ref.cpp`
-- **Attributes:** `AttentionAttributes` — num_heads, scale (0=auto `1/sqrt(d)`), use_causal_mask
-- **Input:** Q/K/V — merged `[B, S, H*D]` or explicit `[B, H, S, D]`, optional mask
-- **CPU Reference:** Per-head parallel → QK^T → scale → mask → softmax → weighted V sum
-- **Added:** 2026-07-20
-
-## BatchNorm
-
-- **Files:** `include/nnops/ops/batch_norm.hpp`, `src/ops/batch_norm.cpp`, `src/backend/cpu/batch_norm.cpp`, `src/backend/cpu/reference/batch_norm_ref.cpp`, `src/backend/cuda/batch_norm.cu`
-- **Attributes:** `BatchNormAttributes` — epsilon (1e-5), spatial (true=per-channel shape [C], false=per-element), add_to
-- **Input (5):** X `[N, C, D1...]`, scale `[C]`, bias `[C]`, mean `[C]`, var `[C]`
-- **Output:** Y `[N, C, D1...]`
-- **Formula (fused):** `y = x * (inv_std * scale) + (bias - mean * inv_std * scale)`
-- **SIMD Kernel** (`src/backend/cpu/batch_norm.cpp`): Templated `batch_norm_impl<T>` using generic SIMD API (`v_load`/`v_store`/`v_set1`/`s_load`/`s_store`). Two-code paths: spatial mode (row-by-row SIMD over spatial dims) and non-spatial mode (flat vectorized). Pitch-aware via `row_stride_elems()` / `stride_elems()`.
-- **Data types:** f32 and f16 via dtype dispatch at entry point
-- **Updated:** 2026-07-22 — templated for fp16 support with generic SIMD API, pitch-aware strides
-
-## LayerNorm
-
-- **Files:** `include/nnops/ops/layer_norm.hpp`, `src/ops/layer_norm.cpp`, `src/backend/cpu/layer_norm.cpp`, `src/backend/cpu/reference/layer_norm_ref.cpp`, `src/backend/cuda/layer_norm.cu`
-- **Attributes:** `LayerNormAttributes` — axis (-1), epsilon (1e-5), add_to
-- **Input (2-3):** X `[*]`, scale `[norm_shape]`, optional bias `[norm_shape]`
-- **Output:** Y `[*]`
-- **Formula:** `y = (x - mean) / sqrt(var + epsilon) * scale + bias`
-- **Algorithm:** Two-pass SIMD: Pass 1 — SIMD reduction (sum, sum_sq) using typed SIMD API, then scalar tail uses Welford's online algorithm for numerical stability, merged via parallel Welford formula (Chan et al.); Pass 2 — normalize with scale/bias using typed SIMD + scalar tail. Fast path for contiguous tail (axis == rank-1, the 99% LLM case); general axis falls back to full Welford scalar pass with pre-computed inner offsets.
-- **SIMD Kernel** (`src/backend/cpu/layer_norm.cpp`): Templated `layer_norm_impl<T>`, dtype dispatch at entry. Both passes use the generic typed API. Parallel dispatch over num_rows via `ctx.cpu.run`. Pitch-aware via `row_stride_elems()` / `stride_elems()`.
-- **Data types:** f32 and f16
-- **Reference:** onnxruntime `MlasLayerNormF32` / `ComputeJobGenericShared`
-- **Added:** 2026-07-22
-
-## RMSNorm
-
-- **Files:** `include/nnops/ops/rms_norm.hpp`, `src/ops/rms_norm.cpp`, `src/backend/cpu/rms_norm.cpp`, `src/backend/cpu/reference/rms_norm_ref.cpp`, `src/backend/cuda/rms_norm.cu`
-- **Attributes:** `RMSNormAttributes` — axis (-1), epsilon (1e-5), add_to
-- **Input (2):** X `[*]`, scale `[norm_shape]`
-- **Output:** Y `[*]`
-- **Formula:** `rms = sqrt(mean(x^2) + epsilon)`, `y = x / rms * scale`
-- **Note:** Unlike LayerNorm, no mean subtraction and no bias.
-- **Algorithm:** Two-pass SIMD (same pattern as LayerNorm): Pass 1 — SIMD reduction of sum_sq; Pass 2 — apply `x * inv_rms * scale`. Fast path for axis == rank-1, general scalar fallback for other axes.
-- **SIMD Kernel** (`src/backend/cpu/rms_norm.cpp`): Templated `rms_norm_impl<T>`, dtype dispatch. Same SIMD patterns as LayerNorm.
-- **Data types:** f32 and f16
-- **Reference:** onnxruntime `ComputeJob` with `simplified=true`
-- **Added:** 2026-07-22
-
-## Softmax
-
-- **Files:** `include/nnops/ops/softmax.hpp`, `src/ops/softmax.cpp`, `src/backend/cpu/softmax.cpp`, `src/backend/cpu/reference/softmax_ref.cpp`, `src/backend/cuda/softmax.cu`
-- **Attributes:** `SoftmaxAttributes` — axis (-1), log_softmax (false)
-- **Input (1):** X `[*]` (any rank >= 1)
-- **Output:** Y `[*]` (same shape as input)
-- **Formula:** `softmax(x_i) = exp(x_i - max) / sum(exp(x_j - max))`, `log_softmax(x_i) = (x_i - max) - log(sum(exp(x_j - max)))`
-- **Algorithm (per row, mirrors onnxruntime):** Three-stage pipeline — (1) ReduceMax: SIMD `v_max` reduction + scalar tail → max_val; (2) ComputeSumExp: SIMD `v_exp` on `(x - max)` + reduce sum, with exp values stored to output for reuse (avoids recomputing exp in normalization pass); (3) Normalize: softmax = exp/sum via SIMD multiply, or log_softmax = `(x - max) - log(sum)`. Fast path for axis == rank-1 (contiguous last dim, the 99% LLM attention case); general axis falls back to scalar path with pre-computed inner offsets.
-- **SIMD Kernel** (`src/backend/cpu/softmax.cpp`): Templated `softmax_impl<T>`, dtype dispatch at entry. All three passes use the generic typed API (`v_load`/`v_store`/`v_max`/`v_exp`/`v_add`/`v_mul`/`v_set1`/`v_reduce_sum`/`s_load`/`s_store`). `reduce_max_vec` helper reduces SIMD max vector to scalar via temp store+scan (the SIMD layer has `v_reduce_sum` but no `v_reduce_max`). Parallel dispatch over num_rows via `ctx.cpu.run`. Pitch-aware via `row_stride_elems()` / `stride_elems()`.
-- **Data types:** f32 and f16
-- **Reference:** onnxruntime `MlasComputeSoftmax` / `MlasReduceMaximumF32Kernel` / `MlasComputeSumExpF32Kernel` / `MlasComputeSoftmaxOutputF32Kernel`
-- **Added:** 2026-07-22
-
-## CumSum
-
-- **Files:** `include/nnops/ops/cumsum.hpp`, `src/ops/cumsum.cpp`, `src/backend/cpu/reference/cumsum_ref.cpp`, `src/backend/cuda/cumsum.cu`
-- **Attributes:** `CumSumAttributes` — exclusive (false), reverse (false), axis (0)
-- **Input (1):** X `[*]` (any rank >= 1)
-- **Output:** Y `[*]` (same shape as input)
-- **Formula:** Inclusive: `output[i] = sum(input[0..i])`, Exclusive: `output[0] = 0, output[i] = sum(input[0..i-1])`. Reverse: sum from last element backward.
-- **Algorithm:** Tensor decomposed along axis into upper/lower dim groups. Each independent scan vector runs sequentially along axis. CPU reference uses `ctx.cpu.run` over upper slices. CUDA kernel uses one block per upper slice, one thread per lower-dim position, sequential scan per thread.
-- **Data types:** f32 and f16 (CPU reference f32 only; CUDA supports both)
-- **add_to:** Removed 2026-07-25 — this operator no longer supports output accumulation.
-- **Added:** 2026-07-20 (CPU reference), 2026-07-23 (CUDA)
-
-## Reduce
-
-- **Files:** `include/nnops/ops/reduce.hpp`, `src/ops/reduce.cpp`, `src/backend/cpu/reduce.cpp`, `src/backend/cpu/reference/reduce_ref.cpp`, `src/backend/cuda/reduce.cu`
-- **Types:** Sum, Min, Max, Mean
-- **Attributes:** `ReduceAttributes` — type (default: Sum), axis (int64_t, default: 0, negative wraps from end), keepdims (false)
-- **Input (1):** X `[*]` (any rank >= 1)
-- **Output:** Y `[*]` (axis collapsed, or size-1 if keepdims)
-- **Formula:** Sum=Σx, Mean=Σx/N, Max=max(x), Min=min(x) over specified axis
-- **Single-axis only.** No multi-axis or reduce-all support (2026-07-25 simplification).
-- **CPU SIMD** (`src/backend/cpu/reduce.cpp`): Fast path for contiguous tail (axis == rank-1). Sum/Mean via `v_reduce_sum`; Max/Min via `v_max`/`v_min` + store-scan. Non-contiguous axis → reference. Templated for f32/f16.
-- **CPU Reference** (`src/backend/cpu/reference/reduce_ref.cpp`): Outer/inner loop decomposition with axis stride. Handles any single axis including non-contiguous.
-- **CUDA** ([reduce.cu](src/backend/cuda/reduce.cu)): Single-axis, two-kernel pattern (fast contiguous + general with pre-computed offsets). Reuses `block_reduce_sum`/`block_reduce_max` plus `block_reduce_min` in [cuda_common.cuh](src/backend/cuda/cuda_common.cuh). Shared memory: block_size × sizeof(float). Mean = sum/N computed once per block.
-- **Data types:** f32 and f16 (SIMD + CUDA); f32 only (reference)
-- **Added:** 2026-07-25
+- **Eltwise:** `eltwise.hpp`; Add, Sub, Mul, Div, Min, Max, Pow plus graph-support ops (Atan2, Fmod, LogAddExp, ...), NumPy broadcast, add_to.
+- **Unary:** `unary.hpp`; Exp, Log, Sin, Cos, Tan, Tanh, Abs, Neg, Sqrt, Erf, Round, Ceil, Floor, Recip, Sign plus graph-support ops (Exp2, Log2, Log10, Asin/Acos/Atan, Sinh/Cosh/Asinh/Acosh/Atanh, Erfc, Square, ...); add_to.
+- **Activation:** `activation.hpp`; Relu, LeakyRelu, Sigmoid, Tanh, Gelu, Silu, HardSwish, Elu plus graph-support ops (PRelu, HardSigmoid, Softplus, Selu, Mish, GeluExact, QuickGelu, CELU, Shrink, Threshold, BNLL); add_to.
+- **Clamp, Cast, CumSum, Reduce, ArgMinMax, TopK, Where, Compare/Logical:** `clamp.hpp`, `cast.hpp`, `cumsum.hpp` (exclusive/reverse/axis), `reduce.hpp` (Sum/Min/Max/Mean + graph-support Prod/L1/L2/SumSq/LogSum/LogSumExp, single axis), `argminmax.hpp`, `topk.hpp`, `where.hpp`, `compare.hpp`.
+- **Indexing/movement:** `gather.hpp` (gather/gather_elements/gather_nd), `scatter.hpp` (scatter_elements/scatter_nd), `pad.hpp`, `split.hpp`, `tile.hpp`, `concat.hpp`, `channel_shuffle.hpp`, `permute.hpp`, `flatten.hpp`, `slice.hpp`, `pixel_shuffle.hpp`, `embed.hpp` (f32/f16/s8/u8 + block q4_0/q4_1/q8_0 tables).
+- **Spatial front-end:** `resize.hpp` (NHWC; Nearest/Linear 2D/3D, Cubic 2D bicubic, f32/f16 and bf16 where carried), `grid_sample.hpp`, `roi_align.hpp`, `non_max_suppression.hpp` (greedy IoU + fused TopK; CPU packed-key lazy max-heap), `pooling.hpp` / `pool1d.hpp` (Max, Average; `exclude_pad`, `ceil_mode`, `global` and adaptive `output_size`; 2D/3D; add_to).
+- **Preprocess:** `image_preprocess.hpp` (raw RGB8/RGBA8/GRAY8/GRAY_ALPHA8/NV12/YUV420P → patch tensor or 1-4 channel NCHW/NHWC tensor, f32/f16; CPU + CUDA), `audio_preprocess.hpp` (`audio_resample` PCM f32/f16/s16/s32 → mono f32; `audio_log_mel` f32 → [1, mel, frames], f32/f16; CPU + CUDA).
 
 ## Operator Implementation Pattern
 
-Every operator follows this recipe:
+1. **Header** (`include/nnops/ops/<name>.hpp`): attributes struct + free functions: `<op>_output_desc()`, `<op>()`, optional prepack pair / `_descs`.
+2. **Entry** (`src/ops/<name>.cpp`): `<op>()` runs `detail::check_views` (counts, non-empty, per-backend bf16 gate) + validate lambda, backend capability checks, then `switch(ctx.backend)`.
+3. **Kernels:** `src/backend/cpu/...` and `src/backend/cuda/...`.
+4. **Reference** (where present): `tests/reference/<name>_ref.cpp` (linked into `nnops_test_reference`).
+5. **Tests** (`tests/test_<name>.cpp`): registered in `tests/CMakeLists.txt`, also in CTest.
 
-1. **Header** (`include/nnops/ops/<name>.hpp`): Attributes struct + the free functions: `<op>_output_desc()`, `<op>()`, and the optional prepack pair. No class.
-2. **Entry** (`src/ops/<name>.cpp`): `<op>()` runs the whole contract at the top (counts, descriptor rules, view data, backend capability), then switches on `ctx.backend` to the kernel. The descriptor rules are one internal function shared by the entry and the test tree.
-3. **CPU Reference** (`src/backend/cpu/reference/<name>_ref.cpp`): Naive implementation in `nnops::backend::cpu::reference` namespace
-4. **Tests** (`tests/test_<name>.cpp`): Hand-verified small tests + random data tests
+### Multi-Output Support
 
-### Multi-Output Support (2026-07-22)
-
-A fixed-arity operator lists its outputs as parameters (`topk(attrs, values, indices, input, ctx)`, `linear_attention(attrs, out, state, inputs, ctx)`); a variadic one takes a caller-sized `std::span<TensorView>` (Split, Concat). Output views are writable — only inputs are `const`. Kernel functions take the output by `TensorView&` and find multiple outputs through the span.
+A fixed-arity operator lists its outputs as parameters (`topk(attrs, values, indices, input, ctx)`, `linear_attention(attrs, out, state, inputs, ctx)`); a variadic one takes a caller-sized `std::span<TensorView>` (Split, Concat). Output views are writable — only inputs are `const`.
 
 ## GEMM Micro-Kernels (Backend Infrastructure)
 
-Not an operator per se, but the low-level building block for future optimized MatMul/Linear/Conv GEMM dispatch. Three layers organized per-ISA:
-
-| Layer | Files (per arch) | Purpose |
-|---|---|---|
-| Transpose | `src/backend/cpu/{x86_64,aarch64}/transpose.hpp` | Register-level matrix transpose (2/4/6/8/12/16/24-way) |
-| Pack | `src/backend/cpu/{x86_64,aarch64}/pack_f32.hpp`, `pack_f16.hpp` | LHS transpose pack + RHS copy pack for GEMM data layout |
-| MMA Pack | `src/backend/cpu/{x86_64,aarch64}/mma_pack_f32.hpp`, `mma_pack_f16.hpp` | C[mr][nr] += A_packed[mr][K] × B_packed[nr][K] with clamp |
-| MMA Direct | `src/backend/cpu/{x86_64,aarch64}/mma_direct_f32.hpp`, `mma_direct_f16.hpp` | C[mr][nr] += A[mr][K] × B[K][nr] from strided row-major (no pack) |
-
-**Panel sizes (tuned per ISA):**
-
-| Arch | dtype | mr[] (LHS heights) | nr[] (RHS widths) |
-|---|---|---|---|
-| AArch64 | f32 | {8, 4, 1} | {12, 4, 1} |
-| AArch64 | f16 | {8, 4, 1} | {24, 8, 1} |
-| x86_64 | f32 | {6, 4, 1} | {16, 8, 1} |
-| x86_64 | f16 | {6, 4, 1} | {16, 8, 1} |
-
-**K step:** x86_64 = 8 (__m256 width), AArch64 = 4 (float32x4_t width for f32, 8 for f16 using float16x8_t)
-
-**FP16 approach divergence:**
-- **x86_64**: Data stored as `half` (uint16_t). F16C `_mm256_cvtph_ps`/`_mm256_cvtps_ph` for convert, fp32 FMA accumulators, clamp in fp32 then round-to-nearest to fp16 on store
-- **AArch64**: Native NEON fp16 arithmetic (`float16_t` type, `vfmaq_lane_f16` intrinsics) — requires ARMv8.2-A+
-
-**Shared utilities:**
-- `src/backend/cpu/common/restrict.hpp` — cross-platform `NNOPS_RESTRICT` macro (MSVC `__restrict`, GCC/Clang `__restrict__`)
-- `include/nnops/detail/simd/half.hpp` — `half` struct (uint16_t storage) + `half_to_float`/`float_to_half` converters for x86_64 fp16 kernels
-
-**Porting reference:** `D:\vscode\nn_compute` — all 10 kernel files ported with modern C++ improvements (noexcept, constexpr, lambda helpers, Doxygen). See [[reference-projects]].
-
-**Added:** 2026-07-21 (aarch64) and 2026-07-21 (x86_64)
+See [[gemm-micro-kernels]] for current file layout and conventions (unified templated rungs, x86 `{6,4,2,1}` MR, int8 VNNI/SDOT/SMMLA, bf16 BFMMLA, SME tiles, q4/qblock kernels).
 
 ## add_to (Output Accumulation)
 
-Most operators support `bool add_to{false}` in their Attributes. When true, the kernel adds its result to the existing output buffer instead of overwriting.
-**Exceptions (removed 2026-07-25):** Softmax and CumSum no longer support add_to — their semantics don't benefit from output accumulation.
-
-```
-add_to=false (default):  output[i]  = result
-add_to=true:             output[i] += result
-```
-
-**Purpose:** Enables residual connections and skip connections without a separate add kernel. For example, `Conv(input, output, {.add_to=true})` performs `output += Conv(input)` in a single kernel launch.
-
-**Implementation pattern:**
-- Scalar: `out[i] = attrs.add_to ? out[i] + val : val;`
-- SIMD: branch-hoisted outside the loop; add_to path does `store(y, add(load(y), computed))` (one extra load per vector)
-
-**Added:** 2026-07-21
+Most operators support `bool add_to{false}` in their attributes: the result is added to the existing output instead of overwriting. Exceptions: Softmax, CumSum, MatMul (uses `beta`/`residual_pre_activation`), and some quantized routes (TransposeConv2D/DepthwiseTranspose int8, Conv3D int8, CUDA depthwise int8, CUDA Linear int8) return `unsupported`.

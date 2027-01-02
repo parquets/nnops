@@ -99,7 +99,7 @@ void main() {
     if (gid >= pc.total) return;
 
     float result;
-    // 分支在管线创建时被特化常量消除
+    // 分支在管线创建时被特化常量消除（完整 eltwise 着色器：Add/Sub/Mul/Div/Min/Max/Pow）
     if (OP == 0) { result = a[gid] + b[gid]; }
     else if (OP == 1) { result = a[gid] - b[gid]; }
     // ...
@@ -123,11 +123,12 @@ void main() {
 
 ### 2.3 内置数学函数
 
-GLSL 450 支持以下函数，直接映射到 Vulkan GPU 实现：
+GLSL 450 支持以下函数，直接映射到 Vulkan GPU 实现（nnops 的 `unary` f32/f16 着色器覆盖 `exp`/`log`/`sin`/`cos`/`tan`/`tanh`/`abs`/`-x`/`sqrt`，`eltwise` 另外覆盖 `min`/`max`/`pow`）：
 
 - `exp(x)`, `log(x)`, `sqrt(x)`
 - `sin(x)`, `cos(x)`, `tan(x)`
 - `tanh(x)`, `abs(x)`
+- `min(x,y)`, `max(x,y)`, `pow(x,y)`（eltwise）
 - 精度：GPU `exp()` 等函数的精度与 CPU 标准库存在微小差异（~1e-4 相对误差），测试时需适当放宽容差
 
 ---
@@ -138,84 +139,116 @@ GLSL 450 支持以下函数，直接映射到 Vulkan GPU 实现：
 
 ```
 src/backend/vulkan/
-├── vulkan_common.hpp          # 公共基础设施（PipelineCache, 辅助函数）
-├── vulkan_common.cpp          # PipelineCache 实现
-├── eltwise_f32_spv.h          # 自动生成的 SPIR-V 嵌入头文件
-├── unary_f32_spv.h            # 自动生成的 SPIR-V 嵌入头文件
+├── vulkan_common.hpp          # 公共基础设施（VulkanPipelineCache, VulkanPipeline, PipelineKey, ComputePushConstants, vulkan_record_dispatch）
+├── vulkan_common.cpp          # PipelineCache 与 dispatch 实现
+├── eltwise_f32_spv.h          # 自动生成的 SPIR-V 嵌入头文件（f32）
+├── eltwise_f16_spv.h          # 自动生成的 SPIR-V 嵌入头文件（f16）
+├── unary_f32_spv.h
+├── unary_f16_spv.h
 ├── eltwise_vulkan.cpp         # Eltwise 算子 Vulkan 实现
 ├── unary_vulkan.cpp           # Unary 算子 Vulkan 实现
 ├── shaders/
 │   ├── eltwise_f32.comp       # GLSL 着色器源码
-│   └── unary_f32.comp         # GLSL 着色器源码
-├── spv_to_header.py           # SPIR-V → C 头文件转换脚本
-├── eltwise_f32.spv            # 编译产物 (构建时生成)
-└── unary_f32.spv              # 编译产物 (构建时生成)
+│   ├── eltwise_f16.comp
+│   ├── unary_f32.comp
+│   └── unary_f16.comp
+└── spv_to_header.py           # SPIR-V → C 头文件转换脚本
+
+<构建目录>/src/vulkan_shaders/  # 构建时生成的 .spv（不是源码目录里的产物）
 ```
 
 ### 3.2 算子实现模板
 
-以 eltwise 为例：
+以 eltwise 为例（按 `src/ops/dispatch.hpp` 的 `NNOPS_DECLARE_VULKAN` 约定整理成返回 `Status` 的模板；现有 `eltwise_vulkan.cpp` 的实际结构相同，但定义仍是 `void`，见本节末的已知不一致）：
 
 ```cpp
 #include "vulkan_common.hpp"
 #include "eltwise_f32_spv.h"       // 嵌入的 SPIR-V 数组
+#include "eltwise_f16_spv.h"
 #include "nnops/ops/eltwise.hpp"
+#include "nnops/detail/assert.hpp"
 
 namespace nnops::backend::vulkan {
 
-// 枚举 → 特化常量映射
-static constexpr uint32_t eltwise_op_to_spec(EltwiseType type) {
+// 枚举 → 特化常量映射（实际覆盖 7 种：Add/Sub/Mul/Div/Min/Max/Pow → 0..6）
+static constexpr uint32_t eltwise_op_to_spec(EltwiseType type) noexcept {
     switch (type) {
     case EltwiseType::Add: return 0;
     case EltwiseType::Sub: return 1;
     case EltwiseType::Mul: return 2;
     case EltwiseType::Div: return 3;
+    case EltwiseType::Min: return 4;
+    case EltwiseType::Max: return 5;
+    case EltwiseType::Pow: return 6;
     }
     return 0;
 }
 
-void eltwise_vulkan(
+Status eltwise_vulkan(
     const EltwiseAttributes& attrs,
-    TensorView& output,
+    TensorView& /*output*/,
     std::span<const TensorView> inputs,
-    const ComputeContext& ctx,
-    void* /*workspace*/)
+    const ComputeContext& ctx)
 {
-    const int64_t total = inputs[0].numel();
-    if (total == 0) return;
+    const auto& A = inputs[0];
+    const auto& B = inputs[1];
+    const int64_t total = A.numel();
+    if (total == 0) return Status::ok;
+    NNOPS_ASSERT(A.numel() == B.numel());
 
-    // 1. 从 ComputeContext 提取 Vulkan 资源
+    // 1. 按 dtype 选择 SPIR-V（f32 / f16）
+    const uint32_t* spirv_data = nullptr;
+    size_t spirv_size = 0;
+    switch (A.data_type()) {
+    case DataType::f32:
+        spirv_data = g_eltwise_f32_spv; spirv_size = g_eltwise_f32_spv_len; break;
+    case DataType::f16:
+        spirv_data = g_eltwise_f16_spv; spirv_size = g_eltwise_f16_spv_len; break;
+    default:
+        NNOPS_ASSERT(!"unsupported data type (only f32 and f16)");
+        return Status::unsupported;
+    }
+
+    // 2. 从 ComputeContext 提取 Vulkan 资源
     VkCommandBuffer  cmd    = static_cast<VkCommandBuffer>(ctx.vulkan_cmd_buffer);
     VkDevice         device = static_cast<VkDevice>(ctx.vulkan_device);
     VkDescriptorPool pool   = static_cast<VkDescriptorPool>(ctx.vulkan_descriptor_pool);
+    NNOPS_ASSERT(ctx.vulkan_buffers_count >= 3);
     const VkBuffer*  bufs   = static_cast<const VkBuffer*>(ctx.vulkan_buffers);
 
-    // 2. 获取或创建计算管线（缓存自动处理）
+    // 3. 获取或创建计算管线（缓存自动处理）
     auto& cache = VulkanPipelineCache::instance();
     PipelineKey key = {};
     key.device       = device;
-    key.spirv_data   = g_eltwise_f32_spv;
-    key.spirv_size   = g_eltwise_f32_spv_len;
+    key.spirv_data   = spirv_data;
+    key.spirv_size   = spirv_size;
     key.spec_op      = eltwise_op_to_spec(attrs.type);
     key.spec_add_to  = attrs.add_to ? 1u : 0u;
     key.num_bindings = 3;  // A, B, output 共 3 个缓冲区
 
     VulkanPipeline pipeline = cache.get_or_create(key);
+    if (pipeline.pipeline == VK_NULL_HANDLE) {
+        fprintf(stderr, "eltwise_vulkan: failed to create pipeline\n");
+        return Status::device_error;  // 当前实现只 fprintf 后返回；按 Status 契约用 device_error
+    }
 
-    // 3. 记录调度命令到 Command Buffer
+    // 4. 记录调度命令到 Command Buffer
     ComputePushConstants pc = {};
     pc.total = static_cast<int32_t>(total);
 
-    VkBuffer dispatch_bufs[3] = { bufs[0], bufs[1], bufs[2] };
+    VkBuffer dispatch_buffers[3] = { bufs[0], bufs[1], bufs[2] };
 
     vulkan_record_dispatch(cmd, device, pool, pipeline,
-                           dispatch_bufs, 3,
+                           dispatch_buffers, 3,
                            &pc, sizeof(pc),
                            static_cast<uint32_t>(total));
+    return Status::ok;
 }
 
 }  // namespace nnops::backend::vulkan
 ```
+
+> ⚠️ **已知代码不一致**：当前 `eltwise_vulkan.cpp` / `unary_vulkan.cpp` 的定义仍是 `void` 返回（失败时 `fprintf` 后直接 `return`），而 `dispatch.hpp` 的 `NNOPS_DECLARE_VULKAN` 声明和 `src/ops/eltwise.cpp` 的 `return backend::vulkan::eltwise_vulkan(...)` 都按返回 `Status` 使用；新增算子请按上面的 `Status` 形式实现，并注意现有两个文件是待修的 ODR/返回值不一致。
 
 ### 3.3 vulkan_record_dispatch 内部流程
 
@@ -236,7 +269,7 @@ void vulkan_record_dispatch(...) {
                        0, sizeof(pc), &pc);
 
     // Step 5: 调度计算
-    uint32_t groups = ceil_div(total, 256);
+    uint32_t groups = ceil_div(total_elements, kVulkanWorkgroupSize);  // 256
     vkCmdDispatch(cmd, groups, 1, 1);
 }
 ```
@@ -260,9 +293,10 @@ struct PipelineKey {
 
 ### 4.2 生命周期
 
-1. **创建**：首次调用 `get_or_create(key)` 时创建管线（线程安全，双检查锁定）
+1. **创建**：首次调用 `get_or_create(key)` 时创建管线（线程安全：先加锁查表，解锁后创建，创建完再次加锁复查；输掉竞态的线程销毁自己刚建的管线并返回缓存项）
 2. **复用**：相同 key 的后续调用直接返回缓存结果
-3. **销毁**：调用 `destroy_device_pipelines(device)` 在设备销毁前清理该设备的所有管线
+3. **销毁**：调用 `destroy_device_pipelines(device)` 在设备销毁前清理该设备的所有管线；`clear()` 在析构里按每个 key 自带的 device 销毁，要求这些 device 仍存活
+4. **失败**：创建失败返回 `VK_NULL_HANDLE` 的 `VulkanPipeline`（当前 `eltwise_vulkan`/`unary_vulkan` 打印一行错误后直接返回；按 `Status` 契约应返回错误码）
 
 ### 4.3 管线创建流程
 
@@ -355,21 +389,31 @@ struct ComputeContext {
 
 ### 6.1 CMake 构建流程
 
+`src/CMakeLists.txt` 的 `NNOPS_BUILD_VULKAN` 分支里：
+
 ```cmake
-# 1. 编译 GLSL → SPIR-V
+set(VULKAN_SHADER_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/backend/vulkan/shaders")
+set(VULKAN_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/vulkan_shaders")
+set(VULKAN_SHADERS eltwise_f32 unary_f32 eltwise_f16 unary_f16)
+
+# 1. 编译 GLSL → SPIR-V（目标环境 Vulkan 1.2，16-bit storage 需要）
 add_custom_command(
     OUTPUT ${SHADER_SPV}
-    COMMAND glslc -o ${SHADER_SPV} ${SHADER_SRC}
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.2 -o ${SHADER_SPV} ${SHADER_SRC}
     DEPENDS ${SHADER_SRC}
 )
 
-# 2. SPIR-V → C 头文件（嵌入为 constexpr uint32_t 数组）
+# 2. SPIR-V → C 头文件（写到源码目录 backend/vulkan/<shader>_spv.h）
 add_custom_command(
     OUTPUT ${SHADER_HDR}
     COMMAND Python3::Interpreter
-        spv_to_header.py --name g_eltwise_f32 --spv ${SPV} --out ${HDR}
-    DEPENDS ${SHADER_SPV}
+        "${CMAKE_CURRENT_SOURCE_DIR}/backend/vulkan/spv_to_header.py"
+        --name "g_${shader}" --spv ${SHADER_SPV} --out ${SHADER_HDR}
+    DEPENDS ${SHADER_SPV} "${CMAKE_CURRENT_SOURCE_DIR}/backend/vulkan/spv_to_header.py"
 )
+
+add_custom_target(vulkan_shaders DEPENDS ${VULKAN_SPV_HEADERS})
+add_dependencies(nnops_vulkan vulkan_shaders)
 ```
 
 ### 6.2 spv_to_header.py
@@ -391,7 +435,7 @@ def spv_to_c(name, spv_path, h_path):
 ### 6.3 手动编译
 
 ```bash
-glslc -o eltwise_f32.spv eltwise_f32.comp
+glslc --target-env=vulkan1.2 -o eltwise_f32.spv eltwise_f32.comp
 python spv_to_header.py --name g_eltwise_f32 --spv eltwise_f32.spv --out eltwise_f32_spv.h
 spirv-val eltwise_f32.spv  # 验证 SPIR-V 有效性
 ```
@@ -402,34 +446,56 @@ spirv-val eltwise_f32.spv  # 验证 SPIR-V 有效性
 
 ### 7.1 声明并接线 Vulkan 内核
 
-在 `src/ops/<op>.cpp` 中：
+`src/ops/dispatch.hpp` 提供 `NNOPS_DECLARE_VULKAN(Attrs, fn)`（声明
+`Status fn(const Attrs&, TensorView&, std::span<const TensorView>, const ComputeContext&)`）。
+在 `src/ops/<op>.cpp` 中声明并在算子自由函数的 `switch (ctx.backend)` 里接线：
 
 ```cpp
-// 条件编译，声明 Vulkan 内核函数
-#ifdef NNOPS_HAS_VULKAN
-namespace backend::vulkan {
-    void eltwise_vulkan(const EltwiseAttributes& attrs,
-                         TensorView& output,
-                         std::span<const TensorView> inputs,
-                         const ComputeContext& ctx,
-                         void* workspace);
-}
-#endif
+#include "dispatch.hpp"
 
-// 在 kernel resolver 中接线
-auto resolve_eltwise_kernel(Backend backend) -> Eltwise::Impl::KernelFn {
-    switch (backend) {
-    case Backend::CPU:    return backend::cpu::eltwise_cpu;
-#ifdef NNOPS_HAS_CUDA
-    case Backend::CUDA:   return backend::cuda::eltwise_cuda;
+NNOPS_DECLARE_CPU(EltwiseAttributes, eltwise_cpu)
+NNOPS_DECLARE_CUDA(EltwiseAttributes, eltwise_cuda)
+NNOPS_DECLARE_VULKAN(EltwiseAttributes, eltwise_vulkan)
+NNOPS_DECLARE_METAL(EltwiseAttributes, eltwise_metal)
+NNOPS_DECLARE_HEXAGON(EltwiseAttributes, eltwise_hexagon)
+
+Status eltwise(const EltwiseAttributes& attrs, TensorView& out, TensorView a, TensorView b,
+               const ComputeContext& ctx)
+{
+    const TensorView ins[] = {a, b};
+    TensorView outs[] = {out};
+    NNOPS_TRY(detail::validate_views<4>(
+        ctx.backend, outs, ins, 2, 2, 1,
+        [&](std::span<const TensorDesc> i, std::span<const TensorDesc> o) {
+            return eltwise_validate(attrs, i[0], i[1], o[0]);
+        }));
+
+    switch (ctx.backend) {
+    case Backend::CPU:
+        return backend::cpu::eltwise_cpu(attrs, out, ins, ctx);
+#if defined(NNOPS_HAS_CUDA)
+    case Backend::CUDA:
+        return backend::cuda::eltwise_cuda(attrs, out, ins, ctx);
 #endif
-#ifdef NNOPS_HAS_VULKAN
-    case Backend::Vulkan: return backend::vulkan::eltwise_vulkan;
+#if defined(NNOPS_HAS_VULKAN)
+    case Backend::Vulkan:
+        return backend::vulkan::eltwise_vulkan(attrs, out, ins, ctx);
 #endif
+#if defined(NNOPS_HAS_METAL)
+    case Backend::Metal:
+        return backend::metal::eltwise_metal(attrs, out, ins, ctx);
+#endif
+#if defined(NNOPS_HAS_HEXAGON)
+    case Backend::Hexagon:
+        return backend::hexagon::eltwise_hexagon(attrs, out, ins, ctx);
+#endif
+    default:
+        return Status::unsupported;
     }
-    return nullptr;
 }
 ```
+
+`eltwise_validate` / `eltwise_output_desc` 是算子自己的描述符规则；没有 Vulkan kernel 的算子只需不写 `NNOPS_DECLARE_VULKAN`，`default` 会返回 `Status::unsupported`。
 
 ---
 
@@ -437,74 +503,85 @@ auto resolve_eltwise_kernel(Backend backend) -> Eltwise::Impl::KernelFn {
 
 ### 8.1 测试辅助类
 
-`tests/common/vulkan_test_helper.hpp` 提供 `VulkanTestEnv`：
+`tests/common/vulkan_test_helper.hpp` 提供 `VulkanTestEnv`（实现只在 `NNOPS_HAS_VULKAN` 下编译；`.cpp` 提供 `vulkan_pipeline_cache_cleanup(device)`）：
 
 ```cpp
 class VulkanTestEnv {
-    // 自动创建: Instance, Device, Compute Queue, Command Pool, Descriptor Pool
-    // 自动销毁（含管线缓存清理）：析构时按正确顺序销毁所有资源
-    
-    Buffer create_buffer(size_t, VkBufferUsageFlags);  // 创建+映射设备缓冲
-    void copy_to_device(Buffer&, const void*, size_t); // 主机→设备
-    void copy_from_device(Buffer&, void*, size_t);     // 设备→主机
-    VkCommandBuffer begin_cmd();                       // 开始录制
-    void submit_and_wait();                            // 提交+等待+释放+重置pool
+    // 自动创建: Instance (apiVersion 1.3), PhysicalDevice, Device + Compute Queue,
+    // Command Pool, Descriptor Pool (maxSets=256, 256 storage buffers)
+    // 析构：vkDeviceWaitIdle → 清理该 device 的 pipeline cache →
+    //       销毁 desc pool / cmd pool / device / instance
+
+    struct Buffer { VkBuffer buffer; VkDeviceMemory memory; size_t size; void* mapped; };
+    Buffer create_buffer(size_t, VkBufferUsageFlags);  // host-visible + coherent，永久映射
+    void destroy_buffer(Buffer&);
+    void copy_to_device(Buffer&, const void*, size_t); // memcpy + flush
+    void copy_from_device(Buffer&, void*, size_t);     // invalidate + memcpy
+    VkCommandBuffer begin_cmd();                       // 分配+begin（一次提交）
+    void submit_and_wait();                            // end+submit+wait+free cmd+reset pool
+
+    VkDevice device() const;  VkCommandBuffer cmd_buffer() const;
+    VkDescriptorPool descriptor_pool() const;  VkQueue queue() const;
+    VkCommandPool cmd_pool() const;  bool supports_fp16() const;
 };
 ```
 
 ### 8.2 测试模式
 
-```cpp
-NNOPS_TEST(eltwise_vulkan_add_1d) {
-    const int N = 256;
-    float a[N], b[N];
-    // ... 填充输入数据 ...
+实际测试（`tests/test_eltwise_vulkan.cpp`）走一条 `run_eltwise_vulkan` helper。要点是：算子只读 `ComputeContext` 上的 `VkBuffer` 句柄，`TensorView` 只用来携带形状和 dtype（数据指针不访问，可以传 dummy/`nullptr`）：
 
-    // 1. 创建 Vulkan 环境
+```cpp
+static std::vector<float> run_eltwise_vulkan(
+    const float* a_data, const float* b_data,
+    int64_t numel, EltwiseType op_type, bool add_to = false,
+    const float* init_out = nullptr)
+{
     test::VulkanTestEnv env;
 
-    // 2. 创建设备缓冲区
-    auto buf_a = env.create_buffer(N * sizeof(float), ...);
-    auto buf_b = env.create_buffer(N * sizeof(float), ...);
-    auto buf_o = env.create_buffer(N * sizeof(float), ...);
+    size_t buf_size = numel * sizeof(float);
+    auto buf_a = env.create_buffer(buf_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto buf_b = env.create_buffer(buf_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto buf_o = env.create_buffer(buf_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
-    // 3. 复制数据到设备
-    env.copy_to_device(buf_a, a, N * sizeof(float));
-    env.copy_to_device(buf_b, b, N * sizeof(float));
+    env.copy_to_device(buf_a, a_data, buf_size);
+    env.copy_to_device(buf_b, b_data, buf_size);
+    // add_to 时先写入 init_out，否则写零
 
-    // 4. 构建 ComputeContext
     ComputeContext ctx;
-    ctx.expected_backend = Backend::Vulkan;
+    ctx.backend = Backend::Vulkan;
     ctx.vulkan_device = env.device();
     ctx.vulkan_descriptor_pool = env.descriptor_pool();
-    ctx.vulkan_buffers = /* VkBuffer 句柄数组 */;
+    const void* bufs[] = { (const void*)(uintptr_t)buf_a.buffer,
+                           (const void*)(uintptr_t)buf_b.buffer,
+                           (const void*)(uintptr_t)buf_o.buffer };
+    ctx.vulkan_buffers = bufs;
     ctx.vulkan_buffers_count = 3;
 
-    // 5. 开始录制
+    EltwiseAttributes attrs;
+    attrs.type = op_type;
+    attrs.add_to = add_to;
+
     VkCommandBuffer cmd = env.begin_cmd();
     ctx.vulkan_cmd_buffer = cmd;
 
-    // 6. 执行算子
-    ctx.backend = Backend::Vulkan;
-    eltwise(attrs, output_view, input_views[0], input_views[1], ctx);
+    const int64_t shape[] = {numel};
+    TensorView a_view(shape, DataType::f32, const_cast<float*>(a_data));
+    TensorView b_view(shape, DataType::f32, const_cast<float*>(b_data));
+    TensorView o_view(shape, DataType::f32, nullptr);  // 数据指针不读
+    eltwise(attrs, o_view, a_view, b_view, ctx);
 
-    // 7. 提交并等待
     env.submit_and_wait();
 
-    // 8. 读回结果并验证
-    std::vector<float> result(N);
-    env.copy_from_device(buf_o, result.data(), N * sizeof(float));
-
-    for (int i = 0; i < N; ++i) {
-        NNOPS_EXPECT_NEAR(result[i], expected[i], 1e-4f);
-    }
-
-    // 9. 清理缓冲区（VulkanTestEnv 析构自动清理设备/实例）
+    std::vector<float> result(numel);
+    env.copy_from_device(buf_o, result.data(), buf_size);
     env.destroy_buffer(buf_a);
     env.destroy_buffer(buf_b);
     env.destroy_buffer(buf_o);
+    return result;
 }
 ```
+
+注意 `ComputeContext` 没有 `expected_backend` 字段：后端由 `ctx.backend = Backend::Vulkan` 决定；算子通过 `ctx.vulkan_*` 字段拿设备、命令缓冲、pool 和缓冲句柄数组。
 
 ---
 
@@ -524,15 +601,16 @@ NNOPS_TEST(eltwise_vulkan_add_1d) {
 
 3. **实现 Vulkan 后端 C++ 代码**
    - [ ] `src/backend/vulkan/<op>_vulkan.cpp`
-   - [ ] 包含 `vulkan_common.hpp` 和 `*_f32_spv.h`
+   - [ ] 包含 `vulkan_common.hpp` 和对应的 `*_spv.h`（f32/f16 各一份）
    - [ ] 枚举 → 特化常量映射函数
    - [ ] 从 `ComputeContext` 提取 Vulkan 资源
    - [ ] 调用 `VulkanPipelineCache::get_or_create()` 获取管线
    - [ ] 调用 `vulkan_record_dispatch()` 记录命令
 
 4. **更新调度层**
-   - [ ] 在 `src/ops/<op>.cpp` 中添加 Vulkan 前向声明（`#ifdef NNOPS_HAS_VULKAN`）
-   - [ ] 在 `resolve_*_kernel()` 中添加 `case Backend::Vulkan`
+   - [ ] 在 `src/ops/<op>.cpp` 中用 `NNOPS_DECLARE_VULKAN(<Attrs>, <op>_vulkan)` 声明（声明约定返回 `Status`）
+   - [ ] 在算子自由函数的 `switch (ctx.backend)` 中添加 `case Backend::Vulkan: return backend::vulkan::<op>_vulkan(...);`（`#if defined(NNOPS_HAS_VULKAN)` 内）
+   - [ ] 算子校验函数（`<op>_validate`）允许该 dtype/layout；未声明的后端由 `default: return Status::unsupported;` 兜底
 
 5. **更新 CMake 构建**
    - [ ] 在 `src/CMakeLists.txt` 的 `VULKAN_SHADERS` 列表中添加着色器名
@@ -542,13 +620,13 @@ NNOPS_TEST(eltwise_vulkan_add_1d) {
    - [ ] CPU 测试: `tests/test_<op>.cpp`（基础正确性）
    - [ ] Vulkan 测试: `tests/test_<op>_vulkan.cpp`
    - [ ] Vulkan 测试中使用 `VulkanTestEnv` 管理设备
-   - [ ] GPU 精度容差使用 `1e-4f` 相对误差（`exp` 等函数可能需要 `2e-4f`）
-   - [ ] 更新 `tests/CMakeLists.txt` 添加新测试源文件
+   - [ ] GPU 精度容差 f32 一般 `1e-4f`（`exp` 等函数 `1e-5f + 2e-4f·|expected|`）；f16 直接算术 `1e-3f`，超越函数 `1e-3f + 5e-3f·|expected|`
+   - [ ] 更新 `tests/CMakeLists.txt`：把新测试源文件加入 `if(NNOPS_BUILD_VULKAN)` 下的 `foreach(src test_eltwise_vulkan.cpp test_unary_vulkan.cpp)` 列表（它单独编译并链接 `common/test_harness.cpp`、`common/vulkan_test_helper.cpp`）
 
 7. **构建和测试**
    - [ ] `cmake .. -DNNOPS_BUILD_VULKAN=ON -DNNOPS_BUILD_TESTS=ON`
    - [ ] `cmake --build . --config Release`
-   - [ ] `scripts/run_tests.sh Release` 确保所有测试通过（或 `./tests/Release/test_<op>_vulkan.exe` 单跑 Vulkan 测试）
+   - [ ] `scripts/run_tests.sh Release` 确保所有测试通过（或单跑构建出的 `test_<op>_vulkan` 可执行文件）
 
 ---
 
@@ -623,7 +701,10 @@ void main() {
     if (OP == 0)      result = va + vb;
     else if (OP == 1) result = va - vb;
     else if (OP == 2) result = va * vb;
-    else              result = va / vb;
+    else if (OP == 3) result = va / vb;
+    else if (OP == 4) result = min(va, vb);
+    else if (OP == 5) result = max(va, vb);
+    else              result = pow(va, vb);
 
     // 写入时窄化回 fp16
     if (ADD_TO == 1) {
@@ -750,18 +831,20 @@ set(VULKAN_SHADERS eltwise_f32 unary_f32 eltwise_f16 unary_f16)
 
 5. **输入范围约束**：fp16 最大值为 65504，最小正规数为 ~6.1e-5。尤其是 `exp` 测试要控制输入在 [-10, 10] 范围内
 
-6. **fp16 转换工具**：复用 `nnops/detail/half.hpp` 中的 `float_to_half()` / `half_to_float()`
+6. **fp16 转换工具**：复用 `nnops/detail/half.hpp` 中的 `float_to_half()` / `half_to_float()`；原始位转换跨平台用 `half_to_bits()` / `half_from_bits()`（aarch64 上 `half` 是 `__fp16`，没有 `.bits` 成员；x86 的 `half` 结构体才有 `.bits`）
 
 ```cpp
 #include "nnops/detail/half.hpp"
 using nnops::backend::cpu::half;
 using nnops::backend::cpu::half_to_float;
 using nnops::backend::cpu::float_to_half;
+using nnops::backend::cpu::half_to_bits;
+using nnops::backend::cpu::half_from_bits;
 
-// float 数组 → fp16 数组
+// float 数组 → fp16 位模式数组
 std::vector<uint16_t> f16_bits(n);
 for (size_t i = 0; i < n; ++i)
-    f16_bits[i] = float_to_half(float_data[i]).bits;
+    f16_bits[i] = half_to_bits(float_to_half(float_data[i]));
 
 // 创建 DataType::f16 的 TensorView
 TensorView view(shape, DataType::f16, f16_bits.data());

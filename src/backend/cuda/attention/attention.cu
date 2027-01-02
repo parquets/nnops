@@ -1,6 +1,6 @@
 /// @file attention.cu
 /// @brief CUDA attention — the operator entry points, the parameter fill, and
-///        the launch dispatch that picks between the two kernels.
+///        the launch dispatch that picks the kernel route.
 ///
 /// GroupQueryAttention (ordinary MHA is its H_kv == H case), the cache form and
 /// MultiLatentAttention (absorbed and non-absorbed) all map onto one
@@ -45,7 +45,7 @@
 #include "backend/common/attention_config.hpp"
 #include "backend/common/attention_mask.hpp"
 #include "backend/cuda/common/device.hpp"
-#include "backend/cuda/matmul/gemm_common.cuh" // the split-KV scratch pool
+#include "backend/cuda/matmul/gemm_common.cuh" // the stream-ordered GEMM scratch
 #include "detail/bench_knobs.hpp"
 
 #include <algorithm>
@@ -112,7 +112,7 @@ template <class K> inline int resident_blocks(K kernel, size_t smem)
 }
 
 /// Point one kernel at a shared-memory size above the 48 KB default, cached per
-/// kernel pointer so a decode loop does not call the driver every launch.
+/// (kernel, device) so a decode loop does not call the driver every launch.
 template <class K> inline bool set_dyn_smem(K kernel, size_t bytes)
 {
     return device_set_dyn_smem(reinterpret_cast<const void*>(kernel), bytes, false);

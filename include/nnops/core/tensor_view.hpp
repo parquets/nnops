@@ -8,9 +8,10 @@
 /// Pitch model (like OpenCV cv::Mat::step[0]): pitch is the byte distance
 /// between consecutive rows, a row being the innermost dimension; outer
 /// dimensions are dense. Departures from "a row is elements × elem_size":
-///  - block-packed dtypes (q4_1) have no per-element size — data_type_size()
-///    is 0 and strides step in 20-byte blocks — so every row/stride computation
-///    goes through data_type_row_bytes() / data_type_stride_unit();
+///  - block-packed dtypes (q4_0, q4_1, q8_0) have no per-element size —
+///    data_type_size() is 0 and strides step in 18/20/34-byte blocks — so every
+///    row/stride computation goes through data_type_row_bytes() /
+///    data_type_stride_unit();
 ///  - NHWC/NDHWC keep C inside the row, so a row is one
 ///    spatial line: W pixels × C channels.
 ///
@@ -197,7 +198,8 @@ public:
 
     const QuantParams& quant_params() const noexcept { return quant_params_; }
 
-    /// s8/u8/s4/u4 with active scale/zp; f8 and q4_1 carry no QuantParams.
+    /// s8/u8/s4/u4 with active scale/zp; f8 and the block-packed q4_0/q4_1/q8_0
+    /// carry no QuantParams.
     bool is_quantized() const noexcept {
         return is_quantized_dtype(dtype_) && quant_params_.is_active();
     }

@@ -1,14 +1,13 @@
 /// @file matmul_i8.cu
 /// @brief The host front of the hand-written int8 tile: the tile menu, the
-///        automatic pick, the launch, and the packed-B pack pass.
+///        automatic pick, the narrow-m selection, the launch dispatch, and the
+///        packed-B pack pass.
 ///
-/// The kernels live in matmul_i8_kernel.cuh and only this translation unit
-/// instantiates them. The kernel is a template with three tiles x four poses x
-/// two element types x two destination families, and while the dispatch lived
-/// inline every translation unit that included it -- matmul.cu, linear.cu and
-/// conv2d.cu -- instantiated all forty-eight of them, which tripled a full
-/// rebuild. One definition, one set of instantiations, and only this file pays
-/// for them.
+/// The kernels live in matmul_i8_kernel.cuh; the forty-eight tile
+/// instantiations (three tiles x four poses x two element types x two
+/// destination families) are split across the four matmul_i8_tiles_*.cu
+/// translation units, so a translation unit that includes the kernel header
+/// without launching through the slices pays for none of them.
 
 #include "matmul_i8_host.hpp"
 #include "matmul_pack_cuda.h"

@@ -19,7 +19,8 @@ nnops 已有可复用的基础：
 - `ComputeContext` 的 `Backend`、CPU `ScratchAllocator`、CUDA
   `CudaScratchAllocator`/stream、`parallel_for`；
 - CUDA workspace 机制（`src/backend/cuda/common/workspace.hpp`）；
-- 现有 `resize` 算子已实现 NHWC f32/f16/bf16 的 CPU SIMD 与 CUDA kernel，
+- 现有 `resize` 算子已实现 NHWC f32/f16 的 CPU SIMD 与 CUDA kernel
+  （bf16 在 aarch64 CPU 与 CUDA 路径上随 fp 路线一并支持），
   但其输入是已解码的浮点 NHWC 张量，不能直接处理 raw RGB/NV12/PCM。
 
 因此 preprocess 应作为 nnops 的独立算子族，而不是继续在 nninfer 中写循环。
@@ -58,14 +59,22 @@ ONNX 自定义算子构图，再由 nninfer 增加薄 Layer 转调同一组 nnop
 
 通用约定：
 
-- 原始字节输入统一为 `u8`、Dense、一维 `[bytes]` 的 `TensorView`；实际
-  payload 的长度由 attributes 中的几何信息计算并校验；
-- `output_dtype` 仅允许 `f32`/`f16`，由 `*_output_desc` 写入输出描述符；
-- 所有输出为 Dense 行主序；不做 in-place；
-- 无属性 prepack；临时数据一律使用 `ComputeContext` 的 CPU/CUDA scratch；
-- 错误语义：属性/输入长度非法返回 `invalid_argument`，不支持的
-  dtype/layout/backend 返回 `unsupported`，CUDA launch/workspace 失败返回
-  `internal`；
+- 原始字节输入统一为 `u8`、Dense、一维 `[bytes]` 的 `TensorView`（实现只
+  要求 rank ≥ 1 且 `numel()` 足够）；实际 payload 的长度由 attributes 中的
+  几何信息计算并校验；
+- `output_dtype` 仅允许 `f32`/`f16`（`audio_resample` 固定输出 f32），由
+  `*_output_desc` 写入输出描述符；
+- patch/音频输出为 Dense 行主序；图像 Tensor 模式支持 `Dense`（NCHW）与
+  `NHWC` 输出（由 `output_layout` 选择）；不做 in-place；
+- 无属性 prepack；临时数据使用 `ComputeContext` 的 CPU scratch（`ctx.allocate`）
+  与 CUDA scratch（`workspace_alloc`：调用方 `CudaScratchAllocator` 或私有
+  stream-ordered pool）；
+- 错误语义：属性/输入长度/输出描述符非法返回 `invalid_argument`；输入 dtype
+  或 layout 不支持（非 `u8` Dense，或 log-mel 的非 f32 输入）返回
+  `unsupported`；scratch/workspace 分配失败返回 `out_of_memory`；CUDA
+  launch/runtime 错误经 `cuda_error_status` 分类返回（多数为
+  `device_error`，另有 `invalid_argument`/`unsupported`/`not_initialized`/
+  `out_of_memory`），`internal` 只保留给库自身不变量失败；
 - 不依赖 `NNOPS_ARCH_X86_64`/`NNOPS_ARCH_AARCH64` 之类的平台存在性宏；
   SIMD 使用 nnops 的 `simd` 抽象，CUDA 走 `NNOPS_HAS_CUDA`/`NNOPS_DECLARE_CUDA`。
 
@@ -80,11 +89,23 @@ device 上。
 namespace nnops {
 
 enum class RawImageFormat : uint8_t {
-    RGB8 = 0,     // interleaved R,G,B
-    RGBA8 = 1,    // interleaved R,G,B,A（alpha 丢弃）
-    GRAY8 = 2,    // 单通道，复制到 RGB 三通道
-    NV12 = 3,     // Y plane + interleaved UV plane
-    YUV420P = 4,  // Y + U + V 三个平面
+    RGB8 = 0,       // interleaved R,G,B
+    RGBA8 = 1,      // interleaved R,G,B,A
+    GRAY8 = 2,      // 单通道，复制到 RGB 三通道
+    NV12 = 3,       // Y plane + interleaved UV plane
+    YUV420P = 4,    // Y + U + V 三个平面
+    GRAY_ALPHA8 = 5, // interleaved gray/alpha bytes
+};
+
+enum class ImagePreprocessMode : uint8_t {
+    PatchTensor = 0,  ///< VLM patches [num_patches, 3*T*P*P]
+    Tensor = 1,       ///< classification/detection tensor [1,C,H,W] / [1,H,W,C]
+};
+
+enum class ImageResizeMode : uint8_t {
+    Stretch = 0,
+    Letterbox = 1,
+    CenterCrop = 2,
 };
 
 struct ImagePreprocessAttributes {
@@ -108,11 +129,16 @@ struct ImagePreprocessAttributes {
 
     std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
     std::array<float, 3> std = {1.0f, 1.0f, 1.0f};
+    /// Tensor 模式输出通道数：1 luma / 2 luma+alpha / 3 RGB / 4 RGBA；
+    /// Patch 模式必须为 3。
+    int64_t output_channels = 3;
+    float alpha_mean = 0.0f;             ///< 第 4 通道（alpha）归一化
+    float alpha_std = 1.0f;
     DataType output_dtype = DataType::f32;  // f32 / f16
 
     // ---- Tensor mode（传统分类/检测预处理）----
     ImagePreprocessMode mode = ImagePreprocessMode::PatchTensor;
-    /// 复用 nnops TensorLayout：Dense = NCHW [1,3,H,W]，
+    /// 复用 nnops TensorLayout：Dense = NCHW [1,C,H,W]，
     /// NHWC = [1,H,W,C]。
     TensorLayout output_layout = TensorLayout::Dense;
     ImageResizeMode resize_mode = ImageResizeMode::Stretch;
@@ -121,8 +147,14 @@ struct ImagePreprocessAttributes {
     bool swap_rb = false;
 };
 
+struct ImageLetterboxGeometry { int64_t resized_width, resized_height, pad_left, pad_top; };
+struct ImageCenterCropGeometry  { int64_t x, y, width, height; };
+ImageLetterboxGeometry image_letterbox_geometry(const ImagePreprocessAttributes&) noexcept;
+ImageCenterCropGeometry image_center_crop_geometry(const ImagePreprocessAttributes&) noexcept;
+
 /// 输出：[temporal_chunks * (out_h/P) * (out_w/P),
 ///        3 * temporal_patch_size * P * P]
+/// （Tensor 模式为输出 desc，见下）
 /// 同时校验输入 u8 字节数是否覆盖所有帧。
 Status image_preprocess_output_desc(const ImagePreprocessAttributes& attrs,
                                     const TensorDesc& input,
@@ -143,24 +175,31 @@ Status image_preprocess(const ImagePreprocessAttributes& attrs,
 2. 源帧选择：对 `temporal_chunks` 中第 `tc` 块的 `tt` 槽，
    `frame = min(tc * T + tt, frame_count - 1)`（与 `MediaProcessor` 当前
    视频末帧补齐一致）；
-3. 像素解码公式保持现有实现（RGB/RGBA/GRAY 直接取通道；NV12/YUV420P 按
-   `R=Y+1.402(V-128)` 等公式并 clamp 到 [0,255]）；
+3. 像素解码公式保持现有实现（RGB/RGBA/GRAY/GRAY_ALPHA 直接取通道；
+   NV12/YUV420P 按 `R=Y+1.402(V-128)` 等公式并 clamp 到 [0,255]）；
 4. 归一化：`(pixel/255 - mean[c]) / std[c]`；输出 f16 时在最后一次 store
    转换；
 5. 输出 patch 顺序：外层次序 `(tc, gy, gx)`，patch 内列顺序
    `[c][tt][py][px]`；
 6. `output_desc` 依赖 `input.numel()` 校验字节长度：按格式计算 `frame_bytes`
    和总需求，允许输入缓冲区比需求大；长度不足返回 `invalid_argument`。
+   `row_stride` 是不小于 packed 行宽的行跨度，`frame_stride_bytes` 不小于
+   单帧字节数。
+7. Tensor 模式的输出 desc：`Dense` 为 `[1,C,H,W]`、`NHWC` 为 `[1,H,W,C]`，
+   `C = output_channels`（1..4）；`PatchTensor` 模式要求
+   `output_channels == 3`、`resize_mode == Stretch`、`output_layout == Dense`、
+   `swap_rb == false`。
 
-说明：现有 `resize` 仍保留给已解码的 NHWC f32/f16/bf16 张量；本算子用于
-raw 媒体前端。Phase 2 可评估抽出 `image_decode`/`patchify` 独立算子，但
-Phase 1 先保证融合路径的性能和语义。
+说明：现有 `resize` 仍保留给已解码的 NHWC f32/f16 张量（bf16 在支持它的
+后端上随 fp 路线），本算子用于 raw 媒体前端。`image_decode`/`patchify` 拆分
+仍是可选的后续重构。
 
 #### Tensor 模式（传统图像分类 / 检测预处理）
 
 `mode = Tensor` 提供 `color convert -> resize -> padding -> normalize`：
 
-- 输入 raw 图像（RGB8/RGBA8/GRAY8/NV12/YUV420P），`frame_count == 1`；
+- 输入 raw 图像（RGB8/RGBA8/GRAY8/GRAY_ALPHA8/NV12/YUV420P），
+  `frame_count == 1`；
 - 颜色转换：NV12/YUV420P 按 BT.601 公式转 RGB；`swap_rb` 输出 BGR 或把
   BGR 源换回 RGB；
 - resize 策略：
@@ -288,74 +327,79 @@ src/ops/
 src/backend/cpu/media_process/
     image_preprocess.cpp        # resize+normalize+patchify / NCHW-NHWC tensor
     audio_resample.cpp          # PCM 解码/混单声道/线性重采样
-    audio_log_mel.cpp           # 窗、FFT/Bluestein、稀疏 mel、归一化
+    audio_log_mel.cpp           # 窗、混合基/radix-2/Bluestein FFT、稀疏 mel、归一化
 src/backend/cuda/media_process/
-    image_preprocess.cu
+    image_preprocess.cu         # patch/tensor kernels
     audio_preprocess.cu         # resample kernel + STFT/mel/normalize kernels
 tests/
     test_image_preprocess.cpp
     test_audio_preprocess.cpp
-    reference/image_preprocess_ref.cpp
-    reference/audio_preprocess_ref.cpp
+    bench_media_process.cpp     # 基准
 ```
 
+（实现把标量参考写在测试文件内部，没有独立的
+`tests/reference/*_preprocess_ref.cpp`。）
+
 - `src/CMakeLists.txt` 显式加入 CPU/CUDA 源文件（沿用当前“禁止 glob”约定）；
-- CUDA 小 TU 按既有需要加入 `--split-compile=1` 列表；
 - `nnops.hpp` 增加两个 ops 头文件；
-- `tests/CMakeLists.txt` 加入两个测试 demo；测试同时覆盖 CPU 和
-  `NNOPS_BUILD_CUDA` 时的 CUDA 路径。
+- `tests/CMakeLists.txt` 加入两个测试 demo（另含 `bench_media_process`）；测试
+  同时覆盖 CPU 和 `NNOPS_BUILD_CUDA` 时的 CUDA 路径。
 
 ### 4.2 图像 CPU 实现
 
-分两步，减少算术并让访存连续：
+已落地为「坐标表 + 可分离 bilinear + 直接写输出」：
 
-1. **resize + normalize 到 planar `[3, out_h, out_w]`**
-   - 预计算 `out_w` 的 `(x0, x1, wx)` 和 `out_h` 的 `(y0, y1, wy)` 表（栈上或
-     scratch），避免每个像素重复 `floor`/clamp；
-   - 按输出行处理：对 `y0`/`y1` 两行做水平插值到临时行缓冲，再垂直混合；
-     相同源行相邻输出行可复用已水平重采样行，减少 upsampling 时的重复读；
-   - RGB/RGBA/GRAY 快路径在行内用 `v_f32x8` SIMD 做水平/垂直混合和归一化；
-     NV12/YUV420P 在水平插值前做解码，先做清晰标量路径，后续再把 YUV 转 RGB
-     向量化（颜色转换本身可用向量 FMA）；
-   - 使用 f32 计算并保留与当前实现的误差测试容差（1e-5）。
-2. **patchify**
-   - planar 布局后，每个 patch 行在 `[3, out_h, out_w]` 中是 `P` 个连续
-     float；f32 输出按行 `memcpy`，f16 输出按 SIMD 批量转换写出；
-   - 视频按 temporal chunk 处理，复用当前 chunk 内相同源帧的 planar 结果，
-     scratch 峰值只保留 `temporal_patch_size`（通常 2）帧的 planar 缓冲，而
-     不是全部视频帧。
+1. **resize + normalize**
+   - 预计算 `out_w` 和 `out_h` 的 tap 表（`i0/i1/weight/pad`），避免每个像素
+     重复 `floor`/clamp；letterbox/center-crop 通过内容区间与 pad 标记统一
+     处理；
+   - 按输出行处理：对 `y0`/`y1` 两行做水平插值到临时行缓冲，再垂直混合
+     （`v_f32x8` SIMD 混合 + 归一化）；scratch 只保留每 worker 的行缓冲；
+   - RGB/RGBA/GRAY8/GRAY_ALPHA8/NV12/YUV420P 在行内解码后参与插值；YUV 颜色
+     转换目前是标量解码（未来可向量化）；
+   - Tensor 模式按 `output_channels` 1..4 生成 luma / luma+alpha / RGB / RGBA，
+     `Dense` 输出直接把垂直混合结果写入 NCHW 张量（f32/f16，可选 `swap_rb`），
+     `NHWC` 输出交织写出，均不分配整张 planar 临时缓冲；
+   - 使用 f32 计算并保留与参考实现的误差测试容差（1e-5）。
+2. **patchify（`PatchTensor` 模式）**
+   - 每个 temporal chunk 内，相同源帧只重采样一次，复用 planar 缓冲
+     `[3, out_h, out_w]`；输出按 `(tc, gy, gx)` 行、`[c][tt][py][px]` 列
+     写出，f32 用 SIMD 拷贝、f16 批量转换；
+   - scratch 峰值只保留 chunk 内去重后的帧数（最多 `temporal_patch_size`，
+     通常 2）的 planar 缓冲，而不是全部视频帧。
 
-内存：输入帧缓冲区由调用方提供；中间 planar/坐标表通过 `ctx.allocate` 用
-scratch 管理；不引入全局状态。并行：可在外层按输出行或 patch chunk 使用
-`ctx.cpu.run`，CPU 单线程路径也保持连续循环。
+内存：输入帧缓冲区由调用方提供；坐标表、行缓冲和 planar 缓冲通过
+`ctx.allocate` 用 scratch 管理；不引入全局状态。并行：Tensor 模式按输出行、
+patchify 按 patch 行使用 `ctx.cpu.run`（由 `cpu.worker_count()` 切分
+scratch 槽），CPU 单线程路径保持连续循环。
 
 ### 4.3 图像 CUDA 实现
 
-- 一个 block 对应一个输出 patch（`grid = patch_rows`），每个 block 写一行
-  连续 `patch_dim` floats（Qwen 配置下约 1176 floats/4.7 KB），写回完全
-  coalesced；
-- 线程协作计算 patch 内 `(c, tt, py, px)` 元素：需要时在 block 内共享
-  x/y 坐标或先加载所需源行到 shared memory；f32 直接写，f16 用
-  `__float2half`；
-- 对 `frame_count==1`（单图/视频帧重复）时，同一像素在不同 `tt` 槽结果相同，
-  先算一次再写多个槽，减少 temporal_patch_size 倍重复计算；
+- `PatchTensor` 模式一个 block 对应一个输出 patch 行（`grid ≤ 65535`），
+  写连续 `patch_dim` 元素，写回 coalesced；
+- `frame_count == 1`（单图/重复帧）走 single kernel：同一像素只算一次并写
+  `temporal_patch_size` 个槽；多帧走通用 kernel，每列按
+  `min(tc*T + tt, frame_count-1)` 选帧；
+- Tensor 模式线程按像素计算并直接写 NCHW/NHWC 输出，支持 1..4 通道、
+  letterbox/center-crop/stretch；
 - 输出张量在 device 上分配，kernel 通过 `ctx.cuda_stream` 启动；
-  `CudaScratchScope` 安装 scratch context；不需要全局 workspace；
+  `CudaScratchScope` 安装 scratch context；图像路径不需要 workspace；
 - 不支持的格式/布局返回 `unsupported`；attributes 通过 POD 传值。
 
 ### 4.4 音频 CPU 实现
 
 1. **PCM 解码 + 重采样**
-   - 按格式分支到无内层 switch 的模板循环；s16/s32 用整数→float SIMD
-     转换，多声道混单声道，线性重采样按输出索引预计算 `i0/i1/frac`；
-   - 单声道 16 kHz 直通路径走 `memcpy`（不复制整数样本）；截断/补零后输出
-     连续 f32 张量。
+   - 按格式分支到无内层 switch 的模板循环；s16/s32/f16 解码、多声道混单声道
+     线性重采样按输出索引预计算 `i0/i1/frac`，以 cache 大小的块并行
+     （`ctx.cpu.run`；工作较小时退化到串行）；
+   - 单声道 f32 同采样率直通路径走 `memcpy`；截断/补零后输出连续 f32 张量。
 2. **STFT + mel + log**
    - 计算一次窗函数和 mel 滤波器的**稀疏行**（每个 mel 三角滤波只覆盖
      `[k_begin, k_end)` 少数频点），存入 scratch；
-   - FFT：Power-of-two 用 iterative radix-2 复 FFT（实输入用半长技巧）；
-     任意 `n_fft`（常见 400）用 Bluestein + 1024 点 radix-2 FFT，保证复用
-     同一份 FFT 代码；后续如需进一步压低 400 的常数可加混合基 2/5；
+   - FFT：偶数 `n_fft` 用实输入半长打包（`n_fft/2` 复序列）；Power-of-two
+     用 iterative radix-2 复 FFT；其他 2^a·5^b 光滑长度（如 `n_fft=400`
+     打包为 200）走递归 radix-2/5 混合基 DFT（5 点对称化蝶形）；其余长度
+     用 split re/im + 预计算逐级 twiddle 的 Bluestein 补到 2 的幂；
    - `ctx.cpu.run` 按帧并行；每帧：加窗 → FFT → power/magnitude → 稀疏 mel
      点积 → `log_floor`/log → 写入 raw log-mel 输出，并记录局部最大；
    - 归并各线程最大值得全局最大值；`whisper_normalize` 时为真的情况下再做
@@ -364,34 +408,32 @@ scratch 管理；不引入全局状态。并行：可在外层按输出行或 pa
      帧循环内分配内存。
 
 复杂度：30 s 16 kHz、n_fft=400、3000 帧从当前 ~2.4 亿标量 DFT MAC 降到
-约 3000 × 2 × 1024 × log2(1024) ≈ 6000 万次 FFT 蝶形（且为 SIMD/并行），
-mel 从 7700 万点积降到约 3000 × 128 × 4 ≈ 150 万次乘加。
+混合基/FFT 蝶形（SIMD/并行），mel 从 7700 万点积降到约 3000 × 128 × 4 ≈
+150 万次乘加。
 
 ### 4.5 音频 CUDA 实现
 
 - `audio_resample`：一维 grid 覆盖输出采样，线程直接读取/解码交织源样本做
   线性插值；多声道时按样本读 `channels` 个值求平均；截断/补零用输出索引
   判断；
-- `audio_log_mel`：
+- `audio_log_mel`（当前实现仍为 Phase 1 的 DFT frame kernel）：
   1. **setup kernel/workspace**：在 device workspace 上生成 twiddle
-     `(cos,sin)`、窗函数和 mel 滤波器（dense `[mel_bins, bins]` 或稀疏
-     `[mel_bins]` 的 start/end/weight 段）；workspace 通过
-     `workspace_alloc` 分配，大小 `O(bins*2 + mel_bins*bins)` 或稀疏布局，
-     与 `n_fft`/mel 数相关但很小；
-  2. **frame kernel**：每个 block 处理一帧；把带 reflect padding 的加窗
-     帧加载进 shared memory；Phase 1 每线程/每组线程计算频点 DFT（共享
-     twiddle，按 `k*n % n_fft` 索引），将 spectrum 放 shared；
-     `__syncthreads` 后每个 mel 线程做点积 + log，写出 raw log-mel，并 block
-     reduce 得到该帧最大值写到 workspace `frame_max[frame]`；
-     Phase 2 可把 frame kernel 内层替换为 shared-memory radix-2/混合基 FFT；
-  3. **max kernel**：对 `frame_max[frames]` 归约得到全局最大值（frames 小时可
-     单 block）；`whisper_normalize=false` 时跳过；
-  4. **normalize kernel**：对输出逐元素做 clamp/scale（原地），可与 max
-     kernel 合并，或在一个 kernel 中由单 block 完成归约+归一化（输出可能
-     几十万元素，按带宽考虑用归约后并行 pass 更稳）。
-- 输出 f16 时最后一层 store 转换；所有 kernel 使用 `ctx.cuda_stream`；
-  CUDA 捕获场景不调用 host 同步/内存拷贝，workspace 通过 `workspace_alloc`
-  支持 graph capture 约定。
+     `(cos,sin)`、窗函数和 dense mel 滤波器 `[mel_bins, bins]`；workspace
+     通过 `workspace_alloc` 分配（调用方 `CudaScratchAllocator` 优先，否则
+     私有 stream-ordered pool；捕获且无 allocator 时分配失败返回
+     `out_of_memory`）；
+  2. **frame kernel**：每个 block 处理一帧；把带 reflect padding 的加窗帧与
+     twiddle 缓存进 shared memory；每线程计算频点的直接 DFT（按
+     `k*n % n_fft` 索引 twiddle），spectrum 放 shared；`__syncthreads` 后
+     每个 mel 线程做 dense 点积 + log，写出 raw log-mel，并 block reduce 得到
+     该帧最大值写到 workspace `frame_max[frame]`；shared memory 超过 48 KB
+     返回 `unsupported`；
+  3. **max kernel**：对 `frame_max[frames]` 归约得到全局最大值；
+     `whisper_normalize=false` 时跳过；
+  4. **normalize kernel**：对输出逐元素做 clamp/scale，写出 f32 或 f16。
+- 所有 kernel 使用 `ctx.cuda_stream`；launch 错误经 `cuda_launch_status` →
+  `cuda_error_status` 映射为 Status；workspace 走 `workspace_alloc` 的
+  graph-capture 约定；`CudaScratchScope` 安装调用方 scratch context。
 
 ## 5. nninfer 接入
 
@@ -483,14 +525,14 @@ mel 从 7700 万点积降到约 3000 × 128 × 4 ≈ 150 万次乘加。
   `process_image_tensor`；session 按 encoder device 自动选择 CUDA 预处理并
   支持 device 输入直通 encoder。
 
-### Phase 1：CPU 路径与 nninfer 接入
+### Phase 1：CPU 路径与 nninfer 接入（已完成）
 1. 新增 nnops `image_preprocess`（descriptor + CPU SIMD + 测试）；
 2. 新增 nnops `audio_resample`、`audio_log_mel`（descriptor + CPU FFT/
    稀疏 mel + 测试）；
 3. nninfer `MediaProcessor`/`AudioProcessor` 改调 nnops，保持 `test_vlm` 与
    全量 ctest 通过；补基准对比。
 
-### Phase 2：CUDA 路径
+### Phase 2：CUDA 路径（已完成）
 1. nnops `image_preprocess` CUDA kernel（按 patch 组织 block，输出 device
    patch）；
 2. nnops `audio_resample` + `audio_log_mel` CUDA kernel/workspace（含全局
@@ -499,8 +541,10 @@ mel 从 7700 万点积降到约 3000 × 128 × 4 ≈ 150 万次乘加。
    优化 encoder 的 device 输入直通。
 
 ### Phase 3：扩展（按需求）
-- bf16 输出/输入、NHWC intermediate 模式、`image_decode`/`patchify` 拆分；
-- 音频高质量重采样、流式/chunk 处理、f16 输入；
+- NHWC Tensor 输出、GRAY_ALPHA8、1..4 输出通道与 padded `row_stride` 已
+  落地；bf16 输出/输入、`image_decode`/`patchify` 拆分仍待按需实现；
+- 音频高质量重采样、流式/chunk 处理、f16 log-mel 输入（`audio_resample`
+  已支持 f16 PCM）仍待按需实现；
 - 其他像素格式（NV21/BGR/RGBP）或后端（Vulkan/Metal）按需实现。
 
 ### 验收标准

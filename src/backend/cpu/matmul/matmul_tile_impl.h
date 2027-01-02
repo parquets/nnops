@@ -125,8 +125,9 @@ void matmul_tile(const MatMulAttributes& attrs, typename R::Acc* c_ptr, int ldc,
             }
         }
         // The RHS the MMA reads: the k-block's slice of the packed scratch, or
-        // the blob's own panel for this block, which one kernel call per panel
-        // walks at the pitch the route names (see PackedBView).
+        // the blob's own panels for this block — a whole N block for a segmented
+        // blob, one panel per call for a whole-K blob — walked at the pitch the
+        // route names (see PackedBView).
         const typename R::Elem* b_tile = packed_b;
         int64_t b_ldb = R::ldb_packed;
         if (prepacked.ok()) {

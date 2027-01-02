@@ -1,12 +1,12 @@
 /// @file argminmax.cpp
 /// @brief SIMD-optimized CPU implementation of ArgMax / ArgMin.
 ///
-/// The axis is reduced in two passes: an 8-lane max/min over the contiguous run
-/// (four accumulators, NaN never winning), then a scan for the first element
-/// that holds it. The index scan is what keeps ties and NaN behaviour identical
-/// to the element-at-a-time form; the reduction itself is what makes a long
-/// axis cheap — a [1, 150k] arg-max used to be a 150k-step dependency chain on
-/// one core.
+/// The axis is reduced in two passes: an 8-lane compare+select over the
+/// contiguous run (four accumulators, NaN never winning), then a scan for the
+/// first element that holds it. The index scan is what keeps ties and NaN
+/// behaviour identical to the element-at-a-time form; the reduction itself is
+/// what makes a long axis cheap — a [1, 150k] arg-max used to be a 150k-step
+/// dependency chain on one core.
 ///
 /// The walk is described by strides alone — an outer group, the axis, an inner
 /// group — so the layout never enters the loop: a padded row, an NHWC view and

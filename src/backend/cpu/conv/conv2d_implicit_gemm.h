@@ -150,13 +150,14 @@ struct ConvPackedWeight {
     int64_t sums_off = 0;     ///< element offset of the sums table
     int64_t total = 0;        ///< all groups' panels, then the sums table
 
-    // The SME variant (PackedHWIOSme): per (group, ic block, 64-column oc
-    // block) one whole-K ZA B block, `sme_region` elements each; `nr` is 64 and
-    // the NEON panel fields above are unused.
+    // The SME variant (PackedHWIOSme): per (group, ic block, oc block) one
+    // whole-K ZA B block, `sme_region` elements each; `nr` is the ZA block
+    // width (32 for f32/f16, 64 for s8) and the NEON panel fields above are
+    // unused.
     bool sme = false;
-    int64_t num_oc_blocks = 0; ///< ⌈oc_per_group / 64⌉
+    int64_t num_oc_blocks = 0; ///< ⌈oc_per_group / nr⌉
     int64_t num_ic_blocks = 0; ///< ⌈ic_per_group / icn_block⌉
-    int64_t sme_region = 0;    ///< elements of one 64-column block at kdim_max
+    int64_t sme_region = 0;    ///< elements of one oc block at kdim_max
 
     // A quantized blob carries Σ_k weight[oc, k] per output channel — the
     // epilogue's R_b, which the raw path re-derives from the weight on every

@@ -6,8 +6,9 @@
 /// functions), after Julien Pommier's sse_mathfun (zlib license):
 ///   http://gruntthepeon.free.fr/ssemath/
 ///
-/// Under _MSC_VER these forward to SVML (_mm_exp_ps, _mm_sin_ps, ...); the
-/// other path evaluates the polynomials with FMA3 intrinsics.
+/// Under _MSC_VER these forward to SVML (_mm_exp_ps, _mm_sin_ps, ...), except
+/// tanh_ps which keeps the Cephes rational polynomial; the other path
+/// evaluates the polynomials with FMA3 intrinsics.
 
 #if !defined(NNOPS_ARCH_X86_64)
   #error "sse_mathfunc.hpp requires x86_64 architecture"

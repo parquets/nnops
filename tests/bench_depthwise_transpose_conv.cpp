@@ -16,9 +16,8 @@
 /// Layout conversion runs once, outside every timed region, and each round
 /// times the same call repeatedly and reports the median.
 ///
-/// The quantized arms are in place but the kernel does not answer them yet:
-/// a call that returns anything but ok prints `n/a`, so the number appears the
-/// day the route lands.
+/// The quantized arm runs the same shapes with an s8 activation and a per-channel
+/// s8 weight; a shape the route declines prints `n/a`.
 
 #include "nnops/ops/depthwise_transpose_conv.hpp"
 #include "nnops/ops/transpose_conv2d.hpp"

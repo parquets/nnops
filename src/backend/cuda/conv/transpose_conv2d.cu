@@ -29,11 +29,16 @@
 /// Two geometries do not reach the GEMM. A group one channel wide on both sides
 /// — a depthwise transposed convolution, where a 64-wide n tile would run
 /// against a 1-wide reduction — has its own route in
-/// depthwise_transpose_conv.cu, the same split the CPU backend makes. A grid
-/// too deep for blockIdx.z goes to an output-per-thread script instead.
+/// depthwise_transpose_conv.cu, the same split the CPU backend makes. A
+/// geometry the GEMM gates decline (a group under 16 output channels, too many
+/// classes or grid slices, a plane past 32-bit indexing) goes to an
+/// output-per-thread script instead.
 ///
-/// f32, f16 and bf16; the quantized route (an s8 weight) returns
-/// unsupported.
+/// f32, f16 and bf16 on the float tile. The quantized route — an s8 weight with
+/// a pre-quantized or on-the-fly quantized activation — has its own int8 tile
+/// over the same class view (transpose_conv2d_i8_cuda_impl below); a depthwise
+/// geometry delegates to depthwise_transpose_conv_i8_cuda, and add_to is
+/// refused.
 
 #include "../cuda_common.cuh"
 #include "../matmul/matmul_f16.cuh"

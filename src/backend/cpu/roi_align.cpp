@@ -6,11 +6,12 @@
 /// bilinear tap is four contiguous pixel loads that feed every channel: the
 /// four weights are computed once per sample and applied to a channel run.
 ///
-/// f32 and f16 accumulate in f32. A tap outside [-1, H] × [-1, W] contributes
-/// zero (ONNX's rule), so a bin that sits entirely outside still averages to 0
-/// and maxes to 0 rather than being skipped. A batch index outside [0, N)
-/// writes zeros for its ROI: it is data, which validate() cannot see, and
-/// aborting the whole call over one bad row would be worse than a zero crop.
+/// f32 and f16 (and bf16 on aarch64) accumulate in f32. A tap outside
+/// [-1, H] × [-1, W] contributes zero (ONNX's rule), so a bin that sits
+/// entirely outside still averages to 0 and maxes to 0 rather than being
+/// skipped. A batch index outside [0, N) writes zeros for its ROI: it is data,
+/// which validate() cannot see, and aborting the whole call over one bad row
+/// would be worse than a zero crop.
 
 #include "nnops/ops/roi_align.hpp"
 #include "nnops/detail/assert.hpp"

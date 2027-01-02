@@ -1,6 +1,6 @@
 /// @file test_bf16.cpp
-/// @brief bf16 dtype support across the CPU operators: an f32-vs-bf16 oracle
-///        sweep.
+/// @brief bf16 dtype support across the CPU (AArch64) and CUDA operators: an
+///        f32-vs-bf16 oracle sweep.
 ///
 /// For every op the same call is run twice: once with every fp tensor in f32
 /// (the oracle), once with the same values stored as bf16. Both runs draw from
@@ -11,12 +11,13 @@
 /// same drift the f16 kernels already carry (see kBF16AccumTol).
 ///
 /// The sweep exists because validate() admits bf16 wherever it admits f16
-/// (dtype_in), so an op whose kernel never learned bf16 would either assert or
-/// silently take an f16 path. MatMul has its own numeric suite in test_matmul;
-/// this file covers the rest of the operator surface, including the NHWC
-/// Conv2D/conv1d/depthwise/transpose variants, conv3d, the normalization
-/// and softmax kernels, embedding, pooling, the elementwise set and the
-/// movement ops.
+/// (dtype_in), so an op that claims bf16 must have a kernel behind it; the
+/// shared view check in compute() refuses bf16 on a backend that has none.
+/// MatMul has its own numeric suite in test_matmul; this file covers the rest
+/// of the operator surface, including the NHWC Conv2D/conv1d/depthwise/
+/// transpose variants, conv3d, the normalization and softmax kernels,
+/// embedding, pooling, the elementwise set and the movement ops, plus a CUDA
+/// section at the end.
 ///
 /// On x86-64 a bf16 call must be refused rather than mis-run; the final test
 /// asserts that.

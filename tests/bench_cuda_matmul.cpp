@@ -3,12 +3,13 @@
 ///        dtypes and layouts.
 ///
 /// One row per geometry, reporting GPU milliseconds per call and GFLOPS over
-/// 2·M·N·K. The kernel behind it is one CTA tile per dtype, 128 threads and a
-/// cp.async pipeline: 64x64x64 3-stage with an m16n8k16 tensor-core MMA on f16,
-/// and on f32 a 16-wide-k FMA tile that goes 64x64x16 3-stage at small grids and
-/// 64x128x16 2-stage once the grid can refill the machine. The tables therefore
-/// answer two questions: how close f32 gets to the FMA peak, and how much the
-/// tensor-core path buys over it at the same shape.
+/// 2·M·N·K. The kernel behind it is the hand-written PTX GEMM: on f16/bf16 an
+/// m16n8k16 tensor-core menu with a cp.async 3-stage, 32-deep k ring (64x64
+/// shallow and raster, 128x128 deep, an eight-warp 128x128 latency row, 64x16
+/// narrow, and the opt-in 256x256 megatile), and on f32 a 16-deep-k FFMA menu
+/// over a 2-stage ring (64x64x16 at short K, 128x64x16 once the grid fills).
+/// The tables therefore answer two questions: how close f32 gets to the FMA
+/// peak, and how much the tensor-core path buys over it at the same shape.
 ///
 /// Sections:
 ///  - f32 and f16 square-and-oblong sweeps, from one wave (128³) to a graph
@@ -1144,8 +1145,8 @@ double run_i8(int64_t m, int64_t n, int64_t k, const char* tag,
     return cuda_gflops(ms, flops);
 }
 
-/// The hand-written PTX f16 GEMM (64x32 per warp) through the operator, against
-/// cuBLAS, on the NN pose.
+/// The hand-written PTX f16 GEMM through the operator, against cuBLAS, on the
+/// NN pose.
 NNOPS_BENCH(cuda_matmul_f16_nn) {
     print_cuda_header("CUDA MatMul f16 NN: hand-written PTX vs cuBLAS");
     for (int64_t side : {256, 512, 1024, 2048, 4096}) {
@@ -1302,7 +1303,7 @@ NNOPS_BENCH(cuda_matmul_k_ramp) {
 
 /// Tile times split-K at 1024^3, which is where cuBLAS runs a 128x64 tile with
 /// gridDim.z = 2 (`ampere_sgemm_128x64_tn`): the question is whether the same
-/// shape plus a cut beats our 128x128 tile with none.
+/// shape plus a cut beats our largest f32 tile (128x64) with none.
 NNOPS_BENCH(cuda_matmul_shallow_f) {
     print_cuda_header("CUDA MatMul f32 1024^3 TN: tile x split-K");
     auto& knob = nnops::detail::cuda_splitk;
@@ -3249,11 +3250,9 @@ NNOPS_BENCH(cuda_matmul_chunk) {
     }
 }
 
-/// Temporary: the one case the split-K test fails on, printed element by
-/// element against the CPU oracle.
+/// One launch on one shape and tile, for a profiler to pick out with
+/// --launch-count 1: the tile sweep's own launches are hard to skip to.
 NNOPS_BENCH(cuda_matmul_ptx_one) {
-    // One launch on one shape and tile, for a profiler to pick out with
-    // --launch-count 1: the tile sweep's own launches are hard to skip to.
     const int64_t side = 4096;
     HostTensor ha = make_host_random(std::vector<int64_t>{side, side}, DataType::f16, false, 17,
                                      -0.5f, 0.5f);

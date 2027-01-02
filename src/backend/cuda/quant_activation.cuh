@@ -8,7 +8,8 @@
 /// s8 constant against an f32 activation, with the activation's QuantParams on
 /// the view. The CPU convolution quantizes that activation per call; the CUDA
 /// integer convolutions read pre-quantized codes, so this header fills the gap.
-/// The scratch is freed on the same stream after the launch.
+/// The caller's DeviceScratch owns the quantized codes and releases them
+/// stream-ordered.
 
 #include "nnops/core/status.hpp"
 #include "nnops/core/tensor_view.hpp"

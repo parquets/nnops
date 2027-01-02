@@ -613,14 +613,14 @@ NNOPS_BENCH(linear_prepacked_weight) {
 // q4_1 weight — the raw block stream against a decoded dense blob
 // ============================================================
 //
-// The only blob a q4 prepackWeights could hand back is the weight decoded to
-// the activation's dtype and packed into the usual panels: 16x the bytes in
-// f32, 8x in f16, and the activation has to be named at pack time, which
-// prepackWeights (it sees only the weight) cannot do. This measures that trade
-// without new prepack code — the raw arm hands Linear the 20-byte blocks, the
-// dense arm decodes them once through the existing fp prepack. Below the fused
-// kernel's M ceiling the raw arm packs nothing at all, so the blob can only
-// lose there; above it the question is whether the per-call decode outweighs
+// prepackWeights can now hand a q4 weight back as its compact decode blob (the
+// MatMul prepack's nibble-transposed form), which is not what this section
+// measures. Here the dense arm decodes the weight to the activation's dtype
+// and packs the usual panels: 16x the bytes in f32, 8x in f16, and the
+// activation has to be named at pack time, which a weight-only prepack cannot
+// do — built through the existing fp prepack. Below the fused kernel's M
+// ceiling the raw arm packs nothing at all, so the dense blob can only lose
+// there; above it the question is whether the per-call decode outweighs
 // reading a 16x larger stream.
 
 template <typename T>
@@ -692,12 +692,13 @@ void bench_q4_vs_dense(const char* tag, const std::vector<Shape>& shapes,
 
 void bench_linear_q4(DataType fmt)
 {
-    // The M ladder straddles both fused ceilings (16 f32 / 32 f16 trans, 8
-    // copy): below them the raw arm is a decode straight into the accumulator,
-    // above them it packs panels per call and the blob gets its chance.
+    // The M ladder straddles the arch's fused small-M ceilings (16 f32 / 32 f16
+    // trans, 8 copy on x86_64; 32/32/8 on aarch64): below them the raw arm is a
+    // decode straight into the accumulator, above them it packs panels per call
+    // and the dense blob gets its chance.
     //
-    // Measured: the blob never repays its 8-16x size where the operator is
-    // used. At M=1/8 on 4096^2 the raw arm is 1.5-3.3x faster — it packs
+    // Measured: the dense blob never repays its 8-16x size where the operator
+    // is used. At M=1/8 on 4096^2 the raw arm is 1.5-3.3x faster — it packs
     // nothing. At M=64/128 the arms tie within ~10-15%, and the blob's wins are
     // confined to cells whose decoded weight is L3-resident (1280x1000 f32 at
     // M=1, 512^3 at 4T: +20-30%) — where it is a bandwidth read of a decoded

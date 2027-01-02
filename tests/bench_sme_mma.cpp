@@ -1,11 +1,11 @@
 /// @file bench_sme_mma.cpp
 /// @brief Kernel-level benchmarks for the AArch64 SME MMA micro-kernels.
 ///
-/// The int8 SME kernel has no route yet (the I8Route integration is the next
-/// step), so there is no MatMul-level number to compare. This times it where it
-/// lives: packed A and B, one k-block per call, charged 2*M*N*K operations. The
-/// second arm adds the per-call packs, which is what the route would pay
-/// without a prepacked B.
+/// The int8 SME kernel and its MatMul route are both measured: the kernel alone
+/// (packed A and B, one k-block per call, charged 2*M*N*K operations, with a
+/// second arm adding the per-call packs) and the whole product through the
+/// public op (sme_i8_route), where the packs, the plan and a prepacked B blob
+/// show.
 ///
 /// f32/f16 are benchmarked at route level in bench_matmul (matmul_sme_ab).
 
@@ -278,7 +278,7 @@ void bench_i8_route(const char* tag, int M, int K, int N, int rounds = 4, int it
 } // namespace
 
 NNOPS_BENCH(sme_i8_kernel) {
-    // The shapes the int8 route would see: a prefill-ish 384x768 face at two
+    // The shapes the int8 route sees: a prefill-ish 384x768 face at two
     // k-block lengths, then square products.
     bench_sme_i8("kc1024", 384, 768, 1024);
     bench_sme_i8("kc2048", 384, 768, 2048);
