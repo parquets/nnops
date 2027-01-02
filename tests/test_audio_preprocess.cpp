@@ -3,6 +3,7 @@
 
 #include "nnops/ops/audio_preprocess.hpp"
 #include "common/test_harness.hpp"
+#include "common/cpu_pool.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -190,4 +191,55 @@ NNOPS_TEST(audio_log_mel_bluestein_matches_dft)
     TensorDesc f16_desc;
     NNOPS_EXPECT_EQ(audio_log_mel_output_desc(attrs, in_desc, f16_desc), Status::ok);
     NNOPS_EXPECT_EQ(f16_desc.dtype, DataType::f16);
+}
+
+NNOPS_TEST(audio_resample_parallel_matches_serial)
+{
+    // Long enough to cross the per-call chunk size in every stage (decode,
+    // mix, resample); a pooled call must be bit-identical to the serial one.
+    constexpr int64_t frames = 70000;
+    constexpr int64_t channels = 2;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames * channels));
+    for (int64_t i = 0; i < frames; ++i) {
+        const int16_t v = static_cast<int16_t>(
+            std::sin(2.0 * 3.141592653589793 * 440.0 * double(i) / 8000.0) * 16000.0);
+        pcm[static_cast<size_t>(i * channels + 0)] = v;
+        pcm[static_cast<size_t>(i * channels + 1)] = static_cast<int16_t>(v / 2);
+    }
+    std::vector<uint8_t> bytes(pcm.size() * sizeof(int16_t));
+    std::memcpy(bytes.data(), pcm.data(), bytes.size());
+    TensorView in = u8_view(bytes);
+
+    AudioResampleAttributes attrs;
+    attrs.format = PcmFormat::s16;
+    attrs.frames = frames;
+    attrs.channels = channels;
+    attrs.sample_rate = 8000;
+    attrs.target_sample_rate = 16000;
+    TensorDesc desc;
+    NNOPS_EXPECT_EQ(audio_resample_output_desc(attrs, in.desc(), desc), Status::ok);
+    const int64_t out_len = desc.dims[0];
+    std::vector<float> serial(static_cast<size_t>(out_len));
+    std::vector<float> par(static_cast<size_t>(out_len));
+    const int64_t shape[1] = {out_len};
+    TensorView sv(shape, DataType::f32, serial.data());
+    TensorView pv(shape, DataType::f32, par.data());
+    NNOPS_EXPECT_EQ(audio_resample(attrs, sv, in, ComputeContext{}), Status::ok);
+    test::SimplePool pool(4);
+    NNOPS_EXPECT_EQ(audio_resample(attrs, pv, in, pool.context()), Status::ok);
+    NNOPS_EXPECT_TRUE(std::memcmp(serial.data(), par.data(),
+                                  serial.size() * sizeof(float)) == 0);
+
+    // Mono s16, downsampled: the SIMD decode path, chunked.
+    attrs.channels = 1;
+    attrs.target_sample_rate = 8000;
+    NNOPS_EXPECT_EQ(audio_resample_output_desc(attrs, in.desc(), desc), Status::ok);
+    const int64_t mono_len = desc.dims[0];
+    std::vector<float> ms(static_cast<size_t>(mono_len)), mp(static_cast<size_t>(mono_len));
+    const int64_t mshape[1] = {mono_len};
+    TensorView msv(mshape, DataType::f32, ms.data());
+    TensorView mpv(mshape, DataType::f32, mp.data());
+    NNOPS_EXPECT_EQ(audio_resample(attrs, msv, in, ComputeContext{}), Status::ok);
+    NNOPS_EXPECT_EQ(audio_resample(attrs, mpv, in, pool.context()), Status::ok);
+    NNOPS_EXPECT_TRUE(std::memcmp(ms.data(), mp.data(), ms.size() * sizeof(float)) == 0);
 }

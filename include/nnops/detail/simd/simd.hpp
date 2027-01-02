@@ -334,6 +334,62 @@ inline v_f32x8 v_cvt_u8_to_f32(const uint8_t* p) {
 }
 #endif
 
+// ---- int16 / int32 → f32 (8 lanes) ----
+
+#if defined(NNOPS_ARCH_X86_64)
+inline v_f32x8 v_cvt_s16_to_f32(const int16_t* p) {
+    const __m128i i16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return v_f32x8(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(i16)));
+}
+inline v_f32x8 v_cvt_s32_to_f32(const int32_t* p) {
+    const __m256i i32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    return v_f32x8(_mm256_cvtepi32_ps(i32));
+}
+
+#elif defined(NNOPS_ARCH_AARCH64)
+inline v_f32x8 v_cvt_s16_to_f32(const int16_t* p) {
+    const int16x8_t i16 = vld1q_s16(p);
+    return v_f32x8(vcvtq_f32_s32(vmovl_s16(vget_low_s16(i16))),
+                   vcvtq_f32_s32(vmovl_s16(vget_high_s16(i16))));
+}
+inline v_f32x8 v_cvt_s32_to_f32(const int32_t* p) {
+    return v_f32x8(vcvtq_f32_s32(vld1q_s32(p)), vcvtq_f32_s32(vld1q_s32(p + 4)));
+}
+
+#else
+inline v_f32x8 v_cvt_s16_to_f32(const int16_t* p) {
+    float buf[8];
+    for (int i = 0; i < 8; ++i) { buf[i] = static_cast<float>(p[i]); }
+    return v_load(buf);
+}
+inline v_f32x8 v_cvt_s32_to_f32(const int32_t* p) {
+    float buf[8];
+    for (int i = 0; i < 8; ++i) { buf[i] = static_cast<float>(p[i]); }
+    return v_load(buf);
+}
+#endif
+
+// ---- round half away from zero (std::round), f32 lanes ----
+//
+// Exact without the floor(|x|+0.5) rounding hazard (the largest float below
+// 0.5 would round up to 1): floor the magnitude, add one when the fractional
+// part is at least 0.5, and restore the sign bit so -0.0 and negative values
+// keep it. The fraction is exact because it never mixes magnitudes.
+#if defined(NNOPS_ARCH_AARCH64)
+inline v_f32x8 v_round_away(const v_f32x8& x) {
+    return v_f32x8(vrndaq_f32(x.lo), vrndaq_f32(x.hi));
+}
+#else
+inline v_f32x8 v_round_away(const v_f32x8& x) {
+    const v_f32x8 sign = v_set1_f32x8(-0.0f);
+    const v_f32x8 a = v_abs(x);
+    const v_f32x8 fl = v_floor(a);
+    const v_f32x8 frac = v_sub(a, fl);
+    const v_f32x8 up = v_cmpge(frac, v_set1_f32x8(0.5f));
+    const v_f32x8 mag = v_select(up, v_add(fl, v_set1_f32x8(1.0f)), fl);
+    return v_or(v_and(x, sign), mag);
+}
+#endif
 // ---- f16 → f32 load; returns this build's own v_f32x8 (vec_f16x8.hpp) ----
 
 inline v_f32x8 v_cvt_f16_to_f32(const half* p) {

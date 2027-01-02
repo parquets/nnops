@@ -490,9 +490,26 @@ void batch_norm_impl(const NormAttributes& attrs, TensorView& output,
     } else {
         const int64_t total = X.numel();
         const int64_t channel_mod = X.shape(rank - 1);
-        kernel::batch_norm_process_nonspatial_block<T>(x_ptr, y_ptr, s_ptr, b_ptr, m_ptr, v_ptr, 0,
-                                                       total, epsilon, attrs.add_to,
-                                                       attrs.epilogue, channel_mod);
+        // Per-element scale/bias/mean/var: each index is independent, so split
+        // the flat range into cache-sized blocks across the pool.
+        constexpr int64_t kChunk = int64_t{1} << 16;
+        constexpr int64_t kPoolMin = int64_t{1} << 20;
+        const int64_t chunks = (total + kChunk - 1) / kChunk;
+        if (chunks <= 1 || total < kPoolMin || !ctx.cpu.parallel_for) {
+            kernel::batch_norm_process_nonspatial_block<T>(x_ptr, y_ptr, s_ptr, b_ptr, m_ptr,
+                                                           v_ptr, 0, total, epsilon,
+                                                           attrs.add_to, attrs.epilogue,
+                                                           channel_mod);
+        } else {
+            ctx.cpu.run(0, chunks, [&](int64_t c) {
+                const int64_t begin = c * kChunk;
+                const int64_t end = std::min(total, begin + kChunk);
+                kernel::batch_norm_process_nonspatial_block<T>(x_ptr, y_ptr, s_ptr, b_ptr, m_ptr,
+                                                               v_ptr, begin, end, epsilon,
+                                                               attrs.add_to, attrs.epilogue,
+                                                               channel_mod);
+            });
+        }
     }
 }
 

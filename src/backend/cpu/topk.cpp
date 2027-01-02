@@ -11,9 +11,9 @@
 /// result deterministic regardless of the scan (ONNX leaves ties unspecified).
 /// Since the scan visits indices in increasing order, a candidate can only
 /// beat the root on a strictly better value, so the per-element test is one
-/// comparison against the cached root value. On x86-64 (AVX2) a contiguous row
-/// is filtered eight values at a time; only a block containing a real candidate
-/// pays the per-lane heap update.
+/// comparison against the cached root value. A contiguous row is filtered
+/// eight values at a time through the portable SIMD layer; only a block
+/// containing a real candidate pays the per-lane heap update.
 ///
 /// The pool splits over the outer axes. When there are fewer outer positions
 /// than workers — top-k on one row of a vocabulary logit — the row itself is
@@ -39,10 +39,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-#include <immintrin.h>
-#endif
 
 namespace nnops::backend::cpu {
 
@@ -99,20 +95,19 @@ void select_best(const T* row, int64_t axis_stride, int64_t count, int64_t k,
         root = out[0].value;
     };
 
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
     if (axis_stride == 1) {
         const int64_t n = count;
         while (j + 8 <= n) {
             const simd::v_f32x8 v = simd::v_load_f32(row + j);
-            const __m256 m = IsMax ? _mm256_cmp_ps(v.val, _mm256_set1_ps(root), _CMP_GT_OQ)
-                                   : _mm256_cmp_ps(v.val, _mm256_set1_ps(root), _CMP_LT_OQ);
-            const int mask = _mm256_movemask_ps(m);
+            const simd::v_f32x8 vr = simd::v_set1_f32x8(root);
+            const uint32_t mask = simd::v_mask_bits(IsMax ? simd::v_cmpgt(v, vr)
+                                                          : simd::v_cmplt(v, vr));
             if (mask == 0) {
                 j += 8;
                 continue;
             }
             for (int lane = 0; lane < 8; ++lane) {
-                if ((mask & (1 << lane)) == 0) {
+                if ((mask & (1u << lane)) == 0) {
                     continue;
                 }
                 const float val = s_load(row + j + lane);
@@ -124,7 +119,6 @@ void select_best(const T* row, int64_t axis_stride, int64_t count, int64_t k,
             j += 8;
         }
     }
-#endif
 
     for (; j < count; ++j) {
         const float val = s_load(row + j * axis_stride);

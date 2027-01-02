@@ -217,9 +217,8 @@ inline void gelu_exact(const T* in, T* out, int64_t m, int64_t n, int64_t in_pit
 }
 
 // ============================================================
-// graph-support additions. CELU and BNLL vectorize from existing primitives;
-// Shrink and Threshold are piecewise with no select/blend in the abstraction,
-// so they run the scalar-only loop.
+// graph-support additions. CELU, BNLL, Shrink and Threshold vectorize from the
+// generic primitives (Shrink/Threshold use compare + v_select).
 // ============================================================
 
 template <typename T>
@@ -256,18 +255,36 @@ template <typename T>
 inline void shrink(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                    bool add_to, float bias, float lambda)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [bias, lambda](float v) {
-                           return v < -lambda ? v + bias : (v > lambda ? v - bias : 0.0f);
-                       });
+    auto vzero = v_zero_f32x8();
+    auto vbias = v_set1_f32x8(bias);
+    auto vlo = v_set1_f32x8(-lambda);
+    auto vhi = v_set1_f32x8(lambda);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vzero, vbias, vlo, vhi](auto x) {
+            const auto below = v_cmplt(x, vlo);
+            const auto above = v_cmpgt(x, vhi);
+            return v_select(below, v_add(x, vbias),
+                            v_select(above, v_sub(x, vbias), vzero));
+        },
+        [bias, lambda](float v) {
+            return v < -lambda ? v + bias : (v > lambda ? v - bias : 0.0f);
+        });
 }
 
 template <typename T>
 inline void threshold(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch,
                       int64_t out_pitch, bool add_to, float cutoff)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [cutoff](float v) { return v > cutoff ? 1.0f : 0.0f; });
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto vcut = v_set1_f32x8(cutoff);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vzero, vone, vcut](auto x) {
+            return v_select(v_cmpgt(x, vcut), vone, vzero);
+        },
+        [cutoff](float v) { return v > cutoff ? 1.0f : 0.0f; });
 }
 
 } // namespace nnops::kernel

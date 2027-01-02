@@ -184,8 +184,34 @@ inline v_f32x8 v_cmple(const v_f32x8& a, const v_f32x8& b)
     { return v_f32x8(_mm256_cmp_ps(a.val, b.val, _CMP_LE_OS)); }
 inline v_f32x8 v_cmpgt(const v_f32x8& a, const v_f32x8& b)
     { return v_f32x8(_mm256_cmp_ps(a.val, b.val, _CMP_GT_OS)); }
+inline v_f32x8 v_cmpge(const v_f32x8& a, const v_f32x8& b)
+    { return v_f32x8(_mm256_cmp_ps(a.val, b.val, _CMP_GE_OS)); }
 inline v_f32x8 v_ceq(const v_f32x8& a, const v_f32x8& b)
     { return v_f32x8(_mm256_cmp_ps(a.val, b.val, _CMP_EQ_OS)); }
+
+// Comparison masks are all-ones/zero per lane. v_select picks @p yes where the
+// mask lane is set; v_mask_bits packs the eight lanes into a bit mask (lane i
+// at bit i) and v_store_mask_u8 writes them as eight 0/1 bytes.
+inline v_f32x8 v_select(const v_f32x8& mask, const v_f32x8& yes, const v_f32x8& no)
+    { return v_f32x8(_mm256_blendv_ps(no.val, yes.val, mask.val)); }
+inline uint32_t v_mask_bits(const v_f32x8& mask)
+    { return static_cast<uint32_t>(_mm256_movemask_ps(mask.val)); }
+inline void v_store_mask_u8(uint8_t* p, const v_f32x8& mask) {
+    const __m256i one = _mm256_and_si256(_mm256_castps_si256(mask.val),
+                                         _mm256_set1_epi32(1));
+    const __m128i lo = _mm256_castsi256_si128(one);
+    const __m128i hi = _mm256_extracti128_si256(one, 1);
+    const __m128i p16 = _mm_packs_epi32(lo, hi);
+    const __m128i p8 = _mm_packs_epi16(p16, p16);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(p), p8);
+}
+
+inline v_f32x8 v_floor(const v_f32x8& a)
+    { return v_f32x8(_mm256_floor_ps(a.val)); }
+inline v_f32x8 v_ceil(const v_f32x8& a)
+    { return v_f32x8(_mm256_ceil_ps(a.val)); }
+inline v_f32x8 v_trunc(const v_f32x8& a)
+    { return v_f32x8(_mm256_round_ps(a.val, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC)); }
 
 inline v_f32x8 v_and(const v_f32x8& a, const v_f32x8& b)
     { return v_f32x8(_mm256_and_ps(a.val, b.val)); }

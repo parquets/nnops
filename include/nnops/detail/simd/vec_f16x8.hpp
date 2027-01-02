@@ -35,7 +35,11 @@
   using arch::neon::v_abs;
   using arch::neon::v_neg;
   using arch::neon::v_cmplt;
+  using arch::neon::v_cmple;
   using arch::neon::v_cmpgt;
+  using arch::neon::v_cmpge;
+  using arch::neon::v_ceq;
+  using arch::neon::v_store_mask_u8;
   using arch::neon::v_sqrt;
   using arch::neon::v_rcp;
   using arch::neon::v_exp;
@@ -93,7 +97,11 @@
   using arch::sse::v_abs;
   using arch::sse::v_neg;
   using arch::sse::v_cmplt;
+  using arch::sse::v_cmple;
   using arch::sse::v_cmpgt;
+  using arch::sse::v_cmpge;
+  using arch::sse::v_ceq;
+  using arch::sse::v_store_mask_u8;
   using arch::sse::v_sqrt;
   using arch::sse::v_rcp;
   using arch::sse::v_exp;
@@ -134,6 +142,12 @@
   using arch::scalar::v_max;
   using arch::scalar::v_abs;
   using arch::scalar::v_neg;
+  using arch::scalar::v_cmplt;
+  using arch::scalar::v_cmple;
+  using arch::scalar::v_cmpgt;
+  using arch::scalar::v_cmpge;
+  using arch::scalar::v_ceq;
+  using arch::scalar::v_store_mask_u8;
   using arch::scalar::v_sqrt;
   using arch::scalar::v_rcp;
   using arch::scalar::v_exp;

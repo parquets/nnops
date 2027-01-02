@@ -305,6 +305,69 @@ inline v_f32x8 v_or(const v_f32x8& a, const v_f32x8& b) {
     return r;
 }
 
+inline v_f32x8 v_cmplt(const v_f32x8& a, const v_f32x8& b) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = _scalar_mask(a[i] < b[i]); }
+    return r;
+}
+inline v_f32x8 v_cmple(const v_f32x8& a, const v_f32x8& b) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = _scalar_mask(a[i] <= b[i]); }
+    return r;
+}
+inline v_f32x8 v_cmpgt(const v_f32x8& a, const v_f32x8& b) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = _scalar_mask(a[i] > b[i]); }
+    return r;
+}
+inline v_f32x8 v_cmpge(const v_f32x8& a, const v_f32x8& b) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = _scalar_mask(a[i] >= b[i]); }
+    return r;
+}
+inline v_f32x8 v_ceq(const v_f32x8& a, const v_f32x8& b) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = _scalar_mask(a[i] == b[i]); }
+    return r;
+}
+inline v_f32x8 v_select(const v_f32x8& mask, const v_f32x8& yes, const v_f32x8& no) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) {
+        uint32_t m;
+        std::memcpy(&m, &mask.v[i], 4);
+        r[i] = m != 0 ? yes[i] : no[i];
+    }
+    return r;
+}
+inline uint32_t v_mask_bits(const v_f32x8& mask) {
+    uint32_t bits = 0;
+    for (int i = 0; i < 8; ++i) {
+        uint32_t m;
+        std::memcpy(&m, &mask.v[i], 4);
+        if (m != 0) { bits |= 1u << i; }
+    }
+    return bits;
+}
+inline void v_store_mask_u8(uint8_t* p, const v_f32x8& mask) {
+    const uint32_t bits = v_mask_bits(mask);
+    for (int i = 0; i < 8; ++i) { p[i] = static_cast<uint8_t>((bits >> i) & 1u); }
+}
+inline v_f32x8 v_floor(const v_f32x8& a) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = std::floor(a[i]); }
+    return r;
+}
+inline v_f32x8 v_ceil(const v_f32x8& a) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = std::ceil(a[i]); }
+    return r;
+}
+inline v_f32x8 v_trunc(const v_f32x8& a) {
+    v_f32x8 r;
+    for (int i = 0; i < 8; ++i) { r[i] = std::trunc(a[i]); }
+    return r;
+}
+
 inline float v_reduce_sum(const v_f32x8& a) {
     float s = 0.0f;
     for (int i = 0; i < 8; ++i) { s += a[i]; }
@@ -528,6 +591,34 @@ inline v_f16x8 v_rcp(const v_f16x8& a) {
         r.bits[i] = f32_to_f16(1.0f / f16_to_f32(a.bits[i]));
     }
     return r;
+}
+
+// f16 comparison masks are 0xFFFF (true) / 0x0000 per lane, matching the other
+// backends; comparisons run on the widened f32 values (NaN false).
+template <class Pred> inline v_f16x8 f16_cmp(const v_f16x8& a, const v_f16x8& b, Pred pred) {
+    v_f16x8 r;
+    for (int i = 0; i < 8; ++i) {
+        r.bits[i] = pred(f16_to_f32(a.bits[i]), f16_to_f32(b.bits[i])) ? 0xFFFFu : 0x0000u;
+    }
+    return r;
+}
+inline v_f16x8 v_cmplt(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp(a, b, [](float x, float y) { return x < y; });
+}
+inline v_f16x8 v_cmple(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp(a, b, [](float x, float y) { return x <= y; });
+}
+inline v_f16x8 v_cmpgt(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp(a, b, [](float x, float y) { return x > y; });
+}
+inline v_f16x8 v_cmpge(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp(a, b, [](float x, float y) { return x >= y; });
+}
+inline v_f16x8 v_ceq(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp(a, b, [](float x, float y) { return x == y; });
+}
+inline void v_store_mask_u8(uint8_t* p, const v_f16x8& mask) {
+    for (int i = 0; i < 8; ++i) { p[i] = static_cast<uint8_t>(mask.bits[i] & 1u); }
 }
 
 inline float v_reduce_sum(const v_f16x8& a) {

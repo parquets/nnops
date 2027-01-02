@@ -141,109 +141,180 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
         return;
     }
 
-    const size_t keep_cap = static_cast<size_t>(std::min(max_out, N));
+    const int64_t keep_cap = std::min(max_out, N);
+    const auto decode_box = [&](const T* p) {
+        const float a = s_load(&p[0]);
+        const float b = s_load(&p[1]);
+        const float c = s_load(&p[2]);
+        const float d = s_load(&p[3]);
+        Box bx;
+        if (center_box) {
+            // [x_center, y_center, width, height].
+            bx.x1 = a - c * 0.5f;
+            bx.x2 = a + c * 0.5f;
+            bx.y1 = b - d * 0.5f;
+            bx.y2 = b + d * 0.5f;
+        } else {
+            // ONNX's corner form is [y1, x1, y2, x2].
+            bx.y1 = a;
+            bx.y2 = c;
+            bx.x1 = b;
+            bx.x2 = d;
+        }
+        if (bx.x2 < bx.x1) {
+            std::swap(bx.x1, bx.x2);
+        }
+        if (bx.y2 < bx.y1) {
+            std::swap(bx.y1, bx.y2);
+        }
+        bx.area = (bx.x2 - bx.x1) * (bx.y2 - bx.y1);
+        return bx;
+    };
+
+    // Greedy suppression of one (batch, class): score-threshold, keep the best
+    // top_k, then suppress by IoU into `sel`. Returns the number of kept rows
+    // written to `kept` (at most keep_cap).
+    const auto by_score = [](const Candidate& a, const Candidate& b) {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.index < b.index;
+    };
+    const auto suppress = [&](const Box* corners_b, const T* scores_row, Candidate* cand,
+                              float* sel, int64_t* kept) -> int64_t {
+        int64_t m = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            const float s = s_load(&scores_row[i]);
+            if (s > score_thr) {
+                cand[m] = Candidate{s, i};
+                ++m;
+            }
+        }
+        if (m == 0) {
+            return 0;
+        }
+        if (top_k > 0 && m > top_k) {
+            // partial_sort is O(m log k) and wins while k is a small slice
+            // of the candidates; quickselect + sort of the survivors is
+            // O(m + k log k) and wins once k is more than ~1/16 of them
+            // (measured: 1.5x faster at k = 1000 of 8000, 2x slower at
+            // k = 100).
+            if (top_k * 16 < m) {
+                std::partial_sort(cand, cand + top_k, cand + m, by_score);
+            } else {
+                std::nth_element(cand, cand + top_k, cand + m, by_score);
+                std::sort(cand, cand + top_k, by_score);
+            }
+            m = top_k;
+        } else {
+            std::sort(cand, cand + m, by_score);
+        }
+
+        // The selected set is held as five structure-of-arrays planes so the
+        // suppression check is a straight vector walk.
+        float* sx1 = sel;
+        float* sy1 = sel + keep_cap;
+        float* sx2 = sel + 2 * keep_cap;
+        float* sy2 = sel + 3 * keep_cap;
+        float* sarea = sel + 4 * keep_cap;
+        int64_t nkept = 0;
+        for (int64_t i = 0; i < m && nkept < keep_cap; ++i) {
+            const int64_t idx = cand[i].index;
+            const Box& box = corners_b[idx];
+            if (nkept > 0 &&
+                max_iou_against_selected(box, sx1, sy1, sx2, sy2, sarea, nkept) > iou_thr) {
+                continue;
+            }
+            sx1[nkept] = box.x1;
+            sy1[nkept] = box.y1;
+            sx2[nkept] = box.x2;
+            sy2[nkept] = box.y2;
+            sarea[nkept] = box.area;
+            kept[nkept] = idx;
+            ++nkept;
+        }
+        return nkept;
+    };
+
+    const int64_t units = B * C;
+    // Per-class work is independent, so the (batch, class) grid runs across the
+    // pool. The per-task buffers are bounded; a call whose worst case would
+    // exceed the budget (huge top_k, many classes) keeps the serial route.
+    const size_t cand_bytes = static_cast<size_t>(units) * static_cast<size_t>(N) *
+                              sizeof(Candidate);
+    const size_t kept_bytes = static_cast<size_t>(units) * static_cast<size_t>(keep_cap) *
+                              sizeof(int64_t);
+    const size_t box_bytes = static_cast<size_t>(B) * static_cast<size_t>(N) * sizeof(Box);
+    const size_t sel_bytes = static_cast<size_t>(units) * static_cast<size_t>(keep_cap) *
+                             5 * sizeof(float);
+    constexpr size_t kParallelBudget = size_t{32} << 20;
+    // Only when the caller's capacity can hold every class's worst case: a
+    // smaller capacity lets the serial route stop as soon as the output is
+    // full, which is cheaper than finishing the remaining classes in parallel.
+    if (ctx.cpu.parallel_for && units > 1 && cap >= units * keep_cap &&
+        cand_bytes + kept_bytes + box_bytes + sel_bytes <= kParallelBudget) {
+        ScratchArray<Box> corners(ctx, static_cast<size_t>(B) * static_cast<size_t>(N));
+        ScratchArray<Candidate> cands(ctx, static_cast<size_t>(units) * static_cast<size_t>(N));
+        ScratchArray<float> sels(ctx, static_cast<size_t>(units) * static_cast<size_t>(keep_cap) *
+                                          5);
+        ScratchArray<int64_t> keepl(ctx,
+                                    static_cast<size_t>(units) * static_cast<size_t>(keep_cap));
+        ScratchArray<int64_t> counts(ctx, static_cast<size_t>(units));
+        if (corners && cands && sels && keepl && counts) {
+            ctx.cpu.run(0, B, [&](int64_t bi) {
+                const int64_t base_b = bi * bs0;
+                Box* cb = corners.data() + bi * N;
+                for (int64_t i = 0; i < N; ++i) {
+                    cb[i] = decode_box(boxes_ptr + base_b + i * bs1);
+                }
+            });
+            ctx.cpu.run(0, units, [&](int64_t u) {
+                const int64_t bi = u / C;
+                const int64_t ci = u % C;
+                const int64_t base_s = bi * ss0 + ci * ss1;
+                counts[static_cast<size_t>(u)] =
+                    suppress(corners.data() + bi * N, scores_ptr + base_s,
+                             cands.data() + u * N, sels.data() + u * keep_cap * 5,
+                             keepl.data() + u * keep_cap);
+            });
+            // Write in (batch, class) order, truncated at the caller's capacity.
+            int64_t written2 = 0;
+            for (int64_t u = 0; u < units && written2 < cap; ++u) {
+                const int64_t bi = u / C;
+                const int64_t ci = u % C;
+                const int64_t n = counts[static_cast<size_t>(u)];
+                const int64_t* kp = keepl.data() + u * keep_cap;
+                for (int64_t j = 0; j < n && written2 < cap; ++j) {
+                    out[written2 * 3 + 0] = bi;
+                    out[written2 * 3 + 1] = ci;
+                    out[written2 * 3 + 2] = kp[j];
+                    ++written2;
+                }
+            }
+            count_out.ptr<int64_t>()[0] = written2;
+            return;
+        }
+    }
+
     ScratchArray<Candidate> cand(ctx, static_cast<size_t>(N));
     ScratchArray<Box> corners(ctx, static_cast<size_t>(N));
-    // The selected set of the current (batch, class), as separate planes so the
-    // suppression check is a straight vector walk.
-    ScratchArray<float> sx1(ctx, keep_cap), sy1(ctx, keep_cap), sx2(ctx, keep_cap),
-        sy2(ctx, keep_cap), sarea(ctx, keep_cap);
+    ScratchArray<float> sel(ctx, static_cast<size_t>(keep_cap) * 5);
+    ScratchArray<int64_t> kept(ctx, static_cast<size_t>(keep_cap));
 
     for (int64_t bi = 0; bi < B && written < cap; ++bi) {
         const int64_t base_b = bi * bs0;
-
-        // Decode the batch's boxes once; both classes and every IoU read this.
         for (int64_t i = 0; i < N; ++i) {
-            const T* p = boxes_ptr + base_b + i * bs1;
-            const float a = s_load(&p[0]);
-            const float b = s_load(&p[1]);
-            const float c = s_load(&p[2]);
-            const float d = s_load(&p[3]);
-            Box bx;
-            if (center_box) {
-                // [x_center, y_center, width, height].
-                bx.x1 = a - c * 0.5f;
-                bx.x2 = a + c * 0.5f;
-                bx.y1 = b - d * 0.5f;
-                bx.y2 = b + d * 0.5f;
-            } else {
-                // ONNX's corner form is [y1, x1, y2, x2].
-                bx.y1 = a;
-                bx.y2 = c;
-                bx.x1 = b;
-                bx.x2 = d;
-            }
-            if (bx.x2 < bx.x1) {
-                std::swap(bx.x1, bx.x2);
-            }
-            if (bx.y2 < bx.y1) {
-                std::swap(bx.y1, bx.y2);
-            }
-            bx.area = (bx.x2 - bx.x1) * (bx.y2 - bx.y1);
-            corners[static_cast<size_t>(i)] = bx;
+            corners[static_cast<size_t>(i)] = decode_box(boxes_ptr + base_b + i * bs1);
         }
-
         for (int64_t ci = 0; ci < C && written < cap; ++ci) {
             const int64_t base_s = bi * ss0 + ci * ss1;
-
-            int64_t m = 0;
-            for (int64_t i = 0; i < N; ++i) {
-                const float s = s_load(&scores_ptr[base_s + i]);
-                if (s > score_thr) {
-                    cand[static_cast<size_t>(m)] = Candidate{s, i};
-                    ++m;
-                }
-            }
-            if (m == 0) {
-                continue;
-            }
-
-            const auto by_score = [](const Candidate& a, const Candidate& b) {
-                if (a.score != b.score) {
-                    return a.score > b.score;
-                }
-                return a.index < b.index;
-            };
-            if (top_k > 0 && m > top_k) {
-                // partial_sort is O(m log k) and wins while k is a small slice
-                // of the candidates; quickselect + sort of the survivors is
-                // O(m + k log k) and wins once k is more than ~1/16 of them
-                // (measured: 1.5x faster at k = 1000 of 8000, 2x slower at
-                // k = 100).
-                if (top_k * 16 < m) {
-                    std::partial_sort(cand.begin(), cand.begin() + top_k, cand.begin() + m,
-                                      by_score);
-                } else {
-                    std::nth_element(cand.begin(), cand.begin() + top_k, cand.begin() + m,
-                                     by_score);
-                    std::sort(cand.begin(), cand.begin() + top_k, by_score);
-                }
-                m = top_k;
-            } else {
-                std::sort(cand.begin(), cand.begin() + m, by_score);
-            }
-
-            int64_t nkept = 0;
-            for (int64_t i = 0; i < m && nkept < max_out; ++i) {
-                const int64_t idx = cand[static_cast<size_t>(i)].index;
-                const Box& box = corners[static_cast<size_t>(idx)];
-                if (nkept > 0 &&
-                    max_iou_against_selected(box, sx1.data(), sy1.data(), sx2.data(), sy2.data(),
-                                             sarea.data(), nkept) > iou_thr) {
-                    continue;
-                }
-                sx1[static_cast<size_t>(nkept)] = box.x1;
-                sy1[static_cast<size_t>(nkept)] = box.y1;
-                sx2[static_cast<size_t>(nkept)] = box.x2;
-                sy2[static_cast<size_t>(nkept)] = box.y2;
-                sarea[static_cast<size_t>(nkept)] = box.area;
-                ++nkept;
-                if (written < cap) {
-                    out[written * 3 + 0] = bi;
-                    out[written * 3 + 1] = ci;
-                    out[written * 3 + 2] = idx;
-                    ++written;
-                }
+            const int64_t n = suppress(corners.data(), scores_ptr + base_s, cand.data(),
+                                       sel.data(), kept.data());
+            for (int64_t j = 0; j < n && written < cap; ++j) {
+                out[written * 3 + 0] = bi;
+                out[written * 3 + 1] = ci;
+                out[written * 3 + 2] = kept[static_cast<size_t>(j)];
+                ++written;
             }
         }
     }

@@ -12,6 +12,7 @@
 #include "common/test_harness.hpp"
 #include "common/random_tensor.hpp"
 #include "common/test_helpers.hpp"
+#include "common/cpu_pool.hpp"
 
 #include <vector>
 #include "nnops/nnops.hpp"
@@ -382,3 +383,71 @@ NNOPS_TEST(cuda_nms_selection) {
 
 }  // namespace cuda_merged_general_test_nms_cpp
 #endif  // NNOPS_HAS_CUDA
+
+NNOPS_TEST(nms_parallel_matches_serial) {
+    // Two batches, four classes: the (batch, class) grid takes the pooled
+    // route. It must write exactly what the serial route writes.
+    constexpr int64_t B = 2, N = 64, C = 4;
+    std::vector<float> boxes(static_cast<size_t>(B * N * 4));
+    std::vector<float> scores(static_cast<size_t>(B * C * N));
+    uint32_t state = 0x12345678u;
+    auto next = [&]() {
+        state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+        return static_cast<float>(state & 0xFFFFu) / 65535.0f;
+    };
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t i = 0; i < N; ++i) {
+            const float y1 = next() * 0.8f;
+            const float x1 = next() * 0.8f;
+            boxes[static_cast<size_t>((b * N + i) * 4 + 0)] = y1;
+            boxes[static_cast<size_t>((b * N + i) * 4 + 1)] = x1;
+            boxes[static_cast<size_t>((b * N + i) * 4 + 2)] = y1 + 0.05f + next() * 0.3f;
+            boxes[static_cast<size_t>((b * N + i) * 4 + 3)] = x1 + 0.05f + next() * 0.3f;
+        }
+    }
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t c = 0; c < C; ++c) {
+            for (int64_t i = 0; i < N; ++i) {
+                scores[static_cast<size_t>((b * C + c) * N + i)] = next();
+            }
+        }
+    }
+    const int64_t bs[] = {B, N, 4};
+    const int64_t ss[] = {B, C, N};
+    TensorView boxes_v(bs, DataType::f32, boxes.data());
+    TensorView scores_v(ss, DataType::f32, scores.data());
+
+    NonMaxSuppressionAttributes attrs;
+    int64_t max_out = 15;
+    float iou = 0.3f;
+    float score_thr = 0.1f;
+    auto mo = scalar_s64(max_out);
+    auto io = scalar_f32(iou);
+    auto st = scalar_f32(score_thr);
+
+    const int64_t capacity = 120;  // units * min(max_out, N): the pooled route
+    const int64_t idx_shape[] = {capacity, 3};
+    const int64_t cnt_shape[] = {1};
+    auto run = [&](const ComputeContext& ctx, std::vector<int64_t>& idx, int64_t& cnt) {
+        idx.assign(static_cast<size_t>(capacity * 3), -1);
+        cnt = -1;
+        TensorView idx_v(idx_shape, DataType::s64, idx.data());
+        TensorView cnt_v(cnt_shape, DataType::s64, &cnt);
+        NonMaxSuppressionInputs ins;
+        ins.boxes = boxes_v;
+        ins.scores = scores_v;
+        ins.max_output_boxes_per_class = mo;
+        ins.iou_threshold = io;
+        ins.score_threshold = st;
+        NNOPS_EXPECT_EQ(non_max_suppression(attrs, idx_v, cnt_v, ins), Status::ok);
+    };
+
+    std::vector<int64_t> idx_serial, idx_par;
+    int64_t cnt_serial = 0, cnt_par = 0;
+    run(ComputeContext{}, idx_serial, cnt_serial);
+    test::SimplePool pool(4);
+    run(pool.context(), idx_par, cnt_par);
+    NNOPS_EXPECT_EQ(cnt_par, cnt_serial);
+    NNOPS_EXPECT_TRUE(cnt_serial > 0);
+    NNOPS_EXPECT_TRUE(idx_par == idx_serial);
+}

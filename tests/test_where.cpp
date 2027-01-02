@@ -209,6 +209,117 @@ NNOPS_TEST(compare_broadcast_and_f16) {
     for (int i = 0; i < 3; ++i) { NNOPS_EXPECT_EQ(out[i], want[i]); }
 }
 
+NNOPS_TEST(compare_where_vector_runs) {
+    // 37 elements crosses the 8-lane body and leaves a tail, for both the
+    // operand-operand and the operand-broadcast forms.
+    using nnops::backend::cpu::half;
+    constexpr int64_t n = 37;
+    float af[n], bf[n];
+    uint8_t cond[n];
+    for (int64_t i = 0; i < n; ++i) {
+        af[i] = static_cast<float>((i * 7) % 11) - 5.0f;
+        bf[i] = static_cast<float>((i * 3) % 7) - 3.0f;
+        cond[i] = (i % 3 == 0) ? 1 : 0;
+    }
+    const int64_t shape[] = {n};
+    const int64_t one[] = {1};
+    float b0 = bf[0];
+
+    auto check_compare = [&](CompareType type, auto pred) {
+        TensorView av(shape, DataType::f32, af);
+        TensorView bv(shape, DataType::f32, bf);
+        TensorView b1v(one, DataType::f32, &b0);
+        CompareAttributes attrs;
+        attrs.type = type;
+        uint8_t out[n], out1[n];
+        TensorView ov(shape, DataType::u8, out);
+        TensorView o1v(shape, DataType::u8, out1);
+        NNOPS_EXPECT_EQ(compare(attrs, ov, av, bv), Status::ok);
+        NNOPS_EXPECT_EQ(compare(attrs, o1v, av, b1v), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            NNOPS_EXPECT_EQ(out[i], pred(af[i], bf[i]) ? uint8_t{1} : uint8_t{0});
+            NNOPS_EXPECT_EQ(out1[i], pred(af[i], b0) ? uint8_t{1} : uint8_t{0});
+        }
+    };
+    check_compare(CompareType::Equal, [](float a, float b) { return a == b; });
+    check_compare(CompareType::Greater, [](float a, float b) { return a > b; });
+    check_compare(CompareType::Less, [](float a, float b) { return a < b; });
+    check_compare(CompareType::GreaterOrEqual, [](float a, float b) { return a >= b; });
+    check_compare(CompareType::LessOrEqual, [](float a, float b) { return a <= b; });
+
+    // Where: f32 vector + broadcast branch, and f16 exact.
+    {
+        TensorView cv(shape, DataType::u8, cond);
+        TensorView xv(shape, DataType::f32, af);
+        TensorView yv(shape, DataType::f32, bf);
+        TensorView y1v(one, DataType::f32, &b0);
+        float out[n], out1[n];
+        TensorView ov(shape, DataType::f32, out);
+        TensorView o1v(shape, DataType::f32, out1);
+        NNOPS_EXPECT_EQ(where(WhereAttributes{}, ov, cv, xv, yv), Status::ok);
+        NNOPS_EXPECT_EQ(where(WhereAttributes{}, o1v, cv, xv, y1v), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            NNOPS_EXPECT_EQ(out[i], cond[i] ? af[i] : bf[i]);
+            NNOPS_EXPECT_EQ(out1[i], cond[i] ? af[i] : b0);
+        }
+    }
+    {
+        half ah[n], bh[n], out[n];
+        for (int64_t i = 0; i < n; ++i) {
+            simd::s_store(&ah[i], af[i]);
+            simd::s_store(&bh[i], bf[i]);
+        }
+        TensorView cv(shape, DataType::u8, cond);
+        TensorView xv(shape, DataType::f16, ah);
+        TensorView yv(shape, DataType::f16, bh);
+        TensorView ov(shape, DataType::f16, out);
+        NNOPS_EXPECT_EQ(where(WhereAttributes{}, ov, cv, xv, yv), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            const float want = cond[i] ? af[i] : bf[i];
+            NNOPS_EXPECT_EQ(simd::s_load(&out[i]), want);
+        }
+        // f16 compare over the same length.
+        uint8_t cmp[n];
+        TensorView cov(shape, DataType::u8, cmp);
+        CompareAttributes attrs;
+        attrs.type = CompareType::Greater;
+        NNOPS_EXPECT_EQ(compare(attrs, cov, xv, yv), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            NNOPS_EXPECT_EQ(cmp[i], af[i] > bf[i] ? uint8_t{1} : uint8_t{0});
+        }
+    }
+#if defined(NNOPS_ARCH_AARCH64)
+    {
+        // bf16 rides the same f32-lane path where the CPU backend admits it.
+        using nnops::backend::cpu::bfloat16;
+        bfloat16 ab[n], bb[n], out[n];
+        for (int64_t i = 0; i < n; ++i) {
+            simd::s_store(&ab[i], af[i]);
+            simd::s_store(&bb[i], bf[i]);
+        }
+        TensorView cv(shape, DataType::u8, cond);
+        TensorView xv(shape, DataType::bf16, ab);
+        TensorView yv(shape, DataType::bf16, bb);
+        TensorView ov(shape, DataType::bf16, out);
+        NNOPS_EXPECT_EQ(where(WhereAttributes{}, ov, cv, xv, yv), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            const float want = cond[i] ? simd::s_load(&ab[i]) : simd::s_load(&bb[i]);
+            NNOPS_EXPECT_EQ(simd::s_load(&out[i]), want);
+        }
+        uint8_t cmp[n];
+        TensorView cov(shape, DataType::u8, cmp);
+        CompareAttributes attrs;
+        attrs.type = CompareType::LessOrEqual;
+        NNOPS_EXPECT_EQ(compare(attrs, cov, xv, yv), Status::ok);
+        for (int64_t i = 0; i < n; ++i) {
+            const float av = simd::s_load(&ab[i]);
+            const float bv = simd::s_load(&bb[i]);
+            NNOPS_EXPECT_EQ(cmp[i], av <= bv ? uint8_t{1} : uint8_t{0});
+        }
+    }
+#endif
+}
+
 NNOPS_TEST(compare_nan) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float a[2] = {nan, 1.0f};

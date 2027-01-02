@@ -239,9 +239,59 @@ inline v_f32x8 v_cmplt(const v_f32x8& a, const v_f32x8& b) {
     return v_f32x8(vreinterpretq_f32_u32(vcltq_f32(a.lo, b.lo)),
                     vreinterpretq_f32_u32(vcltq_f32(a.hi, b.hi)));
 }
+inline v_f32x8 v_cmple(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(vreinterpretq_f32_u32(vcleq_f32(a.lo, b.lo)),
+                    vreinterpretq_f32_u32(vcleq_f32(a.hi, b.hi)));
+}
 inline v_f32x8 v_cmpgt(const v_f32x8& a, const v_f32x8& b) {
     return v_f32x8(vreinterpretq_f32_u32(vcgtq_f32(a.lo, b.lo)),
                     vreinterpretq_f32_u32(vcgtq_f32(a.hi, b.hi)));
+}
+inline v_f32x8 v_cmpge(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(vreinterpretq_f32_u32(vcgeq_f32(a.lo, b.lo)),
+                    vreinterpretq_f32_u32(vcgeq_f32(a.hi, b.hi)));
+}
+inline v_f32x8 v_ceq(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(vreinterpretq_f32_u32(vceqq_f32(a.lo, b.lo)),
+                    vreinterpretq_f32_u32(vceqq_f32(a.hi, b.hi)));
+}
+
+/// Comparison masks are all-ones/zero per 32-bit lane, as on x86. v_select
+/// picks @p yes where the mask lane is set; v_mask_bits packs the eight lanes
+/// into a bit mask (lane i at bit i); v_store_mask_u8 narrows them to bytes.
+inline v_f32x8 v_select(const v_f32x8& mask, const v_f32x8& yes, const v_f32x8& no) {
+    return v_f32x8(vbslq_f32(vreinterpretq_u32_f32(mask.lo), yes.lo, no.lo),
+                    vbslq_f32(vreinterpretq_u32_f32(mask.hi), yes.hi, no.hi));
+}
+inline uint32_t v_mask_bits(const v_f32x8& mask) {
+    const uint32x4_t lo = vreinterpretq_u32_f32(mask.lo);
+    const uint32x4_t hi = vreinterpretq_u32_f32(mask.hi);
+    uint32_t bits = 0;
+    bits |= vgetq_lane_u32(lo, 0) ? 1u : 0u;
+    bits |= (vgetq_lane_u32(lo, 1) ? 1u : 0u) << 1;
+    bits |= (vgetq_lane_u32(lo, 2) ? 1u : 0u) << 2;
+    bits |= (vgetq_lane_u32(lo, 3) ? 1u : 0u) << 3;
+    bits |= (vgetq_lane_u32(hi, 0) ? 1u : 0u) << 4;
+    bits |= (vgetq_lane_u32(hi, 1) ? 1u : 0u) << 5;
+    bits |= (vgetq_lane_u32(hi, 2) ? 1u : 0u) << 6;
+    bits |= (vgetq_lane_u32(hi, 3) ? 1u : 0u) << 7;
+    return bits;
+}
+inline void v_store_mask_u8(uint8_t* p, const v_f32x8& mask) {
+    const uint32x4_t lo = vshrq_n_u32(vreinterpretq_u32_f32(mask.lo), 31);
+    const uint32x4_t hi = vshrq_n_u32(vreinterpretq_u32_f32(mask.hi), 31);
+    const uint16x8_t w = vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
+    vst1_u8(p, vmovn_u16(w));
+}
+
+inline v_f32x8 v_floor(const v_f32x8& a) {
+    return v_f32x8(vrndmq_f32(a.lo), vrndmq_f32(a.hi));
+}
+inline v_f32x8 v_ceil(const v_f32x8& a) {
+    return v_f32x8(vrndpq_f32(a.lo), vrndpq_f32(a.hi));
+}
+inline v_f32x8 v_trunc(const v_f32x8& a) {
+    return v_f32x8(vrndq_f32(a.lo), vrndq_f32(a.hi));
 }
 
 inline v_f32x8 v_and(const v_f32x8& a, const v_f32x8& b) {
@@ -378,8 +428,22 @@ inline v_f16x8 v_neg(const v_f16x8& a) {
 inline v_f16x8 v_cmplt(const v_f16x8& a, const v_f16x8& b) {
     return v_f16x8(vreinterpretq_f16_u16(vcltq_f16(a.val, b.val)));
 }
+inline v_f16x8 v_cmple(const v_f16x8& a, const v_f16x8& b) {
+    return v_f16x8(vreinterpretq_f16_u16(vcleq_f16(a.val, b.val)));
+}
 inline v_f16x8 v_cmpgt(const v_f16x8& a, const v_f16x8& b) {
     return v_f16x8(vreinterpretq_f16_u16(vcgtq_f16(a.val, b.val)));
+}
+inline v_f16x8 v_cmpge(const v_f16x8& a, const v_f16x8& b) {
+    return v_f16x8(vreinterpretq_f16_u16(vcgeq_f16(a.val, b.val)));
+}
+inline v_f16x8 v_ceq(const v_f16x8& a, const v_f16x8& b) {
+    return v_f16x8(vreinterpretq_f16_u16(vceqq_f16(a.val, b.val)));
+}
+/// f16 comparison masks are 0xFFFF / 0x0000 lanes; narrow them to 0/1 bytes.
+inline void v_store_mask_u8(uint8_t* p, const v_f16x8& mask) {
+    const uint8_t zero_one = 1;
+    vst1_u8(p, vand_u8(vmovn_u16(vreinterpretq_u16_f16(mask.val)), vdup_n_u8(zero_one)));
 }
 
 inline v_f16x8 v_sqrt(const v_f16x8& a) {

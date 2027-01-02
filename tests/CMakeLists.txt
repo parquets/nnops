@@ -189,6 +189,7 @@ if(NNOPS_BUILD_BENCHMARKS)
         bench_linear_attention.cpp
         bench_cast.cpp
         bench_aux_ops.cpp
+        bench_generic_ops.cpp
         bench_media_process.cpp
         bench_deformable_conv2d.cpp
     )

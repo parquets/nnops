@@ -67,7 +67,10 @@ void flatten_impl(const FlattenAttributes& /*attrs*/, TensorView& output,
         num_logical_rows *= output.shape(d);
     }
 
-    for (int64_t row = 0; row < num_logical_rows; ++row) {
+    // One task per logical row: the source stride walk is independent per row.
+    // A copy below ~1 MiB is cheaper serial than paying a pool submission.
+    const int64_t copy_bytes = num_logical_rows * oW * static_cast<int64_t>(sizeof(T));
+    const auto copy_row = [&](int64_t row) {
         T* o_row = o_ptr + row * o_row_stride;
 
         // Decompose logical row into multi-dimensional indices
@@ -89,6 +92,14 @@ void flatten_impl(const FlattenAttributes& /*attrs*/, TensorView& output,
                 o_row[w] = i_ptr[i_off + w * i_w_stride];
             }
         }
+    };
+    if (num_logical_rows <= 1 || copy_bytes < (int64_t{1} << 20) ||
+        !ctx.cpu.parallel_for) {
+        for (int64_t row = 0; row < num_logical_rows; ++row) {
+            copy_row(row);
+        }
+    } else {
+        ctx.cpu.run(0, num_logical_rows, copy_row);
     }
 }
 

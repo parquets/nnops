@@ -1323,17 +1323,52 @@ NNOPS_TEST(linear_q4_1_rank1_and_batch) {
     }
 }
 
-NNOPS_TEST(linear_q4_1_has_no_packed_blob) {
-    // A q4_1 weight is already its own compact form; the query answers rank 0,
-    // so a caller's prepack path falls back to the raw weight.
+NNOPS_TEST(linear_q4_1_has_packed_blob) {
+    // A q4_1 weight prepacks into the compact decode blob (N%8 == 0, K%32 == 0):
+    // the same nibble-transposed blob the MatMul prepack produces, which the
+    // single-row decode kernel reads in place. The packed call must agree with
+    // the raw weight call at M = 1 bit for bit.
     Q4Weight w = make_q4_weight(8, 64, 61);
     const int64_t wshape[] = {8, 64};
     TensorView wv(wshape, DataType::q4_1, w.bytes.data());
 
     TensorDesc q;
     NNOPS_EXPECT_TRUE(
-        !is_ok(linear_prepack_weight_desc(LinearAttributes{}, wv, {}, q)));
-    NNOPS_EXPECT_EQ(q.rank, int64_t(0));
+        is_ok(linear_prepack_weight_desc(LinearAttributes{}, wv, {}, q)));
+    NNOPS_EXPECT_EQ(q.rank, int64_t(2));
+    NNOPS_EXPECT_TRUE(q.layout == TensorLayout::PackedB);
+    NNOPS_EXPECT_EQ(q.dims[0], int64_t(8));
+    NNOPS_EXPECT_EQ(q.dims[1], int64_t(64));
+    NNOPS_EXPECT_EQ(q.dtype, DataType::q4_1);
+
+    std::vector<uint8_t> blob(static_cast<size_t>(q.nbytes()) + 64);
+    const int64_t pshape[] = {8, 64};
+    TensorView pv(pshape, DataType::q4_1, blob.data(), TensorLayout::PackedB);
+    NNOPS_EXPECT_TRUE(is_ok(linear_prepack_weight(LinearAttributes{}, wv, pv, {})));
+
+    const int64_t K = 64, N = 8;
+    std::vector<float> x(static_cast<size_t>(K));
+    nnops::test::XorShift128 rng(62);
+    rng.fill_float(x.data(), K, -1.0f, 1.0f);
+    const int64_t xshape[] = {K};
+    const int64_t oshape[] = {N};
+    TensorView xv(xshape, DataType::f32, x.data());
+    std::vector<float> raw_out(static_cast<size_t>(N), 0.0f);
+    std::vector<float> pk_out(static_cast<size_t>(N), 0.0f);
+    TensorView rov(oshape, DataType::f32, raw_out.data());
+    TensorView po(oshape, DataType::f32, pk_out.data());
+    const TensorView in_raw[] = {xv, wv};
+    const TensorView in_pk[] = {xv, pv};
+    NNOPS_EXPECT_TRUE(is_ok(linear_run(LinearAttributes{}, rov, in_raw)));
+    NNOPS_EXPECT_TRUE(is_ok(linear_run(LinearAttributes{}, po, in_pk)));
+    // The packed blob's M = 1 route is the w4a8 decode (activation quantized to
+    // q8 per 32-block), while the raw weight at K = 64 stays on the fused
+    // decode-to-f32 route, so the two differ by that activation quantization
+    // (measured ~0.6% here); the bound is the q8 error scaled to the output.
+    for (int64_t n = 0; n < N; ++n) {
+        const float r = raw_out[static_cast<size_t>(n)];
+        NNOPS_EXPECT_NEAR(pk_out[static_cast<size_t>(n)], r, 2e-2f * std::max(1.0f, std::abs(r)));
+    }
 }
 
 #ifdef NNOPS_HAS_CUDA

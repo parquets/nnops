@@ -21,10 +21,6 @@
 #include <limits>
 #include <type_traits>
 
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-#include <immintrin.h>
-#endif
-
 namespace nnops::backend::cpu {
 
 using namespace nnops::simd;
@@ -41,11 +37,10 @@ template <typename T>
 inline int64_t find_first_equal(const T* row, int64_t n, float best)
 {
     int64_t j = 0;
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-    const __m256 bv = _mm256_set1_ps(best);
+    const v_f32x8 bv = v_set1_f32x8(best);
     for (; j + 8 <= n; j += 8) {
         const v_f32x8 v = v_load_f32(row + j);
-        const int mask = _mm256_movemask_ps(_mm256_cmp_ps(v.val, bv, _CMP_EQ_OQ));
+        const uint32_t mask = v_mask_bits(v_ceq(v, bv));
         if (mask != 0) {
             unsigned m = static_cast<unsigned>(mask);
             int lane = 0;
@@ -56,7 +51,6 @@ inline int64_t find_first_equal(const T* row, int64_t n, float best)
             return j + lane;
         }
     }
-#endif
     for (; j < n; ++j) {
         if (s_load(row + j) == best) {
             return j;
@@ -104,31 +98,31 @@ void argminmax_impl(const ArgMinMaxAttributes& attrs, TensorView& output,
                 return;
             }
 
-            // v_max(x, acc) / v_min(x, acc) keep the accumulatee when the
-            // element is NaN, so a NaN never wins — the same rule the scalar
-            // compare applies.
+            // Compare + select instead of v_max/v_min: x86 maxps/minps and
+            // NEON's FMAX/FMIN disagree on a NaN operand (x86 keeps the second
+            // operand, NEON propagates NaN). A select on a comparison is false
+            // for NaN on every backend, so a NaN never wins — the same rule
+            // the scalar compare applies.
             constexpr int L = 8;
             const int64_t n = w.axis_dim;
             int64_t k = 0;
+            const auto win = [](const v_f32x8& x, const v_f32x8& acc) {
+                return IsMax ? v_select(v_cmpgt(x, acc), x, acc)
+                             : v_select(v_cmplt(x, acc), x, acc);
+            };
             if (n >= 4 * L) {
                 const float inf = std::numeric_limits<float>::infinity();
                 v_f32x8 a0 = v_set1_f32x8(IsMax ? -inf : inf);
                 v_f32x8 a1 = a0, a2 = a0, a3 = a0;
                 for (; k + 4 * L <= n; k += 4 * L) {
-                    a0 = IsMax ? v_max(v_load_f32(row + k), a0)
-                               : v_min(v_load_f32(row + k), a0);
-                    a1 = IsMax ? v_max(v_load_f32(row + k + L), a1)
-                               : v_min(v_load_f32(row + k + L), a1);
-                    a2 = IsMax ? v_max(v_load_f32(row + k + 2 * L), a2)
-                               : v_min(v_load_f32(row + k + 2 * L), a2);
-                    a3 = IsMax ? v_max(v_load_f32(row + k + 3 * L), a3)
-                               : v_min(v_load_f32(row + k + 3 * L), a3);
+                    a0 = win(v_load_f32(row + k), a0);
+                    a1 = win(v_load_f32(row + k + L), a1);
+                    a2 = win(v_load_f32(row + k + 2 * L), a2);
+                    a3 = win(v_load_f32(row + k + 3 * L), a3);
                 }
-                a0 = IsMax ? v_max(v_max(a0, a1), v_max(a2, a3))
-                           : v_min(v_min(a0, a1), v_min(a2, a3));
+                a0 = win(win(a0, a1), win(a2, a3));
                 for (; k + L <= n; k += L) {
-                    a0 = IsMax ? v_max(v_load_f32(row + k), a0)
-                               : v_min(v_load_f32(row + k), a0);
+                    a0 = win(v_load_f32(row + k), a0);
                 }
                 float best = IsMax ? v_reduce_max(a0) : v_reduce_min(a0);
                 // Remainder lanes the vector walk did not cover.

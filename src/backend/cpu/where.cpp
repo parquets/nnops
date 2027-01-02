@@ -6,8 +6,10 @@
 ///
 /// The walk hands out one contiguous output run at a time, so a broadcast
 /// condition (a mask row) or a broadcast branch is one load per run instead of
-/// one per element. On x86-64 AVX2 an f32 run whose operand steps are 0/1 is
-/// selected eight lanes at a time with a byte-mask blend.
+/// one per element. A float run (f32, f16, bf16) whose operand steps are 0/1
+/// is selected eight lanes at a time through the portable SIMD layer: the
+/// condition bytes widen to f32 lanes and become a comparison mask, and
+/// v_select blends the two branches.
 
 #include "nnops/ops/where.hpp"
 #include "nnops/detail/assert.hpp"
@@ -18,10 +20,6 @@
 #include <cstdint>
 #include <type_traits>
 #include <utility>
-
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-#include <immintrin.h>
-#endif
 
 namespace nnops::backend::cpu {
 
@@ -35,44 +33,37 @@ void where_run_scalar(const uint8_t* c, const T* x, const T* y, T* o, int64_t ru
     }
 }
 
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-template <bool CS, bool XS, bool YS>
-void where_run_f32_vec(const uint8_t* c, const float* x, const float* y, float* o, int64_t run)
+template <bool CS, bool XS, bool YS, typename T>
+void where_run_vec(const uint8_t* c, const T* x, const T* y, T* o, int64_t run)
 {
+    const simd::v_f32x8 zero = simd::v_zero_f32x8();
+    const simd::v_f32x8 xv_const = simd::v_set1_f32x8(simd::s_load(x));
+    const simd::v_f32x8 yv_const = simd::v_set1_f32x8(simd::s_load(y));
+    const simd::v_f32x8 cv_const = simd::v_set1_f32x8(c[0] != 0 ? 1.0f : 0.0f);
     int64_t i = 0;
     for (; i + 8 <= run; i += 8) {
-        __m256i ci;
-        if constexpr (CS) {
-            const __m128i eight = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c + i));
-            ci = _mm256_cvtepu8_epi32(eight);
-        } else {
-            ci = _mm256_set1_epi32(static_cast<int>(c[0]));
-        }
-        const __m256 mask =
-            _mm256_castsi256_ps(_mm256_cmpgt_epi32(ci, _mm256_setzero_si256()));
-        const __m256 xv = XS ? _mm256_loadu_ps(x + i) : _mm256_set1_ps(x[0]);
-        const __m256 yv = YS ? _mm256_loadu_ps(y + i) : _mm256_set1_ps(y[0]);
-        _mm256_storeu_ps(o + i, _mm256_blendv_ps(yv, xv, mask));
+        const simd::v_f32x8 ci = CS ? simd::v_cvt_u8_to_f32(c + i) : cv_const;
+        const simd::v_f32x8 mask = simd::v_cmpgt(ci, zero);
+        const simd::v_f32x8 xv = XS ? simd::v_load_f32(x + i) : xv_const;
+        const simd::v_f32x8 yv = YS ? simd::v_load_f32(y + i) : yv_const;
+        simd::v_store_f32(o + i, simd::v_select(mask, xv, yv));
     }
     for (; i < run; ++i) {
         const uint8_t cv = CS ? c[i] : c[0];
-        const float xv = XS ? x[i] : x[0];
-        const float yv = YS ? y[i] : y[0];
-        o[i] = cv ? xv : yv;
+        o[i] = cv ? (XS ? x[i] : x[0]) : (YS ? y[i] : y[0]);
     }
 }
-#endif
 
 template <typename T>
 void where_run_dispatch(const uint8_t* c, const T* x, const T* y, T* o, int64_t run, int64_t cs,
                         int64_t xs, int64_t ys)
 {
-    if (cs <= 1 && xs <= 1 && ys <= 1) {
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-        if constexpr (std::is_same_v<T, float>) {
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> ||
+                  std::is_same_v<T, bfloat16>) {
+        if (cs <= 1 && xs <= 1 && ys <= 1) {
 #define NNOPS_WHERE_CASE(CS, XS, YS)                                        \
     if (cs == (CS ? 1 : 0) && xs == (XS ? 1 : 0) && ys == (YS ? 1 : 0)) {   \
-        where_run_f32_vec<CS, XS, YS>(c, x, y, o, run);                     \
+        where_run_vec<CS, XS, YS, T>(c, x, y, o, run);                      \
         return;                                                             \
     }
             NNOPS_WHERE_CASE(true, true, true)
@@ -85,7 +76,8 @@ void where_run_dispatch(const uint8_t* c, const T* x, const T* y, T* o, int64_t 
             NNOPS_WHERE_CASE(false, false, false)
 #undef NNOPS_WHERE_CASE
         }
-#endif
+    }
+    if (cs <= 1 && xs <= 1 && ys <= 1) {
         if (cs == 1) {
             if (xs == 1) {
                 if (ys == 1) {
@@ -132,8 +124,8 @@ void where_impl(TensorView& out, std::span<const TensorView> inputs, const Compu
     auto* dst = out.ptr<T>();
 
     // One contiguous run per body call: the per-element odometer is gone and
-    // the branch operands are read at a stride the compiler can see; f32 runs
-    // with 0/1 steps take the AVX2 blend path in where_run_dispatch.
+    // the branch operands are read at a stride the compiler can see; float
+    // runs with 0/1 steps take the SIMD select path in where_run_dispatch.
     broadcast_walk_run<3>(out, inputs.data(), ctx,
                           [&](int64_t oo, const int64_t* off, const int64_t* step, int64_t run) {
                               where_run_dispatch<T>(cond + off[0], xp + off[1], yp + off[2],

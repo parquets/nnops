@@ -11,8 +11,10 @@
 /// Every kernel supports `add_to`: true accumulates onto the output
 /// (out[i] += fn(in[i])), false overwrites it (out[i] = fn(in[i])).
 ///
-/// Ops without SIMD intrinsics (Erf, Round, Ceil, Floor, Sign, Trunc, Expm1,
-/// Log1p, ...) run through the scalar-only loop instead.
+/// Ops without vector primitives (the inverse trig/hyperbolic family, Erf,
+/// Expm1, Log1p) run through the scalar-only loop; Erf has its own f32-lane
+/// kernel below. Floor/Ceil/Trunc/Sign/Round vectorize through the generic
+/// SIMD ops (v_floor, v_ceil, v_trunc, compare+select, v_round_away).
 
 #include "nnops/detail/simd/simd.hpp"
 #include "tiled_map.hpp"
@@ -158,32 +160,45 @@ template <typename T>
 inline void round(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                   bool add_to = false)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [](float v) { return std::round(v); });
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to, [](auto x) { return v_round_away(x); },
+        [](float v) { return std::round(v); });
 }
 
 template <typename T>
 inline void ceil(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [](float v) { return std::ceil(v); });
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to, [](auto x) { return v_ceil(x); },
+        [](float v) { return std::ceil(v); });
 }
 
 template <typename T>
 inline void floor(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                   bool add_to = false)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [](float v) { return std::floor(v); });
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to, [](auto x) { return v_floor(x); },
+        [](float v) { return std::floor(v); });
 }
 
 template <typename T>
 inline void sign(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                  bool add_to = false)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [](float v) { return (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f); });
+    auto vzero = v_zero_f32x8();
+    auto vone = v_set1_f32x8(1.0f);
+    auto vneg = v_set1_f32x8(-1.0f);
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to,
+        [vzero, vone, vneg](auto x) {
+            const auto zero = vzero;
+            const auto pos = v_cmpgt(x, zero);
+            const auto neg = v_cmplt(x, zero);
+            return v_select(pos, vone, v_select(neg, vneg, zero));
+        },
+        [](float v) { return (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f); });
 }
 
 // ============================================================
@@ -335,8 +350,9 @@ template <typename T>
 inline void trunc(const T* in, T* out, int64_t m, int64_t n, int64_t in_pitch, int64_t out_pitch,
                   bool add_to = false)
 {
-    tiled_unary_scalar(in, out, m, n, in_pitch, out_pitch, add_to,
-                       [](float v) { return std::trunc(v); });
+    tiled_unary_simd(
+        in, out, m, n, in_pitch, out_pitch, add_to, [](auto x) { return v_trunc(x); },
+        [](float v) { return std::trunc(v); });
 }
 
 template <typename T>

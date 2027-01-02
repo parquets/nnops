@@ -8,7 +8,8 @@
 ///
 /// The relation is a compile-time template, and a contiguous run whose operand
 /// steps are 0/1 (the common broadcast shapes) is compared eight lanes at a
-/// time on x86-64 AVX2, packing the lane masks straight into eight u8 bytes.
+/// time through the portable SIMD layer (AVX2 / NEON / scalar), packing the
+/// lane masks straight into eight u8 bytes.
 
 #include "nnops/ops/compare.hpp"
 #include "nnops/detail/assert.hpp"
@@ -20,10 +21,6 @@
 #include <cstdint>
 #include <type_traits>
 #include <utility>
-
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-#include <immintrin.h>
-#endif
 
 namespace nnops::backend::cpu {
 
@@ -110,59 +107,72 @@ void compare_run_general(const T* a, const T* b, uint8_t* o, int64_t run, int64_
     }
 }
 
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
-template <CompareType Type> inline __m256 compare_mask(__m256 a, __m256 b)
+/// Wide operand vector for the compare body: f16 compares natively in
+/// v_f16x8 (NEON FCMP on 8 lanes, no f32 widening); f32 and bf16 widen to f32.
+template <typename T> struct CompareVec {
+    using V = simd::v_f32x8;
+    static V load(const T* p) { return simd::v_load_f32(p); }
+    static V broadcast(const T* p) { return simd::v_set1_f32x8(simd::s_load(p)); }
+};
+template <> struct CompareVec<half> {
+    using V = simd::v_f16x8;
+    static V load(const half* p) { return simd::v_load(p); }
+    static V broadcast(const half* p)
+    {
+        return simd::v_set1(static_cast<const half*>(nullptr), simd::s_load(p));
+    }
+};
+
+template <CompareType Type, typename V>
+inline V compare_mask(const V& a, const V& b)
 {
     if constexpr (Type == CompareType::Equal) {
-        return _mm256_cmp_ps(a, b, _CMP_EQ_OQ);
+        return simd::v_ceq(a, b);
     } else if constexpr (Type == CompareType::Greater) {
-        return _mm256_cmp_ps(a, b, _CMP_GT_OQ);
+        return simd::v_cmpgt(a, b);
     } else if constexpr (Type == CompareType::Less) {
-        return _mm256_cmp_ps(a, b, _CMP_LT_OQ);
+        return simd::v_cmplt(a, b);
     } else if constexpr (Type == CompareType::GreaterOrEqual) {
-        return _mm256_cmp_ps(a, b, _CMP_GE_OQ);
+        return simd::v_cmpge(a, b);
     } else if constexpr (Type == CompareType::LessOrEqual) {
-        return _mm256_cmp_ps(a, b, _CMP_LE_OQ);
+        return simd::v_cmple(a, b);
+    } else {
+        return V{};
     }
-    return _mm256_setzero_ps();
-}
-
-/// Eight lanes compared in f32, the mask packed to eight 0/1 bytes.
-inline void store_mask_bytes(uint8_t* o, __m256 m)
-{
-    __m256i one = _mm256_and_si256(_mm256_castps_si256(m), _mm256_set1_epi32(1));
-    const __m128i lo = _mm256_castsi256_si128(one);
-    const __m128i hi = _mm256_extracti128_si256(one, 1);
-    const __m128i p16 = _mm_packs_epi32(lo, hi);
-    const __m128i p8 = _mm_packs_epi16(p16, p16);
-    _mm_storel_epi64(reinterpret_cast<__m128i*>(o), p8);
 }
 
 template <CompareType Type, bool AS, bool BS, typename T>
 void compare_run_vec(const T* a, const T* b, uint8_t* o, int64_t run)
 {
+    using Tr = CompareVec<T>;
+    using V = typename Tr::V;
+    const V av = Tr::broadcast(a);
+    const V bv = Tr::broadcast(b);
     int64_t i = 0;
+    for (; i + 16 <= run; i += 16) {
+        const V va0 = AS ? Tr::load(a + i) : av;
+        const V vb0 = BS ? Tr::load(b + i) : bv;
+        const V va1 = AS ? Tr::load(a + i + 8) : av;
+        const V vb1 = BS ? Tr::load(b + i + 8) : bv;
+        simd::v_store_mask_u8(o + i, compare_mask<Type>(va0, vb0));
+        simd::v_store_mask_u8(o + i + 8, compare_mask<Type>(va1, vb1));
+    }
     for (; i + 8 <= run; i += 8) {
-        const simd::v_f32x8 va =
-            AS ? simd::v_load_f32(a + i) : simd::v_set1_f32x8(simd::s_load(a));
-        const simd::v_f32x8 vb =
-            BS ? simd::v_load_f32(b + i) : simd::v_set1_f32x8(simd::s_load(b));
-        store_mask_bytes(o + i, compare_mask<Type>(va.val, vb.val));
+        const V va = AS ? Tr::load(a + i) : av;
+        const V vb = BS ? Tr::load(b + i) : bv;
+        simd::v_store_mask_u8(o + i, compare_mask<Type>(va, vb));
     }
     for (; i < run; ++i) {
-        const auto av = value_at(a, AS ? i : 0);
-        const auto bv = value_at(b, BS ? i : 0);
-        o[i] = Relation<Type>::apply(av, bv) ? uint8_t{1} : uint8_t{0};
+        const auto aval = value_at(a, AS ? i : 0);
+        const auto bval = value_at(b, BS ? i : 0);
+        o[i] = Relation<Type>::apply(aval, bval) ? uint8_t{1} : uint8_t{0};
     }
 }
-
-#endif
 
 template <CompareType Type, typename T>
 void compare_run_dispatch(const T* a, const T* b, uint8_t* o, int64_t run, int64_t sa,
                           int64_t sb)
 {
-#if defined(NNOPS_ARCH_X86_64) && defined(__AVX__)
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> ||
                   std::is_same_v<T, bfloat16>) {
         if (sa <= 1 && sb <= 1) {
@@ -182,7 +192,6 @@ void compare_run_dispatch(const T* a, const T* b, uint8_t* o, int64_t run, int64
             return;
         }
     }
-#endif
     if (sa <= 1 && sb <= 1) {
         if (sa == 1) {
             if (sb == 1) {

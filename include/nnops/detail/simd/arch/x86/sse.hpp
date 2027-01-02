@@ -258,8 +258,39 @@ inline v_f32x8 v_sqrt(const v_f32x8& a) {
 inline v_f32x8 v_cmplt(const v_f32x8& a, const v_f32x8& b) {
     return v_f32x8(_mm_cmplt_ps(a.lo, b.lo), _mm_cmplt_ps(a.hi, b.hi));
 }
+inline v_f32x8 v_cmple(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(_mm_cmple_ps(a.lo, b.lo), _mm_cmple_ps(a.hi, b.hi));
+}
 inline v_f32x8 v_cmpgt(const v_f32x8& a, const v_f32x8& b) {
     return v_f32x8(_mm_cmpgt_ps(a.lo, b.lo), _mm_cmpgt_ps(a.hi, b.hi));
+}
+inline v_f32x8 v_cmpge(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(_mm_cmpge_ps(a.lo, b.lo), _mm_cmpge_ps(a.hi, b.hi));
+}
+inline v_f32x8 v_ceq(const v_f32x8& a, const v_f32x8& b) {
+    return v_f32x8(_mm_cmpeq_ps(a.lo, b.lo), _mm_cmpeq_ps(a.hi, b.hi));
+}
+inline v_f32x8 v_select(const v_f32x8& mask, const v_f32x8& yes, const v_f32x8& no) {
+    return v_f32x8(_mm_blendv_ps(no.lo, yes.lo, mask.lo),
+                   _mm_blendv_ps(no.hi, yes.hi, mask.hi));
+}
+inline uint32_t v_mask_bits(const v_f32x8& mask) {
+    return static_cast<uint32_t>(_mm_movemask_ps(mask.lo)) |
+           (static_cast<uint32_t>(_mm_movemask_ps(mask.hi)) << 4);
+}
+inline void v_store_mask_u8(uint8_t* p, const v_f32x8& mask) {
+    const uint32_t bits = v_mask_bits(mask);
+    for (int i = 0; i < 8; ++i) { p[i] = static_cast<uint8_t>((bits >> i) & 1u); }
+}
+inline v_f32x8 v_floor(const v_f32x8& a) {
+    return v_f32x8(_mm_floor_ps(a.lo), _mm_floor_ps(a.hi));
+}
+inline v_f32x8 v_ceil(const v_f32x8& a) {
+    return v_f32x8(_mm_ceil_ps(a.lo), _mm_ceil_ps(a.hi));
+}
+inline v_f32x8 v_trunc(const v_f32x8& a) {
+    constexpr int mode = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+    return v_f32x8(_mm_round_ps(a.lo, mode), _mm_round_ps(a.hi, mode));
 }
 
 inline v_f32x8 v_and(const v_f32x8& a, const v_f32x8& b) {
@@ -381,17 +412,37 @@ inline v_f16x8 v_neg(const v_f16x8& a) {
 
 // Returns 0xFFFF per lane (true) or 0x0000: compare in fp32, shift the all-ones
 // 32-bit mask right by 16, then pack the lanes.
-inline v_f16x8 v_cmplt(const v_f16x8& a, const v_f16x8& b) {
+template <int Pred>
+inline v_f16x8 f16_cmp_ordered(const v_f16x8& a, const v_f16x8& b) {
     __m256 fa = _mm256_cvtph_ps(a.val);
     __m256 fb = _mm256_cvtph_ps(b.val);
-    __m256i mask = _mm256_castps_si256(_mm256_cmp_ps(fa, fb, _CMP_LT_OS));
+    __m256i mask = _mm256_castps_si256(_mm256_cmp_ps(fa, fb, Pred));
     mask = _mm256_srli_epi32(mask, 16);
     __m128i lo = _mm256_castsi256_si128(mask);
     __m128i hi = _mm256_extracti128_si256(mask, 1);
     return v_f16x8(_mm_packus_epi32(lo, hi));
 }
+inline v_f16x8 v_cmplt(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp_ordered<_CMP_LT_OS>(a, b);
+}
+inline v_f16x8 v_cmple(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp_ordered<_CMP_LE_OS>(a, b);
+}
 inline v_f16x8 v_cmpgt(const v_f16x8& a, const v_f16x8& b) {
     return v_cmplt(b, a);
+}
+inline v_f16x8 v_cmpge(const v_f16x8& a, const v_f16x8& b) {
+    return v_cmple(b, a);
+}
+inline v_f16x8 v_ceq(const v_f16x8& a, const v_f16x8& b) {
+    return f16_cmp_ordered<_CMP_EQ_OS>(a, b);
+}
+inline void v_store_mask_u8(uint8_t* p, const v_f16x8& mask) {
+    // Masks are 0xFFFF/0x0000; packs_epi16 keeps 0xFFFF as 0xFF (packus would
+    // map the signed 0xFFFF lane to zero), then & 1 gives the 0/1 byte.
+    const __m128i bytes = _mm_and_si128(_mm_packs_epi16(mask.val, mask.val),
+                                        _mm_set1_epi8(1));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(p), bytes);
 }
 
 inline v_f16x8 v_sqrt(const v_f16x8& a) {
