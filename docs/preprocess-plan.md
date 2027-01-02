@@ -459,8 +459,14 @@ mel 从 7700 万点积降到约 3000 × 128 × 4 ≈ 150 万次乘加。
   `audio_log_mel` 的 descriptor/CPU/CUDA 实现；backend 实现位于
   `src/backend/cpu/media_process/` 与 `src/backend/cuda/media_process/`；
 - CPU 优化：坐标表 + 可分离 bilinear（两行水平重采样缓存）+ `v_f32x8`
-  垂直混合 SIMD + planar patchify `memcpy`/SIMD f16 转换；音频用
-  radix-2/Bluestein FFT、稀疏 mel 行、按帧并行和两阶段 max 归一化；
+  垂直混合 SIMD + planar patchify / SIMD f16 转换，并可按输出行与 patch
+  行用 `ctx.cpu.parallel_for` 并行；NCHW Tensor 模式直接把垂直混合结果写进
+  输出张量（f32/f16），不再分配/拷贝整张 planar 临时缓冲；音频用实输入半长复 FFT（偶数 `n_fft` 打包
+  even/odd 样本），对 2/5 光滑长度（如 `n_fft=400` → 复长度 200 =
+  2^3×5^2）走 mixed-radix 2/5 递归 FFT（5 点 DFT 用对称化蝶形），其他长度
+  fallback 到 split re/im + 预计算逐级 twiddle + `v_f32x8` SIMD 蝶形
+  Bluestein，配合稀疏 mel 行、按帧并行和两阶段 max 归一化；
+  nninfer 预处理接入共享 `ThreadPool` 的 `CpuBackend` hooks；
 - CUDA 优化：单帧 patch kernel 每像素只算一次并写多个 temporal 槽；block
   写连续 patch 行；Tensor 模式线程按像素计算并写 NCHW/NHWC；音频 frame
   kernel 把 twiddle 缓存到 shared memory、block 内归约帧 max；
