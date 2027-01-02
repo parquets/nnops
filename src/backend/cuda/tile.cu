@@ -203,7 +203,7 @@ Status tile_entry(TensorView& output, const TensorView& input, cudaStream_t stre
                     tile_row_repeat_vec_kernel<T><<<grid, threads, 0, stream>>>(
                         input.ptr<T>(), output.ptr<T>(), unit_rows, rep,
                         units_per_row);
-                    return Status::ok;
+                    return cuda_launch_status();
                 }
             }
         }
@@ -211,7 +211,7 @@ Status tile_entry(TensorView& output, const TensorView& input, cudaStream_t stre
 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
     tile_rows_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(input.ptr<T>(), output.ptr<T>(), g);
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

@@ -175,7 +175,7 @@ Status pad_entry(const PadAttributes& attrs, TensorView& output, const TensorVie
     pad_rows_kernel<T><<<dim3(grid), dim3(unsigned(lanes), unsigned(rows_per_block)), 0, stream>>>(
         input.ptr<T>(), output.ptr<T>(), g, pad_constant<T>(attrs.constant_value),
         rows_per_block);
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

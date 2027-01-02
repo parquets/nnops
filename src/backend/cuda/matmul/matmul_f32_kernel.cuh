@@ -6,6 +6,7 @@
 
 #include "moe_plan.cuh"
 #include "matmul_f32_support.cuh"
+#include "backend/cuda/common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -412,15 +413,10 @@ void f32_gemm_grouped_kernel(F32Params p, const GemmGroupEntry* group, const int
 /// The dynamic-shared-memory opt-in for the grouped instantiation.
 template <class S, bool TransB> bool f32_grouped_prepare()
 {
-    static const bool ok = [] {
-        return cudaFuncSetAttribute(
-                   reinterpret_cast<const void*>(&f32_gemm_grouped_kernel<S, TransB>),
-                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::panel_bytes(false, true)) ==
-               cudaSuccess;
-    }();
-    return ok;
+    return device_set_dyn_smem(
+        reinterpret_cast<const void*>(&f32_gemm_grouped_kernel<S, TransB>),
+        S::panel_bytes(false, true));
 }
-
 
 /// One grouped launch of `S`, shared by the grouped tile entry points.
 template <class S>
@@ -439,30 +435,22 @@ bool f32_launch_grouped_tile(const F32Params& q, const GemmGroupEntry* group, in
 }
 template <class S> bool f32_prepare()
 {
-    static const bool ok = [] {
-        // Each pose asks for what its own panels need; the four differ.
-        const auto set = [](const void* fn, int bytes) {
-            const cudaError_t e =
-                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-            if (e != cudaSuccess && gemm_log()) {
-                std::fprintf(stderr, "f32 prepare failed: %s (bytes=%d)\n", cudaGetErrorString(e),
-                             bytes);
-            }
-            return e == cudaSuccess;
-        };
-        if (!set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, false, true>),
-                 S::panel_bytes(false, true)) ||
-            !set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, false, false>),
-                 S::panel_bytes(false, false)) ||
-            !set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, true, true>),
-                 S::panel_bytes(true, true)) ||
-            !set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, true, false>),
-                 S::panel_bytes(true, false))) {
-            cudaGetLastError();
-            return false;
-        }
-        return true;
-    }();
+    // Each pose asks for what its own panels need; the four differ.
+    const auto set = [](const void* fn, int bytes) {
+        return device_set_dyn_smem(fn, static_cast<size_t>(bytes));
+    };
+    const bool ok =
+        set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, false, true>),
+            S::panel_bytes(false, true)) &&
+        set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, false, false>),
+            S::panel_bytes(false, false)) &&
+        set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, true, true>),
+            S::panel_bytes(true, true)) &&
+        set(reinterpret_cast<const void*>(&f32_gemm_kernel<S, true, false>),
+            S::panel_bytes(true, false));
+    if (!ok && gemm_log()) {
+        std::fprintf(stderr, "f32 prepare failed\n");
+    }
     return ok;
 }
 
@@ -473,7 +461,7 @@ template <class S> bool f32_run(const F32Call& call, cudaStream_t stream)
     }
 
     F32Params q = f32_params_from(call);
-    q.epi.act_lut = gelu_phi_lut();
+    q.epi.act_lut = q.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
 
     const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM), unsigned((call.n + S::BN - 1) / S::BN),
                     1);

@@ -15,25 +15,29 @@
 /// what a table costs here is the address arithmetic and the dependent load,
 /// not the second value.
 ///
-/// The upload is what keeps the module's copy single. A table defined in a
-/// header is instantiated once per translation unit (without separable
-/// compilation an `extern __device__` declaration is treated as a static
-/// definition), so the engines instead take a pointer through
-/// `GemmEpilogue::act_lut`, and this file owns the one device array.
+/// The table is a statically initialized `__device__` array, so the module
+/// loader writes it into device memory when the module loads: no first-call
+/// `cudaMemcpyToSymbol`, no host synchronize on the first exact-GELU GEMM,
+/// and nothing that is illegal while a stream is being captured. The engines
+/// take the pointer through `GemmEpilogue::act_lut`; `gelu_phi_lut` resolves
+/// the per-device symbol address once per device (a symbol address is tied to
+/// the device context, so it is cached per device, not once per process).
 
 #include "matmul_dense_host.hpp"
 
 #include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstdint>
 
 namespace nnops::backend::cuda {
 namespace {
 
 constexpr int kGeluPhiLutSize = 1024;
 
-/// The module's one copy, filled by `gelu_phi_lut` on the first call.
-__device__ float2 kGeluPhiDevice[kGeluPhiLutSize];
-
-const float2 kGeluPhiHost[kGeluPhiLutSize] = {
+/// The module's one copy, initialized by the module loader (global memory,
+/// not __constant__: see the header).
+__device__ float2 kGeluPhiDevice[kGeluPhiLutSize] = {
     {9.86587645e-10f, 1.06042525e-09f}, {1.06042525e-09f, 1.13963594e-09f}, {1.13963594e-09f, 1.22459892e-09f}, {1.22459892e-09f, 1.31571953e-09f},
     {1.31571953e-09f, 1.41343048e-09f}, {1.41343048e-09f, 1.51819413e-09f}, {1.51819413e-09f, 1.6305039e-09f}, {1.6305039e-09f, 1.75088694e-09f},
     {1.75088694e-09f, 1.87990573e-09f}, {1.87990573e-09f, 2.01816075e-09f}, {2.01816075e-09f, 2.16629287e-09f}, {2.16629287e-09f, 2.32498587e-09f},
@@ -294,22 +298,37 @@ const float2 kGeluPhiHost[kGeluPhiLutSize] = {
 
 } // namespace
 
+/// Device pointer to the table for the current device, cached per device:
+/// 0 = unresolved, 1 = resolution failed, otherwise the device address.
 const float2* gelu_phi_lut()
 {
-    static const float2* const dev = []() -> const float2* {
-        if (cudaMemcpyToSymbol(kGeluPhiDevice, kGeluPhiHost, sizeof(kGeluPhiHost)) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
+    constexpr int kMaxDevices = 64;
+    static std::atomic<std::uintptr_t> cache[kMaxDevices];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    const bool cached = dev >= 0 && dev < kMaxDevices;
+    if (cached) {
+        const std::uintptr_t c = cache[dev].load(std::memory_order_acquire);
+        if (c != 0) {
+            return c == 1 ? nullptr : reinterpret_cast<const float2*>(c);
         }
-        void* addr = nullptr;
-        if (cudaGetSymbolAddress(&addr, kGeluPhiDevice) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
+    }
+    void* addr = nullptr;
+    if (cudaGetSymbolAddress(&addr, kGeluPhiDevice) != cudaSuccess || addr == nullptr) {
+        (void)cudaGetLastError();
+        if (cached) {
+            cache[dev].store(1, std::memory_order_release);
         }
-        return static_cast<const float2*>(addr);
-    }();
-    return dev;
+        return nullptr;
+    }
+    const std::uintptr_t p = reinterpret_cast<std::uintptr_t>(addr);
+    if (cached) {
+        cache[dev].store(p, std::memory_order_release);
+    }
+    return reinterpret_cast<const float2*>(p);
 }
 
 } // namespace nnops::backend::cuda

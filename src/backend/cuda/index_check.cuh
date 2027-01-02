@@ -6,7 +6,11 @@
 /// `invalid_argument`; a device kernel cannot fail mid-stream, so these ops run
 /// a small check kernel first, copy its one-flag result back and synchronise.
 /// The pre-pass is one read of the index tensor and one host round trip, paid
-/// only when the call already needs the exact CPU error contract.
+/// only when the call asks for the exact CPU error contract: the caller can
+/// set `ComputeContext::cuda_validate_indices = false` (async pipelines), and
+/// a stream that is being captured skips it automatically because a host round
+/// trip is illegal inside a capture. Both skip paths rely on the kernels'
+/// bounds-safe clamp of out-of-range indices (see gather.cu / scatter.cu).
 
 #include "cuda_common.cuh"
 #include "common/workspace.hpp"
@@ -59,17 +63,11 @@ __global__ void index_check_kernel(const I* __restrict__ idx, IndexCheckGeom g)
 /// value, matching the CPU. The caller should check the dtype dispatch first
 /// only if it prefers `unsupported` to win over a bad index.
 inline Status check_index_view(const TensorView& indices, int64_t limit,
-                               const int64_t* nd_limits, cudaStream_t stream)
+                               const int64_t* nd_limits, const ComputeContext& ctx)
 {
+    const auto stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     const int64_t total = indices.numel();
     if (total <= 0) {
-        return Status::ok;
-    }
-    if (stream_is_capturing(stream)) {
-        // A CUDA graph cannot run the host-side index validation (it would
-        // synchronize the captured stream). Valid-index inference proceeds
-        // with the gather/scatter kernel captured directly; an out-of-range
-        // index is the caller's responsibility in the graph-capture mode.
         return Status::ok;
     }
     const int64_t rank = indices.rank();
@@ -80,13 +78,20 @@ inline Status check_index_view(const TensorView& indices, int64_t limit,
     if (dt != DataType::s32 && dt != DataType::s64) {
         return Status::unsupported;
     }
+    if (!ctx.cuda_validate_indices || stream_is_capturing(stream)) {
+        // No host round trip: the caller opted out, or the stream is being
+        // captured (where a synchronizing API is illegal). The operator kernel
+        // clamps out-of-range indices after the negative wrap.
+        return Status::ok;
+    }
     DeviceScratch bad;
     if (!bad.alloc(4, stream)) {
-        return Status::internal;
+        return Status::out_of_memory;
     }
-    if (cudaMemsetAsync(bad.ptr, 0, 4, stream) != cudaSuccess) {
-        cudaGetLastError();
-        return Status::internal;
+    const cudaError_t memset_err = cudaMemsetAsync(bad.ptr, 0, 4, stream);
+    if (memset_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cuda_error_status(memset_err);
     }
     IndexCheckGeom g;
     g.rank = rank;
@@ -112,17 +117,21 @@ inline Status check_index_view(const TensorView& indices, int64_t limit,
         index_check_kernel<int32_t><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
             indices.ptr<int32_t>(), g);
     }
-    if (cudaGetLastError() != cudaSuccess) {
-        return Status::internal;
+    const Status launch_status = cuda_launch_status();
+    if (!is_ok(launch_status)) {
+        return launch_status;
     }
     int32_t hbad = 0;
-    if (cudaMemcpyAsync(&hbad, bad.ptr, 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-        cudaGetLastError();
-        return Status::internal;
+    const cudaError_t copy_err =
+        cudaMemcpyAsync(&hbad, bad.ptr, 4, cudaMemcpyDeviceToHost, stream);
+    if (copy_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cuda_error_status(copy_err);
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) {
-        cudaGetLastError();
-        return Status::internal;
+    const cudaError_t sync_err = cudaStreamSynchronize(stream);
+    if (sync_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cuda_error_status(sync_err);
     }
     return hbad != 0 ? Status::invalid_argument : Status::ok;
 }

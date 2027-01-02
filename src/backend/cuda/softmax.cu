@@ -625,17 +625,16 @@ Status softmax_cuda(const SoftmaxAttributes& attrs, TensorView& output,
     switch (dtype) {
     case DataType::f32:
         softmax_cuda_impl<float>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::f16:
         softmax_cuda_impl<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::bf16:
         softmax_cuda_impl<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     default:
         return Status::unsupported;
     }
-    return Status::ok;
 }
 
 } // namespace nnops::backend::cuda

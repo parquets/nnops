@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace nnops::backend::cuda {
 
@@ -153,28 +154,56 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
-/// A cached private pool for the workspace allocations.
+namespace workspace_detail {
+
+/// Devices that get their own private pool. A mempool is bound to one device
+/// in its properties, so the old single static pool served every device from
+/// the first call's device; the table keeps one pool per device instead.
+inline constexpr int kMaxWorkspaceDevices = 64;
+
+struct WorkspacePools {
+    std::mutex mutex;
+    cudaMemPool_t pools[kMaxWorkspaceDevices] = {};
+    bool tried[kMaxWorkspaceDevices] = {};
+};
+
+inline WorkspacePools& workspace_pools() {
+    static WorkspacePools table;
+    return table;
+}
+
+} // namespace workspace_detail
+
+/// A cached private pool for the workspace allocations on the current device.
 inline cudaMemPool_t workspace_pool() {
-    static const cudaMemPool_t pool = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return cudaMemPool_t{};
-        }
-        cudaMemPoolProps props{};
-        props.allocType = cudaMemAllocationTypePinned;
-        props.handleTypes = cudaMemHandleTypeNone;
-        props.location.type = cudaMemLocationTypeDevice;
-        props.location.id = dev;
-        cudaMemPool_t p = nullptr;
-        if (cudaMemPoolCreate(&p, &props) != cudaSuccess) {
-            cudaGetLastError();
-            return cudaMemPool_t{};
-        }
-        unsigned long long keep = workspace_pool_threshold().load();
-        cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &keep);
-        return p;
-    }();
-    return pool;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    if (dev < 0 || dev >= workspace_detail::kMaxWorkspaceDevices) {
+        return nullptr;
+    }
+    workspace_detail::WorkspacePools& t = workspace_detail::workspace_pools();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    if (t.tried[dev]) {
+        return t.pools[dev];
+    }
+    t.tried[dev] = true;
+    cudaMemPoolProps props{};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.handleTypes = cudaMemHandleTypeNone;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id = dev;
+    cudaMemPool_t p = nullptr;
+    if (cudaMemPoolCreate(&p, &props) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    unsigned long long keep = workspace_pool_threshold().load();
+    (void)cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &keep);
+    t.pools[dev] = p;
+    return p;
 }
 
 /// One stream-ordered workspace block. Context-backed blocks carry the

@@ -17,10 +17,14 @@
 /// The row coordinate is decoded once per block, not once per element, and the
 /// output offset is a fixed stride per row.
 ///
-/// An out-of-range index is reported as `invalid_argument`, matching the CPU:
-/// a small pre-pass checks every index on the device, copies its one-flag
-/// result back and synchronises (see index_check.cuh). In-range indices —
-/// including the negative wrap — read exactly what the CPU reads.
+/// An out-of-range index is reported as `invalid_argument`, matching the CPU,
+/// by default: a small pre-pass checks every index on the device, copies its
+/// one-flag result back and synchronises (see index_check.cuh). The caller can
+/// turn the host round trip off with `ComputeContext::cuda_validate_indices =
+/// false`, and a stream being captured skips it automatically; both take the
+/// kernels' bounds-safe clamp (negative wraps, then clamps to [0, dim-1]).
+/// In-range indices — including the negative wrap — read exactly what the CPU
+/// reads.
 ///
 /// Data f32/f16/s8/u8/s32/s64, indices s64/s32.
 
@@ -242,7 +246,7 @@ Status launch_gather(const TensorView& data, const TensorView& indices, TensorVi
         gather_elems_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(
             data.ptr<T>(), indices.ptr<I>(), output.ptr<T>(), g);
     }
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -382,7 +386,7 @@ Status launch_gather_nd(const TensorView& data, const TensorView& indices, Tenso
         gather_nd_elems_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(
             data.ptr<T>(), indices.ptr<I>(), output.ptr<T>(), g);
     }
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -432,7 +436,7 @@ Status gather_cuda(const GatherAttributes& attrs, TensorView& output,
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
-    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, ctx));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_dispatch<float>(data, indices, output, axis, false, stream);
@@ -461,7 +465,7 @@ Status gather_elements_cuda(const GatherElementsAttributes& attrs, TensorView& o
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
-    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, ctx));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_dispatch<float>(data, indices, output, axis, true, stream);
@@ -495,7 +499,7 @@ Status gather_nd_cuda(const GatherNDAttributes& attrs, TensorView& output,
     for (int64_t j = 0; j < k && j < 8; ++j) {
         limits[j] = data.shape(batch + j);
     }
-    NNOPS_TRY(check_index_view(indices, 0, limits, stream));
+    NNOPS_TRY(check_index_view(indices, 0, limits, ctx));
     switch (data.data_type()) {
     case DataType::f32:
         return gather_nd_dispatch<float>(data, indices, output, batch, stream);

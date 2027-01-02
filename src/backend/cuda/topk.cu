@@ -614,7 +614,7 @@ Status topk_entry(const TopKAttributes& attrs, TensorView& values, TensorView& i
     } else {
         topk_kernel<T, false><<<grid, kCudaBlockSize, 0, stream>>>(xp, vp, ip, w);
     }
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

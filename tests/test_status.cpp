@@ -26,6 +26,9 @@
 #include "ops/validate_api.hpp"
 
 #include "common/test_harness.hpp"
+#ifdef NNOPS_HAS_CUDA
+#include "backend/cuda/common/cuda_status.hpp"
+#endif
 
 #include <cstring>
 #include <span>
@@ -66,6 +69,7 @@ NNOPS_TEST(status_value_type) {
     NNOPS_EXPECT_TRUE(is_error(Status::not_initialized));
     NNOPS_EXPECT_TRUE(is_error(Status::out_of_memory));
     NNOPS_EXPECT_TRUE(is_error(Status::internal));
+    NNOPS_EXPECT_TRUE(is_error(Status::device_error));
 
     NNOPS_EXPECT_EQ(std::string(to_string(Status::ok)), std::string("ok"));
     NNOPS_EXPECT_EQ(std::string(to_string(Status::invalid_argument)),
@@ -78,7 +82,27 @@ NNOPS_TEST(status_value_type) {
                     std::string("out_of_memory"));
     NNOPS_EXPECT_EQ(std::string(to_string(Status::internal)),
                     std::string("internal"));
+    NNOPS_EXPECT_EQ(std::string(to_string(Status::device_error)),
+                    std::string("device_error"));
 }
+
+#ifdef NNOPS_HAS_CUDA
+NNOPS_TEST(status_cuda_error_mapping) {
+    using nnops::backend::cuda::cuda_error_status;
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaSuccess) == Status::ok);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorMemoryAllocation) == Status::out_of_memory);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorInvalidValue) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorInvalidConfiguration) == Status::invalid_argument);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorNotSupported) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorInvalidDeviceFunction) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorLaunchOutOfResources) == Status::unsupported);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorNoDevice) == Status::not_initialized);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorInitializationError) == Status::not_initialized);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorIllegalAddress) == Status::device_error);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorLaunchFailure) == Status::device_error);
+    NNOPS_EXPECT_TRUE(cuda_error_status(cudaErrorUnknown) == Status::device_error);
+}
+#endif
 
 // ============================================================
 // The shared check helpers

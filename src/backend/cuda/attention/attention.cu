@@ -415,7 +415,7 @@ Status launch_decode_gqa8(const AttnParams<T, false>& p, cudaStream_t stream)
     if (splits > 1) {
         ws = detail::gemm_workspace_alloc(split_scratch_bytes(rows, splits, p.Dv), stream);
         if (ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         char* base = static_cast<char*>(ws.ptr);
         s.splits = static_cast<int>(splits);
@@ -427,9 +427,12 @@ Status launch_decode_gqa8(const AttnParams<T, false>& p, cudaStream_t stream)
     const dim3 grid(static_cast<unsigned>(splits),
                     static_cast<unsigned>(p.Hkv), static_cast<unsigned>(p.B));
     attention_decode_gqa8_kernel<T><<<grid, 1024, 0, stream>>>(p, s);
-    if (cudaGetLastError() != cudaSuccess) {
-        detail::gemm_workspace_free(ws, stream);
-        return Status::internal;
+    {
+        const Status launch_status = cuda_launch_status();
+        if (!is_ok(launch_status)) {
+            detail::gemm_workspace_free(ws, stream);
+            return launch_status;
+        }
     }
     if (splits > 1) {
         DecodeMergeParams<T> mp;
@@ -448,9 +451,9 @@ Status launch_decode_gqa8(const AttnParams<T, false>& p, cudaStream_t stream)
         const dim3 mgrid(static_cast<unsigned>(p.H), static_cast<unsigned>(p.B));
         attention_decode_merge_kernel<T>
             <<<mgrid, kThreads, kMaxDecodeSplits * sizeof(float), stream>>>(mp, s);
-        const bool ok = cudaGetLastError() == cudaSuccess;
+        const Status launch_status = cuda_launch_status();
         detail::gemm_workspace_free(ws, stream);
-        return ok ? Status::ok : Status::internal;
+        return launch_status;
     }
     return Status::ok;
 }
@@ -481,7 +484,7 @@ Status launch_decode_hb(const AttnParams<T, KV8>& p, cudaStream_t stream)
     if (splits > 1) {
         ws = detail::gemm_workspace_alloc(split_scratch_bytes(rows, splits, p.Dv), stream);
         if (ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         char* base = static_cast<char*>(ws.ptr);
         s.splits = splits;
@@ -504,9 +507,12 @@ Status launch_decode_hb(const AttnParams<T, KV8>& p, cudaStream_t stream)
     } else {
         attention_decode_kernel<T, KV8, false, 1, HB><<<dgrid, kThreads, smem, stream>>>(p, s);
     }
-    if (cudaGetLastError() != cudaSuccess) {
-        detail::gemm_workspace_free(ws, stream);
-        return Status::internal;
+    {
+        const Status launch_status = cuda_launch_status();
+        if (!is_ok(launch_status)) {
+            detail::gemm_workspace_free(ws, stream);
+            return launch_status;
+        }
     }
 
     if (splits > 1) {
@@ -526,9 +532,9 @@ Status launch_decode_hb(const AttnParams<T, KV8>& p, cudaStream_t stream)
         const dim3 mgrid(static_cast<unsigned>(p.H), static_cast<unsigned>(p.B));
         attention_decode_merge_kernel<T>
             <<<mgrid, kThreads, kMaxDecodeSplits * sizeof(float), stream>>>(mp, s);
-        const bool ok = cudaGetLastError() == cudaSuccess;
+        const Status launch_status = cuda_launch_status();
         detail::gemm_workspace_free(ws, stream);
-        return ok ? Status::ok : Status::internal;
+        return launch_status;
     }
     return Status::ok;
 }
@@ -1221,14 +1227,21 @@ Status attention_varlen(const AttentionConfig& cfg, TensorView& out,
     // The offsets drive the host-side segment loop, so they have to be readable
     // here: the views point into device memory, so copy them down in one go.
     std::vector<int32_t> hq(static_cast<size_t>(nseg + 1)), hk(static_cast<size_t>(nseg + 1));
-    const bool copied =
-        cudaMemcpyAsync(hq.data(), cq.ptr<int32_t>(), hq.size() * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-        cudaMemcpyAsync(hk.data(), ck.ptr<int32_t>(), hk.size() * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-    if (!copied || cudaStreamSynchronize(stream) != cudaSuccess) {
+    const cudaError_t copy_q = cudaMemcpyAsync(hq.data(), cq.ptr<int32_t>(),
+                                               hq.size() * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream);
+    const cudaError_t copy_k =
+        copy_q == cudaSuccess ? cudaMemcpyAsync(hk.data(), ck.ptr<int32_t>(),
+                                                hk.size() * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, stream)
+                              : cudaSuccess;
+    const cudaError_t sync_err =
+        copy_k == cudaSuccess ? cudaStreamSynchronize(stream) : cudaSuccess;
+    if (copy_q != cudaSuccess || copy_k != cudaSuccess || sync_err != cudaSuccess) {
         (void)cudaGetLastError();
-        return Status::internal;
+        return cuda_error_status(copy_q != cudaSuccess
+                                     ? copy_q
+                                     : (copy_k != cudaSuccess ? copy_k : sync_err));
     }
     const int32_t* qo = hq.data();
     const int32_t* ko = hk.data();

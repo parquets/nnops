@@ -13,6 +13,7 @@
 
 #include "nnops/core/data_type.hpp"
 #include "nnops/core/status.hpp"
+#include "backend/cuda/common/cuda_status.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -75,10 +76,13 @@ template <typename T, typename U> __host__ __device__ constexpr auto ceil_div(T 
     return (a + b - 1) / b;
 }
 
-/// The status of the launches issued since the last check.
+/// The status of the CUDA calls issued since the last check: ok when
+/// cudaGetLastError() reports success, otherwise the matching Status
+/// (out_of_memory / invalid_argument / unsupported / not_initialized /
+/// device_error; see common/cuda_status.hpp).
 inline Status cuda_launch_status()
 {
-    return cudaGetLastError() == cudaSuccess ? Status::ok : Status::internal;
+    return cuda_error_status(cudaGetLastError());
 }
 
 /// Dispatch a whole-element dtype set (f32, f16, bf16, s8, u8, s32, s64) to

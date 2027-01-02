@@ -48,6 +48,7 @@
 #include "../matmul/matmul_f32.cuh"
 #include "conv_panel.cuh"
 #include "nnops/ops/conv2d.hpp"
+#include "../common/device.hpp"
 
 namespace nnops::backend::cuda {
 namespace {
@@ -1321,9 +1322,7 @@ inline void launch_conv_h_as(ConvParams& p, cudaStream_t stream)
 {
     constexpr int smem = S::kSmemBytes;
     auto kernel = conv_gemm_h_kernel<Elem, S, Epi>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     // Half a wave, and no cut under 24 k tiles. The layer table
     // (`cuda_conv2d_backbones`) is what redrew the line: a half-wave plane with a
@@ -1408,9 +1407,7 @@ inline void launch_conv_h_direct_as(ConvParams& p, cudaStream_t stream)
 {
     constexpr int smem = conv_direct_smem_bytes<S, Elem>();
     auto kernel = conv_gemm_h_direct_kernel<Elem, S, Epi>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     conv_launch_tile<S, Elem>(kernel, p, stream, smem, 4);
 }
@@ -1477,9 +1474,7 @@ template <class S, int Epi> inline void launch_conv_f_as(ConvParams& p, cudaStre
 {
     constexpr int smem = S::panel_bytes(false, false);
     auto kernel = conv_gemm_f_kernel<S, Epi>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     conv_launch_tile<S, float>(kernel, p, stream, smem, 2);
 }
@@ -1835,7 +1830,7 @@ Status conv2d_cuda(const Conv2DAttributes& attrs, TensorView& output,
                          p.groups, p.sh, p.sw, p.ph, p.pw, int(p.bias != nullptr),
                          int(p.add_to), int(p.epilogue));
         }
-        return Status::internal;
+        return cuda_error_status(err);
     }
     return Status::ok;
 }

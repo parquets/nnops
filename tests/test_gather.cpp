@@ -580,5 +580,67 @@ NNOPS_TEST(cuda_gather_rejects_out_of_range) {
     NNOPS_EXPECT_EQ(run_op_cuda(nop, {&insnd[0], &insnd[1]}), Status::invalid_argument);
 }
 
+NNOPS_TEST(cuda_gather_validation_opt_out_clamps) {
+    // Turning the host round trip off keeps the call asynchronous and takes the
+    // kernel's bounds-safe clamp: index 3 into 3 rows reads row 2.
+    HostTensor d = mv_rnd({3}, DataType::f32);
+    HostTensor i = mv_idxs({1}, DataType::s64, {3});
+    const std::vector<int64_t> oshape{1};
+    HostTensor out = make_host_zeroed(oshape, DataType::f32, false);
+    DeviceTensor dd = to_device(d);
+    DeviceTensor di = to_device(i);
+    DeviceTensor dout = alloc_like(out.view, out);
+    ComputeContext ctx;
+    ctx.backend = Backend::CUDA;
+    ctx.cuda_validate_indices = false;
+    TensorView ov = dout.view;
+    NNOPS_EXPECT_EQ(gather(GatherAttributes{0}, ov, dd.view, di.view, ctx), Status::ok);
+    CudaBuffer::sync();
+    from_device(dout, out);
+    const float* dp = reinterpret_cast<const float*>(d.bytes.data());
+    const float* op = reinterpret_cast<const float*>(out.bytes.data());
+    NNOPS_EXPECT_NEAR(op[0], dp[2], 1e-6f);
+}
+
+NNOPS_TEST(cuda_gather_capture_clamps_without_host_sync) {
+    // A captured stream must not see the validating pre-pass's synchronize:
+    // the gather is captured directly and clamps an out-of-range index.
+    HostTensor d = mv_rnd({3}, DataType::f32);
+    HostTensor i = mv_idxs({1}, DataType::s64, {3});
+    const std::vector<int64_t> oshape{1};
+    HostTensor out = make_host_zeroed(oshape, DataType::f32, false);
+    DeviceTensor dd = to_device(d);
+    DeviceTensor di = to_device(i);
+    DeviceTensor dout = alloc_like(out.view, out);
+    CudaBuffer::sync();
+    cudaStream_t cap = nullptr;
+    NNOPS_CUDA_CHECK(cudaStreamCreate(&cap));
+    NNOPS_CUDA_CHECK(cudaStreamBeginCapture(cap, cudaStreamCaptureModeGlobal));
+    ComputeContext ctx;
+    ctx.backend = Backend::CUDA;
+    ctx.cuda_stream = cap;
+    TensorView ov = dout.view;
+    const Status st = gather(GatherAttributes{0}, ov, dd.view, di.view, ctx);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(cap, &graph);
+    NNOPS_EXPECT_EQ(st, Status::ok);
+    NNOPS_EXPECT_EQ(end_err, cudaSuccess);
+    if (end_err == cudaSuccess && graph != nullptr) {
+        cudaGraphExec_t exec = nullptr;
+        NNOPS_CUDA_CHECK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        NNOPS_CUDA_CHECK(cudaGraphLaunch(exec, cap));
+        CudaBuffer::sync();
+        NNOPS_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    }
+    if (graph != nullptr) {
+        NNOPS_CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+    NNOPS_CUDA_CHECK(cudaStreamDestroy(cap));
+    from_device(dout, out);
+    const float* dp = reinterpret_cast<const float*>(d.bytes.data());
+    const float* op = reinterpret_cast<const float*>(out.bytes.data());
+    NNOPS_EXPECT_NEAR(op[0], dp[2], 1e-6f);
+}
+
 }  // namespace cuda_merged_gs_test_gather_range
 #endif

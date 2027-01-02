@@ -62,6 +62,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <type_traits>
+#include "backend/cuda/common/device.hpp"
 
 namespace nnops::backend::cuda::conv3d {
 
@@ -1287,9 +1288,7 @@ inline Status c3_launch_h(const C3Params& p, dim3 grid, cudaStream_t stream)
     // without asking, so the opt-in runs once per instantiation.
     constexpr int smem = S::kSmemBytes;
     auto kernel = conv3d_kernel_h<S, Elem, TRANS>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
     kernel<<<grid, S::threads, smem, stream>>>(p);
     return cuda_launch_status();
 }

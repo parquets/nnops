@@ -148,6 +148,16 @@ struct ComputeContext {
 
     void* cuda_stream = nullptr;  ///< cudaStream_t, opaque.
 
+    /// CUDA Gather/Scatter index-range validation. With the default true an
+    /// out-of-range index returns Status::invalid_argument, matching the CPU:
+    /// the operator runs a device check of the index tensor and synchronizes
+    /// the stream to read its flag, so the call is host-blocking. Set false for
+    /// async pipelines and CUDA graph capture: the kernels are bounds-safe and
+    /// clamp out-of-range indices (after the negative wrap) to [0, dim-1] with
+    /// no host round trip. A stream that is being captured always takes the
+    /// clamping behavior, since a host round trip is illegal inside a capture.
+    bool cuda_validate_indices = true;
+
     // ---- Vulkan backend fields ----
     void* vulkan_cmd_buffer = nullptr;  ///< VkCommandBuffer.
 

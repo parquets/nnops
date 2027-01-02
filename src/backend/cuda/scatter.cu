@@ -16,7 +16,9 @@
 /// summation order of duplicate floating updates is still unordered.
 ///
 /// An out-of-range index is reported as `invalid_argument`, matching the CPU,
-/// through the same pre-pass gather.cu uses (index_check.cuh).
+/// through the same pre-pass gather.cu uses (index_check.cuh). Turning
+/// `ComputeContext::cuda_validate_indices` off (or capturing the stream) skips
+/// the host round trip and takes the kernels' bounds-safe clamp instead.
 
 #include "index_check.cuh"
 #include "move_common.cuh"
@@ -328,7 +330,7 @@ Status run_scatter_elements(const ScatterElementsAttributes& attrs, TensorView& 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
     scatter_elements_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(
         indices.ptr<I>(), updates.ptr<T>(), output.ptr<T>(), g);
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -423,7 +425,7 @@ Status run_scatter_nd(TensorView& output, const TensorView& data, const TensorVi
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(g.rows, int64_t(1) << 20));
     scatter_nd_kernel<T, I><<<grid, kCudaBlockSize, 0, stream>>>(indices.ptr<I>(), updates.ptr<T>(),
                                                                  output.ptr<T>(), g);
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 // ============================================================
@@ -478,7 +480,7 @@ Status scatter_elements_cuda(const ScatterElementsAttributes& attrs, TensorView&
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
     const int64_t axis = attrs.axis < 0 ? attrs.axis + data.rank() : attrs.axis;
-    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, stream));
+    NNOPS_TRY(check_index_view(indices, data.shape(axis), nullptr, ctx));
 
 #define NNOPS_TRY_ELEM(T, ...)                                                              \
     if (data.data_type() == dtype_of<T>()) {                                                \
@@ -545,7 +547,7 @@ Status scatter_nd_cuda(const ScatterNDAttributes& attrs, TensorView& output,
     for (int64_t j = 0; j < k && j < 8; ++j) {
         limits[j] = data.shape(j);
     }
-    NNOPS_TRY(check_index_view(indices, 0, limits, stream));
+    NNOPS_TRY(check_index_view(indices, 0, limits, ctx));
     switch (data.data_type()) {
     case DataType::f32:
         if (!reduction_supported<float>(attrs.reduction)) {

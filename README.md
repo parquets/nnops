@@ -166,6 +166,7 @@ if (is_error(st)) {
 | `not_initialized` | A prerequisite the caller must supply is absent (carried for callers that model one; no operator returns it today). |
 | `out_of_memory` | A scratch allocation failed. |
 | `internal` | Library bug. |
+| `device_error` | A backend device or driver call failed (for example a CUDA runtime/launch error that is not malformed input, unsupported, or out of memory). |
 
 Every operator function runs its whole contract at the top of the call: the
 tensor count, the descriptor rules (shape, dtype, layout, attributes), whether

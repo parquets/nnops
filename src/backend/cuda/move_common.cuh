@@ -264,12 +264,12 @@ Status launch_move(const T* src, T* dst, const MovePlan& plan, cudaStream_t stre
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>(
             (units + kCudaBlockSize - 1) / kCudaBlockSize, int64_t(1) << 20));
         move_rows_vec_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(src, dst, plan);
-        return Status::ok;
+        return cuda_launch_status();
     }
 
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(plan.rows, int64_t(1) << 20));
     move_rows_kernel<T><<<grid, kCudaBlockSize, 0, stream>>>(src, dst, plan);
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 // ============================================================

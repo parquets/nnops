@@ -35,6 +35,7 @@
 #include "../matmul/matmul_i8.cuh" // I8TileShape + the PTX helpers
 #include "../epi_quant.h"
 #include "../quant_activation.cuh"
+#include "../common/device.hpp"
 
 namespace nnops::backend::cuda {
 namespace {
@@ -943,9 +944,7 @@ inline void conv_i8_tile(ConvParams& p, cudaStream_t stream)
 {
     constexpr int smem = S::kSmemBytes;
     auto kernel = conv_gemm_i8_kernel<S, AElem>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     const detail::GemmWorkspace ws =
         conv_split_workspace(p, S::BM, S::BN, S::BK, smem, 4, stream, 8);
@@ -1128,23 +1127,25 @@ Status conv2d_i8_cuda(const Conv2DAttributes& attrs, TensorView& output,
     const detail::GemmWorkspace ws =
         cursor > 0 ? detail::gemm_workspace_alloc(cursor, stream) : detail::GemmWorkspace{};
     if (cursor > 0 && ws.ptr == nullptr) {
-        return Status::internal;
+        return Status::out_of_memory;
     }
     char* base = static_cast<char*>(ws.ptr);
     if (!w_packed) {
         p.r_b = reinterpret_cast<int32_t*>(base + rb_off);
     }
-    const auto copy_in = [&](const void* src, int64_t off) {
+    const auto copy_in = [&](const void* src, int64_t off) -> cudaError_t {
         if (off < 0) {
-            return true;
+            return cudaSuccess;
         }
         return cudaMemcpyAsync(base + off, src, size_t(int64_t(p.oc) * 4), cudaMemcpyHostToDevice,
-                               stream) == cudaSuccess;
+                               stream);
     };
-    if (!copy_in(qw.zero_point_data, off_zpw) || !copy_in(qw.scale_data, off_scw)) {
+    const cudaError_t zp_err = copy_in(qw.zero_point_data, off_zpw);
+    const cudaError_t sc_err = copy_in(qw.scale_data, off_scw);
+    if (zp_err != cudaSuccess || sc_err != cudaSuccess) {
         detail::gemm_workspace_free(ws, stream);
-        cudaGetLastError();
-        return Status::internal;
+        (void)cudaGetLastError();
+        return cuda_error_status(zp_err != cudaSuccess ? zp_err : sc_err);
     }
     if (!w_packed) {
         p.zp_w = off_zpw >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpw) : nullptr;
@@ -1270,25 +1271,31 @@ Status conv_i8_packed_weight_pack(const Conv2DAttributes& attrs, const TensorVie
     const int blocks = int((work + threads - 1) / threads);
     const cudaStream_t stream = static_cast<cudaStream_t>(ctx.cuda_stream);
     conv_i8_pack_kernel<<<blocks, threads, 0, stream>>>(q);
-    if (cudaGetLastError() != cudaSuccess) {
-        return Status::internal;
+    {
+        const Status launch_status = cuda_launch_status();
+        if (!is_ok(launch_status)) {
+            return launch_status;
+        }
     }
 
     // The per-channel arrays ride the blob too: compute() then reads them on
     // the device instead of staging two host copies (and a workspace) on every
     // call. The source arrays are the host QuantParams the caller handed over.
     const QuantParams& qp = weight.quant_params();
-    const auto copy_array = [&](const void* src, int64_t off) {
-        return src == nullptr ||
-               cudaMemcpyAsync(static_cast<char*>(out.ptr<void>()) + off, src,
-                               size_t(int64_t(oc) * 4), cudaMemcpyHostToDevice,
-                               stream) == cudaSuccess;
+    const auto copy_array = [&](const void* src, int64_t off) -> cudaError_t {
+        return src == nullptr
+                   ? cudaSuccess
+                   : cudaMemcpyAsync(static_cast<char*>(out.ptr<void>()) + off, src,
+                                     size_t(int64_t(oc) * 4), cudaMemcpyHostToDevice,
+                                     stream);
     };
-    if (!copy_array(qp.zero_point_data, g.zp_off) || !copy_array(qp.scale_data, g.sc_off)) {
-        cudaGetLastError();
-        return Status::internal;
+    const cudaError_t zp_err = copy_array(qp.zero_point_data, g.zp_off);
+    const cudaError_t sc_err = copy_array(qp.scale_data, g.sc_off);
+    if (zp_err != cudaSuccess || sc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cuda_error_status(zp_err != cudaSuccess ? zp_err : sc_err);
     }
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 } // namespace nnops::backend::cuda

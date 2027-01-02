@@ -49,6 +49,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include "backend/cuda/common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -507,12 +508,9 @@ void q4_gemm_grouped_kernel(F16Params p, const GemmGroupEntry* group, int64_t b_
 
 template <class S, class Elem, bool TransB> bool q4_grouped_prepare()
 {
-    static const bool ok = [] {
-        return cudaFuncSetAttribute(
-                   reinterpret_cast<const void*>(&q4_gemm_grouped_kernel<S, Elem, TransB>),
-                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::kSmemBytes) == cudaSuccess;
-    }();
-    return ok;
+    return device_set_dyn_smem(
+        reinterpret_cast<const void*>(&q4_gemm_grouped_kernel<S, Elem, TransB>),
+        S::kSmemBytes);
 }
 
 /// One k value's rank-1 update from the staged A column `row`.
@@ -785,25 +783,17 @@ void q4_small_nt_direct_kernel(GemmParams p, int64_t b_row_blocks, int fmt_i, in
     q4_plane_store<BM>(p, batch, split, M, N, col, acc);
 }
 
-/// The dynamic shared memory opt-in, once per (element type, pose).
+/// The dynamic shared memory opt-in, cached per (kernel, device).
 template <class S, class Elem> bool q4_prepare()
 {
-    static const bool ok = [] {
-        const int bytes = S::kSmemBytes;
-        const auto set = [bytes](const void* fn) {
-            return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-                   cudaSuccess;
-        };
-        if (!set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, true, true>)) ||
-            !set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, true, false>)) ||
-            !set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, false, true>)) ||
-            !set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, false, false>))) {
-            cudaGetLastError();
-            return false;
-        }
-        return true;
-    }();
-    return ok;
+    const int bytes = S::kSmemBytes;
+    const auto set = [bytes](const void* fn) {
+        return device_set_dyn_smem(fn, static_cast<size_t>(bytes));
+    };
+    return set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, true, true>)) &&
+           set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, true, false>)) &&
+           set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, false, true>)) &&
+           set(reinterpret_cast<const void*>(&q4_gemm_kernel<S, Elem, false, false>));
 }
 
 template <class S, class Elem> bool q4_run(const Q4Call& call, cudaStream_t stream)

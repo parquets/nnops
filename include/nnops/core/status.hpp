@@ -31,6 +31,11 @@ enum class Status : uint8_t {
     out_of_memory,
     /// A library invariant failed. Reaching this is a bug in nnops.
     internal,
+    /// A backend device or driver call failed: the call was well-formed and
+    /// the library did not violate its own invariants, but the device reported
+    /// an error (a CUDA runtime/launch failure such as an asynchronous fault,
+    /// a lost or unknown device error, or an unrecoverable driver error).
+    device_error,
 };
 
 constexpr bool is_ok(Status s) noexcept { return s == Status::ok; }
@@ -45,6 +50,7 @@ inline const char* to_string(Status s) noexcept
     case Status::not_initialized:  return "not_initialized";
     case Status::out_of_memory:    return "out_of_memory";
     case Status::internal:         return "internal";
+    case Status::device_error:     return "device_error";
     }
     return "unknown";
 }

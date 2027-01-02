@@ -1616,7 +1616,7 @@ bool q4_grouped_call(const Q4Call& call_in, const GemmGroupEntry* group, int exp
         return false;
     }
     F16Params q = f16_params_from(call_in.gemm);
-    q.epi.act_lut = gelu_phi_lut();
+    q.epi.act_lut = q.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
     q.split_k = call_in.gemm.k_splits > 0 ? call_in.gemm.k_splits : 1;
     const int arm = ::nnops::detail::cuda_q4_fill.load(std::memory_order_relaxed);
 

@@ -137,12 +137,14 @@ inline Status stage_qparams(const QuantParams& qp, int64_t rows, cudaStream_t st
     }
     if (!scale_stage.alloc(rows * 4, stream) ||
         !scale_stage.upload(qp.scale_data, rows * 4, stream)) {
-        return Status::internal;
+        const Status stage_status = cuda_launch_status();
+        return is_ok(stage_status) ? Status::out_of_memory : stage_status;
     }
     if (qp.zero_point_data != nullptr &&
         (!zp_stage.alloc(rows * 4, stream) ||
          !zp_stage.upload(qp.zero_point_data, rows * 4, stream))) {
-        return Status::internal;
+        const Status stage_status = cuda_launch_status();
+        return is_ok(stage_status) ? Status::out_of_memory : stage_status;
     }
     out.per_row = true;
     out.scale_rows = static_cast<const float*>(scale_stage.ptr);

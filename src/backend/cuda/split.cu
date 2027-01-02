@@ -50,7 +50,12 @@ Status split_entry(const SplitAttributes& attrs, std::span<TensorView> outputs,
                 p.dims[d] = dims[d];
                 p.src_strides[d] = src_strides[d];
             }
-            launch_move(input.ptr<T>(), out.ptr<T>(), p, stream);
+            {
+                const Status st = launch_move(input.ptr<T>(), out.ptr<T>(), p, stream);
+                if (!is_ok(st)) {
+                    return st;
+                }
+            }
         }
         off += len;
     }

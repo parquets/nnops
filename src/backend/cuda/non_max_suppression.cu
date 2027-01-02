@@ -269,29 +269,31 @@ Status nms_entry(const NonMaxSuppressionAttributes& attrs, TensorView& indices_o
         // device-to-host readback cannot run inside a CUDA graph capture.
         return Status::unsupported;
     }
-    bool copied = true;
+    cudaError_t copy_err = cudaSuccess;
     if (has_max) {
-        copied = max_is_s32 ? cudaMemcpyAsync(&max_out32, inputs[2].ptr<int32_t>(),
-                                              sizeof(int32_t), cudaMemcpyDeviceToHost, stream) ==
-                                  cudaSuccess
-                            : cudaMemcpyAsync(&max_out, inputs[2].ptr<int64_t>(), sizeof(int64_t),
-                                              cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        copy_err = max_is_s32 ? cudaMemcpyAsync(&max_out32, inputs[2].ptr<int32_t>(),
+                                                sizeof(int32_t), cudaMemcpyDeviceToHost, stream)
+                              : cudaMemcpyAsync(&max_out, inputs[2].ptr<int64_t>(),
+                                                sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
     }
-    if (copied && has_iou) {
-        copied = cudaMemcpyAsync(&iou_thr, inputs[3].ptr<float>(), sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    if (copy_err == cudaSuccess && has_iou) {
+        copy_err = cudaMemcpyAsync(&iou_thr, inputs[3].ptr<float>(), sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream);
     }
-    if (copied && has_score) {
-        copied = cudaMemcpyAsync(&score_thr, inputs[4].ptr<float>(), sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    if (copy_err == cudaSuccess && has_score) {
+        copy_err = cudaMemcpyAsync(&score_thr, inputs[4].ptr<float>(), sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream);
     }
-    if (!copied) {
+    if (copy_err != cudaSuccess) {
         (void)cudaGetLastError();
-        return Status::internal;
+        return cuda_error_status(copy_err);
     }
-    if ((has_max || has_iou || has_score) && cudaStreamSynchronize(stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return Status::internal;
+    if (has_max || has_iou || has_score) {
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (sync_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return cuda_error_status(sync_err);
+        }
     }
     if (has_max) {
         max_out = max_is_s32 ? int64_t(max_out32) : max_out;

@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include "backend/cuda/common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -541,31 +542,23 @@ using I8Tile1 = I8TileShape<64, 32, 2, 2, 64, 2, 2>;
 using I8Tile2 = I8TileShape<64, 32, 2, 4, 64, 2, 2>;
 
 
-/// A dynamic shared memory request above 48 KB needs the opt-in, once per
-/// instantiation; these tiles fit under it, and setting it is still the contract
-/// the other hand-written GEMMs share.
+/// A dynamic shared memory request above 48 KB needs the opt-in; these tiles
+/// fit under it, and setting it is still the contract the other hand-written
+/// GEMMs share. The opt-in is cached per (kernel, device) in the device helper.
 template <class S, class AElem, bool Dequant> bool i8_prepare()
 {
-    static const bool ok = [] {
-        const int bytes = S::kSmemBytes;
-        const auto set = [bytes](const void* fn) {
-            return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-                   cudaSuccess;
-        };
-        if (!set(reinterpret_cast<const void*>(
-                &i8_gemm_kernel<S, AElem, true, true, Dequant>)) ||
-            !set(reinterpret_cast<const void*>(
-                &i8_gemm_kernel<S, AElem, true, false, Dequant>)) ||
-            !set(reinterpret_cast<const void*>(
-                &i8_gemm_kernel<S, AElem, false, true, Dequant>)) ||
-            !set(reinterpret_cast<const void*>(
-                &i8_gemm_kernel<S, AElem, false, false, Dequant>))) {
-            cudaGetLastError();
-            return false;
-        }
-        return true;
-    }();
-    return ok;
+    const int bytes = S::kSmemBytes;
+    const auto set = [bytes](const void* fn) {
+        return device_set_dyn_smem(fn, static_cast<size_t>(bytes));
+    };
+    return set(reinterpret_cast<const void*>(
+               &i8_gemm_kernel<S, AElem, true, true, Dequant>)) &&
+           set(reinterpret_cast<const void*>(
+               &i8_gemm_kernel<S, AElem, true, false, Dequant>)) &&
+           set(reinterpret_cast<const void*>(
+               &i8_gemm_kernel<S, AElem, false, true, Dequant>)) &&
+           set(reinterpret_cast<const void*>(
+               &i8_gemm_kernel<S, AElem, false, false, Dequant>));
 }
 
 template <class S, class AElem, bool Dequant>

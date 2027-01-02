@@ -616,11 +616,8 @@ Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
         }
         const size_t bytes = static_cast<size_t>(input.numel() *
                                                  static_cast<int64_t>(data_type_size(input.data_type())));
-        if (cudaMemcpyAsync(output.ptr<void>(), input.ptr<void>(), bytes,
-                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            return Status::internal;
-        }
-        return Status::ok;
+        return cuda_error_status(cudaMemcpyAsync(output.ptr<void>(), input.ptr<void>(), bytes,
+                                                 cudaMemcpyDeviceToDevice, stream));
     }
 
     // A reduced axis with no elements: the CPU stores the op's identity.
@@ -644,13 +641,13 @@ Status reduce_cuda(const ReduceAttributes& attrs, TensorView& output,
     switch (input.data_type()) {
     case DataType::f32:
         reduce_cuda_impl<float>(attrs, output, input, first, last, stream);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::f16:
         reduce_cuda_impl<__half>(attrs, output, input, first, last, stream);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::bf16:
         reduce_cuda_impl<__nv_bfloat16>(attrs, output, input, first, last, stream);
-        return Status::ok;
+        return cuda_launch_status();
     default:
         return Status::unsupported;
     }

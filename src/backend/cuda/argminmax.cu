@@ -195,7 +195,7 @@ Status argminmax_entry(const ArgMinMaxAttributes& attrs, TensorView& output,
         return Status::invalid_argument;
     }
     argminmax_impl<T>(attrs, output, input, static_cast<cudaStream_t>(ctx.cuda_stream));
-    return Status::ok;
+    return cuda_launch_status();
 }
 
 } // anonymous namespace

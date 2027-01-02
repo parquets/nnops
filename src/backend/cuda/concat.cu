@@ -98,7 +98,12 @@ Status concat_entry(const ConcatAttributes& attrs, TensorView& output,
                 p.dims[d] = dims[d];
                 p.src_strides[d] = src_strides[d];
             }
-            launch_move(in.ptr<T>(), dst, p, stream);
+            {
+                const Status st = launch_move(in.ptr<T>(), dst, p, stream);
+                if (!is_ok(st)) {
+                    return st;
+                }
+            }
         }
         band += in.shape(ax);
     }

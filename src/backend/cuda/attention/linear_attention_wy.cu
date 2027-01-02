@@ -51,6 +51,7 @@
 
 #include "linear_attention_wy_host.hpp"
 
+#include "backend/cuda/common/device.hpp"
 #include "backend/cuda/common/workspace.hpp"
 #include "backend/cuda/cuda_common.cuh"
 #include "backend/cuda/matmul/ptx.h"
@@ -817,28 +818,15 @@ bool wy_recurrent_launch(const LaWyParams& p, cudaStream_t stream)
         return false;
     }
 
-    static const bool ready = [] {
-        return cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<1>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * wy_smem_halfs<1>())) == cudaSuccess &&
-               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<2>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * wy_smem_halfs<2>())) == cudaSuccess;
-    }();
-    if (!ready) {
-        cudaGetLastError();
+    if (!device_set_dyn_smem(reinterpret_cast<const void*>(&la_wy_kernel<1>),
+                             sizeof(__half) * wy_smem_halfs<1>()) ||
+        !device_set_dyn_smem(reinterpret_cast<const void*>(&la_wy_kernel<2>),
+                             sizeof(__half) * wy_smem_halfs<2>())) {
         return false;
     }
     // Few heads leave most multiprocessors idle; the value halves are
     // independent, so split them while both halves still fit one wave.
-    static const int sm_count = [] {
-        int dev = 0, n = 1;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
-            n = 1;
-        }
-        return n > 0 ? n : 1;
-    }();
+    const int sm_count = device_sm_count_or_one();
     const int64_t blocks = p.b * p.hv;
     if (blocks > 0 && blocks * 2 <= sm_count) {
         la_wy_kernel<2><<<unsigned(blocks * 2), kThreads,
@@ -891,20 +879,12 @@ bool la_wy_route_cuda(const LaWyRoute& r, cudaStream_t stream)
         return false;
     }
 
-    static const bool ready = [] {
-        const int panels = int(sizeof(__half) * kPanelHalfs + sizeof(float) * kPanelFloats);
-        return cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_panels_kernel),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    panels) == cudaSuccess &&
-               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<1>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * wy_smem_halfs<1>())) == cudaSuccess &&
-               cudaFuncSetAttribute(reinterpret_cast<const void*>(&la_wy_kernel<2>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(sizeof(__half) * wy_smem_halfs<2>())) == cudaSuccess;
-    }();
-    if (!ready) {
-        cudaGetLastError();
+    if (!device_set_dyn_smem(reinterpret_cast<const void*>(&la_wy_panels_kernel),
+                             sizeof(__half) * kPanelHalfs + sizeof(float) * kPanelFloats) ||
+        !device_set_dyn_smem(reinterpret_cast<const void*>(&la_wy_kernel<1>),
+                             sizeof(__half) * wy_smem_halfs<1>()) ||
+        !device_set_dyn_smem(reinterpret_cast<const void*>(&la_wy_kernel<2>),
+                             sizeof(__half) * wy_smem_halfs<2>())) {
         return false;
     }
 

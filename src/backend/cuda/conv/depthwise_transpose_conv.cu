@@ -996,7 +996,7 @@ Status depthwise_transpose_conv_i8_cuda_impl(const DepthwiseTransposeConv2DAttri
         const int64_t bytes = act.numel();
         act_ws = workspace_alloc(bytes, stream);
         if (act_ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         const Status qst = conv_i8_quant_plane(act, plane_dt, sc_x, zp_x, act_ws.ptr, bytes, stream);
         if (!is_ok(qst)) {
@@ -1025,7 +1025,7 @@ Status depthwise_transpose_conv_i8_cuda_impl(const DepthwiseTransposeConv2DAttri
             if (arr_ws.ptr == nullptr) {
                 workspace_free(pack_ws, stream);
                 workspace_free(act_ws, stream);
-                return Status::internal;
+                return Status::out_of_memory;
             }
             char* ap = static_cast<char*>(arr_ws.ptr);
             int64_t cur = 0;

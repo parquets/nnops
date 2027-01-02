@@ -211,7 +211,8 @@ Status embed_int(const TensorView& weight, const TensorView& indices, TensorView
     if (!ok) {
         scale.release(stream);
         zp.release(stream);
-        return Status::internal;
+        const Status upload_status = cuda_launch_status();
+        return is_ok(upload_status) ? Status::device_error : upload_status;
     }
 
     const int64_t o_ld = output.row_stride_elems();

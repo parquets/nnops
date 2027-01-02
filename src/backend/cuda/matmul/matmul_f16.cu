@@ -39,7 +39,7 @@ bool f16_grouped_call(const F16Call& call_in, const GemmGroupEntry* group, int e
     detail::gemm_resolve_copy_widths(call, 2);
 
     F16Params q = f16_params_from(call);
-    q.epi.act_lut = gelu_phi_lut();
+    q.epi.act_lut = q.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
     q.chunk_tiles = call.chunk_tiles > 0 ? call.chunk_tiles : 0;
     q.gacc = nullptr;
     q.split_k = call.k_splits > 0 ? call.k_splits : 1;

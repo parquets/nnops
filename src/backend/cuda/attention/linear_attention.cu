@@ -627,9 +627,8 @@ bool gdn_chunk_mma_launch(const LaParams& p, cudaStream_t stream)
     if (bytes > static_cast<size_t>(device_max_smem_optin())) {
         return false;
     }
-    static const bool ready = device_set_dyn_smem(
-        reinterpret_cast<const void*>(&gdn_chunk_mma_kernel<V, BLOCKS>), bytes, true);
-    if (!ready) {
+    if (!device_set_dyn_smem(reinterpret_cast<const void*>(&gdn_chunk_mma_kernel<V, BLOCKS>),
+                             bytes, true)) {
         return false;
     }
     constexpr int slices = 128 / V;

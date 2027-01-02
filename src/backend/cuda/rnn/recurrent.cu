@@ -792,32 +792,70 @@ inline int narrow_split_hint(int64_t m, int64_t k, int64_t n, DataType dt) noexc
 }
 
 /// The second stream a bidirectional layer runs its other timeline on. One per
-/// host thread, so two threads never share an event; the stream is non-blocking
-/// because a blocking one would implicitly order against the legacy default
-/// stream, and the two are joined with explicit events instead.
+/// (host thread, device), so two threads never share an event and a device
+/// switch picks that device's handles; the stream is non-blocking because a
+/// blocking one would implicitly order against the legacy default stream, and
+/// the two directions are joined with explicit events instead. Destroyed when
+/// the thread exits (errors ignored: at process exit the runtime may already
+/// be unloading).
 struct AuxChannel {
     cudaStream_t stream = nullptr;
     cudaEvent_t ready = nullptr;
     cudaEvent_t done = nullptr;
 };
 
-inline AuxChannel& aux_channel()
+struct AuxChannelSet {
+    static constexpr int kMaxDevices = 64;
+    AuxChannel ch[kMaxDevices];
+    bool tried[kMaxDevices] = {};
+
+    ~AuxChannelSet() {
+        for (int d = 0; d < kMaxDevices; ++d) {
+            AuxChannel& c = ch[d];
+            if (c.ready != nullptr) { (void)cudaEventDestroy(c.ready); }
+            if (c.done != nullptr) { (void)cudaEventDestroy(c.done); }
+            if (c.stream != nullptr) { (void)cudaStreamDestroy(c.stream); }
+        }
+        (void)cudaGetLastError();
+    }
+
+    AuxChannel* get(int dev) {
+        if (dev < 0 || dev >= kMaxDevices) {
+            return nullptr;
+        }
+        if (!tried[dev]) {
+            tried[dev] = true;
+            AuxChannel& c = ch[dev];
+            if (cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking) != cudaSuccess) {
+                (void)cudaGetLastError();
+                c.stream = nullptr;
+                return nullptr;
+            }
+            if (cudaEventCreateWithFlags(&c.ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (c.ready != nullptr) { (void)cudaEventDestroy(c.ready); }
+                if (c.done != nullptr) { (void)cudaEventDestroy(c.done); }
+                (void)cudaStreamDestroy(c.stream);
+                c.ready = nullptr;
+                c.done = nullptr;
+                c.stream = nullptr;
+                return nullptr;
+            }
+        }
+        return ch[dev].stream != nullptr ? &ch[dev] : nullptr;
+    }
+};
+
+inline AuxChannel* aux_channel_for_current_device()
 {
-    thread_local AuxChannel ch = [] {
-        AuxChannel c;
-        if (cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking) != cudaSuccess) {
-            cudaGetLastError();
-            c.stream = nullptr;
-            return c;
-        }
-        if (cudaEventCreateWithFlags(&c.ready, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            c.stream = nullptr;
-        }
-        return c;
-    }();
-    return ch;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    thread_local AuxChannelSet channels;
+    return channels.get(dev);
 }
 
 // =========================================================================
@@ -1277,8 +1315,9 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                     c_prev, init_c_ptr != nullptr ? init_c_ptr + d * B * init_c_ld : nullptr,
                     init_c_ld, H, state_total);
             }
-            if (cudaGetLastError() != cudaSuccess) {
-                return Status::internal;
+            const Status launch_status = cuda_launch_status();
+            if (!is_ok(launch_status)) {
+                return launch_status;
             }
         }
 
@@ -1461,8 +1500,9 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
                     recurrent_fused_kernel<T, FusedKind::GruBase>
                         <<<grid, threads, smem, s>>>(fp);
                 }
-                if (cudaGetLastError() != cudaSuccess) {
-                    return Status::internal;
+                const Status launch_status = cuda_launch_status();
+                if (!is_ok(launch_status)) {
+                    return launch_status;
                 }
                 continue;
             }
@@ -1544,21 +1584,37 @@ Status recurrent_impl(const RecurrentParams& p, std::span<TensorView> outputs,
 
     Status status = Status::ok;
     if (concurrent) {
-        AuxChannel& aux = aux_channel();
-        if (aux.stream != nullptr) {
+        // The auxiliary stream is only usable outside a capture (creating or
+        // forking a stream there is not part of the captured graph) and without
+        // a caller scratch arena (its blocks are ordered on ctx.cuda_stream, not
+        // on the auxiliary stream). Both fall back to running the two timelines
+        // back to back on the caller's stream.
+        AuxChannel* aux = (ctx.cuda_scratch == nullptr && !stream_is_capturing(stream))
+                              ? aux_channel_for_current_device()
+                              : nullptr;
+        if (aux != nullptr && aux->stream != nullptr &&
+            cudaEventRecord(aux->ready, stream) == cudaSuccess &&
+            cudaStreamWaitEvent(aux->stream, aux->ready, 0) == cudaSuccess) {
             // Join the caller's stream first (the inputs may be produced by the
             // work ahead of this call), then give direction 1 its own stream and
             // make the caller's stream wait for it before returning.
-            cudaEventRecord(aux.ready, stream);
-            cudaStreamWaitEvent(aux.stream, aux.ready, 0);
             status = run_direction(0, bufs[0], stream);
-            const Status st1 = run_direction(1, bufs[1], aux.stream);
-            cudaEventRecord(aux.done, aux.stream);
-            cudaStreamWaitEvent(stream, aux.done, 0);
+            const Status st1 = run_direction(1, bufs[1], aux->stream);
+            const cudaError_t done_err = cudaEventRecord(aux->done, aux->stream);
+            const cudaError_t wait_err =
+                done_err == cudaSuccess ? cudaStreamWaitEvent(stream, aux->done, 0)
+                                        : done_err;
+            if (done_err != cudaSuccess || wait_err != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (is_ok(status)) {
+                    status = cuda_error_status(done_err != cudaSuccess ? done_err : wait_err);
+                }
+            }
             if (is_ok(status) && !is_ok(st1)) {
                 status = st1;
             }
         } else {
+            (void)cudaGetLastError();
             for (int64_t d = 0; d < D && is_ok(status); ++d) {
                 status = run_direction(d, bufs[d], stream);
             }

@@ -44,6 +44,7 @@
 #include "nnops/ops/depthwise_transpose_conv.hpp"
 #include "nnops/ops/transpose_conv2d.hpp"
 #include "nnops/detail/padding.hpp"
+#include "../common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -847,9 +848,7 @@ void launch_tconv_gemm_h_as(const ConvParams& p, const TClassTable& tab, int m_m
     using S = ConvShapeH;
     constexpr int smem = S::kSmemBytes;
     auto kernel = tconv_gemm_h_kernel<Elem, Split>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     dim3 grid(ceil_div(m_max, S::BM), ceil_div(p.ocg, S::BN),
               p.batch * p.groups * p.classes * (Split ? p.k_splits : 1));
@@ -873,9 +872,7 @@ inline void launch_tconv_gemm_f(const ConvParams& p, const TClassTable& tab, int
     using S = ConvShapeF;
     constexpr int smem = S::panel_bytes(false, false);
     auto kernel = tconv_gemm_f_kernel;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
 
     dim3 grid(ceil_div(m_max, S::BM), ceil_div(p.ocg, S::BN), p.batch * p.groups * p.classes);
     kernel<<<grid, S::threads, smem, stream>>>(p, tab);
@@ -1310,10 +1307,8 @@ template <class S, class AElem, int KVec>
 Status launch_tconv_i8(const ConvParams& p, const TConvI8Aux& tax, dim3 grid,
                        cudaStream_t stream) {
     const size_t smem = S::kSmemBytes;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        tconv_gemm_i8_kernel<S, AElem, KVec>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        smem);
-    (void)attr;
+    (void)device_set_dyn_smem(
+        reinterpret_cast<const void*>(&tconv_gemm_i8_kernel<S, AElem, KVec>), smem);
     tconv_gemm_i8_kernel<S, AElem, KVec><<<grid, S::threads, smem, stream>>>(p, tax);
     return cuda_launch_status();
 }
@@ -1414,7 +1409,7 @@ Status transpose_conv2d_i8_cuda_impl(const TransposeConv2DAttributes& attrs, Ten
         const int64_t bytes = act.numel();
         act_ws = workspace_alloc(bytes, stream);
         if (act_ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         const Status qst = conv_i8_quant_plane(act, plane_dt, sc_x, zp_x, act_ws.ptr, bytes, stream);
         if (!is_ok(qst)) {
@@ -1489,7 +1484,7 @@ Status transpose_conv2d_i8_cuda_impl(const TransposeConv2DAttributes& attrs, Ten
     arr_ws = workspace_alloc(arr_bytes, stream);
     if (arr_ws.ptr == nullptr) {
         workspace_free(act_ws, stream);
-        return Status::internal;
+        return Status::out_of_memory;
     }
     char* const ap = static_cast<char*>(arr_ws.ptr);
     const float* d_sc = nullptr;

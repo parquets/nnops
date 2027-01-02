@@ -116,7 +116,8 @@ inline Status stage_norm_epilogue(const Epilogue& ep, cudaStream_t stream,
     if (ep.quant_scales != nullptr && count > 1) {
         if (!scale_stage.stage(ep.quant_scales, count * static_cast<int64_t>(sizeof(float)),
                                stream)) {
-            return Status::internal;
+            const Status stage_status = cuda_launch_status();
+            return is_ok(stage_status) ? Status::out_of_memory : stage_status;
         }
         out.quant_scale_rows = static_cast<const float*>(scale_stage.ptr);
     } else {
@@ -125,7 +126,8 @@ inline Status stage_norm_epilogue(const Epilogue& ep, cudaStream_t stream,
     if (ep.quant_zero_points != nullptr && count > 1) {
         if (!zp_stage.stage(ep.quant_zero_points, count * static_cast<int64_t>(sizeof(int32_t)),
                             stream)) {
-            return Status::internal;
+            const Status stage_status = cuda_launch_status();
+            return is_ok(stage_status) ? Status::out_of_memory : stage_status;
         }
         out.quant_zero_rows = static_cast<const int32_t*>(zp_stage.ptr);
     } else {

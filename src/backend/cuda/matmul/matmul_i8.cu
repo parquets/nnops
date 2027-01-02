@@ -158,13 +158,16 @@ Status matmul_packed_b_quant_pack(const MatMulAttributes& attrs, const TensorVie
             reinterpret_cast<int32_t*>(base + g.r_b), int(k), ldb);
     }
     const QuantParams& qp = weight.quant_params();
-    const auto copy_array = [&](const void* p, int64_t off) {
-        return p == nullptr || cudaMemcpyAsync(base + off, p, size_t(n * 4),
-                                               cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    const auto copy_array = [&](const void* p, int64_t off) -> cudaError_t {
+        return p == nullptr ? cudaSuccess
+                            : cudaMemcpyAsync(base + off, p, size_t(n * 4),
+                                              cudaMemcpyHostToDevice, stream);
     };
-    if (!copy_array(qp.zero_point_data, g.zp) || !copy_array(qp.scale_data, g.sc)) {
-        cudaGetLastError();
-        return Status::internal;
+    const cudaError_t zp_err = copy_array(qp.zero_point_data, g.zp);
+    const cudaError_t sc_err = copy_array(qp.scale_data, g.sc);
+    if (zp_err != cudaSuccess || sc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cuda_error_status(zp_err != cudaSuccess ? zp_err : sc_err);
     }
     return cuda_launch_status();
 }
@@ -197,9 +200,10 @@ Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, bool tr
         return Status::unsupported;
     }
 
-    // The exact-GELU table is one device buffer per process, uploaded on first
-    // use; the epilogue reads this pointer.
-    q.g.epi.act_lut = gelu_phi_lut();
+    // The exact-GELU table is one statically initialized device array; the
+    // epilogue reads its per-device address only when it runs GeluExact.
+    q.g.epi.act_lut =
+        q.g.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
 
     q.a_row_major = !trans_a;
     q.b_row_major = trans_b;
@@ -267,7 +271,7 @@ Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, bool tr
 
     const detail::GemmWorkspace ws = detail::gemm_workspace_alloc(cursor, stream);
     if (ws.ptr == nullptr) {
-        return Status::internal;
+        return Status::out_of_memory;
     }
     char* base = static_cast<char*>(ws.ptr);
 
@@ -275,21 +279,26 @@ Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, bool tr
     if (!r_b_given) {
         q.r_b = reinterpret_cast<int32_t*>(base + r_b_off);
     }
-    const auto copy_in = [&](const void* src, int64_t off, int64_t bytes) {
+    const auto copy_in = [&](const void* src, int64_t off, int64_t bytes) -> cudaError_t {
         if (off < 0) {
-            return true;
+            return cudaSuccess;
         }
-        return cudaMemcpyAsync(base + off, src, size_t(bytes), cudaMemcpyHostToDevice, stream) ==
-               cudaSuccess;
+        return cudaMemcpyAsync(base + off, src, size_t(bytes), cudaMemcpyHostToDevice, stream);
     };
-    const bool staged = copy_in(q.zp_a, off_zpa, int64_t(p.m) * 4) &&
-                        copy_in(q.zp_b, off_zpb, int64_t(p.n) * 4) &&
-                        (!need_scale || (copy_in(q.sc_a, off_sca, int64_t(p.m) * 4) &&
-                                         copy_in(q.sc_b, off_scb, int64_t(p.n) * 4)));
-    if (!staged) {
+    cudaError_t copy_err = copy_in(q.zp_a, off_zpa, int64_t(p.m) * 4);
+    if (copy_err == cudaSuccess) {
+        copy_err = copy_in(q.zp_b, off_zpb, int64_t(p.n) * 4);
+    }
+    if (copy_err == cudaSuccess && need_scale) {
+        copy_err = copy_in(q.sc_a, off_sca, int64_t(p.m) * 4);
+    }
+    if (copy_err == cudaSuccess && need_scale) {
+        copy_err = copy_in(q.sc_b, off_scb, int64_t(p.n) * 4);
+    }
+    if (copy_err != cudaSuccess) {
         detail::gemm_workspace_free(ws, stream);
-        cudaGetLastError();
-        return Status::internal;
+        (void)cudaGetLastError();
+        return cuda_error_status(copy_err);
     }
     q.zp_a = zp_a_dev ? q.zp_a :
              (off_zpa >= 0 ? reinterpret_cast<const int32_t*>(base + off_zpa) : nullptr);
@@ -334,7 +343,10 @@ Status dense_gemm_i8_status(GemmI8Params q, DataType a_dt, bool trans_a, bool tr
             detail::i8_launch_narrow_reduce(q, stream);
         }
         detail::gemm_workspace_free(ws, stream);
-        return ok && cuda_launch_status() == Status::ok ? Status::ok : Status::internal;
+        if (!ok) {
+            return Status::unsupported;
+        }
+        return cuda_launch_status();
     }
     // ---- the tile --------------------------------------------------------
     // The hand-written PTX tile owns every pose: its gate is the destination

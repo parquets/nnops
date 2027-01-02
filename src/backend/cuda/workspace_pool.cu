@@ -12,17 +12,22 @@
 
 namespace nnops::cuda {
 
-using nnops::backend::cuda::workspace_pool;
 using nnops::backend::cuda::workspace_pool_threshold;
 
 void set_workspace_pool_release_threshold(size_t bytes) {
     workspace_pool_threshold().store(static_cast<unsigned long long>(bytes));
-    const cudaMemPool_t pool = workspace_pool();
 #if CUDART_VERSION >= 11020
-    if (pool != nullptr) {
-        unsigned long long keep = static_cast<unsigned long long>(bytes);
-        (void)cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep);
+    // Pools are per device: update every device pool that has been created so
+    // the setting applies to the whole process, not only the current device.
+    auto& t = backend::cuda::workspace_detail::workspace_pools();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    unsigned long long keep = static_cast<unsigned long long>(bytes);
+    for (int d = 0; d < backend::cuda::workspace_detail::kMaxWorkspaceDevices; ++d) {
+        if (t.tried[d] && t.pools[d] != nullptr) {
+            (void)cudaMemPoolSetAttribute(t.pools[d], cudaMemPoolAttrReleaseThreshold, &keep);
+        }
     }
+    (void)cudaGetLastError();
 #endif
 }
 
@@ -31,11 +36,15 @@ size_t workspace_pool_release_threshold() {
 }
 
 void trim_workspace_pool() {
-    const cudaMemPool_t pool = workspace_pool();
 #if CUDART_VERSION >= 11020
-    if (pool != nullptr) {
-        (void)cudaMemPoolTrimTo(pool, 0);
+    auto& t = backend::cuda::workspace_detail::workspace_pools();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    for (int d = 0; d < backend::cuda::workspace_detail::kMaxWorkspaceDevices; ++d) {
+        if (t.tried[d] && t.pools[d] != nullptr) {
+            (void)cudaMemPoolTrimTo(t.pools[d], 0);
+        }
     }
+    (void)cudaGetLastError();
 #endif
 }
 

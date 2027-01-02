@@ -326,18 +326,20 @@ Status dw_i8_run(const DepthwiseConvAttributes& attrs, TensorView& output,
     if (cursor > 0) {
         ws = detail::gemm_workspace_alloc(cursor, stream);
         if (ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         char* const base = static_cast<char*>(ws.ptr);
-        const auto copy_in = [&](const void* src, int64_t off) {
-            return off < 0 ||
-                   cudaMemcpyAsync(base + off, src, size_t(C * 4), cudaMemcpyHostToDevice,
-                                   stream) == cudaSuccess;
+        const auto copy_in = [&](const void* src, int64_t off) -> cudaError_t {
+            return off < 0 ? cudaSuccess
+                           : cudaMemcpyAsync(base + off, src, size_t(C * 4),
+                                             cudaMemcpyHostToDevice, stream);
         };
-        if (!copy_in(qw.zero_point_data, off_zp) || !copy_in(qw.scale_data, off_sc)) {
+        const cudaError_t zp_err = copy_in(qw.zero_point_data, off_zp);
+        const cudaError_t sc_err = copy_in(qw.scale_data, off_sc);
+        if (zp_err != cudaSuccess || sc_err != cudaSuccess) {
             detail::gemm_workspace_free(ws, stream);
-            cudaGetLastError();
-            return Status::internal;
+            (void)cudaGetLastError();
+            return cuda_error_status(zp_err != cudaSuccess ? zp_err : sc_err);
         }
         g.zp_w = off_zp >= 0 ? reinterpret_cast<const int32_t*>(base + off_zp) : nullptr;
         g.sc_w = off_sc >= 0 ? reinterpret_cast<const float*>(base + off_sc) : nullptr;

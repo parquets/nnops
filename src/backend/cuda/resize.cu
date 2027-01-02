@@ -603,13 +603,13 @@ Status resize_cuda(const ResizeAttributes& attrs, TensorView& output,
     switch (inputs[0].data_type()) {
     case DataType::f32:
         resize_impl<float>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::f16:
         resize_impl<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::bf16:
         resize_impl<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     default:
         return Status::unsupported;
     }

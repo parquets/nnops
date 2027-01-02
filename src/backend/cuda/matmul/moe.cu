@@ -363,7 +363,7 @@ inline Status moe_reduce_stage(DataType dt, const MoeStage& s, int experts, cons
                                                s.bias_ld, s.c, s.ldc, s.ep, half_plane, stream)
             : detail::moe_split_reduce<float>(s.partial, s.splits, s.m, s.n, off, experts, s.bias,
                                               s.bias_ld, s.c, s.ldc, s.ep, half_plane, stream);
-    return ran ? cuda_launch_status() : Status::internal;
+    return ran ? cuda_launch_status() : Status::unsupported;
 }
 
 inline Status moe_grouped_stage(DataType dt, const MoeStage& s, const GemmGroupEntry* group,
@@ -676,10 +676,8 @@ Status moe_cuda_impl(const MoEAttributes& attrs, TensorView& output,
     T* eout = take(total * H);
 
     // ---- routing, grouping, gather --------------------------------------
-    Status st = Status::ok;
-    if (cudaMemsetAsync(off, 0, static_cast<size_t>((E + 1) * 4), stream) != cudaSuccess) {
-        st = Status::internal;
-    }
+    Status st = cuda_error_status(
+        cudaMemsetAsync(off, 0, static_cast<size_t>((E + 1) * 4), stream));
     if (is_ok(st)) {
         moe_route_kernel<T><<<static_cast<unsigned>(tokens), kRouteThreads,
                                static_cast<size_t>(E * 4), stream>>>(
@@ -692,11 +690,13 @@ Status moe_cuda_impl(const MoEAttributes& attrs, TensorView& output,
     }
     if (is_ok(st)) {
         moe_prefix_kernel<<<1, 1, 0, stream>>>(off, static_cast<int>(E));
-        if (cudaGetLastError() != cudaSuccess) {
-            st = Status::internal;
-        } else if (cudaMemcpyAsync(cursor, off, static_cast<size_t>(E * 4),
-                                   cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            st = Status::internal;
+        st = cuda_launch_status();
+        if (is_ok(st)) {
+            st = cuda_error_status(cudaMemcpyAsync(cursor, off, static_cast<size_t>(E * 4),
+                                                   cudaMemcpyDeviceToDevice, stream));
+        }
+        if (!is_ok(st)) {
+            (void)cudaGetLastError();
         }
     }
     if (is_ok(st)) {

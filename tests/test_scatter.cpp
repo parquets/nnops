@@ -435,5 +435,34 @@ NNOPS_TEST(cuda_scatter_all_dtype_reductions) {
     }
 }
 
+NNOPS_TEST(cuda_scatter_validation_opt_out_clamps) {
+    // With validation off the host round trip is skipped and the kernel clamps
+    // the out-of-range index 3 into 3 rows to row 2.
+    HostTensor d = mv_rnd({3}, DataType::f32);
+    HostTensor i = mv_idxs({1}, DataType::s64, {3});
+    HostTensor u = mv_rnd({1}, DataType::f32, false, 81);
+    const std::vector<int64_t> oshape{3};
+    HostTensor out = make_host_zeroed(oshape, DataType::f32, false);
+    DeviceTensor dd = to_device(d);
+    DeviceTensor di = to_device(i);
+    DeviceTensor du = to_device(u);
+    DeviceTensor dout = alloc_like(out.view, out);
+    ComputeContext ctx;
+    ctx.backend = Backend::CUDA;
+    ctx.cuda_validate_indices = false;
+    TensorView ov = dout.view;
+    NNOPS_EXPECT_EQ(scatter_elements(ScatterElementsAttributes{0}, ov, dd.view, di.view,
+                                     du.view, ctx),
+                    Status::ok);
+    CudaBuffer::sync();
+    from_device(dout, out);
+    const float* dp = reinterpret_cast<const float*>(d.bytes.data());
+    const float* up = reinterpret_cast<const float*>(u.bytes.data());
+    const float* op = reinterpret_cast<const float*>(out.bytes.data());
+    NNOPS_EXPECT_NEAR(op[0], dp[0], 1e-6f);
+    NNOPS_EXPECT_NEAR(op[1], dp[1], 1e-6f);
+    NNOPS_EXPECT_NEAR(op[2], up[0], 1e-6f);
+}
+
 }  // namespace cuda_merged_gs_test_scatter_range
 #endif

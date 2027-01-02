@@ -18,6 +18,7 @@
 
 #include <climits>
 #include <span>
+#include "../common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -425,9 +426,8 @@ void conv3d_gemm_i8_kernel(const C3I8Geom g) {
 template <class S, class AElem, int KVec>
 Status launch_conv3d_i8(const C3I8Geom& g, dim3 grid, cudaStream_t stream) {
     const size_t smem = S::kSmemBytes;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        conv3d_gemm_i8_kernel<S, AElem, KVec>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)attr;
+    (void)device_set_dyn_smem(
+        reinterpret_cast<const void*>(&conv3d_gemm_i8_kernel<S, AElem, KVec>), smem);
     conv3d_gemm_i8_kernel<S, AElem, KVec><<<grid, S::threads, smem, stream>>>(g);
     return cuda_launch_status();
 }
@@ -626,7 +626,7 @@ Status conv3d_i8_cuda_impl(const Conv3DAttributes& attrs, TensorView& output,
         const int64_t bytes = act.numel();
         act_ws = workspace_alloc(bytes, stream);
         if (act_ws.ptr == nullptr) {
-            return Status::internal;
+            return Status::out_of_memory;
         }
         const Status qst = conv_i8_quant_plane(act, plane_dt, sc_x, zp_x, act_ws.ptr, bytes, stream);
         if (!is_ok(qst)) {
@@ -656,7 +656,7 @@ Status conv3d_i8_cuda_impl(const Conv3DAttributes& attrs, TensorView& output,
     DeviceWorkspace arr_ws = workspace_alloc(arr_bytes, stream);
     if (arr_ws.ptr == nullptr) {
         workspace_free(act_ws, stream);
-        return Status::internal;
+        return Status::out_of_memory;
     }
     char* ap = static_cast<char*>(arr_ws.ptr);
     const float* d_sc = nullptr;

@@ -77,6 +77,7 @@ non-owning data pointer, a `QuantParams`, and a byte **pitch** between rows.
 | `cpu` | The injected `parallel_for`, worker count and thread id. With none installed, operators run serially. |
 | `scratch` | Optional caller `ScratchAllocator` (64-byte aligned, thread-safe). None falls back to aligned new/delete. There is no workspace size to compute. |
 | `cuda_stream` | Opaque `cudaStream_t`. |
+| `cuda_validate_indices` | Default `true`: CUDA Gather/Scatter run a device index-range pre-pass and synchronize to return `invalid_argument` on an out-of-range index. `false` (or a capturing stream) skips the host round trip and takes the kernels' bounds-safe clamp. |
 
 Operators never allocate their outputs and never own a thread pool.
 
@@ -172,7 +173,7 @@ Every call validates its whole contract at the top: tensor count, rank, dtype,
 layout, attributes, quant parameters, view/descriptor agreement and backend
 availability. There is no half-validated call. The result is a `Status`
 (`ok`, `invalid_argument`, `unsupported`, `not_initialized`, `out_of_memory`,
-`internal`); a rejected call writes nothing, so the caller can fix the call and
+`internal`, `device_error`); a rejected call writes nothing, so the caller can fix the call and
 retry.
 
 ---

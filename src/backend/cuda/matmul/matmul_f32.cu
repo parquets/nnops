@@ -19,7 +19,7 @@ bool f32_grouped_call(const F32Call& call_in, const GemmGroupEntry* group, int e
     detail::gemm_resolve_copy_widths(call, 4);
 
     F32Params q = f32_params_from(call);
-    q.epi.act_lut = gelu_phi_lut();
+    q.epi.act_lut = q.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
     q.k_splits = call.k_splits > 0 ? call.k_splits : 1;
 
     // A thin average route count takes the 32x64 row: half the m waste.

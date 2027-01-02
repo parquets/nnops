@@ -9,6 +9,7 @@
 #include "moe_plan.cuh"
 
 #include "matmul_f16_support.cuh"
+#include "backend/cuda/common/device.hpp"
 
 namespace nnops::backend::cuda {
 
@@ -1118,68 +1119,54 @@ void f16_gemm_grouped_kernel(F16Params p, const GemmGroupEntry* group, const int
 template <class S, class Elem, bool TransB, bool Pipe = false, bool Fold = false>
 bool f16_grouped_prepare()
 {
-    static const bool ok = [] {
-        return cudaFuncSetAttribute(
-                   reinterpret_cast<const void*>(
-                       &f16_gemm_grouped_kernel<S, Elem, TransB, Pipe, Fold>),
-                   cudaFuncAttributeMaxDynamicSharedMemorySize, S::kSmemBytes) == cudaSuccess;
-    }();
-    return ok;
+    return device_set_dyn_smem(
+        reinterpret_cast<const void*>(&f16_gemm_grouped_kernel<S, Elem, TransB, Pipe, Fold>),
+        S::kSmemBytes);
 }
 
 template <class S, class Elem, bool Pipe = false> bool f16_prepare()
 {
-    static const bool ok = [] {
-        const auto set = [](const void* fn, int bytes) {
-            return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-                   cudaSuccess;
-        };
-        // Only the variant this tile launches is instantiated: a pipelined tile
-        // is never launched as `Pipe = false` (the chunk fold and split-K both
-        // run through the same pipelined body), so the second pose set was two
-        // full kernel instantiations per pose that nothing calls -- half of the
-        // tail TU's compile time.
-        const auto set_poses = [&set](auto piped_tag, auto fold_tag) {
-            constexpr bool P = decltype(piped_tag)::value;
-            constexpr bool F = decltype(fold_tag)::value;
-            constexpr int bytes = S::kSmemBytes;
-            if constexpr (std::is_same_v<Elem, __half>) {
-                return set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, true, true, P, F>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, true, false, P, F>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, false, true, P, F>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, false, false, P, F>),
-                           bytes);
-            } else {
-                (void)P;
-                (void)F;
-                return set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, true, true>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, true, false>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, false, true>),
-                           bytes) &&
-                       set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, false, false>),
-                           bytes);
-            }
-        };
-        bool ok = true;
-        if constexpr (Pipe) {
-            // Both fold variants: the knob decides per call which one runs.
-            ok = set_poses(std::true_type{}, std::false_type{}) &&
-                 set_poses(std::true_type{}, std::true_type{});
+    const auto set = [](const void* fn, int bytes) {
+        return device_set_dyn_smem(fn, static_cast<size_t>(bytes));
+    };
+    // Only the variant this tile launches is instantiated: a pipelined tile
+    // is never launched as `Pipe = false` (the chunk fold and split-K both
+    // run through the same pipelined body), so the second pose set was two
+    // full kernel instantiations per pose that nothing calls -- half of the
+    // tail TU's compile time.
+    const auto set_poses = [&set](auto piped_tag, auto fold_tag) {
+        constexpr bool P = decltype(piped_tag)::value;
+        constexpr bool F = decltype(fold_tag)::value;
+        constexpr int bytes = S::kSmemBytes;
+        if constexpr (std::is_same_v<Elem, __half>) {
+            return set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, true, true, P, F>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, true, false, P, F>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, false, true, P, F>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&f16_gemm_kernel<S, false, false, P, F>),
+                       bytes);
         } else {
-            ok = set_poses(std::false_type{}, std::false_type{});
+            (void)P;
+            (void)F;
+            return set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, true, true>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, true, false>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, false, true>),
+                       bytes) &&
+                   set(reinterpret_cast<const void*>(&bf16_gemm_kernel<S, false, false>),
+                       bytes);
         }
-        if (!ok) {
-            cudaGetLastError();
-            return false;
-        }
-        return true;
-    }();
-    return ok;
+    };
+    if constexpr (Pipe) {
+        // Both fold variants: the knob decides per call which one runs.
+        return set_poses(std::true_type{}, std::false_type{}) &&
+               set_poses(std::true_type{}, std::true_type{});
+    } else {
+        return set_poses(std::false_type{}, std::false_type{});
+    }
 }
 
 template <class S, class Elem, bool Pipe = false> bool f16_run(const F16Call& call,
@@ -1190,7 +1177,7 @@ template <class S, class Elem, bool Pipe = false> bool f16_run(const F16Call& ca
     }
 
     F16Params q = f16_params_from(call);
-    q.epi.act_lut = gelu_phi_lut();
+    q.epi.act_lut = q.epi.type == EpilogueActivateType::GeluExact ? gelu_phi_lut() : nullptr;
 
     const dim3 grid(unsigned((call.m + S::BM - 1) / S::BM), unsigned((call.n + S::BN - 1) / S::BN),
                     1);

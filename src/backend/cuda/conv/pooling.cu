@@ -1009,13 +1009,13 @@ Status pooling_cuda(const PoolingAttributes& attrs, TensorView& output,
     switch (dtype) {
     case DataType::f32:
         pooling_dispatch<float>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::f16:
         pooling_dispatch<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::bf16:
         pooling_dispatch<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     default:
         return Status::unsupported;
     }

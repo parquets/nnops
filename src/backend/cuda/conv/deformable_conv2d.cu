@@ -33,6 +33,7 @@
 #include "nnops/detail/padding.hpp"
 
 #include <climits>
+#include "../common/device.hpp"
 
 namespace nnops::backend::cuda {
 namespace {
@@ -1167,9 +1168,7 @@ inline void launch_dcn_h_as(DcnParams& p, cudaStream_t stream)
 {
     constexpr int smem = S::kSmemBytes;
     auto kernel = dcn_gemm_h_kernel<Elem, S, FillK, UseAcc16>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
     dcn_launch_tile<S, Elem>(kernel, p, stream, smem);
 }
 
@@ -1186,9 +1185,7 @@ template <class S, int FillK> inline void launch_dcn_f_as(DcnParams& p, cudaStre
 {
     constexpr int smem = S::panel_bytes(false, false);
     auto kernel = dcn_gemm_f_kernel<S, FillK>;
-    static const cudaError_t cfg =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    (void)cfg;
+    (void)device_set_dyn_smem(kernel, static_cast<size_t>(smem));
     dcn_launch_tile<S, float>(kernel, p, stream, smem);
 }
 
@@ -1413,7 +1410,8 @@ Status deformable_conv2d_cuda(const DeformableConv2DAttributes& attrs, TensorVie
             if (ep.quant_param_count > 1) {
                 if (!quant_sc.stage(ep.quant_scales,
                                     ep.quant_param_count * int64_t(sizeof(float)), stream)) {
-                    return Status::internal;
+                    const Status stage_status = cuda_launch_status();
+                    return is_ok(stage_status) ? Status::out_of_memory : stage_status;
                 }
                 p.ep_quant_scales = static_cast<const float*>(quant_sc.ptr);
             } else {
@@ -1424,7 +1422,8 @@ Status deformable_conv2d_cuda(const DeformableConv2DAttributes& attrs, TensorVie
             if (ep.quant_param_count > 1) {
                 if (!quant_zp.stage(ep.quant_zero_points,
                                     ep.quant_param_count * int64_t(sizeof(int32_t)), stream)) {
-                    return Status::internal;
+                    const Status stage_status = cuda_launch_status();
+                    return is_ok(stage_status) ? Status::out_of_memory : stage_status;
                 }
                 p.ep_quant_zp = static_cast<const int32_t*>(quant_zp.ptr);
             } else {

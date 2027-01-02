@@ -523,13 +523,13 @@ Status depthwise_conv_cuda(const DepthwiseConvAttributes& attrs, TensorView& out
     switch (inputs[0].data_type()) {
     case DataType::f32:
         depthwise_conv_impl<float>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::f16:
         depthwise_conv_impl<__half>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     case DataType::bf16:
         depthwise_conv_impl<__nv_bfloat16>(attrs, output, inputs, ctx);
-        return Status::ok;
+        return cuda_launch_status();
     default:
         return Status::unsupported;
     }
