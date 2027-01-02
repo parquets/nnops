@@ -86,6 +86,9 @@ inline void decode_pixel(const uint8_t* frame, int64_t width, int64_t height,
     } else if constexpr (Fmt == RawImageFormat::GRAY8) {
         const float v = static_cast<float>(frame[y * row_stride + x]);
         rgb[0] = rgb[1] = rgb[2] = v;
+    } else if constexpr (Fmt == RawImageFormat::GRAY_ALPHA8) {
+        const float v = static_cast<float>(frame[y * row_stride + x * 2]);
+        rgb[0] = rgb[1] = rgb[2] = v;
     } else if constexpr (Fmt == RawImageFormat::NV12) {
         const float Y = static_cast<float>(frame[y * row_stride + x]);
         const int64_t uv_off = row_stride * height + (y / 2) * row_stride +
@@ -161,9 +164,67 @@ inline void decode_row_pixel(const uint8_t* frame, const uint8_t* row_ptr,
     } else if constexpr (Fmt == RawImageFormat::GRAY8) {
         const float v = static_cast<float>(row_ptr[x]);
         rgb[0] = rgb[1] = rgb[2] = v;
+    } else if constexpr (Fmt == RawImageFormat::GRAY_ALPHA8) {
+        const float v = static_cast<float>(row_ptr[x * 2]);
+        rgb[0] = rgb[1] = rgb[2] = v;
     } else {
         decode_pixel<Fmt>(frame, width, height, row_stride, x, y, rgb);
     }
+}
+
+template <RawImageFormat Fmt>
+inline void decode_row_rgba(const uint8_t* frame, const uint8_t* row_ptr,
+                            int64_t width, int64_t height, int64_t row_stride,
+                            int64_t y, int64_t x, float rgba[4])
+{
+    if constexpr (Fmt == RawImageFormat::RGB8) {
+        const uint8_t* p = row_ptr + x * 3;
+        rgba[0] = p[0];
+        rgba[1] = p[1];
+        rgba[2] = p[2];
+        rgba[3] = 255.0f;
+    } else if constexpr (Fmt == RawImageFormat::RGBA8) {
+        const uint8_t* p = row_ptr + x * 4;
+        rgba[0] = p[0];
+        rgba[1] = p[1];
+        rgba[2] = p[2];
+        rgba[3] = p[3];
+    } else if constexpr (Fmt == RawImageFormat::GRAY8) {
+        const float v = row_ptr[x];
+        rgba[0] = rgba[1] = rgba[2] = v;
+        rgba[3] = 255.0f;
+    } else if constexpr (Fmt == RawImageFormat::GRAY_ALPHA8) {
+        const uint8_t* p = row_ptr + x * 2;
+        const float v = p[0];
+        rgba[0] = rgba[1] = rgba[2] = v;
+        rgba[3] = p[1];
+    } else {
+        float rgb[3];
+        decode_pixel<Fmt>(frame, width, height, row_stride, x, y, rgb);
+        rgba[0] = rgb[0];
+        rgba[1] = rgb[1];
+        rgba[2] = rgb[2];
+        rgba[3] = 255.0f;
+    }
+}
+
+inline float luma_of(const float rgba[4])
+{
+    return 0.299f * rgba[0] + 0.587f * rgba[1] + 0.114f * rgba[2];
+}
+
+inline int64_t swapped_channel(int64_t c, int64_t channels)
+{
+    if (channels < 3) {
+        return c;
+    }
+    if (c == 0) {
+        return 2;
+    }
+    if (c == 2) {
+        return 0;
+    }
+    return c;
 }
 
 template <RawImageFormat Fmt>
@@ -172,31 +233,64 @@ inline void compute_hrow(const uint8_t* frame,
                          int64_t row_stride, const AxisMap& xmap, int64_t src_row,
                          float pad_raw, float* hrow)
 {
+    const int64_t C = attrs.output_channels;
     const int64_t out_w = attrs.out_width;
     const int64_t width = attrs.width;
     const int64_t height = attrs.height;
     const uint8_t* row_ptr = frame + src_row * row_stride;
+    if (C == 3) {
+        for (int64_t ox = 0; ox < out_w; ++ox) {
+            const Tap& tx = xmap.taps[ox];
+            if (tx.pad) {
+                for (int c = 0; c < 3; ++c) {
+                    hrow[c * out_w + ox] = pad_raw;
+                }
+                continue;
+            }
+            float p0[3], p1[3];
+            decode_row_pixel<Fmt>(frame, row_ptr, width, height, row_stride,
+                                  src_row, tx.i0, p0);
+            decode_row_pixel<Fmt>(frame, row_ptr, width, height, row_stride,
+                                  src_row, tx.i1, p1);
+            const float wx = tx.w;
+            for (int c = 0; c < 3; ++c) {
+                hrow[c * out_w + ox] = p0[c] + (p1[c] - p0[c]) * wx;
+            }
+        }
+        return;
+    }
     for (int64_t ox = 0; ox < out_w; ++ox) {
         const Tap& tx = xmap.taps[ox];
         if (tx.pad) {
-            for (int c = 0; c < 3; ++c) {
+            for (int64_t c = 0; c < C; ++c) {
                 hrow[c * out_w + ox] = pad_raw;
             }
             continue;
         }
-        float p0[3], p1[3];
-        decode_row_pixel<Fmt>(frame, row_ptr, width, height, row_stride,
-                              src_row, tx.i0, p0);
-        decode_row_pixel<Fmt>(frame, row_ptr, width, height, row_stride,
-                              src_row, tx.i1, p1);
+        float p0[4], p1[4];
+        decode_row_rgba<Fmt>(frame, row_ptr, width, height, row_stride,
+                             src_row, tx.i0, p0);
+        decode_row_rgba<Fmt>(frame, row_ptr, width, height, row_stride,
+                             src_row, tx.i1, p1);
         const float wx = tx.w;
-        for (int c = 0; c < 3; ++c) {
-            hrow[c * out_w + ox] = p0[c] + (p1[c] - p0[c]) * wx;
+        float v[4];
+        for (int c = 0; c < 4; ++c) {
+            v[c] = p0[c] + (p1[c] - p0[c]) * wx;
+        }
+        if (C == 1) {
+            hrow[ox] = luma_of(v);
+        } else if (C == 2) {
+            hrow[ox] = luma_of(v);
+            hrow[out_w + ox] = v[3];
+        } else {
+            for (int64_t c = 0; c < 4; ++c) {
+                hrow[c * out_w + ox] = v[c];
+            }
         }
     }
 }
 
-template <RawImageFormat Fmt, typename OutT>
+template <RawImageFormat Fmt, typename OutT, bool SwapRB = false>
 void resize_rows_fmt(const uint8_t* frame,
                      const ImagePreprocessAttributes& attrs,
                      int64_t row_stride, const AxisMap& xmap,
@@ -206,8 +300,9 @@ void resize_rows_fmt(const uint8_t* frame,
                      int64_t oy_end, int64_t dst_row0, int64_t dst_rows)
 {
     const int64_t out_w = attrs.out_width;
+    const int64_t C = attrs.output_channels;
     const int64_t plane = dst_rows * out_w;
-    const int64_t hsize = 3 * out_w;
+    const int64_t hsize = C * out_w;
     int64_t cached_row[2] = {-1, -1};
     int next_slot = 0;
     auto get_hrow = [&](int64_t src_row) -> const float* {
@@ -227,8 +322,9 @@ void resize_rows_fmt(const uint8_t* frame,
     for (int64_t oy = oy_begin; oy < oy_end; ++oy) {
         const Tap& ty = ymap.taps[oy];
         if (ty.pad) {
-            for (int c = 0; c < 3; ++c) {
-                OutT* dst = planar + c * plane + (oy - dst_row0) * out_w;
+            for (int64_t c = 0; c < C; ++c) {
+                const int64_t oc = SwapRB ? swapped_channel(c, C) : c;
+                OutT* dst = planar + oc * plane + (oy - dst_row0) * out_w;
                 for (int64_t i = 0; i < out_w; ++i) {
                     if constexpr (std::is_same_v<OutT, float>) {
                         dst[i] = pad_norm[c];
@@ -241,15 +337,16 @@ void resize_rows_fmt(const uint8_t* frame,
         }
         const float* h0 = get_hrow(ty.i0);
         const float* h1 = get_hrow(ty.i1);
-        for (int c = 0; c < 3; ++c) {
-            blend_rows_out<OutT>(planar + c * plane + (oy - dst_row0) * out_w,
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t oc = SwapRB ? swapped_channel(c, C) : c;
+            blend_rows_out<OutT>(planar + oc * plane + (oy - dst_row0) * out_w,
                                  h0 + c * out_w, h1 + c * out_w, ty.w,
                                  alpha[c], beta[c], out_w);
         }
     }
 }
 
-template <RawImageFormat Fmt, typename OutT>
+template <RawImageFormat Fmt, typename OutT, bool SwapRB = false>
 void resize_frame_planar_fmt(const uint8_t* frame,
                              const ImagePreprocessAttributes& attrs,
                              int64_t row_stride, const AxisMap& xmap,
@@ -260,13 +357,14 @@ void resize_frame_planar_fmt(const uint8_t* frame,
 {
     const int64_t out_w = attrs.out_width;
     if (slots <= 1 || dst_rows < 8) {
-        resize_rows_fmt<Fmt, OutT>(frame, attrs, row_stride, xmap, ymap,
-                                   planar, hrows, alpha, beta, pad_norm,
-                                   dst_row0, dst_row0 + dst_rows, dst_row0,
-                                   dst_rows);
+        resize_rows_fmt<Fmt, OutT, SwapRB>(frame, attrs, row_stride, xmap,
+                                           ymap, planar, hrows, alpha, beta,
+                                           pad_norm, dst_row0,
+                                           dst_row0 + dst_rows, dst_row0,
+                                           dst_rows);
         return;
     }
-    const int64_t hstride = 2 * 3 * out_w;
+    const int64_t hstride = 2 * attrs.output_channels * out_w;
     const int64_t chunks = std::min<int64_t>(dst_rows, slots * 4);
     ctx.cpu.run(0, chunks, [&](int64_t chunk) {
         int slot = ctx.cpu.current_thread_id();
@@ -278,13 +376,14 @@ void resize_frame_planar_fmt(const uint8_t* frame,
         if (begin >= end) {
             return;
         }
-        resize_rows_fmt<Fmt, OutT>(frame, attrs, row_stride, xmap, ymap,
-                                   planar, hrows + slot * hstride, alpha, beta,
-                                   pad_norm, begin, end, dst_row0, dst_rows);
+        resize_rows_fmt<Fmt, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, planar,
+            hrows + slot * hstride, alpha, beta, pad_norm, begin, end,
+            dst_row0, dst_rows);
     });
 }
 
-template <typename OutT>
+template <typename OutT, bool SwapRB = false>
 void resize_frame_planar_out(const uint8_t* frame,
                              const ImagePreprocessAttributes& attrs,
                              int64_t row_stride, const AxisMap& xmap,
@@ -295,27 +394,32 @@ void resize_frame_planar_out(const uint8_t* frame,
 {
     switch (attrs.format) {
     case RawImageFormat::RGB8:
-        resize_frame_planar_fmt<RawImageFormat::RGB8, OutT>(
+        resize_frame_planar_fmt<RawImageFormat::RGB8, OutT, SwapRB>(
             frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
             pad_norm, ctx, slots, dst_row0, dst_rows);
         break;
     case RawImageFormat::RGBA8:
-        resize_frame_planar_fmt<RawImageFormat::RGBA8, OutT>(
+        resize_frame_planar_fmt<RawImageFormat::RGBA8, OutT, SwapRB>(
             frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
             pad_norm, ctx, slots, dst_row0, dst_rows);
         break;
     case RawImageFormat::GRAY8:
-        resize_frame_planar_fmt<RawImageFormat::GRAY8, OutT>(
+        resize_frame_planar_fmt<RawImageFormat::GRAY8, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
+            pad_norm, ctx, slots, dst_row0, dst_rows);
+        break;
+    case RawImageFormat::GRAY_ALPHA8:
+        resize_frame_planar_fmt<RawImageFormat::GRAY_ALPHA8, OutT, SwapRB>(
             frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
             pad_norm, ctx, slots, dst_row0, dst_rows);
         break;
     case RawImageFormat::NV12:
-        resize_frame_planar_fmt<RawImageFormat::NV12, OutT>(
+        resize_frame_planar_fmt<RawImageFormat::NV12, OutT, SwapRB>(
             frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
             pad_norm, ctx, slots, dst_row0, dst_rows);
         break;
     case RawImageFormat::YUV420P:
-        resize_frame_planar_fmt<RawImageFormat::YUV420P, OutT>(
+        resize_frame_planar_fmt<RawImageFormat::YUV420P, OutT, SwapRB>(
             frame, attrs, row_stride, xmap, ymap, planar, hrows, alpha, beta,
             pad_norm, ctx, slots, dst_row0, dst_rows);
         break;
@@ -331,6 +435,7 @@ int64_t packed_row_stride(const ImagePreprocessAttributes& attrs)
     case RawImageFormat::RGB8: return attrs.width * 3;
     case RawImageFormat::RGBA8: return attrs.width * 4;
     case RawImageFormat::GRAY8: return attrs.width;
+    case RawImageFormat::GRAY_ALPHA8: return attrs.width * 2;
     case RawImageFormat::NV12:
     case RawImageFormat::YUV420P: return attrs.width;
     }
@@ -346,6 +451,8 @@ int64_t frame_bytes_of(const ImagePreprocessAttributes& attrs, int64_t row_strid
         return (attrs.height - 1) * row_stride + attrs.width * 4;
     case RawImageFormat::GRAY8:
         return (attrs.height - 1) * row_stride + attrs.width;
+    case RawImageFormat::GRAY_ALPHA8:
+        return (attrs.height - 1) * row_stride + attrs.width * 2;
     case RawImageFormat::NV12:
         return row_stride * attrs.height + row_stride * ((attrs.height + 1) / 2);
     case RawImageFormat::YUV420P:
@@ -374,6 +481,132 @@ void store_f16(half* dst, const float* src, int64_t n)
     }
 }
 
+
+template <RawImageFormat Fmt, typename OutT, bool SwapRB = false>
+void resize_rows_nhwc_fmt(const uint8_t* frame,
+                          const ImagePreprocessAttributes& attrs,
+                          int64_t row_stride, const AxisMap& xmap,
+                          const AxisMap& ymap, OutT* out, float* scratch,
+                          const float alpha[3], const float beta[3],
+                          const float pad_norm[3], const ComputeContext& ctx,
+                          int64_t slots)
+{
+    const int64_t out_h = attrs.out_height;
+    const int64_t out_w = attrs.out_width;
+    const int64_t C = attrs.output_channels;
+    const int64_t hstride = 2 * C * out_w;
+    const int64_t slot_floats = 3 * C * out_w;
+    auto process_range = [&](int64_t begin, int64_t end, int slot) {
+        float* hrows = scratch + slot * slot_floats;
+        float* rowbuf = hrows + hstride;
+        int64_t cached_row[2] = {-1, -1};
+        int next_slot = 0;
+        auto get_hrow = [&](int64_t src_row) -> const float* {
+            for (int s2 = 0; s2 < 2; ++s2) {
+                if (cached_row[s2] == src_row) {
+                    return hrows + s2 * C * out_w;
+                }
+            }
+            const int s2 = next_slot;
+            next_slot ^= 1;
+            float* dst = hrows + s2 * C * out_w;
+            compute_hrow<Fmt>(frame, attrs, row_stride, xmap, src_row,
+                              attrs.pad_value, dst);
+            cached_row[s2] = src_row;
+            return dst;
+        };
+        for (int64_t oy = begin; oy < end; ++oy) {
+            const Tap& ty = ymap.taps[oy];
+            if (ty.pad) {
+                for (int64_t c = 0; c < C; ++c) {
+                    for (int64_t i = 0; i < out_w; ++i) {
+                        rowbuf[c * out_w + i] = pad_norm[c];
+                    }
+                }
+            } else {
+                const float* h0 = get_hrow(ty.i0);
+                const float* h1 = get_hrow(ty.i1);
+                for (int64_t c = 0; c < C; ++c) {
+                    blend_rows_out<float>(rowbuf + c * out_w, h0 + c * out_w,
+                                          h1 + c * out_w, ty.w, alpha[c],
+                                          beta[c], out_w);
+                }
+            }
+            OutT* dst_row = out + oy * out_w * C;
+            for (int64_t x = 0; x < out_w; ++x) {
+                for (int64_t c = 0; c < C; ++c) {
+                    const int64_t oc = SwapRB ? swapped_channel(c, C) : c;
+                    const float v = rowbuf[c * out_w + x];
+                    if constexpr (std::is_same_v<OutT, float>) {
+                        dst_row[x * C + oc] = v;
+                    } else {
+                        dst_row[x * C + oc] = float_to_half(v);
+                    }
+                }
+            }
+        }
+    };
+    if (slots <= 1 || out_h < 8) {
+        process_range(0, out_h, 0);
+        return;
+    }
+    const int64_t chunks = std::min<int64_t>(out_h, slots * 4);
+    ctx.cpu.run(0, chunks, [&](int64_t chunk) {
+        int slot = ctx.cpu.current_thread_id();
+        if (slot < 0 || slot >= slots) {
+            slot = 0;
+        }
+        const int64_t begin = chunk * out_h / chunks;
+        const int64_t end = (chunk + 1) * out_h / chunks;
+        if (begin < end) {
+            process_range(begin, end, slot);
+        }
+    });
+}
+
+template <typename OutT, bool SwapRB = false>
+void resize_frame_nhwc_out(const uint8_t* frame,
+                           const ImagePreprocessAttributes& attrs,
+                           int64_t row_stride, const AxisMap& xmap,
+                           const AxisMap& ymap, OutT* out, float* scratch,
+                           const float alpha[3], const float beta[3],
+                           const float pad_norm[3], const ComputeContext& ctx,
+                           int64_t slots)
+{
+    switch (attrs.format) {
+    case RawImageFormat::RGB8:
+        resize_rows_nhwc_fmt<RawImageFormat::RGB8, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    case RawImageFormat::RGBA8:
+        resize_rows_nhwc_fmt<RawImageFormat::RGBA8, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    case RawImageFormat::GRAY8:
+        resize_rows_nhwc_fmt<RawImageFormat::GRAY8, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    case RawImageFormat::GRAY_ALPHA8:
+        resize_rows_nhwc_fmt<RawImageFormat::GRAY_ALPHA8, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    case RawImageFormat::NV12:
+        resize_rows_nhwc_fmt<RawImageFormat::NV12, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    case RawImageFormat::YUV420P:
+        resize_rows_nhwc_fmt<RawImageFormat::YUV420P, OutT, SwapRB>(
+            frame, attrs, row_stride, xmap, ymap, out, scratch, alpha, beta,
+            pad_norm, ctx, slots);
+        break;
+    }
+}
+
 }  // namespace
 
 Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
@@ -388,13 +621,22 @@ Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
     const int64_t out_w = attrs.out_width;
     const int64_t out_h = attrs.out_height;
     const int64_t plane = out_h * out_w;
-    float alpha[3], beta[3], pad_norm[3];
-    for (int c = 0; c < 3; ++c) {
-        const float sd = attrs.std[static_cast<size_t>(c)];
-        alpha[c] = 1.0f / (255.0f * sd);
-        beta[c] = -attrs.mean[static_cast<size_t>(c)] / sd;
-        pad_norm[c] = (attrs.pad_value / 255.0f) / sd -
-                      attrs.mean[static_cast<size_t>(c)] / sd;
+    const int64_t channels =
+        attrs.mode == ImagePreprocessMode::Tensor ? attrs.output_channels : 3;
+    float alpha[4] = {}, beta[4] = {}, pad_norm[4] = {};
+    for (int64_t c = 0; c < channels; ++c) {
+        float mean_c = 0.0f;
+        float std_c = 1.0f;
+        if (channels == 4 && c == 3) {
+            mean_c = attrs.alpha_mean;
+            std_c = attrs.alpha_std;
+        } else {
+            mean_c = attrs.mean[static_cast<size_t>(c)];
+            std_c = attrs.std[static_cast<size_t>(c)];
+        }
+        alpha[c] = 1.0f / (255.0f * std_c);
+        beta[c] = -mean_c / std_c;
+        pad_norm[c] = (attrs.pad_value / 255.0f) / std_c - mean_c / std_c;
     }
     const bool f16 = out.data_type() == DataType::f16;
     uint8_t* out_begin = out.ptr<uint8_t>();
@@ -427,14 +669,14 @@ Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
         }
         }
         const size_t hrow_bytes =
-            static_cast<size_t>(slots * 2 * 3 * out_w) * sizeof(float);
+            static_cast<size_t>(slots * 2 * channels * out_w) * sizeof(float);
         AxisMap xmap{xtaps.data(), out_w};
         AxisMap ymap{ytaps.data(), out_h};
         const bool nchw = attrs.output_layout == TensorLayout::Dense;
-        if (nchw && !attrs.swap_rb) {
-            // NCHW output has the same [3][H][W] layout as the internal planar
-            // buffer: write the vertical blend directly into the output tensor
-            // (f32 or f16), removing a full-tensor scratch and copy.
+        if (nchw) {
+            // NCHW output matches the internal [3][H][W] planar layout: write
+            // the vertical blend directly into the output tensor (f32/f16,
+            // optional R/B swap), no scratch tensor or copy.
             ScratchPtr scratch(ctx, hrow_bytes + 64);
             if (!scratch) {
                 return Status::out_of_memory;
@@ -443,72 +685,62 @@ Status image_preprocess_cpu(const ImagePreprocessAttributes& attrs,
                 (reinterpret_cast<uintptr_t>(scratch.get()) + 15u) &
                 ~uintptr_t{15});
             if (f16) {
-                resize_frame_planar_out<half>(
+                if (attrs.swap_rb) {
+                    resize_frame_planar_out<half, true>(
+                        raw, attrs, row_stride, xmap, ymap,
+                        reinterpret_cast<half*>(out_begin), hrows, alpha, beta,
+                        pad_norm, ctx, slots, 0, out_h);
+                } else {
+                    resize_frame_planar_out<half, false>(
+                        raw, attrs, row_stride, xmap, ymap,
+                        reinterpret_cast<half*>(out_begin), hrows, alpha, beta,
+                        pad_norm, ctx, slots, 0, out_h);
+                }
+            } else if (attrs.swap_rb) {
+                resize_frame_planar_out<float, true>(
                     raw, attrs, row_stride, xmap, ymap,
-                    reinterpret_cast<half*>(out_begin), hrows, alpha, beta,
+                    reinterpret_cast<float*>(out_begin), hrows, alpha, beta,
                     pad_norm, ctx, slots, 0, out_h);
             } else {
-                resize_frame_planar_out<float>(
+                resize_frame_planar_out<float, false>(
                     raw, attrs, row_stride, xmap, ymap,
                     reinterpret_cast<float*>(out_begin), hrows, alpha, beta,
                     pad_norm, ctx, slots, 0, out_h);
             }
             return Status::ok;
         }
-        const size_t scratch_bytes =
-            static_cast<size_t>(3 * plane) * sizeof(float) + hrow_bytes + 128;
-        ScratchPtr scratch(ctx, scratch_bytes);
+        // NHWC output: blend rows into a small row buffer and write interleaved
+        // [1,H,W,3] directly (f32/f16, optional R/B swap), no planar scratch.
+        const size_t nhwc_scratch_bytes =
+            static_cast<size_t>(slots * 3 * channels * out_w) * sizeof(float) + 64;
+        ScratchPtr scratch(ctx, nhwc_scratch_bytes);
         if (!scratch) {
             return Status::out_of_memory;
         }
-        auto* planar = static_cast<float*>(scratch.get());
-        auto* hrows = reinterpret_cast<float*>(
-            (reinterpret_cast<uintptr_t>(planar + 3 * plane) + 15u) &
-            ~uintptr_t{15});
-        resize_frame_planar_out<float>(raw, attrs, row_stride, xmap, ymap,
-                                       planar, hrows, alpha, beta, pad_norm,
-                                       ctx, slots, 0, out_h);
-        if (nchw) {
-            for (int c = 0; c < 3; ++c) {
-                const int oc = attrs.swap_rb ? 2 - c : c;
-                const float* src = planar + c * plane;
-                const int64_t base = oc * plane;
-                if (f16) {
-                    store_f16(reinterpret_cast<half*>(out_begin +
-                                                      base * 2), src, plane);
-                } else {
-                    store_f32(reinterpret_cast<float*>(out_begin +
-                                                       base * 4), src, plane);
-                }
-            }
-        } else {
-            const int64_t total = plane * 3;
-            if (f16) {
-                half* dst = reinterpret_cast<half*>(out_begin);
-                for (int64_t i = 0; i < plane; ++i) {
-                    for (int c = 0; c < 3; ++c) {
-                        const int oc = attrs.swap_rb ? 2 - c : c;
-                        dst[i * 3 + oc] = float_to_half(planar[c * plane + i]);
-                    }
-                }
+        auto* row_scratch = reinterpret_cast<float*>(
+            (reinterpret_cast<uintptr_t>(scratch.get()) + 15u) & ~uintptr_t{15});
+        if (f16) {
+            if (attrs.swap_rb) {
+                resize_frame_nhwc_out<half, true>(
+                    raw, attrs, row_stride, xmap, ymap,
+                    reinterpret_cast<half*>(out_begin), row_scratch, alpha,
+                    beta, pad_norm, ctx, slots);
             } else {
-                float* dst = reinterpret_cast<float*>(out_begin);
-                for (int64_t i = 0; i < plane; ++i) {
-                    const float v0 = planar[i];
-                    const float v1 = planar[plane + i];
-                    const float v2 = planar[2 * plane + i];
-                    if (!attrs.swap_rb) {
-                        dst[i * 3 + 0] = v0;
-                        dst[i * 3 + 1] = v1;
-                        dst[i * 3 + 2] = v2;
-                    } else {
-                        dst[i * 3 + 0] = v2;
-                        dst[i * 3 + 1] = v1;
-                        dst[i * 3 + 2] = v0;
-                    }
-                }
+                resize_frame_nhwc_out<half, false>(
+                    raw, attrs, row_stride, xmap, ymap,
+                    reinterpret_cast<half*>(out_begin), row_scratch, alpha,
+                    beta, pad_norm, ctx, slots);
             }
-            (void)total;
+        } else if (attrs.swap_rb) {
+            resize_frame_nhwc_out<float, true>(
+                raw, attrs, row_stride, xmap, ymap,
+                reinterpret_cast<float*>(out_begin), row_scratch, alpha, beta,
+                pad_norm, ctx, slots);
+        } else {
+            resize_frame_nhwc_out<float, false>(
+                raw, attrs, row_stride, xmap, ymap,
+                reinterpret_cast<float*>(out_begin), row_scratch, alpha, beta,
+                pad_norm, ctx, slots);
         }
         return Status::ok;
     }

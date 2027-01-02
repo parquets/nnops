@@ -171,10 +171,18 @@ Phase 1 先保证融合路径的性能和语义。
     （默认 1.0；Resize(256)+CenterCrop(224) 用 0.875），再 resize；
     `image_center_crop_geometry()` 返回裁剪框；
 - normalize：`(pixel/255 - mean[c]) / std[c]`（letterbox pad 同样处理）；
-- 输出布局复用现有 `TensorLayout`：`Dense` = NCHW `[1,3,H,W]`，
+- 输出通道数支持 1/2/3/4：
+  - 1 = luma（GRAY/GRAY_ALPHA 源直接用灰度，彩色源按 Rec.601 luma）；
+  - 2 = luma + alpha；
+  - 3 = RGB（支持 `swap_rb`）；
+  - 4 = RGBA（`alpha_mean/alpha_std` 归一化第 4 通道）；
+  - 输入新增 `GRAY_ALPHA8`；`row_stride` 支持带 padding 的行（NV12/YUV
+    的 Y/UV 行跨度沿用 `row_stride`）；
+- 输出布局复用现有 `TensorLayout`：`Dense` = NCHW `[1,C,H,W]`，
   `NHWC` = `[1,H,W,C]`，dtype 为 f32/f16；
 - nninfer 对应入口：`MediaProcessor::process_image_tensor()` +
-  `ImageTensorOptions`。
+  `ImageTensorOptions`；`image_tensor_options_for_input(TensorInfo)` 从
+  ONNX/Model 输入元数据自动推导 layout/dtype/通道/静态尺寸，batch 不做限制。
 
 ### 3.2 音频预处理：拆成 PCM 重采样与 log-mel 两个算子
 

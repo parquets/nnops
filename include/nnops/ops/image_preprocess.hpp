@@ -25,6 +25,7 @@ enum class RawImageFormat : uint8_t {
     GRAY8 = 2,
     NV12 = 3,
     YUV420P = 4,
+    GRAY_ALPHA8 = 5,  ///< interleaved gray/alpha bytes
 };
 
 enum class ImagePreprocessMode : uint8_t {
@@ -71,6 +72,12 @@ struct ImagePreprocessAttributes {
 
     std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
     std::array<float, 3> std = {1.0f, 1.0f, 1.0f};
+    /// Output channel count for Tensor mode: 1 (luma), 2 (luma+alpha),
+    /// 3 (RGB) or 4 (RGBA). Patch mode requires 3.
+    int64_t output_channels = 3;
+    /// Normalization for output channel 3 (alpha) when output_channels == 4.
+    float alpha_mean = 0.0f;
+    float alpha_std = 1.0f;
     DataType output_dtype = DataType::f32;
 
     // ---- Tensor mode (image classification / detection) ----

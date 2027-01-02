@@ -20,26 +20,36 @@ __device__ inline float clamp_byte_dev(float v)
 __device__ inline void decode_pixel_dev(const uint8_t* frame,
                                         const ImagePreprocessAttributes& a,
                                         int64_t row_stride, int64_t x, int64_t y,
-                                        float* rgb)
+                                        float* rgba)
 {
     switch (a.format) {
     case RawImageFormat::RGB8: {
         const uint8_t* p = frame + y * row_stride + x * 3;
-        rgb[0] = static_cast<float>(p[0]);
-        rgb[1] = static_cast<float>(p[1]);
-        rgb[2] = static_cast<float>(p[2]);
+        rgba[0] = static_cast<float>(p[0]);
+        rgba[1] = static_cast<float>(p[1]);
+        rgba[2] = static_cast<float>(p[2]);
+        rgba[3] = 255.0f;
         break;
     }
     case RawImageFormat::RGBA8: {
         const uint8_t* p = frame + y * row_stride + x * 4;
-        rgb[0] = static_cast<float>(p[0]);
-        rgb[1] = static_cast<float>(p[1]);
-        rgb[2] = static_cast<float>(p[2]);
+        rgba[0] = static_cast<float>(p[0]);
+        rgba[1] = static_cast<float>(p[1]);
+        rgba[2] = static_cast<float>(p[2]);
+        rgba[3] = static_cast<float>(p[3]);
         break;
     }
     case RawImageFormat::GRAY8: {
         const float v = static_cast<float>(frame[y * row_stride + x]);
-        rgb[0] = rgb[1] = rgb[2] = v;
+        rgba[0] = rgba[1] = rgba[2] = v;
+        rgba[3] = 255.0f;
+        break;
+    }
+    case RawImageFormat::GRAY_ALPHA8: {
+        const uint8_t* p = frame + y * row_stride + x * 2;
+        const float v = static_cast<float>(p[0]);
+        rgba[0] = rgba[1] = rgba[2] = v;
+        rgba[3] = static_cast<float>(p[1]);
         break;
     }
     case RawImageFormat::NV12: {
@@ -49,9 +59,10 @@ __device__ inline void decode_pixel_dev(const uint8_t* frame,
         const uint8_t* uv = frame + uv_off;
         const float U = static_cast<float>(uv[0]) - 128.0f;
         const float V = static_cast<float>(uv[1]) - 128.0f;
-        rgb[0] = clamp_byte_dev(Y + 1.402f * V);
-        rgb[1] = clamp_byte_dev(Y - 0.344136f * U - 0.714136f * V);
-        rgb[2] = clamp_byte_dev(Y + 1.772f * U);
+        rgba[0] = clamp_byte_dev(Y + 1.402f * V);
+        rgba[1] = clamp_byte_dev(Y - 0.344136f * U - 0.714136f * V);
+        rgba[2] = clamp_byte_dev(Y + 1.772f * U);
+        rgba[3] = 255.0f;
         break;
     }
     case RawImageFormat::YUV420P: {
@@ -64,12 +75,32 @@ __device__ inline void decode_pixel_dev(const uint8_t* frame,
         const float V = static_cast<float>(
             frame[y_plane + c_height * c_stride + (y / 2) * c_stride + x / 2]) -
                         128.0f;
-        rgb[0] = clamp_byte_dev(Y + 1.402f * V);
-        rgb[1] = clamp_byte_dev(Y - 0.344136f * U - 0.714136f * V);
-        rgb[2] = clamp_byte_dev(Y + 1.772f * U);
+        rgba[0] = clamp_byte_dev(Y + 1.402f * V);
+        rgba[1] = clamp_byte_dev(Y - 0.344136f * U - 0.714136f * V);
+        rgba[2] = clamp_byte_dev(Y + 1.772f * U);
+        rgba[3] = 255.0f;
         break;
     }
     }
+}
+
+__device__ inline int64_t swapped_channel_dev(int64_t c, int64_t channels)
+{
+    if (channels < 3) {
+        return c;
+    }
+    if (c == 0) {
+        return 2;
+    }
+    if (c == 2) {
+        return 0;
+    }
+    return c;
+}
+
+__device__ inline float luma_dev(const float* rgba)
+{
+    return 0.299f * rgba[0] + 0.587f * rgba[1] + 0.114f * rgba[2];
 }
 
 __device__ inline void compute_tap(int64_t o, int64_t in_size, int64_t out_size,
@@ -133,13 +164,22 @@ __global__ void image_tensor_kernel(const ImagePreprocessAttributes attrs,
 {
     const int64_t out_w = attrs.out_width;
     const int64_t out_h = attrs.out_height;
+    const int64_t C = attrs.output_channels;
     const int64_t plane = out_h * out_w;
-    float alpha[3], beta[3], pad_norm[3];
-    for (int c = 0; c < 3; ++c) {
-        const float sd = attrs.std[c];
-        alpha[c] = 1.0f / (255.0f * sd);
-        beta[c] = -attrs.mean[c] / sd;
-        pad_norm[c] = (attrs.pad_value / 255.0f) / sd - attrs.mean[c] / sd;
+    float alpha[4], beta[4], pad_norm[4];
+    for (int64_t c = 0; c < C; ++c) {
+        float mean_c = 0.0f;
+        float std_c = 1.0f;
+        if (C == 4 && c == 3) {
+            mean_c = attrs.alpha_mean;
+            std_c = attrs.alpha_std;
+        } else {
+            mean_c = attrs.mean[c];
+            std_c = attrs.std[c];
+        }
+        alpha[c] = 1.0f / (255.0f * std_c);
+        beta[c] = -mean_c / std_c;
+        pad_norm[c] = (attrs.pad_value / 255.0f) / std_c - mean_c / std_c;
     }
     for (int64_t p = blockIdx.x * blockDim.x + threadIdx.x; p < plane;
          p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -158,47 +198,63 @@ __global__ void image_tensor_kernel(const ImagePreprocessAttributes attrs,
             inside = axis_map(px, g.crop_x, g.crop_w, out_w, 0, out_w, x0, x1, wx) &&
                      axis_map(py, g.crop_y, g.crop_h, out_h, 0, out_h, y0, y1, wy);
         }
-        float rgb[3];
+        float vals[4];
         if (!inside) {
-            rgb[0] = pad_norm[0];
-            rgb[1] = pad_norm[1];
-            rgb[2] = pad_norm[2];
+            for (int64_t c = 0; c < C; ++c) {
+                vals[c] = pad_norm[c];
+            }
         } else {
-            float p00[3], p10[3], p01[3], p11[3];
+            float p00[4], p10[4], p01[4], p11[4];
             decode_pixel_dev(raw, attrs, row_stride, x0, y0, p00);
             decode_pixel_dev(raw, attrs, row_stride, x1, y0, p10);
             decode_pixel_dev(raw, attrs, row_stride, x0, y1, p01);
             decode_pixel_dev(raw, attrs, row_stride, x1, y1, p11);
-            for (int c = 0; c < 3; ++c) {
+            float v[4] = {};
+            for (int c = 0; c < 4; ++c) {
                 const float top = p00[c] + (p10[c] - p00[c]) * wx;
                 const float bot = p01[c] + (p11[c] - p01[c]) * wx;
-                rgb[c] = (top + (bot - top) * wy) * alpha[c] + beta[c];
+                v[c] = top + (bot - top) * wy;
+            }
+            float mapped[4] = {};
+            if (C == 1) {
+                mapped[0] = luma_dev(v);
+            } else if (C == 2) {
+                mapped[0] = luma_dev(v);
+                mapped[1] = v[3];
+            } else {
+                for (int64_t c = 0; c < C; ++c) {
+                    mapped[c] = v[c];
+                }
+            }
+            for (int64_t c = 0; c < C; ++c) {
+                vals[c] = mapped[c] * alpha[c] + beta[c];
             }
         }
         if (attrs.output_layout == TensorLayout::Dense) {
-            for (int c = 0; c < 3; ++c) {
-                const int oc = attrs.swap_rb ? 2 - c : c;
+            for (int64_t c = 0; c < C; ++c) {
+                const int64_t oc = attrs.swap_rb
+                                       ? swapped_channel_dev(c, C) : c;
                 const int64_t idx = oc * plane + p;
                 if constexpr (sizeof(OutT) == 4) {
-                    out[idx] = rgb[c];
+                    out[idx] = vals[c];
                 } else {
-                    out[idx] = float_to_elem<OutT>(rgb[c]);
+                    out[idx] = float_to_elem<OutT>(vals[c]);
                 }
             }
         } else {
-            const int64_t base = p * 3;
-            for (int c = 0; c < 3; ++c) {
-                const int oc = attrs.swap_rb ? 2 - c : c;
+            const int64_t base = p * C;
+            for (int64_t c = 0; c < C; ++c) {
+                const int64_t oc = attrs.swap_rb
+                                       ? swapped_channel_dev(c, C) : c;
                 if constexpr (sizeof(OutT) == 4) {
-                    out[base + oc] = rgb[c];
+                    out[base + oc] = vals[c];
                 } else {
-                    out[base + oc] = float_to_elem<OutT>(rgb[c]);
+                    out[base + oc] = float_to_elem<OutT>(vals[c]);
                 }
             }
         }
     }
 }
-
 
 template <typename OutT>
 __global__ void image_preprocess_single_kernel(const ImagePreprocessAttributes attrs,
@@ -227,8 +283,6 @@ __global__ void image_preprocess_single_kernel(const ImagePreprocessAttributes a
         const int64_t gy = rem / gw;
         const int64_t gx = rem - gy * gw;
         OutT* dst = out + row * patch_dim;
-        // One thread computes one (channel, pixel) sample once, then scatters
-        // it into all temporal slots (frame_count == 1 duplicates the frame).
         const int64_t samples = 3 * tpp;
         for (int64_t s = threadIdx.x; s < samples; s += blockDim.x) {
             const int64_t c = s / tpp;
@@ -241,7 +295,7 @@ __global__ void image_preprocess_single_kernel(const ImagePreprocessAttributes a
             float wx, wy;
             compute_tap(fx, attrs.width, attrs.out_width, x0, x1, wx);
             compute_tap(fy, attrs.height, attrs.out_height, y0, y1, wy);
-            float p00[3], p10[3], p01[3], p11[3];
+            float p00[4], p10[4], p01[4], p11[4];
             decode_pixel_dev(raw, attrs, row_stride, x0, y0, p00);
             decode_pixel_dev(raw, attrs, row_stride, x1, y0, p10);
             decode_pixel_dev(raw, attrs, row_stride, x0, y1, p01);
@@ -306,7 +360,7 @@ __global__ void image_preprocess_kernel(const ImagePreprocessAttributes attrs,
             float wx, wy;
             compute_tap(fx, attrs.width, attrs.out_width, x0, x1, wx);
             compute_tap(fy, attrs.height, attrs.out_height, y0, y1, wy);
-            float p00[3], p10[3], p01[3], p11[3];
+            float p00[4], p10[4], p01[4], p11[4];
             decode_pixel_dev(frame_ptr, attrs, row_stride, x0, y0, p00);
             decode_pixel_dev(frame_ptr, attrs, row_stride, x1, y0, p10);
             decode_pixel_dev(frame_ptr, attrs, row_stride, x0, y1, p01);
@@ -334,11 +388,11 @@ Status image_preprocess_cuda(const ImagePreprocessAttributes& attrs,
     const uint8_t* raw = inputs[0].ptr<uint8_t>();
     const int64_t row_stride = attrs.row_stride != 0
                                    ? attrs.row_stride
-                                   : attrs.width * (attrs.format == RawImageFormat::RGBA8
-                                                        ? 4
-                                                        : attrs.format == RawImageFormat::RGB8
-                                                              ? 3
-                                                              : 1);
+                                   : attrs.width *
+                                         (attrs.format == RawImageFormat::RGBA8 ? 4
+                                          : attrs.format == RawImageFormat::RGB8 ? 3
+                                          : attrs.format == RawImageFormat::GRAY_ALPHA8 ? 2
+                                          : 1);
     int64_t frame_bytes = 0;
     switch (attrs.format) {
     case RawImageFormat::RGB8:
@@ -349,6 +403,9 @@ Status image_preprocess_cuda(const ImagePreprocessAttributes& attrs,
         break;
     case RawImageFormat::GRAY8:
         frame_bytes = (attrs.height - 1) * row_stride + attrs.width;
+        break;
+    case RawImageFormat::GRAY_ALPHA8:
+        frame_bytes = (attrs.height - 1) * row_stride + attrs.width * 2;
         break;
     case RawImageFormat::NV12:
         frame_bytes = row_stride * attrs.height +

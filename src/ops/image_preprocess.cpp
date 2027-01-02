@@ -25,6 +25,7 @@ int64_t channels_of(RawImageFormat format) noexcept
     case RawImageFormat::GRAY8: return 1;
     case RawImageFormat::NV12:
     case RawImageFormat::YUV420P: return 1;
+    case RawImageFormat::GRAY_ALPHA8: return 2;
     }
     return 0;
 }
@@ -32,7 +33,7 @@ int64_t channels_of(RawImageFormat format) noexcept
 bool valid_format(RawImageFormat format) noexcept
 {
     return static_cast<uint8_t>(format) <=
-           static_cast<uint8_t>(RawImageFormat::YUV420P);
+           static_cast<uint8_t>(RawImageFormat::GRAY_ALPHA8);
 }
 
 Status validate_attrs(const ImagePreprocessAttributes& attrs,
@@ -53,20 +54,27 @@ Status validate_attrs(const ImagePreprocessAttributes& attrs,
             static_cast<uint8_t>(ImageResizeMode::CenterCrop)) {
         return Status::invalid_argument;
     }
+    if (attrs.output_channels < 1 || attrs.output_channels > 4) {
+        return Status::invalid_argument;
+    }
     if (attrs.mode == ImagePreprocessMode::PatchTensor) {
         if (attrs.patch_size <= 0 || attrs.temporal_patch_size <= 0 ||
             attrs.temporal_patch_size > 8 || attrs.temporal_chunks <= 0 ||
             attrs.out_height % attrs.patch_size != 0 ||
             attrs.out_width % attrs.patch_size != 0 ||
             attrs.resize_mode != ImageResizeMode::Stretch ||
-            attrs.output_layout != TensorLayout::Dense) {
+            attrs.output_layout != TensorLayout::Dense ||
+            attrs.output_channels != 3 || attrs.swap_rb) {
             return Status::invalid_argument;
         }
     } else {
         if (attrs.frame_count != 1 || !std::isfinite(attrs.pad_value) ||
             attrs.pad_value < 0.0f || attrs.pad_value > 255.0f ||
             !(attrs.center_crop_fraction > 0.0f) ||
-            attrs.center_crop_fraction > 1.0f) {
+            attrs.center_crop_fraction > 1.0f ||
+            (attrs.swap_rb && attrs.output_channels < 3) ||
+            !std::isfinite(attrs.alpha_mean) ||
+            !std::isfinite(attrs.alpha_std) || attrs.alpha_std == 0.0f) {
             return Status::invalid_argument;
         }
     }
@@ -92,6 +100,7 @@ Status validate_attrs(const ImagePreprocessAttributes& attrs,
     case RawImageFormat::RGB8:
     case RawImageFormat::RGBA8:
     case RawImageFormat::GRAY8:
+    case RawImageFormat::GRAY_ALPHA8:
         if (h - 1 > std::numeric_limits<int64_t>::max() / stride ||
             (h - 1) * stride > std::numeric_limits<int64_t>::max() - w * ch) {
             return Status::invalid_argument;
@@ -237,15 +246,18 @@ Status image_preprocess_output_desc(const ImagePreprocessAttributes& attrs,
     out.dtype = attrs.output_dtype;
     out.layout = TensorLayout::Dense;
     if (attrs.mode == ImagePreprocessMode::Tensor) {
-        if (attrs.out_height > std::numeric_limits<int64_t>::max() / 3 ||
-            attrs.out_height * attrs.out_width > std::numeric_limits<int64_t>::max() / 3) {
+        const int64_t c = attrs.output_channels;
+        if (c < 1 || c > 4 ||
+            attrs.out_height > std::numeric_limits<int64_t>::max() / c ||
+            attrs.out_height * attrs.out_width >
+                std::numeric_limits<int64_t>::max() / c) {
             return Status::invalid_argument;
         }
         out.rank = 4;
         if (attrs.output_layout == TensorLayout::Dense) {
-            out.dims = {1, 3, attrs.out_height, attrs.out_width};
+            out.dims = {1, c, attrs.out_height, attrs.out_width};
         } else {
-            out.dims = {1, attrs.out_height, attrs.out_width, 3};
+            out.dims = {1, attrs.out_height, attrs.out_width, c};
         }
         out.layout = attrs.output_layout;
         return Status::ok;
