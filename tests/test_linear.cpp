@@ -45,6 +45,8 @@
 #include <type_traits>
 #include <vector>
 #include "common/cuda_test_helper.hpp"
+#include "common/q4_exact_ref.hpp"
+
 #include <limits>
 #include "common/cuda_test_helper.hpp"
 
@@ -1456,8 +1458,10 @@ void run_case(const LinearCase& c, const char* what)
     expect_same(out_dev, out_ref, tol, c.dtype == DataType::f16 ? 2e-2f : 1e-4f, what);
 }
 
-/// w4a16 Linear against the CPU route: an f16 activation, a block-packed
-/// weight, and the same epilogue/residual ordering the dense path uses.
+/// w4a16 Linear against an exact decoded host reference: an f16 activation, a
+/// block-packed weight decoded to f32 and accumulated in f32, and the same
+/// epilogue/residual ordering the dense path uses. (The CPU q4 route quantizes
+/// the activation to q8 for K >= 256, so it is not an exact oracle here.)
 void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bool bias,
                  bool add_to, Epilogue ep, bool padded, const char* what)
 {
@@ -1488,11 +1492,7 @@ void run_q4_case(const std::vector<int64_t>& xshape, int64_t n, DataType fmt, bo
     HostTensor out_ref = seed(53);
     HostTensor out_dev = seed(53);
 
-    std::vector<TensorView> cpu_ins = {x.view, w.view};
-    if (bias) {
-        cpu_ins.push_back(b.view);
-    }
-    cpu_run_fn(linear_call(attrs), out_ref.view, cpu_ins);
+    q4_exact_linear(attrs, out_ref.view, x.view, w, bias ? &b : nullptr);
 
     DeviceTensor dx = to_device(x);
     DeviceTensor dw = to_device(w);

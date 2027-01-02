@@ -71,6 +71,8 @@
 #include <cmath>
 #include "nnops/detail/half.hpp"
 #include "common/cuda_test_helper.hpp"
+#include "common/q4_exact_ref.hpp"
+
 #include "common/cuda_test_helper.hpp"
 
 using namespace nnops;
@@ -5673,10 +5675,13 @@ NNOPS_TEST(cuda_matmul_i8_dequant) {
       run_i8_case(c, "cuda_matmul_i8_dequant"); }
 }
 
-/// w4a16 against the CPU route: an f16 activation and a llama.cpp block
-/// weight, in both physical B layouts. The CPU packed route decodes the same
-/// bytes, so it is the oracle for the kernel's own decode, the batch offset
-/// (which is counted in blocks, not elements) and the epilogue.
+/// w4a16 against an exact decoded host reference: an f16 activation and a
+/// llama.cpp block weight, in both physical B layouts. The reference decodes
+/// the blocks to f32 and accumulates in f32 (the kernel's own arithmetic); the
+/// CPU q4 routes are not used as the oracle because for K >= 256 they quantize
+/// the activation to q8 per block, measuring that approximation instead of the
+/// kernel's. Also checks the batch offset (counted in blocks, not elements) and
+/// the epilogue.
 void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>& bshape,
                  bool transpose_a, bool transpose_b, DataType fmt, float alpha, float beta,
                  Epilogue ep, bool bias, const char* what)
@@ -5711,11 +5716,7 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
     HostTensor out_ref = seed(37);
     HostTensor out_dev = seed(37);
 
-    std::vector<TensorView> cpu_ins = {a.view, b.view};
-    if (bias) {
-        cpu_ins.push_back(bias_t.view);
-    }
-    cpu_run_fn(matmul_call(attrs), out_ref.view, cpu_ins);
+    q4_exact_matmul(attrs, out_ref.view, a.view, b, bias ? &bias_t : nullptr);
 
     DeviceTensor da = to_device(a);
     DeviceTensor db = to_device(b);
@@ -5729,7 +5730,11 @@ void run_q4_case(const std::vector<int64_t>& ashape, const std::vector<int64_t>&
     cuda_run_fn(matmul_call(attrs), dout.view, dev_ins);
     from_device(dout, out_dev);
 
-    expect_same(out_dev, out_ref, kF16AccumTol, 2e-2f, what);
+    // Deep-K rows add the panel's f16 rounding of the decoded block weights to
+    // the f16 accumulation error, so the bound grows a little with K.
+    const int64_t kdim = attrs.transpose_a ? ashape[ashape.size() - 2] : ashape.back();
+    expect_same(out_dev, out_ref, kF16AccumTol + 2e-5f * static_cast<float>(kdim), 2e-2f,
+                what);
 }
 
 NNOPS_TEST(cuda_matmul_q4) {
