@@ -174,42 +174,36 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
     // Greedy suppression of one (batch, class): score-threshold, keep the best
     // top_k, then suppress by IoU into `sel`. Returns the number of kept rows
     // written to `kept` (at most keep_cap).
-    const auto by_score = [](const Candidate& a, const Candidate& b) {
-        if (a.score != b.score) {
-            return a.score > b.score;
+    // Greedy suppression of one (batch, class): score-threshold, then walk the
+    // candidates in (score desc, index asc) order until keep_cap boxes are kept.
+    // That walk is a prefix of the sorted order, so instead of sorting all m
+    // candidates (the old O(m log m) cost, ~110k compares for 8400 boxes even
+    // when 8 boxes are kept) a max-heap is built once and popped lazily: only
+    // the examined candidates pay log m, and a full sort's order is reproduced
+    // exactly. top_k caps how many candidates may be examined.
+    //
+    // Each candidate is one 8-byte heap key: the float's order-preserving u32
+    // (ascending: negative floats below positive ones, -0 normalized to +0) in
+    // the high half and the bitwise-inverted index in the low half, so a plain
+    // max-heap pop yields the best (highest score, then smallest index) with
+    // one integer compare and an 8-byte move instead of a 16-byte Candidate.
+    // Box counts beyond 2^32 fall back to the struct heap.
+    const auto score_order = [](float s) {
+        uint32_t bits;
+        std::memcpy(&bits, &s, sizeof(bits));
+        if ((bits & 0x7FFFFFFFu) == 0) {
+            bits = 0;  // -0 and +0 compare equal in the reference order
         }
-        return a.index < b.index;
+        return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+    };
+    const auto ranks_after = [](const Candidate& a, const Candidate& b) {
+        if (a.score != b.score) {
+            return a.score < b.score;
+        }
+        return a.index > b.index;
     };
     const auto suppress = [&](const Box* corners_b, const T* scores_row, Candidate* cand,
                               float* sel, int64_t* kept) -> int64_t {
-        int64_t m = 0;
-        for (int64_t i = 0; i < N; ++i) {
-            const float s = s_load(&scores_row[i]);
-            if (s > score_thr) {
-                cand[m] = Candidate{s, i};
-                ++m;
-            }
-        }
-        if (m == 0) {
-            return 0;
-        }
-        if (top_k > 0 && m > top_k) {
-            // partial_sort is O(m log k) and wins while k is a small slice
-            // of the candidates; quickselect + sort of the survivors is
-            // O(m + k log k) and wins once k is more than ~1/16 of them
-            // (measured: 1.5x faster at k = 1000 of 8000, 2x slower at
-            // k = 100).
-            if (top_k * 16 < m) {
-                std::partial_sort(cand, cand + top_k, cand + m, by_score);
-            } else {
-                std::nth_element(cand, cand + top_k, cand + m, by_score);
-                std::sort(cand, cand + top_k, by_score);
-            }
-            m = top_k;
-        } else {
-            std::sort(cand, cand + m, by_score);
-        }
-
         // The selected set is held as five structure-of-arrays planes so the
         // suppression check is a straight vector walk.
         float* sx1 = sel;
@@ -218,12 +212,11 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
         float* sy2 = sel + 3 * keep_cap;
         float* sarea = sel + 4 * keep_cap;
         int64_t nkept = 0;
-        for (int64_t i = 0; i < m && nkept < keep_cap; ++i) {
-            const int64_t idx = cand[i].index;
+        const auto accept = [&](int64_t idx) {
             const Box& box = corners_b[idx];
             if (nkept > 0 &&
                 max_iou_against_selected(box, sx1, sy1, sx2, sy2, sarea, nkept) > iou_thr) {
-                continue;
+                return;
             }
             sx1[nkept] = box.x1;
             sy1[nkept] = box.y1;
@@ -232,6 +225,48 @@ void nms_impl(const NonMaxSuppressionAttributes& attrs, TensorView& indices_out,
             sarea[nkept] = box.area;
             kept[nkept] = idx;
             ++nkept;
+        };
+
+        if (N <= int64_t{0xFFFFFFFF}) {
+            auto* keys = reinterpret_cast<uint64_t*>(cand);
+            int64_t m = 0;
+            for (int64_t i = 0; i < N; ++i) {
+                const float s = s_load(&scores_row[i]);
+                if (s > score_thr) {
+                    keys[m++] = (static_cast<uint64_t>(score_order(s)) << 32) |
+                                static_cast<uint32_t>(~static_cast<uint32_t>(i));
+                }
+            }
+            if (m == 0) {
+                return 0;
+            }
+            const int64_t examine_cap = (top_k > 0 && top_k < m) ? top_k : m;
+            std::make_heap(keys, keys + m);
+            for (int64_t examined = 0; examined < examine_cap && nkept < keep_cap; ++examined) {
+                std::pop_heap(keys, keys + m);
+                --m;
+                const int64_t idx = static_cast<int64_t>(~static_cast<uint32_t>(keys[m]));
+                accept(idx);
+            }
+            return nkept;
+        }
+
+        int64_t m = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            const float s = s_load(&scores_row[i]);
+            if (s > score_thr) {
+                cand[m++] = Candidate{s, i};
+            }
+        }
+        if (m == 0) {
+            return 0;
+        }
+        const int64_t examine_cap = (top_k > 0 && top_k < m) ? top_k : m;
+        std::make_heap(cand, cand + m, ranks_after);
+        for (int64_t examined = 0; examined < examine_cap && nkept < keep_cap; ++examined) {
+            std::pop_heap(cand, cand + m, ranks_after);
+            --m;
+            accept(cand[m].index);
         }
         return nkept;
     };

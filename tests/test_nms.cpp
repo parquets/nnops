@@ -240,6 +240,34 @@ NNOPS_TEST(nms_center_point_box) {
     NNOPS_EXPECT_EQ(c.out[5], int64_t{2});
 }
 
+NNOPS_TEST(nms_tie_orders_by_index) {
+    // Equal scores resolve by ascending box index, and -0.0 / +0.0 are equal
+    // scores (the packed-ordering key normalizes the zero sign).
+    const int64_t bs[] = {1, 4, 4};
+    float boxes[] = {0.0f, 0.0f, 1.0f, 1.0f, 5.0f, 5.0f, 6.0f, 6.0f,
+                     9.0f, 9.0f, 10.0f, 10.0f, 20.0f, 20.0f, 21.0f, 21.0f};
+    const int64_t ss[] = {1, 1, 4};
+    float scores[] = {0.5f, -0.0f, 0.0f, 0.5f};
+    TensorView boxes_v(bs, DataType::f32, boxes);
+    TensorView scores_v(ss, DataType::f32, scores);
+
+    NonMaxSuppressionAttributes attrs;
+    int64_t max_out = 8;
+    float iou = 0.5f;
+    float score_thr = -1.0f;  // the zero scores must survive the threshold
+    auto mo = scalar_s64(max_out);
+    auto io = scalar_f32(iou);
+    auto st = scalar_f32(score_thr);
+    Case c = run_nms(attrs, boxes_v, scores_v, &mo, &io, &st, 8);
+    NNOPS_EXPECT_EQ(c.count, int64_t{4});
+    // 0.5 ties first (indices 0, 3), then the zeros (indices 1, 2): within one
+    // score the lower index wins, and -0.0 == +0.0 leaves index 1 ahead of 2.
+    const int64_t want[4] = {0, 3, 1, 2};
+    for (int64_t j = 0; j < 4; ++j) {
+        NNOPS_EXPECT_EQ(c.out[static_cast<size_t>(j * 3 + 2)], want[j]);
+    }
+}
+
 NNOPS_TEST(nms_omitted_optionals_select_nothing) {
     // ONNX defaults every optional scalar to 0, and a 0 max output means no
     // rows. Both an absent slot and an explicit 0 say the same thing.
