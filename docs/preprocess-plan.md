@@ -463,7 +463,8 @@ mel 从 7700 万点积降到约 3000 × 128 × 4 ≈ 150 万次乘加。
   行用 `ctx.cpu.parallel_for` 并行；NCHW Tensor 模式直接把垂直混合结果写进
   输出张量（f32/f16），不再分配/拷贝整张 planar 临时缓冲；音频用实输入半长复 FFT（偶数 `n_fft` 打包
   even/odd 样本），对 2/5 光滑长度（如 `n_fft=400` → 复长度 200 =
-  2^3×5^2）走 mixed-radix 2/5 递归 FFT（5 点 DFT 用对称化蝶形），其他长度
+  2^3×5^2）走 mixed-radix 2/5 递归 FFT（n=2/n=4 直接基例、5 点 DFT
+  用对称化蝶形，减少递归调用/scratch 开销），其他长度
   fallback 到 split re/im + 预计算逐级 twiddle + `v_f32x8` SIMD 蝶形
   Bluestein，配合稀疏 mel 行、按帧并行和两阶段 max 归一化；
   nninfer 预处理接入共享 `ThreadPool` 的 `CpuBackend` hooks；

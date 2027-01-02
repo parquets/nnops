@@ -114,35 +114,18 @@ inline void decode_pixel(const uint8_t* frame, int64_t width, int64_t height,
 
 template <typename OutT>
 void blend_rows_out(OutT* dst, const float* a, const float* b, float w,
-                    int64_t n)
+                    float alpha, float beta, int64_t n)
 {
-    if (w <= 0.0f) {
-        if constexpr (std::is_same_v<OutT, float>) {
-            std::memcpy(dst, a, static_cast<size_t>(n) * sizeof(float));
-        } else {
-            for (int64_t i = 0; i < n; ++i) {
-                dst[i] = float_to_half(a[i]);
-            }
-        }
-        return;
-    }
-    if (w >= 1.0f) {
-        if constexpr (std::is_same_v<OutT, float>) {
-            std::memcpy(dst, b, static_cast<size_t>(n) * sizeof(float));
-        } else {
-            for (int64_t i = 0; i < n; ++i) {
-                dst[i] = float_to_half(b[i]);
-            }
-        }
-        return;
-    }
     using namespace nnops::simd;
     const v_f32x8 vw = v_set1_f32x8(w);
+    const v_f32x8 valpha = v_set1_f32x8(alpha);
+    const v_f32x8 vbeta = v_set1_f32x8(beta);
     int64_t i = 0;
     for (; i + 8 <= n; i += 8) {
         const v_f32x8 va = v_load(a + i);
         const v_f32x8 vb = v_load(b + i);
-        const v_f32x8 res = v_fmadd(v_sub(vb, va), vw, va);
+        const v_f32x8 raw = v_fmadd(v_sub(vb, va), vw, va);
+        const v_f32x8 res = v_fmadd(raw, valpha, vbeta);
         if constexpr (std::is_same_v<OutT, float>) {
             v_store(dst + i, res);
         } else {
@@ -150,7 +133,8 @@ void blend_rows_out(OutT* dst, const float* a, const float* b, float w,
         }
     }
     for (; i < n; ++i) {
-        const float v = a[i] + (b[i] - a[i]) * w;
+        const float raw = a[i] + (b[i] - a[i]) * w;
+        const float v = raw * alpha + beta;
         if constexpr (std::is_same_v<OutT, float>) {
             dst[i] = v;
         } else {
@@ -186,8 +170,7 @@ template <RawImageFormat Fmt>
 inline void compute_hrow(const uint8_t* frame,
                          const ImagePreprocessAttributes& attrs,
                          int64_t row_stride, const AxisMap& xmap, int64_t src_row,
-                         const float alpha[3], const float beta[3],
-                         const float pad_norm[3], float* hrow)
+                         float pad_raw, float* hrow)
 {
     const int64_t out_w = attrs.out_width;
     const int64_t width = attrs.width;
@@ -197,7 +180,7 @@ inline void compute_hrow(const uint8_t* frame,
         const Tap& tx = xmap.taps[ox];
         if (tx.pad) {
             for (int c = 0; c < 3; ++c) {
-                hrow[c * out_w + ox] = pad_norm[c];
+                hrow[c * out_w + ox] = pad_raw;
             }
             continue;
         }
@@ -208,8 +191,7 @@ inline void compute_hrow(const uint8_t* frame,
                               src_row, tx.i1, p1);
         const float wx = tx.w;
         for (int c = 0; c < 3; ++c) {
-            const float v = p0[c] + (p1[c] - p0[c]) * wx;
-            hrow[c * out_w + ox] = v * alpha[c] + beta[c];
+            hrow[c * out_w + ox] = p0[c] + (p1[c] - p0[c]) * wx;
         }
     }
 }
@@ -237,8 +219,8 @@ void resize_rows_fmt(const uint8_t* frame,
         const int slot = next_slot;
         next_slot ^= 1;
         float* dst = hrows + slot * hsize;
-        compute_hrow<Fmt>(frame, attrs, row_stride, xmap, src_row, alpha, beta,
-                          pad_norm, dst);
+        compute_hrow<Fmt>(frame, attrs, row_stride, xmap, src_row,
+                          attrs.pad_value, dst);
         cached_row[slot] = src_row;
         return dst;
     };
@@ -261,7 +243,8 @@ void resize_rows_fmt(const uint8_t* frame,
         const float* h1 = get_hrow(ty.i1);
         for (int c = 0; c < 3; ++c) {
             blend_rows_out<OutT>(planar + c * plane + (oy - dst_row0) * out_w,
-                                 h0 + c * out_w, h1 + c * out_w, ty.w, out_w);
+                                 h0 + c * out_w, h1 + c * out_w, ty.w,
+                                 alpha[c], beta[c], out_w);
         }
     }
 }

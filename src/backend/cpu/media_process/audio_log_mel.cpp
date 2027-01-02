@@ -239,16 +239,55 @@ void mixed_dft_rec(const float* src_r, const float* src_i, int64_t src_stride,
         dst_i[0] = src_i[0];
         return;
     }
+    if (n == 2) {
+        const float x0r = src_r[0];
+        const float x0i = src_i[0];
+        const float x1r = src_r[src_stride];
+        const float x1i = src_i[src_stride];
+        dst_r[0] = x0r + x1r;
+        dst_i[0] = x0i + x1i;
+        dst_r[1] = x0r - x1r;
+        dst_i[1] = x0i - x1i;
+        return;
+    }
+    if (n == 4) {
+        const int64_t s2 = 2 * src_stride;
+        const int64_t s3 = 3 * src_stride;
+        const float x0r = src_r[0], x0i = src_i[0];
+        const float x1r = src_r[src_stride], x1i = src_i[src_stride];
+        const float x2r = src_r[s2], x2i = src_i[s2];
+        const float x3r = src_r[s3], x3i = src_i[s3];
+        const float ar = x0r + x2r, ai = x0i + x2i;
+        const float br = x0r - x2r, bi = x0i - x2i;
+        const float cr = x1r + x3r, ci = x1i + x3i;
+        const float dr = x1r - x3r, di = x1i - x3i;
+        dst_r[0] = ar + cr;
+        dst_i[0] = ai + ci;
+        dst_r[2] = ar - cr;
+        dst_i[2] = ai - ci;
+        dst_r[1] = br + di;
+        dst_i[1] = bi - dr;
+        dst_r[3] = br - di;
+        dst_i[3] = bi + dr;
+        return;
+    }
     const int64_t r = plan.radix[depth];
     const int64_t m = plan.m[depth];
     float* tmp_r = scratch_r;
     float* tmp_i = scratch_i;
     float* sub_r = scratch_r + n;
     float* sub_i = scratch_i + n;
-    for (int64_t n1 = 0; n1 < r; ++n1) {
-        mixed_dft_rec(src_r + n1 * src_stride, src_i + n1 * src_stride,
-                      src_stride * r, tmp_r + n1 * m, tmp_i + n1 * m, plan,
-                      depth + 1, m, sub_r, sub_i);
+    if (m == 1) {
+        for (int64_t n1 = 0; n1 < r; ++n1) {
+            tmp_r[n1] = src_r[n1 * src_stride];
+            tmp_i[n1] = src_i[n1 * src_stride];
+        }
+    } else {
+        for (int64_t n1 = 0; n1 < r; ++n1) {
+            mixed_dft_rec(src_r + n1 * src_stride, src_i + n1 * src_stride,
+                          src_stride * r, tmp_r + n1 * m, tmp_i + n1 * m, plan,
+                          depth + 1, m, sub_r, sub_i);
+        }
     }
     const float* root_r = plan.root_re + plan.root_off[depth];
     const float* root_i = plan.root_im + plan.root_off[depth];

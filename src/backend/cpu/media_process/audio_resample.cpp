@@ -58,6 +58,18 @@ Status audio_resample_cpu(const AudioResampleAttributes& attrs, TensorView& out,
     float* dst = out.ptr<float>();
     const int64_t out_samples = out.shape(0);
 
+    // Fast path: mono f32 at the target rate needs no conversion or
+    // resampling; copy directly into the output.
+    if (channels == 1 && attrs.format == PcmFormat::f32 &&
+        attrs.sample_rate == attrs.target_sample_rate) {
+        const int64_t copy = std::min(out_samples, frames);
+        std::memcpy(dst, src, static_cast<size_t>(copy) * sizeof(float));
+        for (int64_t i = copy; i < out_samples; ++i) {
+            dst[i] = 0.0f;
+        }
+        return Status::ok;
+    }
+
     // Decode and mix down to mono.
     ScratchPtr mono_guard(ctx, static_cast<size_t>(frames) * sizeof(float));
     if (!mono_guard) {
@@ -65,9 +77,31 @@ Status audio_resample_cpu(const AudioResampleAttributes& attrs, TensorView& out,
     }
     auto* mono = mono_guard.as<float>();
     if (channels == 1) {
-        for (int64_t f = 0; f < frames; ++f) {
-            mono[f] = decode_pcm(src + static_cast<size_t>(f) * sample_size,
-                                 attrs.format);
+        switch (attrs.format) {
+        case PcmFormat::f32:
+            std::memcpy(mono, src, static_cast<size_t>(frames) * sizeof(float));
+            break;
+        case PcmFormat::f16:
+            for (int64_t f = 0; f < frames; ++f) {
+                uint16_t bits;
+                std::memcpy(&bits, src + static_cast<size_t>(f) * 2, 2);
+                mono[f] = half_to_float(half_from_bits(bits));
+            }
+            break;
+        case PcmFormat::s16:
+            for (int64_t f = 0; f < frames; ++f) {
+                int16_t v;
+                std::memcpy(&v, src + static_cast<size_t>(f) * 2, 2);
+                mono[f] = static_cast<float>(v) * (1.0f / 32768.0f);
+            }
+            break;
+        case PcmFormat::s32:
+            for (int64_t f = 0; f < frames; ++f) {
+                int32_t v;
+                std::memcpy(&v, src + static_cast<size_t>(f) * 4, 4);
+                mono[f] = static_cast<float>(v / 2147483648.0);
+            }
+            break;
         }
     } else {
         for (int64_t f = 0; f < frames; ++f) {
